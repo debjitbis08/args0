@@ -1,0 +1,217 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum AcpProvider {
+    Agy,
+    ClaudeCode,
+    Codex,
+    Custom(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionMode {
+    Fresh,
+    Continue,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RoleClass {
+    Worker,
+    Reviewer,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum GitPolicy {
+    /// Agents edit in isolated worktrees; human approves & commits after review.
+    ReviewGated,
+    /// Agents may commit experiment code to isolated `args0/<thread>` branches.
+    BranchAuto,
+    /// Agents commit to a separate managed workspace repo (leaving target repo clean).
+    WorkspaceRepo,
+    /// Read-only repo view + ephemeral scratch dir (default for cold reviewers).
+    Scratch,
+}
+
+impl Default for GitPolicy {
+    fn default() -> Self {
+        Self::ReviewGated
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum MessageKind {
+    Note,
+    Cell,
+    Invocation,
+    Result,
+    Record,
+    Citation,
+    Knowledge,
+    Artifact,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerdictKind {
+    Confirmed,
+    Artifact,
+    NeedsThisNull,
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Verdict {
+    pub verdict: VerdictKind,
+    pub null_test: String,
+    pub null_result: String,
+    pub evidence: String,
+    pub reasoning: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Role {
+    pub name: String,
+    pub provider: AcpProvider,
+    /// Optional model hint passed to the ACP agent if supported.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_role_class")]
+    pub role_class: RoleClass,
+    #[serde(default = "default_session_mode")]
+    pub default_mode: SessionMode,
+    #[serde(default)]
+    pub git_policy: GitPolicy,
+    #[serde(default = "default_true")]
+    pub kernel_access: bool,
+    #[serde(default)]
+    pub want_verdict: bool,
+    #[serde(default)]
+    pub can_record: bool,
+    #[serde(default)]
+    pub can_search_records: bool,
+    #[serde(default)]
+    pub can_delegate: bool,
+    #[serde(default)]
+    pub standing_discipline: String,
+}
+
+fn default_role_class() -> RoleClass {
+    RoleClass::Worker
+}
+
+fn default_session_mode() -> SessionMode {
+    SessionMode::Continue
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Message {
+    pub id: i64,
+    pub conversation_id: String,
+    pub kind: MessageKind,
+    pub role: Option<String>,
+    pub content: String,
+    #[serde(default)]
+    pub refs: Vec<i64>,
+    #[serde(default)]
+    pub verdict: Option<Verdict>,
+    /// Optional content-addressed blob hash of the git diff produced by this turn.
+    #[serde(default)]
+    pub diff_blob: Option<String>,
+    /// Token / telemetry stats for this message (if produced by an agent).
+    #[serde(default)]
+    pub usage: Option<TokenUsage>,
+    #[serde(default)]
+    pub meta: HashMap<String, serde_json::Value>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub saved_tokens_estimate: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Conversation {
+    pub id: String,
+    pub title: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Turn {
+    pub role: String,
+    pub content: String,
+}
+
+/// Stepped cache-stable windowing (ported from mcs_workbench):
+/// Advance the start index in discrete jumps of `step` instead of sliding by 1
+/// every turn, so prompt-cache prefixes remain byte-stable across `continue`s.
+pub fn stable_thread_window<'a>(turns: &'a [Turn], max_turns: usize, step: usize) -> &'a [Turn] {
+    if max_turns == 0 || turns.len() <= max_turns {
+        return turns;
+    }
+    let step = step.max(1).min(max_turns);
+    let overflow = turns.len() - max_turns;
+    let jumps = (overflow + step - 1) / step;
+    let start = (jumps * step).min(turns.len());
+    &turns[start..]
+}
+
+/// Cryptographic manifest for a sealed Tier-2 experiment artifact block
+/// (inspired by relweblearner's certified study blocks).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactManifest {
+    pub name: String,
+    pub sha256_root: String,
+    pub git_commit: Option<String>,
+    pub source_message_id: Option<i64>,
+    pub command: Option<String>,
+    pub total_bytes: u64,
+    pub files: Vec<ArtifactFileEntry>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactFileEntry {
+    pub rel_path: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stepped_window_stays_prefix_stable() {
+        let turns: Vec<Turn> = (0..10)
+            .map(|i| Turn {
+                role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
+                content: format!("t{i}"),
+            })
+            .collect();
+
+        // Window 6, step 3:
+        // len=7 -> overflow=1 -> jumps=1 -> start=3
+        // len=8 -> overflow=2 -> jumps=1 -> start=3 (prefix byte-identical!)
+        // len=9 -> overflow=3 -> jumps=1 -> start=3 (still byte-identical!)
+        // len=10 -> overflow=4 -> jumps=2 -> start=6
+        assert_eq!(stable_thread_window(&turns[..7], 6, 3)[0].content, "t3");
+        assert_eq!(stable_thread_window(&turns[..8], 6, 3)[0].content, "t3");
+        assert_eq!(stable_thread_window(&turns[..9], 6, 3)[0].content, "t3");
+        assert_eq!(stable_thread_window(&turns[..10], 6, 3)[0].content, "t6");
+    }
+}

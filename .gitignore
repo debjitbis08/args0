@@ -1,0 +1,26 @@
+# Rust
+/target
+Cargo.lock
+
+# Frontend
+web/node_modules
+web/dist
+web/.vite
+web/dev-dist
+
+# Python
+**/__pycache__/
+*.py[cod]
+.venv/
+
+# Local runtime state & private notes (never commit)
+.args0/state.db*
+.args0/blobs/
+.args0/worktrees/
+.private/
+*.local.md
+
+# OS / Editor
+.DS_Store
+*.swp
+.env
