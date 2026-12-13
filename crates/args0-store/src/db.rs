@@ -1,10 +1,12 @@
 use anyhow::{bail, Context, Result};
+use args0_core::config::OptimizerConfig;
 use args0_core::models::{Conversation, Message, MessageKind, TokenUsage, Turn, Verdict};
-use chrono::Utc;
+use args0_core::optimizer::{OptimizationReport, StageMetric};
+use chrono::{TimeZone, Utc};
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -52,6 +54,103 @@ pub struct SavedAgentSession {
     pub acp_session_id: String,
     pub worktree_path: String,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TokenLedgerEntry {
+    pub id: i64,
+    pub message_id: Option<i64>,
+    pub conversation_id: String,
+    pub role: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub runner_node: String,
+    pub session_mode: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub chars_before: usize,
+    pub chars_after: usize,
+    pub saved_tokens_estimate: u64,
+    pub history_turns_before: usize,
+    pub history_turns_after: usize,
+    pub cache_prefix_hash: Option<String>,
+    pub cache_prefix_reused: bool,
+    pub stages: Vec<StageMetric>,
+    pub external_plugin_used: bool,
+    pub external_plugin_fallback: bool,
+    pub cost_equivalent_usd: f64,
+    pub saved_cost_equivalent_usd: f64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TokenMetricsTotals {
+    pub runs: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub saved_tokens_estimate: u64,
+    pub chars_before: u64,
+    pub chars_after: u64,
+    pub compaction_ratio_pct: f64,
+    pub cache_hit_rate_pct: f64,
+    pub cache_prefix_stability_pct: f64,
+    pub cost_equivalent_usd: f64,
+    pub saved_cost_equivalent_usd: f64,
+    pub external_plugin_runs: u64,
+    pub external_plugin_fallbacks: u64,
+    pub today_tokens: u64,
+    pub daily_token_budget: Option<u64>,
+    pub budget_used_pct: Option<f64>,
+    pub budget_status: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoleTokenStats {
+    pub role: String,
+    pub provider: String,
+    pub runs: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub saved_tokens_estimate: u64,
+    pub cost_equivalent_usd: f64,
+    pub saved_cost_equivalent_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DailyTokenStats {
+    pub date: String,
+    pub runs: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub saved_tokens_estimate: u64,
+    pub cost_equivalent_usd: f64,
+    pub saved_cost_equivalent_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StageTokenStats {
+    pub name: String,
+    pub runs: u64,
+    pub chars_saved: u64,
+    pub tokens_saved: u64,
+    pub avg_duration_ms: f64,
+    pub error_count: u64,
+    pub external: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TokenMetricsDashboard {
+    pub days: u32,
+    pub conversation_id: Option<String>,
+    pub totals: TokenMetricsTotals,
+    pub by_role: Vec<RoleTokenStats>,
+    pub by_day: Vec<DailyTokenStats>,
+    pub by_stage: Vec<StageTokenStats>,
+    pub recent_runs: Vec<TokenLedgerEntry>,
 }
 
 /// External SQLite store (WAL + FTS5) — strictly outside the target Git repository.
@@ -104,10 +203,40 @@ impl Store {
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (conversation_id, role)
             );
+
+            CREATE TABLE IF NOT EXISTS token_ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id INTEGER,
+                conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT,
+                runner_node TEXT NOT NULL DEFAULT 'local',
+                session_mode TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                chars_before INTEGER NOT NULL DEFAULT 0,
+                chars_after INTEGER NOT NULL DEFAULT 0,
+                saved_tokens_estimate INTEGER NOT NULL DEFAULT 0,
+                history_turns_before INTEGER NOT NULL DEFAULT 0,
+                history_turns_after INTEGER NOT NULL DEFAULT 0,
+                cache_prefix_hash TEXT,
+                cache_prefix_reused INTEGER NOT NULL DEFAULT 0,
+                stages_json TEXT NOT NULL DEFAULT '[]',
+                external_plugin_used INTEGER NOT NULL DEFAULT 0,
+                external_plugin_fallback INTEGER NOT NULL DEFAULT 0,
+                cost_equivalent_usd REAL NOT NULL DEFAULT 0.0,
+                saved_cost_equivalent_usd REAL NOT NULL DEFAULT 0.0,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_token_ledger_created ON token_ledger(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_token_ledger_role ON token_ledger(role);
             ",
         )?;
 
         Self::ensure_fts_schema(&conn)?;
+        Self::ensure_token_ledger_backfill(&conn)?;
 
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -251,6 +380,132 @@ impl Store {
                     );
                 END;
                 ",
+            )?;
+        }
+
+        Ok(())
+    }
+
+    fn ensure_token_ledger_backfill(conn: &Connection) -> Result<()> {
+        let existing: i64 =
+            conn.query_row("SELECT COUNT(*) FROM token_ledger", [], |r| r.get(0))?;
+        if existing > 0 {
+            return Ok(());
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT id, conversation_id, role, usage_json, meta_json, created_at
+             FROM messages
+             WHERE usage_json IS NOT NULL
+             ORDER BY id ASC",
+        )?;
+        let rows: Vec<(i64, String, Option<String>, String, String, i64)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        if rows.is_empty() {
+            return Ok(());
+        }
+
+        let default_opt = OptimizerConfig::default();
+        for (msg_id, conv_id, role_opt, usage_raw, meta_raw, created_at) in rows {
+            let Ok(usage) = serde_json::from_str::<TokenUsage>(&usage_raw) else {
+                continue;
+            };
+            let meta: HashMap<String, Value> =
+                serde_json::from_str(&meta_raw).unwrap_or_default();
+            let role = role_opt.unwrap_or_else(|| "Agent".to_string());
+            let provider = meta
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let model = meta
+                .get("model")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let runner_node = meta
+                .get("runner_node")
+                .and_then(Value::as_str)
+                .unwrap_or("local")
+                .to_string();
+            let session_mode = meta
+                .get("session_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("continue")
+                .to_string();
+            let opt_report = meta
+                .get("optimization")
+                .and_then(|v| serde_json::from_value::<OptimizationReport>(v.clone()).ok());
+            let chars_before = opt_report
+                .as_ref()
+                .map(|r| r.chars_before)
+                .or_else(|| {
+                    meta.get("packet_chars_before")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                })
+                .unwrap_or(0);
+            let chars_after = opt_report
+                .as_ref()
+                .map(|r| r.chars_after)
+                .or_else(|| {
+                    meta.get("packet_chars_after")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                })
+                .unwrap_or(0);
+            let stages_json = opt_report
+                .as_ref()
+                .and_then(|r| serde_json::to_string(&r.stage_metrics).ok())
+                .unwrap_or_else(|| "[]".to_string());
+            let (cost_usd, saved_usd) =
+                default_opt.estimate_cost_usd(&provider, model.as_deref(), &usage);
+
+            conn.execute(
+                "INSERT INTO token_ledger (
+                    message_id, conversation_id, role, provider, model, runner_node, session_mode,
+                    input_tokens, output_tokens, cached_tokens, chars_before, chars_after,
+                    saved_tokens_estimate, history_turns_before, history_turns_after,
+                    cache_prefix_hash, cache_prefix_reused, stages_json,
+                    external_plugin_used, external_plugin_fallback,
+                    cost_equivalent_usd, saved_cost_equivalent_usd, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                params![
+                    msg_id,
+                    conv_id,
+                    role,
+                    provider,
+                    model,
+                    runner_node,
+                    session_mode,
+                    usage.input_tokens as i64,
+                    usage.output_tokens as i64,
+                    usage.cached_tokens as i64,
+                    chars_before as i64,
+                    chars_after as i64,
+                    usage.saved_tokens_estimate as i64,
+                    opt_report.as_ref().map(|r| r.history_turns_before as i64).unwrap_or(0),
+                    opt_report.as_ref().map(|r| r.history_turns_after as i64).unwrap_or(0),
+                    opt_report.as_ref().and_then(|r| r.cache_prefix_hash.clone()),
+                    if opt_report.as_ref().is_some_and(|r| r.cache_prefix_reused) { 1i64 } else { 0i64 },
+                    stages_json,
+                    if opt_report.as_ref().is_some_and(|r| r.external_plugin_used) { 1i64 } else { 0i64 },
+                    if opt_report.as_ref().is_some_and(|r| r.external_plugin_fallback) { 1i64 } else { 0i64 },
+                    cost_usd,
+                    saved_usd,
+                    created_at,
+                ],
             )?;
         }
 
@@ -1016,6 +1271,280 @@ impl Store {
         Ok(counts)
     }
 
+    pub fn insert_token_ledger(&self, entry: &TokenLedgerEntry) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let stages_json = serde_json::to_string(&entry.stages)?;
+        let created_at = if entry.created_at > 0 {
+            entry.created_at
+        } else {
+            Utc::now().timestamp()
+        };
+        conn.execute(
+            "INSERT INTO token_ledger (
+                message_id, conversation_id, role, provider, model, runner_node, session_mode,
+                input_tokens, output_tokens, cached_tokens, chars_before, chars_after,
+                saved_tokens_estimate, history_turns_before, history_turns_after,
+                cache_prefix_hash, cache_prefix_reused, stages_json,
+                external_plugin_used, external_plugin_fallback,
+                cost_equivalent_usd, saved_cost_equivalent_usd, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+            params![
+                entry.message_id,
+                entry.conversation_id,
+                entry.role,
+                entry.provider,
+                entry.model,
+                entry.runner_node,
+                entry.session_mode,
+                entry.input_tokens as i64,
+                entry.output_tokens as i64,
+                entry.cached_tokens as i64,
+                entry.chars_before as i64,
+                entry.chars_after as i64,
+                entry.saved_tokens_estimate as i64,
+                entry.history_turns_before as i64,
+                entry.history_turns_after as i64,
+                entry.cache_prefix_hash,
+                if entry.cache_prefix_reused { 1i64 } else { 0i64 },
+                stages_json,
+                if entry.external_plugin_used { 1i64 } else { 0i64 },
+                if entry.external_plugin_fallback { 1i64 } else { 0i64 },
+                entry.cost_equivalent_usd,
+                entry.saved_cost_equivalent_usd,
+                created_at,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn last_cache_prefix_hash(
+        &self,
+        conversation_id: &str,
+        role: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT cache_prefix_hash
+             FROM token_ledger
+             WHERE conversation_id = ?1
+               AND LOWER(role) = LOWER(?2)
+               AND cache_prefix_hash IS NOT NULL
+             ORDER BY id DESC
+             LIMIT 1",
+        )?;
+        match stmt.query_row(params![conversation_id, role], |r| r.get::<_, Option<String>>(0)) {
+            Ok(h) => Ok(h),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn today_tokens_total(&self) -> Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        today_tokens_total_locked(&conn)
+    }
+
+    pub fn query_token_metrics(
+        &self,
+        days: u32,
+        conversation_id: Option<&str>,
+        daily_budget: Option<u64>,
+        warn_pct: u8,
+    ) -> Result<TokenMetricsDashboard> {
+        let conn = self.conn.lock().unwrap();
+        let clean_conv = conversation_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let mut sql = String::from(
+            "SELECT id, message_id, conversation_id, role, provider, model, runner_node,
+                    session_mode, input_tokens, output_tokens, cached_tokens,
+                    chars_before, chars_after, saved_tokens_estimate,
+                    history_turns_before, history_turns_after, cache_prefix_hash,
+                    cache_prefix_reused, stages_json, external_plugin_used,
+                    external_plugin_fallback, cost_equivalent_usd,
+                    saved_cost_equivalent_usd, created_at
+             FROM token_ledger
+             WHERE 1=1",
+        );
+        let mut sql_params: Vec<SqlValue> = Vec::new();
+        if days > 0 {
+            let cutoff = Utc::now().timestamp() - (days as i64) * 86_400;
+            sql_params.push(SqlValue::Integer(cutoff));
+            sql.push_str(&format!(" AND created_at >= ?{}", sql_params.len()));
+        }
+        if let Some(ref cid) = clean_conv {
+            sql_params.push(SqlValue::Text(cid.clone()));
+            sql.push_str(&format!(" AND conversation_id = ?{}", sql_params.len()));
+        }
+        sql.push_str(" ORDER BY id DESC");
+
+        let mut stmt = conn.prepare(&sql)?;
+        let entries: Vec<TokenLedgerEntry> = stmt
+            .query_map(params_from_iter(sql_params), row_to_token_ledger_entry)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut totals = TokenMetricsTotals {
+            daily_token_budget: daily_budget.filter(|&b| b > 0),
+            ..Default::default()
+        };
+        let mut cache_reused_count: u64 = 0;
+        let mut cache_tracked_count: u64 = 0;
+
+        let mut role_map: HashMap<String, RoleTokenStats> = HashMap::new();
+        let mut day_map: BTreeMap<String, DailyTokenStats> = BTreeMap::new();
+        let mut stage_map: HashMap<String, (StageTokenStats, u64)> = HashMap::new();
+
+        for entry in &entries {
+            totals.runs += 1;
+            totals.input_tokens += entry.input_tokens;
+            totals.output_tokens += entry.output_tokens;
+            totals.cached_tokens += entry.cached_tokens;
+            totals.saved_tokens_estimate += entry.saved_tokens_estimate;
+            totals.chars_before += entry.chars_before as u64;
+            totals.chars_after += entry.chars_after as u64;
+            totals.cost_equivalent_usd += entry.cost_equivalent_usd;
+            totals.saved_cost_equivalent_usd += entry.saved_cost_equivalent_usd;
+            if entry.external_plugin_used {
+                totals.external_plugin_runs += 1;
+            }
+            if entry.external_plugin_fallback {
+                totals.external_plugin_fallbacks += 1;
+            }
+            if entry.cache_prefix_hash.is_some() {
+                cache_tracked_count += 1;
+                if entry.cache_prefix_reused {
+                    cache_reused_count += 1;
+                }
+            }
+
+            let role_entry = role_map
+                .entry(entry.role.clone())
+                .or_insert_with(|| RoleTokenStats {
+                    role: entry.role.clone(),
+                    provider: entry.provider.clone(),
+                    ..Default::default()
+                });
+            role_entry.provider = entry.provider.clone();
+            role_entry.runs += 1;
+            role_entry.input_tokens += entry.input_tokens;
+            role_entry.output_tokens += entry.output_tokens;
+            role_entry.cached_tokens += entry.cached_tokens;
+            role_entry.saved_tokens_estimate += entry.saved_tokens_estimate;
+            role_entry.cost_equivalent_usd += entry.cost_equivalent_usd;
+            role_entry.saved_cost_equivalent_usd += entry.saved_cost_equivalent_usd;
+
+            let date_key = Utc
+                .timestamp_opt(entry.created_at, 0)
+                .single()
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| "1970-01-01".to_string());
+            let day_entry = day_map
+                .entry(date_key.clone())
+                .or_insert_with(|| DailyTokenStats {
+                    date: date_key,
+                    ..Default::default()
+                });
+            day_entry.runs += 1;
+            day_entry.input_tokens += entry.input_tokens;
+            day_entry.output_tokens += entry.output_tokens;
+            day_entry.cached_tokens += entry.cached_tokens;
+            day_entry.saved_tokens_estimate += entry.saved_tokens_estimate;
+            day_entry.cost_equivalent_usd += entry.cost_equivalent_usd;
+            day_entry.saved_cost_equivalent_usd += entry.saved_cost_equivalent_usd;
+
+            for st in &entry.stages {
+                let agg = stage_map.entry(st.name.clone()).or_insert_with(|| {
+                    (
+                        StageTokenStats {
+                            name: st.name.clone(),
+                            external: st.external,
+                            ..Default::default()
+                        },
+                        0,
+                    )
+                });
+                agg.0.runs += 1;
+                agg.0.chars_saved += st.chars_saved as u64;
+                let tok_before = ((st.chars_before + 3) / 4) as u64;
+                let tok_after = ((st.chars_after + 3) / 4) as u64;
+                agg.0.tokens_saved += tok_before.saturating_sub(tok_after);
+                if st.error.is_some() {
+                    agg.0.error_count += 1;
+                }
+                agg.1 += st.duration_ms;
+            }
+        }
+
+        if totals.chars_before > 0 {
+            totals.compaction_ratio_pct = (totals.chars_before.saturating_sub(totals.chars_after)
+                as f64
+                / totals.chars_before as f64)
+                * 100.0;
+        }
+        if totals.input_tokens > 0 {
+            totals.cache_hit_rate_pct =
+                ((totals.cached_tokens as f64 / totals.input_tokens as f64) * 100.0).min(100.0);
+        }
+        if cache_tracked_count > 0 {
+            totals.cache_prefix_stability_pct =
+                (cache_reused_count as f64 / cache_tracked_count as f64) * 100.0;
+        }
+
+        totals.today_tokens = today_tokens_total_locked(&conn)?;
+        if let Some(budget) = totals.daily_token_budget {
+            let pct = (totals.today_tokens as f64 / budget as f64) * 100.0;
+            totals.budget_used_pct = Some(pct);
+            totals.budget_status = if pct >= 100.0 {
+                "exceeded".to_string()
+            } else if pct >= warn_pct as f64 {
+                "warning".to_string()
+            } else {
+                "ok".to_string()
+            };
+        } else {
+            totals.budget_used_pct = None;
+            totals.budget_status = "unconfigured".to_string();
+        }
+
+        let mut by_role: Vec<RoleTokenStats> = role_map.into_values().collect();
+        by_role.sort_by(|a, b| {
+            let tot_b = b.input_tokens + b.output_tokens;
+            let tot_a = a.input_tokens + a.output_tokens;
+            tot_b.cmp(&tot_a).then_with(|| a.role.cmp(&b.role))
+        });
+
+        let by_day: Vec<DailyTokenStats> = day_map.into_values().collect();
+
+        let mut by_stage: Vec<StageTokenStats> = stage_map
+            .into_values()
+            .map(|(mut st, total_ms)| {
+                if st.runs > 0 {
+                    st.avg_duration_ms = total_ms as f64 / st.runs as f64;
+                }
+                st
+            })
+            .collect();
+        by_stage.sort_by(|a, b| {
+            b.chars_saved
+                .cmp(&a.chars_saved)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let recent_runs = entries.into_iter().take(50).collect();
+
+        Ok(TokenMetricsDashboard {
+            days,
+            conversation_id: clean_conv,
+            totals,
+            by_role,
+            by_day,
+            by_stage,
+            recent_runs,
+        })
+    }
+
     /// Hot, WAL-safe snapshot backup using SQLite `VACUUM INTO` + zstd compression.
     pub fn backup_compressed(&self, target_dir: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(target_dir)?;
@@ -1064,6 +1593,53 @@ impl Store {
 
         Ok(final_zst)
     }
+}
+
+fn today_tokens_total_locked(conn: &Connection) -> Result<u64> {
+    let start_of_day = Utc::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .map(|dt| dt.and_utc().timestamp())
+        .unwrap_or(0);
+    let total: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(input_tokens + output_tokens), 0)
+         FROM token_ledger
+         WHERE created_at >= ?1",
+        params![start_of_day],
+        |r| r.get(0),
+    )?;
+    Ok(total.max(0) as u64)
+}
+
+fn row_to_token_ledger_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<TokenLedgerEntry> {
+    let stages_raw: String = r.get(18)?;
+    let stages: Vec<StageMetric> = serde_json::from_str(&stages_raw).unwrap_or_default();
+    Ok(TokenLedgerEntry {
+        id: r.get(0)?,
+        message_id: r.get(1)?,
+        conversation_id: r.get(2)?,
+        role: r.get(3)?,
+        provider: r.get(4)?,
+        model: r.get(5)?,
+        runner_node: r.get(6)?,
+        session_mode: r.get(7)?,
+        input_tokens: r.get::<_, i64>(8)?.max(0) as u64,
+        output_tokens: r.get::<_, i64>(9)?.max(0) as u64,
+        cached_tokens: r.get::<_, i64>(10)?.max(0) as u64,
+        chars_before: r.get::<_, i64>(11)?.max(0) as usize,
+        chars_after: r.get::<_, i64>(12)?.max(0) as usize,
+        saved_tokens_estimate: r.get::<_, i64>(13)?.max(0) as u64,
+        history_turns_before: r.get::<_, i64>(14)?.max(0) as usize,
+        history_turns_after: r.get::<_, i64>(15)?.max(0) as usize,
+        cache_prefix_hash: r.get(16)?,
+        cache_prefix_reused: r.get::<_, i64>(17)? != 0,
+        stages,
+        external_plugin_used: r.get::<_, i64>(19)? != 0,
+        external_plugin_fallback: r.get::<_, i64>(20)? != 0,
+        cost_equivalent_usd: r.get(21)?,
+        saved_cost_equivalent_usd: r.get(22)?,
+        created_at: r.get(23)?,
+    })
 }
 
 fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
@@ -1534,6 +2110,164 @@ mod tests {
         assert!(store.delete_conversation("main").is_err());
         assert!(store.delete_conversation(&conv.id).unwrap());
         assert!(store.list_messages(Some(&conv.id), 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tracks_token_ledger_metrics_backfill_and_budgets() {
+        let dir = std::env::temp_dir().join(format!(
+            "args0-store-m4-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+
+        // 1. Seed legacy M3 message with usage_json before opening M4 store.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL);
+                INSERT INTO conversations (id, title, created_at) VALUES ('main', 'Main', 1);
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    role TEXT,
+                    content TEXT NOT NULL,
+                    refs_json TEXT NOT NULL DEFAULT '[]',
+                    verdict_json TEXT,
+                    diff_blob TEXT,
+                    usage_json TEXT,
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    created_at INTEGER NOT NULL
+                );
+                ",
+            )
+            .unwrap();
+            let now = Utc::now().timestamp();
+            conn.execute(
+                "INSERT INTO messages (conversation_id, kind, role, content, usage_json, meta_json, created_at)
+                 VALUES ('main', 'result', 'Proposer', 'Legacy run', '{\"input_tokens\":1000,\"output_tokens\":200,\"cached_tokens\":400,\"saved_tokens_estimate\":150}', '{\"provider\":\"agy\",\"packet_chars_before\":1600,\"packet_chars_after\":1000}', ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let backfilled = store.query_token_metrics(7, None, None, 80).unwrap();
+        assert_eq!(backfilled.totals.runs, 1);
+        assert_eq!(backfilled.totals.input_tokens, 1000);
+        assert_eq!(backfilled.totals.saved_tokens_estimate, 150);
+
+        // 2. Insert new M4 entries across roles, days, and stages.
+        let now = Utc::now().timestamp();
+        store
+            .insert_token_ledger(&TokenLedgerEntry {
+                message_id: Some(10),
+                conversation_id: "main".into(),
+                role: "Runner".into(),
+                provider: "codex".into(),
+                model: Some("o3".into()),
+                runner_node: "gpu-box".into(),
+                session_mode: "continue".into(),
+                input_tokens: 4000,
+                output_tokens: 500,
+                cached_tokens: 2000,
+                chars_before: 8000,
+                chars_after: 4000,
+                saved_tokens_estimate: 1000,
+                history_turns_before: 10,
+                history_turns_after: 6,
+                cache_prefix_hash: Some("hash-abc".into()),
+                cache_prefix_reused: false,
+                stages: vec![StageMetric {
+                    name: "builtin:diff-only-compactor".into(),
+                    chars_before: 8000,
+                    chars_after: 4000,
+                    chars_saved: 4000,
+                    duration_ms: 4,
+                    external: false,
+                    error: None,
+                    notes: None,
+                }],
+                external_plugin_used: true,
+                external_plugin_fallback: false,
+                cost_equivalent_usd: 0.02,
+                saved_cost_equivalent_usd: 0.01,
+                created_at: now,
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(
+            store.last_cache_prefix_hash("main", "runner").unwrap().as_deref(),
+            Some("hash-abc")
+        );
+
+        store
+            .insert_token_ledger(&TokenLedgerEntry {
+                message_id: Some(11),
+                conversation_id: "exp-2".into(),
+                role: "Runner".into(),
+                provider: "codex".into(),
+                model: Some("o3".into()),
+                runner_node: "local".into(),
+                session_mode: "continue".into(),
+                input_tokens: 2000,
+                output_tokens: 300,
+                cached_tokens: 1500,
+                chars_before: 4000,
+                chars_after: 2000,
+                saved_tokens_estimate: 500,
+                history_turns_before: 6,
+                history_turns_after: 6,
+                cache_prefix_hash: Some("hash-abc".into()),
+                cache_prefix_reused: true,
+                stages: vec![StageMetric {
+                    name: "builtin:diff-only-compactor".into(),
+                    chars_before: 4000,
+                    chars_after: 2000,
+                    chars_saved: 2000,
+                    duration_ms: 2,
+                    external: false,
+                    error: None,
+                    notes: None,
+                }],
+                external_plugin_used: false,
+                external_plugin_fallback: true,
+                cost_equivalent_usd: 0.01,
+                saved_cost_equivalent_usd: 0.005,
+                created_at: now,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let dash = store
+            .query_token_metrics(14, None, Some(8000), 80)
+            .unwrap();
+        assert_eq!(dash.totals.runs, 3);
+        assert_eq!(dash.totals.input_tokens, 7000);
+        assert_eq!(dash.totals.output_tokens, 1000);
+        assert_eq!(dash.totals.cached_tokens, 3900);
+        assert_eq!(dash.totals.saved_tokens_estimate, 1650);
+        assert_eq!(dash.totals.external_plugin_runs, 1);
+        assert_eq!(dash.totals.external_plugin_fallbacks, 1);
+        assert!((dash.totals.cache_prefix_stability_pct - 50.0).abs() < 1e-6);
+        assert_eq!(dash.totals.today_tokens, 8000);
+        assert_eq!(dash.totals.budget_status, "exceeded");
+        assert_eq!(dash.by_role.len(), 2);
+        assert_eq!(dash.by_role[0].role, "Runner");
+        assert_eq!(dash.by_stage.len(), 1);
+        assert_eq!(dash.by_stage[0].chars_saved, 6000);
+
+        let scoped = store
+            .query_token_metrics(14, Some("exp-2"), Some(100_000), 80)
+            .unwrap();
+        assert_eq!(scoped.totals.runs, 1);
+        assert_eq!(scoped.totals.budget_status, "ok");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

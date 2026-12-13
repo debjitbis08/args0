@@ -39,6 +39,9 @@ export default function RunCard(props: {
           </Show>
           <span class="pill muted">{props.run.session_mode}</span>
           <span class="pill muted">{props.run.worktree}</span>
+          <Show when={props.run.runner_node && props.run.runner_node !== "local"}>
+            {(rn) => <span class="pill model-pill">node:{rn()}</span>}
+          </Show>
           <Show when={props.run.usage}>
             {(u) => (
               <span class="pill muted">

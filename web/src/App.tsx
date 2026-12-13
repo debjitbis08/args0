@@ -11,9 +11,11 @@ import AgentsPanel from "./components/AgentsPanel";
 import DiffViewer from "./components/DiffViewer";
 import KernelPanel from "./components/KernelPanel";
 import LedgerPanel, { type LedgerPromoteDraft } from "./components/LedgerPanel";
+import OptimizerPanel from "./components/OptimizerPanel";
 import ReviewConsole, { type ReviewSubTab } from "./components/ReviewConsole";
 import RoleStudio from "./components/RoleStudio";
 import RunCard from "./components/RunCard";
+import RunnersPanel from "./components/RunnersPanel";
 import VaultPanel from "./components/VaultPanel";
 import VerdictCard from "./components/VerdictCard";
 import {
@@ -30,12 +32,22 @@ import {
   type PendingPermissionView,
   type ProviderCatalog,
   type Role,
+  type RunnerNodeView,
   type SessionMode,
   type ToolCallState,
   type WorktreeInfo,
 } from "./types";
 
-type Tab = "stream" | "review" | "ledger" | "kernel" | "vault" | "agents" | "roles";
+type Tab =
+  | "stream"
+  | "review"
+  | "ledger"
+  | "kernel"
+  | "vault"
+  | "optimizer"
+  | "runners"
+  | "agents"
+  | "roles";
 
 export default function App() {
   const [connected, setConnected] = createSignal(false);
@@ -68,6 +80,13 @@ export default function App() {
   const [modeOverride, setModeOverride] = createSignal<"auto" | SessionMode>(
     "auto"
   );
+  const [nodeOverride, setNodeOverride] = createSignal<"auto" | string>("auto");
+  const [runners, setRunners] = createSignal<RunnerNodeView[]>([]);
+  const [optimizerTick, setOptimizerTick] = createSignal(0);
+  const [kernelNodeTarget, setKernelNodeTarget] = createSignal<string | null>(
+    null
+  );
+  const [kernelNodeToken, setKernelNodeToken] = createSignal(0);
   const [tab, setTab] = createSignal<Tab>("stream");
   const [inspectorOpen, setInspectorOpen] = createSignal(true);
   const [diffList, setDiffList] = createSignal<DiffSummaryItem[]>([]);
@@ -132,6 +151,19 @@ export default function App() {
     if (wtRes.ok) {
       setWorktrees(await wtRes.json());
     }
+  };
+
+  const refreshRunners = async () => {
+    const res = await fetch("/api/runners");
+    if (res.ok) {
+      setRunners(await res.json());
+    }
+  };
+
+  const openKernelOnNode = (nodeId: string) => {
+    setKernelNodeTarget(nodeId);
+    setKernelNodeToken((n) => n + 1);
+    setTab("kernel");
   };
 
   const fetchConversationMessages = async (cid: string) => {
@@ -258,7 +290,21 @@ export default function App() {
           setPendingPermissions(data.pending_permissions ?? []);
           setKernelRunning(Boolean(data.kernel_running));
           setKernelForksCount(Number(data.kernel_forks_count ?? 0));
+          if (Array.isArray(data.runners)) {
+            setRunners(data.runners);
+          }
           void refreshReviewData(true);
+          break;
+        case "runners_updated":
+          if (Array.isArray(data.runners)) {
+            setRunners(data.runners);
+          } else {
+            void refreshRunners();
+          }
+          break;
+        case "optimizer_updated":
+        case "token_metrics_updated":
+          setOptimizerTick((n) => n + 1);
           break;
         case "kernel_status":
           if (data.status) {
@@ -497,6 +543,9 @@ export default function App() {
     };
     if (type === "dispatch" && modeOverride() !== "auto") {
       payload.mode = modeOverride();
+    }
+    if (type === "dispatch" && nodeOverride() !== "auto") {
+      payload.runner_node = nodeOverride();
     }
     if (sendWs(payload)) {
       setDraft("");
@@ -783,6 +832,25 @@ export default function App() {
             </button>
             <button
               type="button"
+              class={tab() === "optimizer" ? "active" : ""}
+              onClick={() => setTab("optimizer")}
+            >
+              <span>Tokens & Optimizer</span>
+            </button>
+            <button
+              type="button"
+              class={tab() === "runners" ? "active" : ""}
+              onClick={() => setTab("runners")}
+            >
+              <span>Runner Nodes</span>
+              <Show when={runners().filter((r) => !r.is_local).length > 0}>
+                <span class="pill muted">
+                  {runners().filter((r) => !r.is_local).length}
+                </span>
+              </Show>
+            </button>
+            <button
+              type="button"
               class={tab() === "agents" ? "active" : ""}
               onClick={() => setTab("agents")}
             >
@@ -1050,6 +1118,14 @@ export default function App() {
                     const sha256Root = messageMetaStr(m, "sha256_root");
                     const kernelTarget = messageMetaStr(m, "kernel_target");
                     const kernelDuration = messageMetaNum(m, "duration_ms");
+                    const runnerNode = messageMetaStr(m, "runner_node");
+                    const cachePrefixReused = Boolean(
+                      m.meta?.cache_prefix_reused
+                    );
+                    const extPluginUsed = Boolean(m.meta?.external_plugin_used);
+                    const extPluginFallback = Boolean(
+                      m.meta?.external_plugin_fallback
+                    );
                     const verdictMissing = Boolean(m.meta?.verdict_missing);
                     const hasError =
                       Boolean(m.meta?.error) || stopReason === "error";
@@ -1094,6 +1170,20 @@ export default function App() {
                           </Show>
                           <Show when={mode}>
                             <span class="pill muted">{mode}</span>
+                          </Show>
+                          <Show when={runnerNode && runnerNode !== "local"}>
+                            {(rn) => (
+                              <span class="pill model-pill">node:{rn()}</span>
+                            )}
+                          </Show>
+                          <Show when={cachePrefixReused}>
+                            <span class="pill ok-pill">cache-stable</span>
+                          </Show>
+                          <Show when={extPluginUsed}>
+                            <span class="pill model-pill">plugin</span>
+                          </Show>
+                          <Show when={extPluginFallback}>
+                            <span class="pill verdict">plugin-fallback</span>
                           </Show>
                           <Show when={stopReason && stopReason !== "end_turn"}>
                             <span class="pill verdict">{stopReason}</span>
@@ -1291,21 +1381,40 @@ export default function App() {
                     )}
                   </For>
                 </div>
-                <label class="mode-select-wrap">
-                  <span class="muted">mode</span>
-                  <select
-                    value={modeOverride()}
-                    onChange={(e) =>
-                      setModeOverride(
-                        e.currentTarget.value as "auto" | SessionMode
-                      )
-                    }
-                  >
-                    <option value="auto">role default</option>
-                    <option value="continue">continue</option>
-                    <option value="fresh">fresh</option>
-                  </select>
-                </label>
+                <div class="composer-selects">
+                  <label class="mode-select-wrap">
+                    <span class="muted">mode</span>
+                    <select
+                      value={modeOverride()}
+                      onChange={(e) =>
+                        setModeOverride(
+                          e.currentTarget.value as "auto" | SessionMode
+                        )
+                      }
+                    >
+                      <option value="auto">role default</option>
+                      <option value="continue">continue</option>
+                      <option value="fresh">fresh</option>
+                    </select>
+                  </label>
+                  <Show when={runners().some((r) => !r.is_local && r.enabled)}>
+                    <label class="mode-select-wrap">
+                      <span class="muted">node</span>
+                      <select
+                        value={nodeOverride()}
+                        onChange={(e) => setNodeOverride(e.currentTarget.value)}
+                      >
+                        <option value="auto">role default</option>
+                        <option value="local">local</option>
+                        <For
+                          each={runners().filter((r) => !r.is_local && r.enabled)}
+                        >
+                          {(rn) => <option value={rn.id}>{rn.id}</option>}
+                        </For>
+                      </select>
+                    </label>
+                  </Show>
+                </div>
               </div>
               <textarea
                 rows={2}
@@ -1373,6 +1482,9 @@ export default function App() {
             <KernelPanel
               activeConversationId={activeConversationId()}
               worktrees={worktrees()}
+              runners={runners()}
+              initialNode={kernelNodeTarget()}
+              nodeSelectToken={kernelNodeToken()}
               statusEvent={kernelStatusEvent()}
               onCiteId={(id) => {
                 setTab("stream");
@@ -1397,6 +1509,26 @@ export default function App() {
             />
           </Show>
 
+          <Show when={tab() === "optimizer"}>
+            <OptimizerPanel
+              activeConversationId={activeConversationId()}
+              roles={roles()}
+              optimizerTick={optimizerTick()}
+              onCiteId={(id) => {
+                setTab("stream");
+                insertToken(`#${id}`);
+              }}
+            />
+          </Show>
+
+          <Show when={tab() === "runners"}>
+            <RunnersPanel
+              runners={runners()}
+              onRefreshRunners={() => void refreshRunners()}
+              onOpenKernel={openKernelOnNode}
+            />
+          </Show>
+
           <Show when={tab() === "agents"}>
             <AgentsPanel
               catalogs={catalogs()}
@@ -1410,6 +1542,7 @@ export default function App() {
               defaultRole={defaultRole()}
               configPath={configPath()}
               catalogs={catalogs()}
+              runners={runners()}
               onSaveRoles={saveRoles}
               onProbeAll={probeAllCatalogs}
               onProbeProvider={probeProviderCatalog}
@@ -1499,6 +1632,18 @@ export default function App() {
           onClick={() => setTab("vault")}
         >
           Vault
+        </button>
+        <button
+          class={tab() === "optimizer" ? "active" : ""}
+          onClick={() => setTab("optimizer")}
+        >
+          Tokens
+        </button>
+        <button
+          class={tab() === "runners" ? "active" : ""}
+          onClick={() => setTab("runners")}
+        >
+          Nodes
         </button>
         <button
           class={tab() === "ledger" ? "active" : ""}

@@ -18,6 +18,7 @@ export interface Role {
   can_search_records?: boolean;
   can_delegate?: boolean;
   auto_approve_permissions?: boolean | null;
+  runner_node?: string | null;
   standing_discipline: string;
 }
 
@@ -202,6 +203,7 @@ export interface ActiveRunView {
   agent_mode?: string | null;
   session_mode: SessionMode;
   worktree: string;
+  runner_node?: string | null;
   status: string;
   text: string;
   thinking: string;
@@ -454,6 +456,7 @@ export interface KernelStatusResponse {
   timeout_secs: number;
   started_at?: number | null;
   last_error?: string | null;
+  runner_node?: string;
   main_bindings: BindingInfo[];
   forks: ForkInfo[];
   cells: KernelCellEntry[];
@@ -618,4 +621,243 @@ export interface BackupVerifyReport {
   conversation_count: number;
   message_count: number;
   error?: string | null;
+}
+
+// M4: Token Optimization Pipeline, Metrics & External Plugin
+export interface StageMetric {
+  name: string;
+  chars_before: number;
+  chars_after: number;
+  chars_saved: number;
+  duration_ms: number;
+  external: boolean;
+  error?: string | null;
+  notes?: string | null;
+}
+
+export interface OptimizationReport {
+  chars_before: number;
+  chars_after: number;
+  estimated_tokens_before: number;
+  estimated_tokens_after: number;
+  saved_tokens_estimate: number;
+  history_turns_before: number;
+  history_turns_after: number;
+  cache_prefix_hash?: string | null;
+  cache_prefix_reused: boolean;
+  stages_applied: string[];
+  stage_metrics: StageMetric[];
+  external_plugin_used: boolean;
+  external_plugin_fallback: boolean;
+}
+
+export interface TokenPricing {
+  input_per_million_usd: number;
+  output_per_million_usd: number;
+  cached_per_million_usd: number;
+}
+
+export interface OptimizerConfig {
+  max_thread_turns: number;
+  thread_step: number;
+  max_tool_output_chars: number;
+  max_packet_chars: number;
+  enable_ref_dedup: boolean;
+  enable_session_ref_dedup: boolean;
+  enable_diff_compaction: boolean;
+  enable_tool_compaction: boolean;
+  diff_context_lines: number;
+  external_plugin_cmd?: string[] | null;
+  external_plugin_timeout_ms: number;
+  external_plugin_fail_open: boolean;
+  external_plugin_env: Record<string, string>;
+  daily_token_budget?: number | null;
+  budget_warn_pct: number;
+  pricing: Record<string, TokenPricing>;
+}
+
+export interface OptimizerConfigView {
+  config: OptimizerConfig;
+  config_path: string;
+  plugin_configured: boolean;
+  plugin_program_available: boolean;
+}
+
+export interface ExternalPluginInfo {
+  name?: string | null;
+  version?: string | null;
+  protocol_version?: string | null;
+  description?: string | null;
+  capabilities: string[];
+  legacy: boolean;
+}
+
+export interface ExternalPluginProbeResponse {
+  ok: boolean;
+  cmd: string[];
+  info?: ExternalPluginInfo | null;
+  error?: string | null;
+  latency_ms: number;
+}
+
+export interface TurnSample {
+  role: string;
+  content: string;
+}
+
+export interface ContextPacket {
+  system_prompt: string;
+  user_prompt: string;
+  referenced_ids: number[];
+  estimated_input_chars: number;
+  history_turns: TurnSample[];
+  include_system: boolean;
+}
+
+export interface OptimizerTestResult {
+  report: OptimizationReport;
+  packet_before: ContextPacket;
+  packet_after: ContextPacket;
+  rendered_prompt_after: string;
+}
+
+export interface TokenLedgerEntry {
+  id: number;
+  message_id?: number | null;
+  conversation_id: string;
+  role: string;
+  provider: string;
+  model?: string | null;
+  runner_node: string;
+  session_mode: string;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  chars_before: number;
+  chars_after: number;
+  saved_tokens_estimate: number;
+  history_turns_before: number;
+  history_turns_after: number;
+  cache_prefix_hash?: string | null;
+  cache_prefix_reused: boolean;
+  stages: StageMetric[];
+  external_plugin_used: boolean;
+  external_plugin_fallback: boolean;
+  cost_equivalent_usd: number;
+  saved_cost_equivalent_usd: number;
+  created_at: number;
+}
+
+export interface TokenMetricsTotals {
+  runs: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  saved_tokens_estimate: number;
+  chars_before: number;
+  chars_after: number;
+  compaction_ratio_pct: number;
+  cache_hit_rate_pct: number;
+  cache_prefix_stability_pct: number;
+  cost_equivalent_usd: number;
+  saved_cost_equivalent_usd: number;
+  external_plugin_runs: number;
+  external_plugin_fallbacks: number;
+  today_tokens: number;
+  daily_token_budget?: number | null;
+  budget_used_pct?: number | null;
+  budget_status: string;
+}
+
+export interface RoleTokenStats {
+  role: string;
+  provider: string;
+  runs: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  saved_tokens_estimate: number;
+  cost_equivalent_usd: number;
+  saved_cost_equivalent_usd: number;
+}
+
+export interface DailyTokenStats {
+  date: string;
+  runs: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  saved_tokens_estimate: number;
+  cost_equivalent_usd: number;
+  saved_cost_equivalent_usd: number;
+}
+
+export interface StageTokenStats {
+  name: string;
+  runs: number;
+  chars_saved: number;
+  tokens_saved: number;
+  avg_duration_ms: number;
+  error_count: number;
+  external: boolean;
+}
+
+export interface TokenMetricsDashboard {
+  days: number;
+  conversation_id?: string | null;
+  totals: TokenMetricsTotals;
+  by_role: RoleTokenStats[];
+  by_day: DailyTokenStats[];
+  by_stage: StageTokenStats[];
+  recent_runs: TokenLedgerEntry[];
+}
+
+// M4: Multi-Machine RunnerNode
+export type RunnerTransport =
+  | { kind: "tcp"; address: string }
+  | {
+      kind: "ssh";
+      destination: string;
+      port?: number | null;
+      project_path: string;
+      binary?: string | null;
+    }
+  | { kind: "stdio"; program: string; args: string[] };
+
+export interface RunnerHardwareInfo {
+  hostname: string;
+  os: string;
+  arch: string;
+  cpu_cores: number;
+  gpus: string[];
+}
+
+export interface RunnerNodeStatus {
+  id: string;
+  name: string;
+  online: boolean;
+  is_local: boolean;
+  latency_ms?: number | null;
+  project_root?: string | null;
+  hardware?: RunnerHardwareInfo | null;
+  acp?: AcpAvailability | null;
+  worktree_count: number;
+  kernel_running: boolean;
+  kernel_forks: number;
+  active_runs: number;
+  error?: string | null;
+  checked_at: number;
+}
+
+export interface RunnerNodeView {
+  id: string;
+  name: string;
+  is_local: boolean;
+  enabled: boolean;
+  transport?: RunnerTransport | null;
+  auth_token_env?: string | null;
+  has_auth_token: boolean;
+  tags: string[];
+  timeout_secs: number;
+  status?: RunnerNodeStatus | null;
 }

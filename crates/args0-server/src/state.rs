@@ -1,5 +1,6 @@
 use crate::backup::BackupManager;
 use crate::kernel::KernelManager;
+use crate::runner::RunnerManager;
 use args0_acp::client::{
     binary_exists, probe_availability, resolve_effective_command, AcpAvailability, AcpSession,
     PermissionDecision, PermissionOption, ProviderCatalog,
@@ -28,6 +29,10 @@ pub struct ToolCallState {
     pub output: Value,
 }
 
+fn default_local_node() -> String {
+    "local".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveRunView {
     pub run_id: String,
@@ -43,6 +48,8 @@ pub struct ActiveRunView {
     pub agent_mode: Option<String>,
     pub session_mode: SessionMode,
     pub worktree: String,
+    #[serde(default = "default_local_node")]
+    pub runner_node: String,
     pub status: String,
     pub text: String,
     pub thinking: String,
@@ -74,6 +81,8 @@ pub struct PendingPermissionEntry {
 pub struct LiveSessionEntry {
     pub session: AcpSession,
     pub worktree_path: PathBuf,
+    pub sent_ref_hashes: HashMap<i64, String>,
+    pub last_cache_prefix_hash: Option<String>,
 }
 
 #[derive(Default)]
@@ -163,6 +172,7 @@ pub struct AppState {
     pub pending_permissions: Arc<Mutex<HashMap<String, PendingPermissionEntry>>>,
     pub kernel: Arc<KernelManager>,
     pub backups: Arc<BackupManager>,
+    pub runners: Arc<RunnerManager>,
 }
 
 impl AppState {
@@ -203,6 +213,10 @@ impl AppState {
             );
         }
 
+        let runners = Arc::new(RunnerManager::new(
+            config.project_name.clone(),
+            &config.runners,
+        ));
         let (tx, _) = broadcast::channel::<String>(1024);
         Self {
             project_root,
@@ -221,6 +235,7 @@ impl AppState {
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
             kernel: Arc::new(KernelManager::new()),
             backups: Arc::new(BackupManager::new()),
+            runners,
         }
     }
 

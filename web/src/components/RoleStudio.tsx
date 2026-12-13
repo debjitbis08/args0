@@ -7,6 +7,7 @@ import {
   type ExternalDefaultEntry,
   type ProviderCatalog,
   type Role,
+  type RunnerNodeView,
   type SessionMode,
 } from "../types";
 
@@ -177,6 +178,7 @@ export default function RoleStudio(props: {
   defaultRole: string;
   configPath: string;
   catalogs: ProviderCatalog[];
+  runners: RunnerNodeView[];
   onSaveRoles: (roles: Role[], defaultRole: string) => Promise<void>;
   onProbeAll: () => Promise<void>;
   onProbeProvider: (
@@ -412,6 +414,7 @@ export default function RoleStudio(props: {
         can_search_records: true,
         can_delegate: false,
         auto_approve_permissions: null,
+        runner_node: null,
         standing_discipline: "",
       },
     ]);
@@ -1053,6 +1056,39 @@ export default function RoleStudio(props: {
                         <option value="branch-auto">branch-auto</option>
                         <option value="workspace-repo">workspace-repo</option>
                         <option value="scratch">scratch</option>
+                      </select>
+                    </label>
+
+                    <label class="field">
+                      <span>Runner Node</span>
+                      <select
+                        value={role.runner_node ?? ""}
+                        onChange={(e) =>
+                          updateRole(idx(), {
+                            runner_node: e.currentTarget.value.trim() || null,
+                          })
+                        }
+                      >
+                        <option value="">local (Hub)</option>
+                        <For each={props.runners.filter((rn) => !rn.is_local)}>
+                          {(rn) => (
+                            <option value={rn.id}>
+                              {rn.id} — {rn.name}
+                            </option>
+                          )}
+                        </For>
+                        <Show
+                          when={
+                            role.runner_node &&
+                            !props.runners.some(
+                              (rn) => rn.id === role.runner_node
+                            )
+                          }
+                        >
+                          <option value={role.runner_node ?? ""}>
+                            {role.runner_node} (unconfigured)
+                          </option>
+                        </Show>
                       </select>
                     </label>
 

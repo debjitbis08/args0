@@ -2196,6 +2196,7 @@ for raw in sys.stdin:
             can_search_records: true,
             can_delegate: true,
             auto_approve_permissions: None,
+            runner_node: None,
             standing_discipline: String::new(),
         };
         let applied = session.apply_role_config(&role).await.unwrap();

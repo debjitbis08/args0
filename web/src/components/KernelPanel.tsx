@@ -7,17 +7,27 @@ import type {
   KernelExecResponse,
   KernelStatusResponse,
   PromoteBindingsResult,
+  RunnerNodeView,
   WorktreeInfo,
 } from "../types";
 
 export default function KernelPanel(props: {
   activeConversationId: string;
   worktrees: WorktreeInfo[];
+  runners: RunnerNodeView[];
+  initialNode?: string | null;
+  nodeSelectToken?: number;
   statusEvent?: KernelStatusResponse | null;
   onCiteId: (id: number) => void;
   onAskReferee: (prompt: string) => void;
   onSummaryChange?: (running: boolean, forksCount: number) => void;
 }) {
+  const [selectedNode, setSelectedNode] = createSignal<string>(
+    props.initialNode?.trim() || "local"
+  );
+  const [remoteWorktrees, setRemoteWorktrees] = createSignal<WorktreeInfo[]>(
+    []
+  );
   const [status, setStatus] = createSignal<KernelStatusResponse | null>(null);
   const [target, setTarget] = createSignal<"main" | string>("main");
   const [worktreeSel, setWorktreeSel] = createSignal<string>("");
@@ -39,7 +49,9 @@ export default function KernelPanel(props: {
 
   const syncStatus = (next: KernelStatusResponse) => {
     setStatus(next);
-    props.onSummaryChange?.(next.status === "running", next.forks.length);
+    if ((next.runner_node ?? "local") === "local") {
+      props.onSummaryChange?.(next.status === "running", next.forks.length);
+    }
     if (
       target() !== "main" &&
       !next.forks.some((f) => f.fork_id === target())
@@ -48,24 +60,68 @@ export default function KernelPanel(props: {
     }
   };
 
-  const fetchStatus = async () => {
-    const res = await fetch("/api/kernel/status");
+  const activeWorktrees = createMemo(() =>
+    selectedNode() === "local" ? props.worktrees : remoteWorktrees()
+  );
+
+  const fetchNodeWorktrees = async (nodeId: string) => {
+    if (nodeId === "local") {
+      setRemoteWorktrees([]);
+      return;
+    }
+    const res = await fetch(
+      `/api/runners/${encodeURIComponent(nodeId)}/worktrees`
+    );
+    if (res.ok) {
+      setRemoteWorktrees(await res.json());
+    } else {
+      setRemoteWorktrees([]);
+    }
+  };
+
+  const fetchStatus = async (nodeOverride?: string) => {
+    const node = nodeOverride ?? selectedNode();
+    setError(null);
+    const qs =
+      node && node !== "local" ? `?node=${encodeURIComponent(node)}` : "";
+    const res = await fetch(`/api/kernel/status${qs}`);
     if (res.ok) {
       const data: KernelStatusResponse = await res.json();
       syncStatus(data);
-      if (!worktreeSel() && data.cwd_label && data.cwd_label !== "repo") {
+      if (data.cwd_label && data.cwd_label !== "repo") {
         setWorktreeSel(data.cwd_label);
+      } else {
+        setWorktreeSel("");
       }
+    } else {
+      setStatus(null);
+      setError((await res.text()) || `Failed querying kernel on ${node}`);
     }
   };
 
   onMount(() => {
     void fetchStatus();
+    if (selectedNode() !== "local") {
+      void fetchNodeWorktrees(selectedNode());
+    }
+  });
+
+  createEffect(() => {
+    const tok = props.nodeSelectToken ?? 0;
+    const reqNode = props.initialNode?.trim();
+    if (tok > 0 && reqNode) {
+      setSelectedNode(reqNode);
+      setTarget("main");
+      setSelectedPromote([]);
+      setInspected(null);
+      void fetchStatus(reqNode);
+      void fetchNodeWorktrees(reqNode);
+    }
   });
 
   createEffect(() => {
     const evt = props.statusEvent;
-    if (evt) {
+    if (evt && (evt.runner_node ?? "local") === selectedNode()) {
       syncStatus(evt);
     }
   });
@@ -115,6 +171,7 @@ export default function KernelPanel(props: {
         body: JSON.stringify({
           python_bin: pythonBinInput().trim() || null,
           worktree: worktreeSel() || null,
+          node: selectedNode() === "local" ? null : selectedNode(),
         }),
       });
       if (!res.ok) {
@@ -137,7 +194,13 @@ export default function KernelPanel(props: {
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch("/api/kernel/stop", { method: "POST" });
+      const res = await fetch("/api/kernel/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          node: selectedNode() === "local" ? null : selectedNode(),
+        }),
+      });
       if (res.ok) {
         syncStatus(await res.json());
         setNotice("Kernel stopped");
@@ -157,6 +220,7 @@ export default function KernelPanel(props: {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           label: forkLabelInput().trim() || null,
+          node: selectedNode() === "local" ? null : selectedNode(),
         }),
       });
       if (!res.ok) {
@@ -178,8 +242,12 @@ export default function KernelPanel(props: {
     setBusy(true);
     setError(null);
     try {
+      const qs =
+        selectedNode() !== "local"
+          ? `?node=${encodeURIComponent(selectedNode())}`
+          : "";
       const res = await fetch(
-        `/api/kernel/forks/${encodeURIComponent(forkId)}`,
+        `/api/kernel/forks/${encodeURIComponent(forkId)}${qs}`,
         { method: "DELETE" }
       );
       if (!res.ok) {
@@ -214,6 +282,7 @@ export default function KernelPanel(props: {
           timeout_secs: timeoutVal,
           record_message: recordCell(),
           conversation_id: props.activeConversationId,
+          node: selectedNode() === "local" ? null : selectedNode(),
         }),
       });
       if (!res.ok) {
@@ -253,6 +322,7 @@ export default function KernelPanel(props: {
             names,
             record_message: promoteRecordMsg(),
             conversation_id: props.activeConversationId,
+            node: selectedNode() === "local" ? null : selectedNode(),
           }),
         }
       );
@@ -286,6 +356,9 @@ export default function KernelPanel(props: {
       if (target() !== "main") {
         params.set("fork_id", target());
       }
+      if (selectedNode() !== "local") {
+        params.set("node", selectedNode());
+      }
       const res = await fetch(`/api/kernel/inspect?${params.toString()}`);
       if (!res.ok) {
         setError((await res.text()) || `HTTP ${res.status}`);
@@ -304,7 +377,10 @@ export default function KernelPanel(props: {
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ conversation_id: props.activeConversationId }),
+        body: JSON.stringify({
+          conversation_id: props.activeConversationId,
+          node: selectedNode() === "local" ? null : selectedNode(),
+        }),
       }
     );
     if (!res.ok) {
@@ -327,6 +403,7 @@ export default function KernelPanel(props: {
           </p>
         </div>
         <div class="studio-actions">
+          <span class="pill model-pill">node: {selectedNode()}</span>
           <span
             class={`pill ${
               status()?.status === "running"
@@ -351,13 +428,38 @@ export default function KernelPanel(props: {
       <div class="card kernel-controls-card">
         <div class="field-grid">
           <label class="field">
+            <span>Execution Node</span>
+            <select
+              value={selectedNode()}
+              onChange={(e) => {
+                const next = e.currentTarget.value;
+                setSelectedNode(next);
+                setTarget("main");
+                setSelectedPromote([]);
+                setInspected(null);
+                void fetchStatus(next);
+                void fetchNodeWorktrees(next);
+              }}
+            >
+              <option value="local">local (Hub)</option>
+              <For each={props.runners.filter((r) => !r.is_local)}>
+                {(r) => (
+                  <option value={r.id}>
+                    {r.id} — {r.name}
+                    {!r.enabled ? " (disabled)" : ""}
+                  </option>
+                )}
+              </For>
+            </select>
+          </label>
+          <label class="field">
             <span>Working Directory (Repo or Worktree)</span>
             <select
               value={worktreeSel()}
               onChange={(e) => setWorktreeSel(e.currentTarget.value)}
             >
               <option value="">repo (project root)</option>
-              <For each={props.worktrees}>
+              <For each={activeWorktrees()}>
                 {(wt) => <option value={wt.slug}>{wt.slug}</option>}
               </For>
             </select>

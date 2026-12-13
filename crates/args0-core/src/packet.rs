@@ -1,6 +1,31 @@
-use crate::models::{Message, Role, Turn};
+use crate::models::{Message, Role, SessionMode, Turn};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PacketContextMeta {
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub session_mode: Option<SessionMode>,
+    #[serde(default)]
+    pub ref_fingerprints: HashMap<i64, String>,
+    #[serde(default)]
+    pub already_sent_refs: HashMap<i64, String>,
+    #[serde(default)]
+    pub prev_cache_prefix_hash: Option<String>,
+}
 
 /// A self-contained, minimal packet sent to an ACP agent for a single invocation.
 /// Only explicitly cited `#ID` items are attached—never the whole room transcript.
@@ -8,8 +33,16 @@ use std::collections::HashMap;
 pub struct ContextPacket {
     pub system_prompt: String,
     pub user_prompt: String,
+    #[serde(default)]
     pub referenced_ids: Vec<i64>,
+    #[serde(default)]
     pub estimated_input_chars: usize,
+    #[serde(default)]
+    pub history_turns: Vec<Turn>,
+    #[serde(default = "default_true")]
+    pub include_system: bool,
+    #[serde(default)]
+    pub context: PacketContextMeta,
 }
 
 const VERDICT_INSTRUCTION: &str = "\n\nOutput discipline: end your response with a structured verdict in a fenced `args0-verdict` JSON block:\n```args0-verdict\n{\"verdict\": \"confirmed | artifact | needs-this-null | inconclusive\", \"null_test\": \"...\", \"null_result\": \"...\", \"evidence\": \"...\", \"reasoning\": \"...\"}\n```\nKeep your human-readable analysis above the block.";
@@ -42,6 +75,56 @@ impl ContextPacket {
         out.push_str(self.user_prompt.trim());
         out
     }
+
+    pub fn total_estimated_chars(&self) -> usize {
+        let sys_chars = if self.include_system {
+            self.system_prompt.len()
+        } else {
+            0
+        };
+        let hist_chars: usize = self
+            .history_turns
+            .iter()
+            .map(|t| t.role.len() + t.content.len() + 6)
+            .sum();
+        sys_chars + hist_chars + self.user_prompt.len()
+    }
+
+    pub fn render_effective_prompt(&self) -> String {
+        self.render_prompt(self.include_system, &self.history_turns)
+    }
+
+    /// Computes a short deterministic hash representing the cacheable prefix
+    /// of this turn so stepped-window turns keep an identical hash across
+    /// steps until the window boundary advances.
+    pub fn compute_cache_prefix_hash(&self) -> Option<String> {
+        if !self.include_system {
+            return self
+                .context
+                .prev_cache_prefix_hash
+                .clone()
+                .or_else(|| Some(short_sha256("live-session", &self.system_prompt)));
+        }
+        if let Some(first) = self.history_turns.first() {
+            return Some(short_sha256(
+                &self.system_prompt,
+                &format!("{}\0{}", first.role, first.content),
+            ));
+        }
+        if !self.system_prompt.trim().is_empty() {
+            return Some(short_sha256("sys", &self.system_prompt));
+        }
+        None
+    }
+}
+
+pub fn short_sha256(a: &str, b: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(a.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(b.as_bytes());
+    let hex_str = hex::encode(hasher.finalize());
+    hex_str[..16].to_string()
 }
 
 pub fn assemble_packet(
@@ -91,10 +174,15 @@ pub fn assemble_packet_with_diffs(
 
     let mut body = String::new();
     let mut ref_ids = Vec::with_capacity(referenced_messages.len());
+    let mut ref_fingerprints = HashMap::new();
     if !referenced_messages.is_empty() {
         body.push_str("## Referenced Items\n");
         for m in referenced_messages {
             ref_ids.push(m.id);
+            ref_fingerprints.insert(
+                m.id,
+                compute_ref_fingerprint(m, ref_diffs.get(&m.id).map(String::as_str)),
+            );
             let title_suffix = m
                 .meta
                 .get("title")
@@ -147,7 +235,34 @@ pub fn assemble_packet_with_diffs(
         user_prompt: body,
         referenced_ids: ref_ids,
         estimated_input_chars,
+        history_turns: Vec::new(),
+        include_system: true,
+        context: PacketContextMeta {
+            role: Some(role.name.clone()),
+            provider: Some(role.provider.as_str().to_string()),
+            model: role.model.clone(),
+            ref_fingerprints,
+            ..Default::default()
+        },
     }
+}
+
+fn compute_ref_fingerprint(m: &Message, diff: Option<&str>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(m.id.to_le_bytes());
+    hasher.update(m.content.as_bytes());
+    if let Some(d) = diff {
+        hasher.update(b"\0diff\0");
+        hasher.update(d.as_bytes());
+    }
+    if let Some(ref v) = m.verdict {
+        if let Ok(vj) = serde_json::to_vec(v) {
+            hasher.update(b"\0verdict\0");
+            hasher.update(&vj);
+        }
+    }
+    let digest = hex::encode(hasher.finalize());
+    digest[..16].to_string()
 }
 
 fn truncate_utf8_with_marker(text: &str, max_chars: usize) -> String {
@@ -184,6 +299,7 @@ mod tests {
             can_search_records: false,
             can_delegate: false,
             auto_approve_permissions: None,
+            runner_node: None,
             standing_discipline: "Verify independently.".into(),
         }
     }

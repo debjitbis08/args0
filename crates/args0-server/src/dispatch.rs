@@ -1,3 +1,5 @@
+use crate::runner::protocol::{RunnerDispatchRequest, RunnerStreamEvent};
+use crate::runner::{PermissionCallback, RunnerNode};
 use crate::state::{
     ActiveRunState, ActiveRunView, AppState, LiveSessionEntry, PendingPermissionEntry,
     PendingPermissionView, ToolCallState,
@@ -8,18 +10,17 @@ use args0_acp::client::{
 };
 use args0_acp::worktree::TurnDiff;
 use args0_core::config::ProjectConfig;
-use args0_core::models::{
-    stable_thread_window, GitPolicy, Message, MessageKind, Role, SessionMode, TokenUsage,
-};
-use args0_core::optimizer::OptimizationPipeline;
-use args0_core::packet::assemble_packet_with_diffs;
+use args0_core::models::{Message, MessageKind, Role, SessionMode, TokenUsage, Turn};
+use args0_core::optimizer::{OptimizationPipeline, OptimizationReport};
+use args0_core::packet::{assemble_packet_with_diffs, ContextPacket};
 use args0_core::parser::parse_tokens;
 use args0_core::verdict::{extract_explicit_verdict, extract_ledger_entries, extract_verdict};
-use args0_store::db::SavedAgentSession;
+use args0_store::db::{SavedAgentSession, TokenLedgerEntry};
 use chrono::Utc;
 use serde_json::Value;
 use std::collections::HashMap;
-use tokio::sync::{oneshot, watch};
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 const MAX_PROJECT_MEMORY_BYTES: usize = 8192;
@@ -54,6 +55,7 @@ pub fn spawn_dispatch(
     conversation_id: String,
     content: String,
     mode_override: Option<SessionMode>,
+    runner_override: Option<String>,
 ) {
     let cfg = state.config_snapshot();
     let parsed = parse_tokens(&content);
@@ -99,9 +101,10 @@ pub fn spawn_dispatch(
             let text = content.clone();
             let refs = parsed.refs.clone();
             let mode = mode_override.clone();
+            let runner = runner_override.clone();
             let inv_id = inv_msg.id;
             tokio::spawn(async move {
-                run_role_dispatch(st, conv, inv_id, role, text, refs, mode).await;
+                run_role_dispatch(st, conv, inv_id, role, text, refs, mode, runner).await;
             });
         } else {
             let valid_roles: Vec<String> = cfg.roles.iter().map(|r| format!("@{}", r.name)).collect();
@@ -132,6 +135,7 @@ pub fn spawn_dispatch(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_role_dispatch(
     state: AppState,
     conversation_id: String,
@@ -140,24 +144,37 @@ pub async fn run_role_dispatch(
     content: String,
     refs: Vec<i64>,
     mode_override: Option<SessionMode>,
+    runner_override: Option<String>,
 ) -> Option<Message> {
     let cfg = state.config_snapshot();
     let effective_mode = mode_override.unwrap_or_else(|| role.default_mode.clone());
     let run_id = Uuid::new_v4().to_string();
     let run8 = &run_id[..8];
 
-    // Serialize turns targeting the same persistent `Continue` (conversation, role) session.
-    let mut slot_guard = if effective_mode == SessionMode::Continue {
-        let slot = state.sessions.slot(&conversation_id, &role.name);
-        Some(slot.lock_owned().await)
-    } else {
-        None
-    };
+    let target_node = runner_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            role.runner_node
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(|s| {
+            if s.eq_ignore_ascii_case("local") {
+                "local"
+            } else {
+                s
+            }
+        })
+        .unwrap_or("local")
+        .to_string();
 
     let wt_slug = match role.git_policy {
-        GitPolicy::Scratch => format!("scratch-{run8}"),
-        GitPolicy::WorkspaceRepo => "workspace-repo".to_string(),
-        GitPolicy::ReviewGated | GitPolicy::BranchAuto => {
+        args0_core::models::GitPolicy::Scratch => format!("scratch-{run8}"),
+        args0_core::models::GitPolicy::WorkspaceRepo => "workspace-repo".to_string(),
+        args0_core::models::GitPolicy::ReviewGated | args0_core::models::GitPolicy::BranchAuto => {
             if effective_mode == SessionMode::Continue {
                 format!("{}-{}", conversation_id, role.name.to_ascii_lowercase())
             } else {
@@ -169,6 +186,31 @@ pub async fn run_role_dispatch(
                 )
             }
         }
+    };
+
+    if target_node != "local" {
+        return run_remote_dispatch(
+            &state,
+            &cfg,
+            &conversation_id,
+            invocation_id,
+            &role,
+            &content,
+            &refs,
+            &effective_mode,
+            &run_id,
+            &wt_slug,
+            &target_node,
+        )
+        .await;
+    }
+
+    // Serialize turns targeting the same persistent `Continue` (conversation, role) session.
+    let mut slot_guard = if effective_mode == SessionMode::Continue {
+        let slot = state.sessions.slot(&conversation_id, &role.name);
+        Some(slot.lock_owned().await)
+    } else {
+        None
     };
 
     let wt = match state
@@ -186,6 +228,7 @@ pub async fn run_role_dispatch(
                 &effective_mode,
                 &run_id,
                 &wt_slug,
+                "local",
                 &refs,
                 format!("Failed preparing worktree `{wt_slug}`: {err}"),
             );
@@ -204,47 +247,6 @@ pub async fn run_role_dispatch(
         None
     };
 
-    // Assemble & optimize minimal #ID packet (including bounded referenced diffs).
-    let ref_msgs = state.store.get_messages_by_ids(&refs).unwrap_or_default();
-    let mut ref_diffs = HashMap::new();
-    for m in &ref_msgs {
-        if let Some(hash) = &m.diff_blob {
-            if let Ok(bytes) = state.blobs.get(hash) {
-                ref_diffs.insert(m.id, String::from_utf8_lossy(&bytes).into_owned());
-            }
-        }
-    }
-    let project_memory = load_project_memory(&state.project_root);
-    let packet = assemble_packet_with_diffs(
-        &role,
-        project_memory.as_deref(),
-        &content,
-        &ref_msgs,
-        &ref_diffs,
-        cfg.optimizer.max_tool_output_chars,
-    );
-    let pipeline = OptimizationPipeline::from_config(&cfg.optimizer);
-    let (opt_packet, opt_report) = match pipeline.run(packet).await {
-        Ok(res) => res,
-        Err(err) => {
-            if wt.ephemeral {
-                let _ = state.worktrees.cleanup_worktree(&wt.path).await;
-            }
-            return persist_failure_message(
-                &state,
-                &conversation_id,
-                invocation_id,
-                &role,
-                &effective_mode,
-                &run_id,
-                &wt.slug,
-                &refs,
-                format!("Packet optimization failed: {err}"),
-            );
-        }
-    };
-    let packet_blob = state.blobs.put(opt_packet.user_prompt.as_bytes()).ok();
-
     let Some(spec) = resolve_effective_command(&cfg.acp, &role.provider) else {
         if wt.ephemeral {
             let _ = state.worktrees.cleanup_worktree(&wt.path).await;
@@ -257,6 +259,7 @@ pub async fn run_role_dispatch(
             &effective_mode,
             &run_id,
             &wt.slug,
+            "local",
             &refs,
             format!(
                 "No ACP command configured for provider `{}` in `.args0/config.toml`.",
@@ -277,6 +280,7 @@ pub async fn run_role_dispatch(
             &effective_mode,
             &run_id,
             &wt.slug,
+            "local",
             &refs,
             format!(
                 "ACP binary `{}` for @{} ({}) was not found in PATH. Install it or update `[acp]` in `.args0/config.toml`.",
@@ -299,6 +303,7 @@ pub async fn run_role_dispatch(
         agent_mode: role.agent_mode.clone(),
         session_mode: effective_mode.clone(),
         worktree: wt.slug.clone(),
+        runner_node: "local".into(),
         status: "running".into(),
         text: String::new(),
         thinking: String::new(),
@@ -325,7 +330,6 @@ pub async fn run_role_dispatch(
     // Acquire live session (Continue) or spawn fresh session.
     let session_setup = acquire_or_spawn_session(
         &state,
-        &cfg,
         &conversation_id,
         &role,
         &content,
@@ -336,9 +340,64 @@ pub async fn run_role_dispatch(
     )
     .await;
 
-    let (mut session, include_system, prior_turns) = match session_setup {
+    let (mut session, include_system, raw_prior_turns, already_sent_refs, live_cache_hash) =
+        match session_setup {
+            Ok(res) => res,
+            Err(err) => {
+                remove_active_run(&state, &run_id);
+                if wt.ephemeral {
+                    let _ = state.worktrees.cleanup_worktree(&wt.path).await;
+                }
+                let msg = persist_failure_message(
+                    &state,
+                    &conversation_id,
+                    invocation_id,
+                    &role,
+                    &effective_mode,
+                    &run_id,
+                    &wt.slug,
+                    "local",
+                    &refs,
+                    format!("Failed starting ACP session for @{}: {err}", role.name),
+                );
+                state.broadcast_json(&serde_json::json!({
+                    "type": "run_finished",
+                    "run_id": run_id,
+                    "message_id": msg.as_ref().map(|m| m.id),
+                    "status": "error",
+                }));
+                return msg;
+            }
+        };
+
+    let prev_cache_hash = live_cache_hash.or_else(|| {
+        state
+            .store
+            .last_cache_prefix_hash(&conversation_id, &role.name)
+            .ok()
+            .flatten()
+    });
+
+    // Assemble & optimize minimal #ID packet (including bounded referenced diffs & stepped window).
+    let (opt_packet, opt_report) = match assemble_and_optimize_packet(
+        &state,
+        &cfg,
+        &conversation_id,
+        &role,
+        &content,
+        &refs,
+        &effective_mode,
+        include_system,
+        raw_prior_turns,
+        already_sent_refs.clone(),
+        prev_cache_hash,
+    )
+    .await
+    {
         Ok(res) => res,
         Err(err) => {
+            session.close_session().await;
+            let _ = session.shutdown().await;
             remove_active_run(&state, &run_id);
             if wt.ephemeral {
                 let _ = state.worktrees.cleanup_worktree(&wt.path).await;
@@ -351,8 +410,9 @@ pub async fn run_role_dispatch(
                 &effective_mode,
                 &run_id,
                 &wt.slug,
+                "local",
                 &refs,
-                format!("Failed starting ACP session for @{}: {err}", role.name),
+                format!("Packet optimization failed: {err}"),
             );
             state.broadcast_json(&serde_json::json!({
                 "type": "run_finished",
@@ -364,7 +424,8 @@ pub async fn run_role_dispatch(
         }
     };
 
-    let prompt_text = opt_packet.render_prompt(include_system, &prior_turns);
+    let packet_blob = state.blobs.put(opt_packet.user_prompt.as_bytes()).ok();
+    let prompt_text = opt_packet.render_effective_prompt();
     let auto_approve = role
         .auto_approve_permissions
         .unwrap_or(cfg.acp.auto_approve_permissions);
@@ -402,14 +463,20 @@ pub async fn run_role_dispatch(
         .await;
 
     // Session lifecycle cleanup.
-    let (final_text, stop_reason, mut usage, error_str) = match prompt_result {
+    let (final_text, stop_reason, usage, error_str) = match prompt_result {
         Ok(outcome) => {
             let cancelled = outcome.stop_reason == "cancelled";
             if effective_mode == SessionMode::Continue && !cancelled && session.is_alive() {
                 if let Some(guard) = slot_guard.as_mut() {
+                    let mut merged_refs = already_sent_refs;
+                    for (id, fp) in &opt_packet.context.ref_fingerprints {
+                        merged_refs.insert(*id, fp.clone());
+                    }
                     **guard = Some(LiveSessionEntry {
                         session,
                         worktree_path: wt.path.clone(),
+                        sent_ref_hashes: merged_refs,
+                        last_cache_prefix_hash: opt_report.cache_prefix_hash.clone(),
                     });
                 } else {
                     session.close_session().await;
@@ -481,13 +548,345 @@ pub async fn run_role_dispatch(
         None
     };
 
-    let (diff_blob, diff_meta) = extract_diff_blob(&state, turn_diff.as_ref());
-
     if wt.ephemeral {
         let _ = state.worktrees.cleanup_worktree(&wt.path).await;
     }
 
-    let saved_estimate = (opt_report.chars_before.saturating_sub(opt_report.chars_after) / 4) as u64;
+    finalize_turn_output(
+        &state,
+        &cfg,
+        &conversation_id,
+        invocation_id,
+        &role,
+        &effective_mode,
+        &run_id,
+        &wt.slug,
+        wt.base_commit,
+        "local",
+        &refs,
+        packet_blob,
+        &opt_report,
+        final_text,
+        stop_reason,
+        usage,
+        turn_diff,
+        error_str,
+        finished_view,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_remote_dispatch(
+    state: &AppState,
+    cfg: &ProjectConfig,
+    conversation_id: &str,
+    invocation_id: i64,
+    role: &Role,
+    content: &str,
+    refs: &[i64],
+    effective_mode: &SessionMode,
+    run_id: &str,
+    wt_slug: &str,
+    target_node: &str,
+) -> Option<Message> {
+    let Some(runner) = state.runners.get_remote(target_node) else {
+        return persist_failure_message(
+            state,
+            conversation_id,
+            invocation_id,
+            role,
+            effective_mode,
+            run_id,
+            wt_slug,
+            target_node,
+            refs,
+            format!("Runner node `{target_node}` is not configured in `.args0/config.toml`."),
+        );
+    };
+
+    if !runner.config().enabled {
+        return persist_failure_message(
+            state,
+            conversation_id,
+            invocation_id,
+            role,
+            effective_mode,
+            run_id,
+            wt_slug,
+            target_node,
+            refs,
+            format!("Runner node `{target_node}` is currently disabled."),
+        );
+    }
+
+    let raw_prior_turns = if *effective_mode == SessionMode::Continue {
+        let mut turns = state
+            .store
+            .list_role_turns(conversation_id, &role.name, 0)
+            .unwrap_or_default();
+        if turns
+            .last()
+            .is_some_and(|t| t.role == "user" && t.content == content)
+        {
+            turns.pop();
+        }
+        turns
+    } else {
+        Vec::new()
+    };
+
+    let prev_cache_hash = state
+        .store
+        .last_cache_prefix_hash(conversation_id, &role.name)
+        .ok()
+        .flatten();
+
+    let (opt_packet, opt_report) = match assemble_and_optimize_packet(
+        state,
+        cfg,
+        conversation_id,
+        role,
+        content,
+        refs,
+        effective_mode,
+        true,
+        raw_prior_turns,
+        HashMap::new(),
+        prev_cache_hash,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            return persist_failure_message(
+                state,
+                conversation_id,
+                invocation_id,
+                role,
+                effective_mode,
+                run_id,
+                wt_slug,
+                target_node,
+                refs,
+                format!("Packet optimization failed: {err}"),
+            );
+        }
+    };
+
+    let packet_blob = state.blobs.put(opt_packet.user_prompt.as_bytes()).ok();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let initial_view = ActiveRunView {
+        run_id: run_id.to_string(),
+        conversation_id: conversation_id.to_string(),
+        invocation_id,
+        role: role.name.clone(),
+        provider: role.provider.as_str().to_string(),
+        model: role.model.clone(),
+        thinking_level: role.thinking_level.clone(),
+        agent_mode: role.agent_mode.clone(),
+        session_mode: effective_mode.clone(),
+        worktree: wt_slug.to_string(),
+        runner_node: target_node.to_string(),
+        status: "running".into(),
+        text: String::new(),
+        thinking: String::new(),
+        tool_calls: Vec::new(),
+        usage: None,
+        started_at: Utc::now().timestamp(),
+    };
+
+    {
+        let mut runs = state.active_runs.lock().unwrap();
+        runs.insert(
+            run_id.to_string(),
+            ActiveRunState {
+                view: initial_view.clone(),
+                cancel_tx,
+            },
+        );
+    }
+    state.broadcast_json(&serde_json::json!({
+        "type": "run_started",
+        "run": initial_view,
+    }));
+
+    let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<RunnerStreamEvent>();
+    let state_evt = state.clone();
+    let run_id_evt = run_id.to_string();
+    let evt_task = tokio::spawn(async move {
+        while let Some(ev) = evt_rx.recv().await {
+            handle_acp_event(&state_evt, &run_id_evt, ev.into_acp_event());
+        }
+    });
+
+    let auto_approve = role
+        .auto_approve_permissions
+        .unwrap_or(cfg.acp.auto_approve_permissions);
+    let state_perm = state.clone();
+    let run_id_perm = run_id.to_string();
+    let conv_perm = conversation_id.to_string();
+    let role_perm = role.name.clone();
+    let perm_handler: PermissionCallback = Arc::new(move |req| {
+        let s = state_perm.clone();
+        let rid = run_id_perm.clone();
+        let cid = conv_perm.clone();
+        let rn = role_perm.clone();
+        Box::pin(async move { resolve_permission(&s, &rid, &cid, &rn, auto_approve, req).await })
+    });
+
+    let req = RunnerDispatchRequest {
+        run_id: run_id.to_string(),
+        conversation_id: conversation_id.to_string(),
+        role: role.clone(),
+        effective_mode: effective_mode.clone(),
+        wt_slug: wt_slug.to_string(),
+        packet: opt_packet,
+        command_fallback: resolve_effective_command(&cfg.acp, &role.provider),
+        auto_approve,
+    };
+
+    let remote_res = runner
+        .execute_dispatch(req, cancel_rx, evt_tx, perm_handler)
+        .await;
+    let _ = evt_task.await;
+    let finished_view = remove_active_run(state, run_id);
+
+    let (final_text, stop_reason, usage, turn_diff, base_commit, effective_wt, error_str) =
+        match remote_res {
+            Ok(outcome) => (
+                outcome.full_text,
+                outcome.stop_reason,
+                outcome.usage,
+                outcome.turn_diff,
+                outcome.base_commit,
+                outcome.worktree_slug,
+                outcome.error,
+            ),
+            Err(err) => {
+                let partial = finished_view
+                    .as_ref()
+                    .map(|v| v.text.clone())
+                    .unwrap_or_default();
+                let msg = if partial.trim().is_empty() {
+                    format!("[Runner `{target_node}` Error] {err}")
+                } else {
+                    format!("{}\n\n[Runner `{target_node}` Error] {err}", partial.trim_end())
+                };
+                (
+                    msg,
+                    "error".to_string(),
+                    None,
+                    None,
+                    None,
+                    wt_slug.to_string(),
+                    Some(err.to_string()),
+                )
+            }
+        };
+
+    finalize_turn_output(
+        state,
+        cfg,
+        conversation_id,
+        invocation_id,
+        role,
+        effective_mode,
+        run_id,
+        &effective_wt,
+        base_commit,
+        target_node,
+        refs,
+        packet_blob,
+        &opt_report,
+        final_text,
+        stop_reason,
+        usage,
+        turn_diff,
+        error_str,
+        finished_view,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn assemble_and_optimize_packet(
+    state: &AppState,
+    cfg: &ProjectConfig,
+    conversation_id: &str,
+    role: &Role,
+    content: &str,
+    refs: &[i64],
+    effective_mode: &SessionMode,
+    include_system: bool,
+    raw_prior_turns: Vec<Turn>,
+    already_sent_refs: HashMap<i64, String>,
+    prev_cache_prefix_hash: Option<String>,
+) -> anyhow::Result<(ContextPacket, OptimizationReport)> {
+    let ref_msgs = state.store.get_messages_by_ids(refs).unwrap_or_default();
+    let mut ref_diffs = HashMap::new();
+    for m in &ref_msgs {
+        if let Some(hash) = &m.diff_blob {
+            if let Ok(bytes) = state.blobs.get(hash) {
+                ref_diffs.insert(m.id, String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+    }
+    let project_memory = load_project_memory(&state.project_root);
+    let max_diff_inline = if cfg.optimizer.enable_diff_compaction {
+        0
+    } else {
+        cfg.optimizer.max_tool_output_chars
+    };
+    let mut packet = assemble_packet_with_diffs(
+        role,
+        project_memory.as_deref(),
+        content,
+        &ref_msgs,
+        &ref_diffs,
+        max_diff_inline,
+    );
+    packet.include_system = include_system;
+    packet.history_turns = raw_prior_turns;
+    packet.context.conversation_id = Some(conversation_id.to_string());
+    packet.context.session_mode = Some(effective_mode.clone());
+    packet.context.already_sent_refs = already_sent_refs;
+    packet.context.prev_cache_prefix_hash = prev_cache_prefix_hash;
+
+    let pipeline = OptimizationPipeline::from_config(&cfg.optimizer);
+    let (opt_packet, opt_report) = pipeline.run(packet).await?;
+    if opt_report.external_plugin_fallback {
+        tracing::warn!(
+            role = %role.name,
+            "External optimizer plugin failed; falling back to built-in optimized packet"
+        );
+    }
+    Ok((opt_packet, opt_report))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_turn_output(
+    state: &AppState,
+    cfg: &ProjectConfig,
+    conversation_id: &str,
+    invocation_id: i64,
+    role: &Role,
+    effective_mode: &SessionMode,
+    run_id: &str,
+    wt_slug: &str,
+    base_commit: Option<String>,
+    runner_node: &str,
+    refs: &[i64],
+    packet_blob: Option<String>,
+    opt_report: &OptimizationReport,
+    final_text: String,
+    stop_reason: String,
+    mut usage: Option<TokenUsage>,
+    turn_diff: Option<TurnDiff>,
+    error_str: Option<String>,
+    finished_view: Option<ActiveRunView>,
+) -> Option<Message> {
+    let (diff_blob, diff_meta) = extract_diff_blob(state, turn_diff.as_ref());
+
+    let saved_estimate = opt_report.saved_tokens_estimate;
     if let Some(ref mut u) = usage {
         u.saved_tokens_estimate = saved_estimate;
     } else if saved_estimate > 0 {
@@ -500,12 +899,13 @@ pub async fn run_role_dispatch(
     }
 
     let mut meta = HashMap::new();
-    meta.insert("run_id".into(), Value::String(run_id.clone()));
+    meta.insert("run_id".into(), Value::String(run_id.to_string()));
     meta.insert("invocation_id".into(), Value::from(invocation_id));
     meta.insert(
         "provider".into(),
         Value::String(role.provider.as_str().to_string()),
     );
+    meta.insert("runner_node".into(), Value::String(runner_node.to_string()));
     if let Some(ref model) = role.model {
         meta.insert("model".into(), Value::String(model.clone()));
     }
@@ -515,12 +915,12 @@ pub async fn run_role_dispatch(
     if let Some(ref mode) = role.agent_mode {
         meta.insert("agent_mode".into(), Value::String(mode.clone()));
     }
-    if let Ok(mode_val) = serde_json::to_value(&effective_mode) {
+    if let Ok(mode_val) = serde_json::to_value(effective_mode) {
         meta.insert("session_mode".into(), mode_val);
     }
     meta.insert("stop_reason".into(), Value::String(stop_reason.clone()));
-    meta.insert("worktree".into(), Value::String(wt.slug.clone()));
-    if let Some(ref base) = wt.base_commit {
+    meta.insert("worktree".into(), Value::String(wt_slug.to_string()));
+    if let Some(ref base) = base_commit {
         meta.insert("base_commit".into(), Value::String(base.clone()));
     }
     if let Some(pb) = packet_blob {
@@ -534,6 +934,20 @@ pub async fn run_role_dispatch(
         "packet_chars_after".into(),
         Value::from(opt_report.chars_after as u64),
     );
+    meta.insert(
+        "cache_prefix_reused".into(),
+        Value::Bool(opt_report.cache_prefix_reused),
+    );
+    meta.insert(
+        "external_plugin_used".into(),
+        Value::Bool(opt_report.external_plugin_used),
+    );
+    if opt_report.external_plugin_fallback {
+        meta.insert("external_plugin_fallback".into(), Value::Bool(true));
+    }
+    if let Ok(opt_val) = serde_json::to_value(opt_report) {
+        meta.insert("optimization".into(), opt_val);
+    }
     if let Some(view) = &finished_view {
         if !view.tool_calls.is_empty() {
             if let Ok(tcs) = serde_json::to_value(&view.tool_calls) {
@@ -541,6 +955,7 @@ pub async fn run_role_dispatch(
             }
         }
     }
+
     let is_clean_completion = error_str.is_none() && stop_reason != "cancelled";
     let verdict = if is_clean_completion {
         if role.want_verdict {
@@ -566,11 +981,11 @@ pub async fn run_role_dispatch(
     let stored = state
         .store
         .insert_message(
-            &conversation_id,
+            conversation_id,
             MessageKind::Result,
             Some(&role.name),
             &final_text,
-            &refs,
+            refs,
             verdict.as_ref(),
             diff_blob.as_deref(),
             usage.as_ref(),
@@ -583,6 +998,54 @@ pub async fn run_role_dispatch(
             "type": "message",
             "message": msg,
         }));
+
+        let usage_for_cost = usage.clone().unwrap_or(TokenUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            saved_tokens_estimate: opt_report.saved_tokens_estimate,
+        });
+        let (cost_usd, saved_cost_usd) = cfg.optimizer.estimate_cost_usd(
+            role.provider.as_str(),
+            role.model.as_deref(),
+            &usage_for_cost,
+        );
+        let session_mode_str = match effective_mode {
+            SessionMode::Fresh => "fresh",
+            SessionMode::Continue => "continue",
+        };
+        let ledger_entry = TokenLedgerEntry {
+            id: 0,
+            message_id: Some(msg.id),
+            conversation_id: conversation_id.to_string(),
+            role: role.name.clone(),
+            provider: role.provider.as_str().to_string(),
+            model: role.model.clone(),
+            runner_node: runner_node.to_string(),
+            session_mode: session_mode_str.to_string(),
+            input_tokens: usage_for_cost.input_tokens,
+            output_tokens: usage_for_cost.output_tokens,
+            cached_tokens: usage_for_cost.cached_tokens,
+            chars_before: opt_report.chars_before,
+            chars_after: opt_report.chars_after,
+            saved_tokens_estimate: opt_report.saved_tokens_estimate,
+            history_turns_before: opt_report.history_turns_before,
+            history_turns_after: opt_report.history_turns_after,
+            cache_prefix_hash: opt_report.cache_prefix_hash.clone(),
+            cache_prefix_reused: opt_report.cache_prefix_reused,
+            stages: opt_report.stage_metrics.clone(),
+            external_plugin_used: opt_report.external_plugin_used,
+            external_plugin_fallback: opt_report.external_plugin_fallback,
+            cost_equivalent_usd: cost_usd,
+            saved_cost_equivalent_usd: saved_cost_usd,
+            created_at: msg.created_at,
+        };
+        if state.store.insert_token_ledger(&ledger_entry).is_ok() {
+            state.broadcast_json(&serde_json::json!({
+                "type": "token_metrics_updated",
+                "conversation_id": conversation_id,
+            }));
+        }
 
         if role.can_record && is_clean_completion {
             for entry in extract_ledger_entries(&final_text) {
@@ -604,7 +1067,7 @@ pub async fn run_role_dispatch(
                     }
                 }
                 if let Ok(ledger_msg) = state.store.insert_message(
-                    &conversation_id,
+                    conversation_id,
                     entry.kind,
                     Some(&role.name),
                     &entry.content,
@@ -642,7 +1105,6 @@ pub async fn run_role_dispatch(
 #[allow(clippy::too_many_arguments)]
 async fn acquire_or_spawn_session(
     state: &AppState,
-    cfg: &ProjectConfig,
     conversation_id: &str,
     role: &Role,
     current_prompt: &str,
@@ -650,12 +1112,24 @@ async fn acquire_or_spawn_session(
     spec: &args0_core::config::AcpCommandSpec,
     wt_path: &std::path::Path,
     slot_guard: Option<&mut tokio::sync::OwnedMutexGuard<Option<LiveSessionEntry>>>,
-) -> anyhow::Result<(AcpSession, bool, Vec<args0_core::models::Turn>)> {
+) -> anyhow::Result<(
+    AcpSession,
+    bool,
+    Vec<Turn>,
+    HashMap<i64, String>,
+    Option<String>,
+)> {
     if *effective_mode == SessionMode::Continue {
         if let Some(guard) = slot_guard {
             if let Some(mut live) = guard.take() {
                 if live.session.is_alive() && live.worktree_path == wt_path {
-                    return Ok((live.session, false, Vec::new()));
+                    return Ok((
+                        live.session,
+                        false,
+                        Vec::new(),
+                        live.sent_ref_hashes,
+                        live.last_cache_prefix_hash,
+                    ));
                 }
                 live.session.close_session().await;
                 let _ = live.session.shutdown().await;
@@ -673,7 +1147,13 @@ async fn acquire_or_spawn_session(
                 && session.load_session(&saved.acp_session_id, wt_path).await?
             {
                 let applied = session.apply_role_config(role).await;
-                maybe_update_catalog_from_session(state, role, &spec.program, &session, applied.as_ref());
+                maybe_update_catalog_from_session(
+                    state,
+                    role,
+                    &spec.program,
+                    &session,
+                    applied.as_ref(),
+                );
                 let _ = state.store.upsert_agent_session(&SavedAgentSession {
                     conversation_id: conversation_id.to_string(),
                     role: role.name.clone(),
@@ -685,7 +1165,7 @@ async fn acquire_or_spawn_session(
                     worktree_path: wt_str,
                     updated_at: Utc::now().timestamp(),
                 });
-                return Ok((session, false, Vec::new()));
+                return Ok((session, false, Vec::new(), HashMap::new(), None));
             }
         }
 
@@ -713,14 +1193,8 @@ async fn acquire_or_spawn_session(
         {
             turns.pop();
         }
-        let windowed = stable_thread_window(
-            &turns,
-            cfg.optimizer.max_thread_turns,
-            cfg.optimizer.thread_step,
-        )
-        .to_vec();
 
-        return Ok((session, true, windowed));
+        return Ok((session, true, turns, HashMap::new(), None));
     }
 
     let mut session = AcpSession::spawn(spec, wt_path).await?;
@@ -728,7 +1202,7 @@ async fn acquire_or_spawn_session(
     session.new_session_detailed(wt_path).await?;
     let applied = session.apply_role_config(role).await;
     maybe_update_catalog_from_session(state, role, &spec.program, &session, applied.as_ref());
-    Ok((session, true, Vec::new()))
+    Ok((session, true, Vec::new(), HashMap::new(), None))
 }
 
 fn maybe_update_catalog_from_session(
@@ -990,6 +1464,7 @@ fn persist_failure_message(
     effective_mode: &SessionMode,
     run_id: &str,
     wt_slug: &str,
+    runner_node: &str,
     refs: &[i64],
     error_text: String,
 ) -> Option<Message> {
@@ -1000,6 +1475,7 @@ fn persist_failure_message(
         "provider".into(),
         Value::String(role.provider.as_str().to_string()),
     );
+    meta.insert("runner_node".into(), Value::String(runner_node.to_string()));
     if let Some(ref model) = role.model {
         meta.insert("model".into(), Value::String(model.clone()));
     }

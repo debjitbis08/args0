@@ -120,6 +120,9 @@ pub struct Role {
     /// Optional per-role override of `AcpConfig::auto_approve_permissions`.
     #[serde(default)]
     pub auto_approve_permissions: Option<bool>,
+    /// Optional target RunnerNode ID (`None` or `"local"` executes on the hub).
+    #[serde(default)]
+    pub runner_node: Option<String>,
     #[serde(default)]
     pub standing_discipline: String,
 }

@@ -2,6 +2,7 @@ mod api;
 mod backup;
 mod dispatch;
 mod kernel;
+mod runner;
 mod state;
 mod web_assets;
 
@@ -9,7 +10,9 @@ use anyhow::{bail, Context, Result};
 use args0_acp::client::{binary_exists, probe_availability, probe_provider_catalog, ProviderCatalog};
 use args0_acp::worktree::WorktreeManager;
 use args0_core::config::{expand_tilde, external_data_dir, ProjectConfig};
-use args0_core::models::{ArtifactManifest, MessageKind};
+use args0_core::models::{ArtifactManifest, MessageKind, Turn};
+use args0_core::optimizer::{ExternalStdioOptimizer, OptimizationPipeline};
+use args0_core::packet::{ContextPacket, PacketContextMeta};
 use args0_store::artifacts::{ArtifactCas, LinkMode};
 use args0_store::backup::{
     list_backups, restore_backup_file, run_backup, verify_backup_file,
@@ -17,10 +20,12 @@ use args0_store::backup::{
 use args0_store::blobs::BlobStore;
 use args0_store::db::Store;
 use clap::{Parser, Subcommand};
+use runner::daemon::{serve_runner_stdio, serve_runner_tcp, RunnerDaemonState};
 use state::AppState;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
@@ -73,6 +78,59 @@ enum Commands {
     Artifact {
         #[command(subcommand)]
         action: ArtifactCommands,
+    },
+    /// Run a remote RunnerNode daemon (TCP or stdio/SSH) for ACP & Kernel execution.
+    Runner {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:7421")]
+        bind: SocketAddr,
+        #[arg(long)]
+        stdio: bool,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        token_env: Option<String>,
+    },
+    /// Inspect token metrics, probe external optimizer plugins, or test packet optimization.
+    Optimizer {
+        #[command(subcommand)]
+        action: OptimizerCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum OptimizerCommands {
+    /// Show token optimization & cost-equivalent metrics from state.db.
+    Status {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long, default_value_t = 14)]
+        days: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Probe the configured (or --cmd) external stdio optimizer plugin.
+    Probe {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long, num_args = 1..)]
+        cmd: Vec<String>,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    /// Dry-run the optimization pipeline on prompt text or a file.
+    Test {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        turns: usize,
     },
 }
 
@@ -184,6 +242,19 @@ async fn main() -> Result<()> {
         }
         Commands::Artifact { action } => {
             handle_artifact_cli(action)?;
+        }
+        Commands::Runner {
+            project,
+            bind,
+            stdio,
+            name,
+            token,
+            token_env,
+        } => {
+            handle_runner_cli(project, bind, stdio, name, token, token_env).await?;
+        }
+        Commands::Optimizer { action } => {
+            handle_optimizer_cli(action).await?;
         }
         Commands::Serve {
             project,
@@ -567,6 +638,195 @@ fn handle_artifact_cli(action: ArtifactCommands) -> Result<()> {
     Ok(())
 }
 
+async fn handle_runner_cli(
+    project: PathBuf,
+    bind: SocketAddr,
+    stdio: bool,
+    name: Option<String>,
+    token: Option<String>,
+    token_env: Option<String>,
+) -> Result<()> {
+    let project_root = project.canonicalize().unwrap_or(project);
+    let config = ProjectConfig::load_or_default(&project_root)?;
+    let data_dir = external_data_dir(&project_root).join("runner");
+    std::fs::create_dir_all(&data_dir)?;
+
+    let resolved_token = token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            token_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|var| std::env::var(var).ok())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("ARGS0_RUNNER_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+
+    let node_name = name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            std::env::var("HOSTNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("{}-runner", config.project_name))
+        });
+
+    let daemon_state = Arc::new(RunnerDaemonState::new(
+        node_name.clone(),
+        project_root.clone(),
+        data_dir,
+        config,
+        resolved_token.clone(),
+    ));
+
+    if stdio {
+        serve_runner_stdio(daemon_state).await
+    } else {
+        if !bind.ip().is_loopback() && resolved_token.is_none() {
+            warn!(
+                bind = %bind,
+                "Runner listening on non-loopback address without an auth token; set --token or --token-env ARGS0_RUNNER_TOKEN"
+            );
+        }
+        let listener = tokio::net::TcpListener::bind(bind).await?;
+        info!(
+            node = %node_name,
+            project = %project_root.display(),
+            bind = %bind,
+            auth_required = resolved_token.is_some(),
+            "Starting args0 runner daemon"
+        );
+        serve_runner_tcp(daemon_state, listener).await
+    }
+}
+
+async fn handle_optimizer_cli(action: OptimizerCommands) -> Result<()> {
+    match action {
+        OptimizerCommands::Status {
+            project,
+            days,
+            json,
+        } => {
+            let project_root = project.canonicalize().unwrap_or(project);
+            let cfg = ProjectConfig::load_or_default(&project_root)?;
+            let data_dir = external_data_dir(&project_root);
+            let store = Store::open(data_dir.join("state.db"))?;
+            let dash = store.query_token_metrics(
+                days,
+                None,
+                cfg.optimizer.daily_token_budget,
+                cfg.optimizer.budget_warn_pct,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&dash)?);
+            } else {
+                println!(
+                    "Token Optimizer Status ({}, {}d window):",
+                    cfg.project_name, days
+                );
+                println!(
+                    "  Runs: {} | Input: {} | Output: {} | Cached: {} ({:.1}% hit)",
+                    dash.totals.runs,
+                    dash.totals.input_tokens,
+                    dash.totals.output_tokens,
+                    dash.totals.cached_tokens,
+                    dash.totals.cache_hit_rate_pct
+                );
+                println!(
+                    "  Saved Est: {} tokens ({:.1}% compaction) | Prefix Stability: {:.1}%",
+                    dash.totals.saved_tokens_estimate,
+                    dash.totals.compaction_ratio_pct,
+                    dash.totals.cache_prefix_stability_pct
+                );
+                println!(
+                    "  Est. API Value: ${:.4} | Est. Saved: ${:.4} | Budget: {}",
+                    dash.totals.cost_equivalent_usd,
+                    dash.totals.saved_cost_equivalent_usd,
+                    dash.totals
+                        .daily_token_budget
+                        .map(|b| format!("{}/{} ({})", dash.totals.today_tokens, b, dash.totals.budget_status))
+                        .unwrap_or_else(|| "unconfigured".into())
+                );
+                if let Some(ref cmd) = cfg.optimizer.external_plugin_cmd {
+                    println!("  External plugin: {}", cmd.join(" "));
+                } else {
+                    println!("  External plugin: none");
+                }
+            }
+        }
+        OptimizerCommands::Probe {
+            project,
+            cmd,
+            timeout_ms,
+        } => {
+            let project_root = project.canonicalize().unwrap_or(project);
+            let cfg = ProjectConfig::load_or_default(&project_root)?;
+            let effective_cmd = if cmd.is_empty() {
+                cfg.optimizer.external_plugin_cmd.unwrap_or_default()
+            } else {
+                cmd
+            };
+            if effective_cmd.is_empty() {
+                bail!("no external optimizer command configured (pass --cmd or set [optimizer].external_plugin_cmd)");
+            }
+            let ext = ExternalStdioOptimizer::new(
+                effective_cmd,
+                timeout_ms.unwrap_or(cfg.optimizer.external_plugin_timeout_ms),
+                cfg.optimizer.external_plugin_env,
+            );
+            let info = ext.probe().await?;
+            println!("{}", serde_json::to_string_pretty(&info)?);
+        }
+        OptimizerCommands::Test {
+            project,
+            prompt,
+            input,
+            turns,
+        } => {
+            let project_root = project.canonicalize().unwrap_or(project);
+            let cfg = ProjectConfig::load_or_default(&project_root)?;
+            let user_prompt = if let Some(path) = input {
+                std::fs::read_to_string(&path)
+                    .with_context(|| format!("failed reading {}", path.display()))?
+            } else {
+                prompt.unwrap_or_else(|| {
+                    "## Referenced Items\n### #1 [Result]\nExample verbose output\n\n## Instruction\nVerify #1".into()
+                })
+            };
+            let history_turns: Vec<Turn> = (0..turns)
+                .map(|i| Turn {
+                    role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
+                    content: format!("Sample thread turn #{i}"),
+                })
+                .collect();
+            let pkt = ContextPacket {
+                system_prompt: cfg
+                    .roles
+                    .first()
+                    .map(|r| r.standing_discipline.clone())
+                    .unwrap_or_default(),
+                user_prompt,
+                referenced_ids: Vec::new(),
+                estimated_input_chars: 0,
+                history_turns,
+                include_system: true,
+                context: PacketContextMeta::default(),
+            };
+            let pipeline = OptimizationPipeline::from_config(&cfg.optimizer);
+            let (_opt, rep) = pipeline.run(pkt).await?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+    }
+    Ok(())
+}
+
 fn attach_web_ui(app: axum::Router, web_dist: Option<PathBuf>) -> Result<axum::Router> {
     if let Some(dir) = web_dist {
         if !dir.is_dir() {
@@ -847,6 +1107,7 @@ for raw in sys.stdin:
             can_search_records: true,
             can_delegate: true,
             auto_approve_permissions: Some(false),
+            runner_node: None,
             standing_discipline: "Be concise.".into(),
         }];
 
@@ -882,6 +1143,7 @@ for raw in sys.stdin:
                 role,
                 "@Proposer update README".into(),
                 vec![],
+                None,
                 None,
             )
             .await
@@ -1162,6 +1424,7 @@ for raw in sys.stdin:
             role,
             "@Planner run check".into(),
             vec![],
+            None,
             None,
         )
         .await
@@ -1631,6 +1894,7 @@ for raw in sys.stdin:
             "@Runner fix gate".into(),
             vec![],
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1664,6 +1928,7 @@ for raw in sys.stdin:
             referee_role,
             format!("@Referee check #{}", runner_msg.id),
             vec![runner_msg.id],
+            None,
             None,
         )
         .await
@@ -2191,6 +2456,691 @@ for raw in sys.stdin:
         assert!(!list_bkp_json["snapshots"].as_array().unwrap().is_empty());
 
         server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn m4_optimizer_pipeline_external_plugin_and_metrics_dashboard_over_http() {
+        let root = std::env::temp_dir().join(format!("args0-m4-opt-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let acp_script = root.join("mock_opt_acp.py");
+        std::fs::write(
+            &acp_script,
+            r#"import json, pathlib, sys
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"sessionId":"opt-sess-1"}}) + "\n")
+    elif method == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0]["text"]
+        pathlib.Path("note.txt").write_text("edited by mock\n")
+        reply = f"LEN={len(prompt_text)} SAW_PLUGIN={'[PLUGIN_TAG]' in prompt_text} SAW_UNCHANGED={'unchanged' in prompt_text}"
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opt-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":reply}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"stopReason":"end_turn","usage":{"inputTokens":2400,"outputTokens":180,"cachedReadTokens":1200}}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let plugin_script = root.join("opt_plugin.py");
+        std::fs::write(
+            &plugin_script,
+            r#"import json, sys
+req = json.loads(sys.stdin.readline())
+method = req.get("method")
+req_id = req.get("id")
+if method == "optimizer/info":
+    sys.stdout.write(json.dumps({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "name": "lab-custom-opt",
+            "version": "1.0.0",
+            "protocol_version": "1.0",
+            "capabilities": ["dedup", "tag"]
+        }
+    }) + "\n")
+else:
+    pkt = req["params"]["packet"]
+    pkt["user_prompt"] = pkt["user_prompt"].replace("DROP_ME_PADDING", "") + "\n[PLUGIN_TAG]"
+    sys.stdout.write(json.dumps({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {"packet": pkt, "notes": "stripped padding"}
+    }) + "\n")
+"#,
+        )
+        .unwrap();
+
+        let crash_script = root.join("crash_plugin.py");
+        std::fs::write(
+            &crash_script,
+            "import sys\nsys.stderr.write('intentional boom\\n')\nsys.exit(2)\n",
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.acp.agy = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![acp_script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.roles[0].auto_approve_permissions = Some(true);
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Probe ad-hoc external plugin via REST
+        let (code, probe_body) = http_request(
+            addr,
+            "POST",
+            "/api/optimizer/probe",
+            Some(
+                &serde_json::json!({
+                    "cmd": ["python3", plugin_script.to_string_lossy()],
+                    "timeout_ms": 3000
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let probe_json: Value = serde_json::from_str(&probe_body).unwrap();
+        assert!(probe_json["ok"].as_bool().unwrap());
+        assert_eq!(probe_json["info"]["name"], "lab-custom-opt");
+
+        // 2. Save optimizer config with external plugin + daily budget
+        let (code, cfg_body) = http_request(
+            addr,
+            "PUT",
+            "/api/optimizer/config",
+            Some(
+                &serde_json::json!({
+                    "max_thread_turns": 6,
+                    "thread_step": 3,
+                    "max_tool_output_chars": 400,
+                    "max_packet_chars": 0,
+                    "enable_ref_dedup": true,
+                    "enable_session_ref_dedup": true,
+                    "enable_diff_compaction": true,
+                    "enable_tool_compaction": true,
+                    "diff_context_lines": 2,
+                    "external_plugin_cmd": ["python3", plugin_script.to_string_lossy()],
+                    "external_plugin_timeout_ms": 3000,
+                    "external_plugin_fail_open": true,
+                    "daily_token_budget": 9000
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let cfg_json: Value = serde_json::from_str(&cfg_body).unwrap();
+        assert!(cfg_json["plugin_configured"].as_bool().unwrap());
+
+        // 3. Dry-run test lab via POST /api/optimizer/test
+        let noisy_ansi = format!("\x1b[32mOK\x1b[0m\n{}\nDROP_ME_PADDING", "z".repeat(600));
+        let (code, test_body) = http_request(
+            addr,
+            "POST",
+            "/api/optimizer/test",
+            Some(
+                &serde_json::json!({
+                    "system_prompt": "Be exact.",
+                    "user_prompt": format!("## Referenced Items\n### #1 [Result]\n```text\n{noisy_ansi}\n```\n\n## Instruction\nCheck #1"),
+                    "history_turns": [
+                        {"role":"user","content":"t1"},
+                        {"role":"assistant","content":"r1"},
+                        {"role":"user","content":"t2"},
+                        {"role":"assistant","content":"r2"},
+                        {"role":"user","content":"t3"},
+                        {"role":"assistant","content":"r3"},
+                        {"role":"user","content":"t4"}
+                    ]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let test_json: Value = serde_json::from_str(&test_body).unwrap();
+        assert!(test_json["report"]["external_plugin_used"].as_bool().unwrap());
+        assert_eq!(test_json["report"]["history_turns_before"], 7);
+        assert_eq!(test_json["report"]["history_turns_after"], 4);
+        assert!(test_json["rendered_prompt_after"]
+            .as_str()
+            .unwrap()
+            .contains("[PLUGIN_TAG]"));
+
+        // 4. Dispatch 2 turns against live Continue session:
+        //    First create a verbose note #1 so turn 2 can reference #1 and turn 3 re-references #1 (dedup!).
+        let big_note = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Note,
+                None,
+                &format!("DROP_ME_PADDING\n```text\n{}\n```", "a".repeat(700)),
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        let role = state.config_snapshot().roles[0].clone();
+        let inv1 = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Proposer"),
+                &format!("@Proposer analyze #{}", big_note.id),
+                &[big_note.id],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let m1 = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv1.id,
+            role.clone(),
+            format!("@Proposer analyze #{} #{}", big_note.id, big_note.id),
+            vec![big_note.id],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(m1.content.contains("SAW_PLUGIN=True"));
+
+        let inv2 = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Proposer"),
+                &format!("@Proposer follow up on #{}", big_note.id),
+                &[big_note.id],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let m2 = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv2.id,
+            role.clone(),
+            format!("@Proposer follow up on #{}", big_note.id),
+            vec![big_note.id],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(m2.content.contains("SAW_UNCHANGED=True"));
+        assert_eq!(
+            m2.meta.get("cache_prefix_reused").and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // 5. Switch to crashing plugin with fail_open=true; dispatch still succeeds and records fallback!
+        let (code, _) = http_request(
+            addr,
+            "PUT",
+            "/api/optimizer/config",
+            Some(
+                &serde_json::json!({
+                    "max_thread_turns": 6,
+                    "thread_step": 3,
+                    "max_tool_output_chars": 400,
+                    "external_plugin_cmd": ["python3", crash_script.to_string_lossy()],
+                    "external_plugin_timeout_ms": 2000,
+                    "external_plugin_fail_open": true,
+                    "daily_token_budget": 9000
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        let inv3 = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Proposer"),
+                "@Proposer final check",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let m3 = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv3.id,
+            role,
+            "@Proposer final check".into(),
+            vec![],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            m3.meta
+                .get("external_plugin_fallback")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // 6. Query /api/optimizer/metrics and verify aggregates
+        let (code, metrics_body) = http_get(addr, "/api/optimizer/metrics?days=14").await;
+        assert_eq!(code, 200);
+        let dash: Value = serde_json::from_str(&metrics_body).unwrap();
+        assert_eq!(dash["totals"]["runs"], 3);
+        assert_eq!(dash["totals"]["input_tokens"], 7200);
+        assert_eq!(dash["totals"]["output_tokens"], 540);
+        assert_eq!(dash["totals"]["cached_tokens"], 3600);
+        assert_eq!(dash["totals"]["external_plugin_runs"], 2);
+        assert_eq!(dash["totals"]["external_plugin_fallbacks"], 1);
+        assert!(dash["totals"]["saved_tokens_estimate"].as_u64().unwrap() > 0);
+        assert_eq!(dash["totals"]["budget_status"], "warning");
+        assert!(!dash["by_role"].as_array().unwrap().is_empty());
+        assert!(!dash["by_day"].as_array().unwrap().is_empty());
+        assert!(!dash["by_stage"].as_array().unwrap().is_empty());
+        assert_eq!(dash["recent_runs"].as_array().unwrap().len(), 3);
+
+        server_task.abort();
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn m4_remote_runner_node_tcp_dispatch_permissions_diff_and_kernel() {
+        let root = std::env::temp_dir().join(format!("args0-m4-runner-{}", Uuid::new_v4()));
+        let hub_repo = root.join("hub-repo");
+        let hub_data = root.join("hub-data");
+        let rem_repo = root.join("remote-repo");
+        let rem_data = root.join("remote-data");
+        std::fs::create_dir_all(&hub_repo).unwrap();
+        std::fs::create_dir_all(&rem_repo).unwrap();
+
+        // Initialize git repos for hub and remote runner
+        for r in [&hub_repo, &rem_repo] {
+            StdCommand::new("git").arg("-C").arg(r).args(["init"]).output().unwrap();
+            StdCommand::new("git")
+                .arg("-C")
+                .arg(r)
+                .args(["config", "user.email", "test@args0.dev"])
+                .output()
+                .unwrap();
+            StdCommand::new("git")
+                .arg("-C")
+                .arg(r)
+                .args(["config", "user.name", "args0-test"])
+                .output()
+                .unwrap();
+        }
+        std::fs::write(hub_repo.join("README.md"), "# hub\n").unwrap();
+        StdCommand::new("git").arg("-C").arg(&hub_repo).args(["add", "."]).output().unwrap();
+        StdCommand::new("git").arg("-C").arg(&hub_repo).args(["commit", "-m", "init"]).output().unwrap();
+
+        std::fs::write(rem_repo.join("helper.py"), "SCALE = 7\n").unwrap();
+        StdCommand::new("git").arg("-C").arg(&rem_repo).args(["add", "."]).output().unwrap();
+        StdCommand::new("git").arg("-C").arg(&rem_repo).args(["commit", "-m", "init"]).output().unwrap();
+
+        // Mock ACP script living on the remote runner
+        let rem_acp = root.join("remote_mock_acp.py");
+        std::fs::write(
+            &rem_acp,
+            r#"import json, pathlib, sys
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"sessionId":"rem-sess-1"}}) + "\n")
+    elif method == "session/prompt":
+        sys.stdout.write(json.dumps({
+            "jsonrpc":"2.0",
+            "id":900,
+            "method":"session/request_permission",
+            "params":{
+                "toolCall":{"toolCallId":"rt1","title":"Write remote result"},
+                "options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"}]
+            }
+        }) + "\n")
+        sys.stdout.flush()
+        perm_resp = json.loads(sys.stdin.readline())
+        assert perm_resp["result"]["outcome"]["optionId"] == "allow_once"
+        pathlib.Path("remote_out.txt").write_text("computed on remote GPU box\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rem-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Remote edit done."}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"stopReason":"end_turn","usage":{"inputTokens":500,"outputTokens":100,"cachedReadTokens":0}}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let mut rem_cfg = ProjectConfig::default_for_project(&rem_repo);
+        rem_cfg.acp.codex = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![rem_acp.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        let daemon_state = Arc::new(RunnerDaemonState::new(
+            "gpu-sim-host".into(),
+            rem_repo.clone(),
+            rem_data.clone(),
+            rem_cfg,
+            Some("secret-m4-token".into()),
+        ));
+        let rem_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rem_addr = rem_listener.local_addr().unwrap();
+        let daemon_task = tokio::spawn(async move {
+            let _ = serve_runner_tcp(daemon_state, rem_listener).await;
+        });
+
+        let mut hub_cfg = ProjectConfig::default_for_project(&hub_repo);
+        hub_cfg.roles[1].auto_approve_permissions = Some(false); // Runner role asks permission!
+        let store = Store::open(hub_data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(hub_data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&hub_repo, hub_data.join("worktrees"));
+        let hub_state = AppState::new(hub_repo.clone(), hub_cfg, store, blobs, worktrees);
+
+        let app = api::router(hub_state.clone());
+        let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = hub_listener.local_addr().unwrap();
+        let hub_task = tokio::spawn(async move {
+            let _ = axum::serve(hub_listener, app).await;
+        });
+
+        // 1. Add runner with WRONG token -> probe fails unauthorized; auth_token is redacted in GET /api/runners
+        let (code, create_body) = http_request(
+            hub_addr,
+            "POST",
+            "/api/runners",
+            Some(
+                &serde_json::json!({
+                    "id": "gpu-sim",
+                    "name": "GPU Simulator",
+                    "transport": {"kind":"tcp","address": rem_addr.to_string()},
+                    "auth_token": "wrong-token",
+                    "tags": ["gpu"]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(code, 201);
+        assert!(!create_body.contains("wrong-token"));
+
+        let (code, list_body) = http_get(hub_addr, "/api/runners").await;
+        assert_eq!(code, 200);
+        let runners_list: Vec<Value> = serde_json::from_str(&list_body).unwrap();
+        assert_eq!(runners_list.len(), 2); // local + gpu-sim
+        assert_eq!(runners_list[1]["has_auth_token"], true);
+
+        let (code, bad_probe) = http_request(
+            hub_addr,
+            "POST",
+            "/api/runners/probe",
+            Some(r#"{"id":"gpu-sim"}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let bad_probe_json: Vec<Value> = serde_json::from_str(&bad_probe).unwrap();
+        assert_eq!(bad_probe_json[0]["online"], false);
+        assert!(bad_probe_json[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unauthorized"));
+
+        // 2. Update runner with RIGHT token -> probe succeeds
+        let (code, _) = http_request(
+            hub_addr,
+            "PUT",
+            "/api/runners/gpu-sim",
+            Some(
+                &serde_json::json!({
+                    "name": "GPU Simulator",
+                    "transport": {"kind":"tcp","address": rem_addr.to_string()},
+                    "auth_token": "secret-m4-token",
+                    "tags": ["gpu", "cuda"]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        let (code, ok_probe) = http_request(
+            hub_addr,
+            "POST",
+            "/api/runners/probe",
+            Some(r#"{"id":"gpu-sim"}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let ok_probe_json: Vec<Value> = serde_json::from_str(&ok_probe).unwrap();
+        assert_eq!(ok_probe_json[0]["online"], true);
+        assert_eq!(ok_probe_json[0]["acp"]["codex"], true);
+
+        // 3. Dispatch @Runner to gpu-sim, approve permission via Hub WS/pending_permissions, capture diff
+        let mut rx = hub_state.tx.subscribe();
+        let runner_role = hub_state
+            .config_snapshot()
+            .roles
+            .into_iter()
+            .find(|r| r.name == "Runner")
+            .unwrap();
+        let inv = hub_state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Runner"),
+                "@Runner compute on GPU",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        let st_disp = hub_state.clone();
+        let disp_handle = tokio::spawn(async move {
+            dispatch::run_role_dispatch(
+                st_disp,
+                "main".into(),
+                inv.id,
+                runner_role,
+                "@Runner compute on GPU".into(),
+                vec![],
+                None,
+                Some("gpu-sim".into()),
+            )
+            .await
+        });
+
+        let mut perm_approved = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(Ok(raw)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await else {
+                break;
+            };
+            let val: Value = serde_json::from_str(&raw).unwrap();
+            if val["type"] == "permission_request" {
+                let req_id = val["permission"]["request_id"].as_str().unwrap().to_string();
+                let entry = hub_state
+                    .pending_permissions
+                    .lock()
+                    .unwrap()
+                    .remove(&req_id)
+                    .unwrap();
+                let _ = entry.tx.send(PermissionDecision::Selected {
+                    option_id: "allow_once".into(),
+                });
+                perm_approved = true;
+            } else if val["type"] == "run_finished" {
+                break;
+            }
+        }
+        assert!(perm_approved);
+
+        let res_msg = disp_handle.await.unwrap().unwrap();
+        assert_eq!(res_msg.content, "Remote edit done.");
+        assert_eq!(
+            res_msg.meta.get("runner_node").and_then(Value::as_str),
+            Some("gpu-sim")
+        );
+        let diff_blob = res_msg.diff_blob.expect("remote diff should be captured");
+        let diff_bytes = hub_state.blobs.get(&diff_blob).unwrap();
+        assert!(String::from_utf8_lossy(&diff_bytes).contains("computed on remote GPU box"));
+
+        // Verify remote worktree listing & status from Hub
+        let (code, rwt_body) = http_get(hub_addr, "/api/runners/gpu-sim/worktrees").await;
+        assert_eq!(code, 200);
+        let rwt_json: Vec<Value> = serde_json::from_str(&rwt_body).unwrap();
+        assert_eq!(rwt_json.len(), 1);
+        let wt_slug = rwt_json[0]["slug"].as_str().unwrap().to_string();
+        let (code, rwt_stat_body) = http_get(
+            hub_addr,
+            &format!("/api/runners/gpu-sim/worktrees/{wt_slug}/status"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(rwt_stat_body.contains("remote_out.txt"));
+
+        // 4. Exercise Remote Python COW Kernel over Hub HTTP API
+        let (code, kstart) = http_request(
+            hub_addr,
+            "POST",
+            "/api/kernel/start",
+            Some(r#"{"node":"gpu-sim"}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let kstart_json: Value = serde_json::from_str(&kstart).unwrap();
+        assert_eq!(kstart_json["status"], "running");
+        assert_eq!(kstart_json["runner_node"], "gpu-sim");
+
+        let (code, kexec) = http_request(
+            hub_addr,
+            "POST",
+            "/api/kernel/exec",
+            Some(r#"{"node":"gpu-sim","code":"import helper\nval = helper.SCALE * 3\nval","record_message":true}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let kexec_json: Value = serde_json::from_str(&kexec).unwrap();
+        assert_eq!(kexec_json["result"]["value"], "21");
+        let cell_msg_id = kexec_json["cell"]["message_id"].as_i64().unwrap();
+        let stored_cell_msg = hub_state.store.get_message(cell_msg_id).unwrap().unwrap();
+        assert_eq!(
+            stored_cell_msg.meta.get("runner_node").and_then(Value::as_str),
+            Some("gpu-sim")
+        );
+
+        let (code, kfork) = http_request(
+            hub_addr,
+            "POST",
+            "/api/kernel/forks",
+            Some(r#"{"node":"gpu-sim","label":"remote-check"}"#),
+        )
+        .await;
+        assert_eq!(code, 201);
+        let fid = serde_json::from_str::<Value>(&kfork).unwrap()["fork_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (code, _) = http_request(
+            hub_addr,
+            "POST",
+            "/api/kernel/exec",
+            Some(
+                &serde_json::json!({
+                    "node": "gpu-sim",
+                    "fork_id": fid,
+                    "code": "promoted_val = val + 100"
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        let (code, kprom) = http_request(
+            hub_addr,
+            "POST",
+            &format!("/api/kernel/forks/{fid}/promote"),
+            Some(r#"{"node":"gpu-sim","names":["promoted_val"],"record_message":true}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&kprom).unwrap()["promoted"],
+            serde_json::json!(["promoted_val"])
+        );
+
+        let (code, kinsp) = http_get(
+            hub_addr,
+            "/api/kernel/inspect?node=gpu-sim&name=promoted_val",
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&kinsp).unwrap()["repr"],
+            "121"
+        );
+
+        let (code, _) = http_request(
+            hub_addr,
+            "POST",
+            "/api/kernel/stop",
+            Some(r#"{"node":"gpu-sim"}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        daemon_task.abort();
+        hub_task.abort();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

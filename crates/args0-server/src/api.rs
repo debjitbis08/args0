@@ -1,9 +1,11 @@
 use crate::backup::BackupStatusView;
 use crate::dispatch::spawn_dispatch;
 use crate::kernel::{
-    CreateForkRequest, KernelExecRequest, KernelStartRequest, PromoteBindingsRequest,
-    RecordCellRequest,
+    record_cell_to_store, record_promote_to_store, CreateForkRequest, KernelExecRequest,
+    KernelStartRequest, PromoteBindingsRequest, RecordCellRequest,
 };
+use crate::runner::protocol::{RunnerKernelOp, RunnerKernelReply, RunnerNodeStatus};
+use crate::runner::{RunnerNode, RunnerNodeView};
 use crate::state::AppState;
 use args0_acp::client::{
     binary_exists, detect_native_cli, probe_provider_catalog, resolve_effective_command,
@@ -20,17 +22,24 @@ use args0_acp::registry::{
 use args0_acp::worktree::{
     CommitResult, DiffFileStat, PromoteMode, PromoteResult, WorktreeInfo, WorktreeStatusDetail,
 };
-use args0_core::config::{external_data_dir, AcpCommandSpec, AcpConfig};
-use args0_core::models::{
-    AcpProvider, ArtifactManifest, Conversation, Message, MessageKind, Role, SessionMode, Verdict,
-    VerdictKind,
+use args0_core::config::{
+    external_data_dir, validate_runner_id, AcpCommandSpec, AcpConfig, OptimizerConfig,
+    RunnerNodeConfig, RunnerTransport,
 };
+use args0_core::models::{
+    AcpProvider, ArtifactManifest, Conversation, Message, MessageKind, Role, SessionMode, Turn,
+    Verdict, VerdictKind,
+};
+use args0_core::optimizer::{
+    ExternalPluginInfo, ExternalStdioOptimizer, OptimizationPipeline, OptimizationReport,
+};
+use args0_core::packet::{assemble_packet_with_diffs, ContextPacket, PacketContextMeta};
 use args0_core::parser::parse_tokens;
 use args0_store::artifacts::{ArtifactSummary, LinkMode};
 use args0_store::backup::{
     delete_backup_file, list_backups, validate_backup_filename, verify_backup_file, BackupSnapshot,
 };
-use args0_store::db::{LedgerCounts, SearchFilter, SearchHit};
+use args0_store::db::{LedgerCounts, SearchFilter, SearchHit, TokenMetricsDashboard};
 use args0_store::remote::RemoteTarget;
 use axum::body::Body;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -352,6 +361,8 @@ enum ClientEvent {
         content: String,
         #[serde(default)]
         mode: Option<SessionMode>,
+        #[serde(default)]
+        runner_node: Option<String>,
     },
     CancelRun {
         run_id: String,
@@ -437,6 +448,28 @@ pub fn router(state: AppState) -> Router {
         .route("/api/backups/verify", post(verify_backup_api))
         .route("/api/backups/config", put(update_backup_config_api))
         .route("/api/backups/{filename}", delete(delete_backup_api))
+        .route("/api/optimizer/metrics", get(optimizer_metrics_api))
+        .route(
+            "/api/optimizer/config",
+            get(get_optimizer_config_api).put(update_optimizer_config_api),
+        )
+        .route("/api/optimizer/probe", post(probe_optimizer_plugin_api))
+        .route("/api/optimizer/test", post(test_optimizer_pipeline_api))
+        .route("/api/runners", get(list_runners_api).post(create_runner_api))
+        .route("/api/runners/probe", post(probe_runners_api))
+        .route(
+            "/api/runners/{id}",
+            put(update_runner_api).delete(delete_runner_api),
+        )
+        .route("/api/runners/{id}/worktrees", get(runner_worktrees_api))
+        .route(
+            "/api/runners/{id}/worktrees/{slug}/status",
+            get(runner_worktree_status_api),
+        )
+        .route(
+            "/api/runners/{id}/reset-session",
+            post(runner_reset_session_api),
+        )
         .route("/ws", get(ws_handler))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -508,6 +541,14 @@ async fn update_roles(
         role.model = normalize_opt_str(role.model);
         role.thinking_level = normalize_opt_str(role.thinking_level);
         role.agent_mode = normalize_opt_str(role.agent_mode);
+        role.runner_node = match normalize_opt_str(role.runner_node) {
+            Some(node) if node.eq_ignore_ascii_case("local") => None,
+            Some(node) => match validate_runner_id(&node) {
+                Ok(valid) => Some(valid),
+                Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+            },
+            None => None,
+        };
         normalized.push(role);
     }
 
@@ -1840,6 +1881,7 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl
 async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let cfg = state.config_snapshot();
     let (kernel_running, kernel_forks_count) = state.kernel.summary_snapshot();
+    let runners = state.runners.snapshot_views(&state).await;
     let snapshot = serde_json::json!({
         "type": "snapshot",
         "project": cfg.project_name,
@@ -1855,6 +1897,11 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         "pending_permissions": state.snapshot_pending_permissions(),
         "kernel_running": kernel_running,
         "kernel_forks_count": kernel_forks_count,
+        "runners": runners,
+        "optimizer_summary": {
+            "daily_token_budget": cfg.optimizer.daily_token_budget,
+            "external_plugin_configured": cfg.optimizer.external_plugin_cmd.as_ref().is_some_and(|c| !c.is_empty()),
+        },
     });
     if socket
         .send(WsMessage::Text(snapshot.to_string().into()))
@@ -1923,8 +1970,9 @@ async fn handle_client_event(evt: ClientEvent, state: &AppState) {
             conversation_id,
             content,
             mode,
+            runner_node,
         } => {
-            spawn_dispatch(state.clone(), conversation_id, content, mode);
+            spawn_dispatch(state.clone(), conversation_id, content, mode, runner_node);
         }
         ClientEvent::CancelRun { run_id } => {
             let cancel_tx = state
@@ -1966,6 +2014,18 @@ async fn handle_client_event(evt: ClientEvent, state: &AppState) {
         } => {
             state.sessions.reset_session(&conversation_id, &role).await;
             let _ = state.store.delete_agent_session(&conversation_id, &role);
+            let cfg = state.config_snapshot();
+            if let Some(node_id) = cfg
+                .roles
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(&role))
+                .and_then(|r| r.runner_node.as_deref())
+                .filter(|n| !n.trim().is_empty() && !n.eq_ignore_ascii_case("local"))
+            {
+                if let Some(runner) = state.runners.get_remote(node_id) {
+                    let _ = runner.reset_session(&conversation_id, &role).await;
+                }
+            }
             state.broadcast_json(&serde_json::json!({
                 "type": "session_reset",
                 "conversation_id": conversation_id,
@@ -1979,25 +2039,107 @@ async fn handle_client_event(evt: ClientEvent, state: &AppState) {
 // M3: Python COW Kernel API
 // ---------------------------------------------------------------------------
 
+#[derive(Deserialize, Default)]
+struct KernelNodeQuery {
+    #[serde(default)]
+    node: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct KernelNodeBody {
+    #[serde(default)]
+    node: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct KernelInspectQuery {
     name: String,
     #[serde(default)]
     fork_id: Option<String>,
+    #[serde(default)]
+    node: Option<String>,
 }
 
-async fn kernel_status_api(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.kernel.status(&state).await)
+fn resolve_remote_node(node: Option<&str>) -> Option<String> {
+    node.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+        .map(ToString::to_string)
+}
+
+async fn remote_kernel_op(
+    state: &AppState,
+    node_id: &str,
+    op: RunnerKernelOp,
+) -> Result<RunnerKernelReply, (StatusCode, String)> {
+    let runner = state.runners.get_remote(node_id).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("unknown runner node `{node_id}`"),
+        )
+    })?;
+    runner
+        .kernel_op(op)
+        .await
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))
+}
+
+async fn broadcast_remote_kernel_status(state: &AppState, node_id: &str) {
+    if let Ok(RunnerKernelReply::Status(mut st)) =
+        remote_kernel_op(state, node_id, RunnerKernelOp::Status).await
+    {
+        st.runner_node = node_id.to_string();
+        state.broadcast_json(&serde_json::json!({
+            "type": "kernel_status",
+            "status": st,
+        }));
+    }
+}
+
+async fn kernel_status_api(
+    State(state): State<AppState>,
+    Query(query): Query<KernelNodeQuery>,
+) -> impl IntoResponse {
+    if let Some(node_id) = resolve_remote_node(query.node.as_deref()) {
+        return match remote_kernel_op(&state, &node_id, RunnerKernelOp::Status).await {
+            Ok(RunnerKernelReply::Status(mut st)) => {
+                st.runner_node = node_id;
+                Json(st).into_response()
+            }
+            Ok(_) => (StatusCode::INTERNAL_SERVER_ERROR, "unexpected kernel reply").into_response(),
+            Err(e) => e.into_response(),
+        };
+    }
+    Json(state.kernel.status(&state).await).into_response()
 }
 
 async fn kernel_start_api(
     State(state): State<AppState>,
     body: Option<Json<KernelStartRequest>>,
 ) -> impl IntoResponse {
-    let req = body.map(|b| b.0).unwrap_or(KernelStartRequest {
-        python_bin: None,
-        worktree: None,
-    });
+    let req = body.map(|b| b.0).unwrap_or_default();
+    if let Some(node_id) = resolve_remote_node(req.node.as_deref()) {
+        return match remote_kernel_op(
+            &state,
+            &node_id,
+            RunnerKernelOp::Start {
+                python_bin: req.python_bin,
+                worktree: req.worktree,
+            },
+        )
+        .await
+        {
+            Ok(RunnerKernelReply::Status(mut st)) => {
+                st.runner_node = node_id;
+                state.broadcast_json(&serde_json::json!({
+                    "type": "kernel_status",
+                    "status": st,
+                }));
+                Json(st).into_response()
+            }
+            Ok(_) => (StatusCode::INTERNAL_SERVER_ERROR, "unexpected kernel reply").into_response(),
+            Err(e) => e.into_response(),
+        };
+    }
     match state.kernel.start(&state, req.python_bin, req.worktree).await {
         Ok(status) => Json(status).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
@@ -2008,10 +2150,30 @@ async fn kernel_restart_api(
     State(state): State<AppState>,
     body: Option<Json<KernelStartRequest>>,
 ) -> impl IntoResponse {
-    let req = body.map(|b| b.0).unwrap_or(KernelStartRequest {
-        python_bin: None,
-        worktree: None,
-    });
+    let req = body.map(|b| b.0).unwrap_or_default();
+    if let Some(node_id) = resolve_remote_node(req.node.as_deref()) {
+        return match remote_kernel_op(
+            &state,
+            &node_id,
+            RunnerKernelOp::Restart {
+                python_bin: req.python_bin,
+                worktree: req.worktree,
+            },
+        )
+        .await
+        {
+            Ok(RunnerKernelReply::Status(mut st)) => {
+                st.runner_node = node_id;
+                state.broadcast_json(&serde_json::json!({
+                    "type": "kernel_status",
+                    "status": st,
+                }));
+                Json(st).into_response()
+            }
+            Ok(_) => (StatusCode::INTERNAL_SERVER_ERROR, "unexpected kernel reply").into_response(),
+            Err(e) => e.into_response(),
+        };
+    }
     match state
         .kernel
         .restart(&state, req.python_bin, req.worktree)
@@ -2022,14 +2184,88 @@ async fn kernel_restart_api(
     }
 }
 
-async fn kernel_stop_api(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.kernel.stop(&state).await)
+async fn kernel_stop_api(
+    State(state): State<AppState>,
+    Query(query): Query<KernelNodeQuery>,
+    body: Option<Json<KernelNodeBody>>,
+) -> impl IntoResponse {
+    let node = query.node.or_else(|| body.and_then(|b| b.0.node));
+    if let Some(node_id) = resolve_remote_node(node.as_deref()) {
+        return match remote_kernel_op(&state, &node_id, RunnerKernelOp::Stop).await {
+            Ok(RunnerKernelReply::Status(mut st)) => {
+                st.runner_node = node_id;
+                state.broadcast_json(&serde_json::json!({
+                    "type": "kernel_status",
+                    "status": st,
+                }));
+                Json(st).into_response()
+            }
+            Ok(_) => (StatusCode::INTERNAL_SERVER_ERROR, "unexpected kernel reply").into_response(),
+            Err(e) => e.into_response(),
+        };
+    }
+    Json(state.kernel.stop(&state).await).into_response()
 }
 
 async fn kernel_exec_api(
     State(state): State<AppState>,
     Json(req): Json<KernelExecRequest>,
 ) -> impl IntoResponse {
+    if let Some(node_id) = resolve_remote_node(req.node.as_deref()) {
+        return match remote_kernel_op(
+            &state,
+            &node_id,
+            RunnerKernelOp::Exec {
+                fork_id: req.fork_id,
+                code: req.code,
+                timeout_secs: req.timeout_secs,
+            },
+        )
+        .await
+        {
+            Ok(RunnerKernelReply::Exec(mut resp)) => {
+                resp.status.runner_node = node_id.clone();
+                if req.record_message {
+                    if let Ok(msg) = record_cell_to_store(
+                        &state,
+                        &req.conversation_id,
+                        &resp.cell,
+                        &node_id,
+                    ) {
+                        resp.cell.message_id = Some(msg.id);
+                        if let Some(c) = resp
+                            .status
+                            .cells
+                            .iter_mut()
+                            .find(|c| c.id == resp.cell.id)
+                        {
+                            c.message_id = Some(msg.id);
+                        }
+                        let _ = remote_kernel_op(
+                            &state,
+                            &node_id,
+                            RunnerKernelOp::MarkCellRecorded {
+                                cell_id: resp.cell.id.clone(),
+                                message_id: msg.id,
+                            },
+                        )
+                        .await;
+                    }
+                }
+                state.broadcast_json(&serde_json::json!({
+                    "type": "kernel_cell",
+                    "cell": resp.cell,
+                }));
+                state.broadcast_json(&serde_json::json!({
+                    "type": "kernel_status",
+                    "status": resp.status,
+                }));
+                Json(resp).into_response()
+            }
+            Ok(_) => (StatusCode::INTERNAL_SERVER_ERROR, "unexpected kernel reply").into_response(),
+            Err(e) => e.into_response(),
+        };
+    }
     match state.kernel.exec(&state, req).await {
         Ok(res) => Json(res).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
@@ -2040,8 +2276,24 @@ async fn kernel_create_fork_api(
     State(state): State<AppState>,
     body: Option<Json<CreateForkRequest>>,
 ) -> impl IntoResponse {
-    let label = body.and_then(|b| b.0.label);
-    match state.kernel.create_fork(&state, label).await {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    if let Some(node_id) = resolve_remote_node(req.node.as_deref()) {
+        return match remote_kernel_op(
+            &state,
+            &node_id,
+            RunnerKernelOp::CreateFork { label: req.label },
+        )
+        .await
+        {
+            Ok(RunnerKernelReply::Fork(fork)) => {
+                broadcast_remote_kernel_status(&state, &node_id).await;
+                (StatusCode::CREATED, Json(fork)).into_response()
+            }
+            Ok(_) => (StatusCode::INTERNAL_SERVER_ERROR, "unexpected kernel reply").into_response(),
+            Err(e) => e.into_response(),
+        };
+    }
+    match state.kernel.create_fork(&state, req.label).await {
         Ok(fork) => (StatusCode::CREATED, Json(fork)).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
     }
@@ -2050,7 +2302,23 @@ async fn kernel_create_fork_api(
 async fn kernel_close_fork_api(
     State(state): State<AppState>,
     Path(fork_id): Path<String>,
+    Query(query): Query<KernelNodeQuery>,
 ) -> impl IntoResponse {
+    if let Some(node_id) = resolve_remote_node(query.node.as_deref()) {
+        return match remote_kernel_op(
+            &state,
+            &node_id,
+            RunnerKernelOp::CloseFork { fork_id },
+        )
+        .await
+        {
+            Ok(_) => {
+                broadcast_remote_kernel_status(&state, &node_id).await;
+                StatusCode::NO_CONTENT.into_response()
+            }
+            Err(e) => e.into_response(),
+        };
+    }
     match state.kernel.close_fork(&state, &fork_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
@@ -2062,6 +2330,34 @@ async fn kernel_promote_api(
     Path(fork_id): Path<String>,
     Json(req): Json<PromoteBindingsRequest>,
 ) -> impl IntoResponse {
+    if let Some(node_id) = resolve_remote_node(req.node.as_deref()) {
+        return match remote_kernel_op(
+            &state,
+            &node_id,
+            RunnerKernelOp::PromoteBindings {
+                fork_id: fork_id.clone(),
+                names: req.names,
+            },
+        )
+        .await
+        {
+            Ok(RunnerKernelReply::Promote(res)) => {
+                if req.record_message && !res.promoted.is_empty() {
+                    let _ = record_promote_to_store(
+                        &state,
+                        &req.conversation_id,
+                        &fork_id,
+                        &res.promoted,
+                        &node_id,
+                    );
+                }
+                broadcast_remote_kernel_status(&state, &node_id).await;
+                Json(res).into_response()
+            }
+            Ok(_) => (StatusCode::INTERNAL_SERVER_ERROR, "unexpected kernel reply").into_response(),
+            Err(e) => e.into_response(),
+        };
+    }
     match state
         .kernel
         .promote_bindings(
@@ -2082,6 +2378,22 @@ async fn kernel_inspect_api(
     State(state): State<AppState>,
     Query(query): Query<KernelInspectQuery>,
 ) -> impl IntoResponse {
+    if let Some(node_id) = resolve_remote_node(query.node.as_deref()) {
+        return match remote_kernel_op(
+            &state,
+            &node_id,
+            RunnerKernelOp::InspectBinding {
+                fork_id: query.fork_id,
+                name: query.name,
+            },
+        )
+        .await
+        {
+            Ok(RunnerKernelReply::Inspect(detail)) => Json(detail).into_response(),
+            Ok(_) => (StatusCode::INTERNAL_SERVER_ERROR, "unexpected kernel reply").into_response(),
+            Err(e) => e.into_response(),
+        };
+    }
     match state
         .kernel
         .inspect_binding(query.fork_id.as_deref(), &query.name)
@@ -2097,12 +2409,49 @@ async fn kernel_record_cell_api(
     Path(cell_id): Path<String>,
     body: Option<Json<RecordCellRequest>>,
 ) -> impl IntoResponse {
-    let conv_id = body
-        .map(|b| b.0.conversation_id)
-        .unwrap_or_else(default_conv_id);
+    let req = body.map(|b| b.0).unwrap_or_default();
+    if let Some(node_id) = resolve_remote_node(req.node.as_deref()) {
+        let st = match remote_kernel_op(&state, &node_id, RunnerKernelOp::Status).await {
+            Ok(RunnerKernelReply::Status(s)) => s,
+            Ok(_) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "unexpected kernel reply")
+                    .into_response()
+            }
+            Err(e) => return e.into_response(),
+        };
+        let Some(cell) = st.cells.into_iter().find(|c| c.id == cell_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                format!("kernel cell `{cell_id}` not found on runner `{node_id}`"),
+            )
+                .into_response();
+        };
+        if let Some(existing_id) = cell.message_id {
+            if let Ok(Some(msg)) = state.store.get_message(existing_id) {
+                return Json(msg).into_response();
+            }
+        }
+        return match record_cell_to_store(&state, &req.conversation_id, &cell, &node_id) {
+            Ok(msg) => {
+                let _ = remote_kernel_op(
+                    &state,
+                    &node_id,
+                    RunnerKernelOp::MarkCellRecorded {
+                        cell_id,
+                        message_id: msg.id,
+                    },
+                )
+                .await;
+                broadcast_remote_kernel_status(&state, &node_id).await;
+                Json(msg).into_response()
+            }
+            Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        };
+    }
+
     match state
         .kernel
-        .record_history_cell(&state, &cell_id, &conv_id)
+        .record_history_cell(&state, &cell_id, &req.conversation_id)
         .await
     {
         Ok(msg) => Json(msg).into_response(),
@@ -2788,4 +3137,644 @@ async fn update_backup_config_api(
         "status": status,
     }));
     Json(status).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// M4: Token Optimization Pipeline, Metrics & External Plugin API
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct OptimizerMetricsQuery {
+    #[serde(default)]
+    days: Option<u32>,
+    #[serde(default)]
+    conversation_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OptimizerConfigView {
+    config: OptimizerConfig,
+    config_path: String,
+    plugin_configured: bool,
+    plugin_program_available: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct ProbeOptimizerRequest {
+    #[serde(default)]
+    cmd: Option<Vec<String>>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    env: Option<HashMap<String, String>>,
+}
+
+#[derive(Serialize)]
+struct ExternalPluginProbeResponse {
+    ok: bool,
+    cmd: Vec<String>,
+    info: Option<ExternalPluginInfo>,
+    error: Option<String>,
+    latency_ms: u64,
+}
+
+#[derive(Deserialize, Default)]
+struct TestOptimizerRequest {
+    #[serde(default)]
+    system_prompt: Option<String>,
+    #[serde(default)]
+    user_prompt: Option<String>,
+    #[serde(default)]
+    history_turns: Vec<Turn>,
+    #[serde(default)]
+    include_system: Option<bool>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    ref_ids: Vec<i64>,
+    #[serde(default)]
+    config: Option<OptimizerConfig>,
+}
+
+#[derive(Serialize)]
+struct OptimizerTestResult {
+    report: OptimizationReport,
+    packet_before: ContextPacket,
+    packet_after: ContextPacket,
+    rendered_prompt_after: String,
+}
+
+fn build_optimizer_config_view(state: &AppState, opt: &OptimizerConfig) -> OptimizerConfigView {
+    let plugin_cmd: Vec<String> = opt
+        .external_plugin_cmd
+        .as_ref()
+        .map(|v| {
+            v.iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let plugin_configured = !plugin_cmd.is_empty();
+    let plugin_program_available = plugin_cmd
+        .first()
+        .is_some_and(|prog| binary_exists(prog));
+    OptimizerConfigView {
+        config: opt.clone(),
+        config_path: state
+            .project_root
+            .join(".args0")
+            .join("config.toml")
+            .to_string_lossy()
+            .into_owned(),
+        plugin_configured,
+        plugin_program_available,
+    }
+}
+
+async fn optimizer_metrics_api(
+    State(state): State<AppState>,
+    Query(query): Query<OptimizerMetricsQuery>,
+) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let days = query.days.unwrap_or(14);
+    let conv_id = normalize_opt_str(query.conversation_id);
+    match state.store.query_token_metrics(
+        days,
+        conv_id.as_deref(),
+        cfg.optimizer.daily_token_budget,
+        cfg.optimizer.budget_warn_pct,
+    ) {
+        Ok(dash) => Json::<TokenMetricsDashboard>(dash).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn get_optimizer_config_api(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    Json(build_optimizer_config_view(&state, &cfg.optimizer))
+}
+
+async fn update_optimizer_config_api(
+    State(state): State<AppState>,
+    Json(mut next_opt): Json<OptimizerConfig>,
+) -> impl IntoResponse {
+    next_opt.external_plugin_cmd = next_opt
+        .external_plugin_cmd
+        .map(|cmds| {
+            cmds.into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|cmds| !cmds.is_empty());
+    if next_opt.external_plugin_timeout_ms == 0 {
+        next_opt.external_plugin_timeout_ms = 5000;
+    }
+    if next_opt.budget_warn_pct > 100 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "budget_warn_pct must be between 0 and 100",
+        )
+            .into_response();
+    }
+
+    let cfg_to_save = {
+        let mut cfg = state.config.write().unwrap();
+        cfg.optimizer = next_opt;
+        cfg.clone()
+    };
+    if let Err(err) = cfg_to_save.save(&state.project_root) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed saving config.toml: {err}"),
+        )
+            .into_response();
+    }
+    let view = build_optimizer_config_view(&state, &cfg_to_save.optimizer);
+    state.broadcast_json(&serde_json::json!({
+        "type": "optimizer_updated",
+        "config": view.config,
+    }));
+    Json(view).into_response()
+}
+
+async fn probe_optimizer_plugin_api(
+    State(state): State<AppState>,
+    body: Option<Json<ProbeOptimizerRequest>>,
+) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let cmd: Vec<String> = req
+        .cmd
+        .or(cfg.optimizer.external_plugin_cmd)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cmd.is_empty() {
+        return Json(ExternalPluginProbeResponse {
+            ok: false,
+            cmd,
+            info: None,
+            error: Some("No external optimizer command configured".into()),
+            latency_ms: 0,
+        })
+        .into_response();
+    }
+
+    let timeout_ms = req
+        .timeout_ms
+        .filter(|&t| t > 0)
+        .unwrap_or(cfg.optimizer.external_plugin_timeout_ms);
+    let env = req.env.unwrap_or(cfg.optimizer.external_plugin_env);
+    let started = std::time::Instant::now();
+    let ext = ExternalStdioOptimizer::new(cmd.clone(), timeout_ms, env);
+    let resp = match ext.probe().await {
+        Ok(info) => ExternalPluginProbeResponse {
+            ok: true,
+            cmd,
+            info: Some(info),
+            error: None,
+            latency_ms: started.elapsed().as_millis() as u64,
+        },
+        Err(err) => ExternalPluginProbeResponse {
+            ok: false,
+            cmd,
+            info: None,
+            error: Some(err.to_string()),
+            latency_ms: started.elapsed().as_millis() as u64,
+        },
+    };
+    Json(resp).into_response()
+}
+
+async fn test_optimizer_pipeline_api(
+    State(state): State<AppState>,
+    Json(req): Json<TestOptimizerRequest>,
+) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let eff_opt = req.config.unwrap_or_else(|| cfg.optimizer.clone());
+    let role_opt = req
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|name| {
+            cfg.roles
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(name))
+                .cloned()
+        });
+
+    let user_raw = req.user_prompt.unwrap_or_default();
+    let mut ref_ids = req.ref_ids;
+    if ref_ids.is_empty() && !user_raw.is_empty() {
+        ref_ids = parse_tokens(&user_raw).refs;
+    }
+
+    let mut packet_before = if !ref_ids.is_empty() {
+        let role = role_opt.unwrap_or_else(|| cfg.roles[0].clone());
+        let ref_msgs = state.store.get_messages_by_ids(&ref_ids).unwrap_or_default();
+        let mut ref_diffs = HashMap::new();
+        for m in &ref_msgs {
+            if let Some(hash) = &m.diff_blob {
+                if let Ok(bytes) = state.blobs.get(hash) {
+                    ref_diffs.insert(m.id, String::from_utf8_lossy(&bytes).into_owned());
+                }
+            }
+        }
+        let max_diff_inline = if eff_opt.enable_diff_compaction {
+            0
+        } else {
+            eff_opt.max_tool_output_chars
+        };
+        let mut pkt = assemble_packet_with_diffs(
+            &role,
+            None,
+            if user_raw.trim().is_empty() {
+                "Inspect cited items"
+            } else {
+                &user_raw
+            },
+            &ref_msgs,
+            &ref_diffs,
+            max_diff_inline,
+        );
+        if let Some(sys) = req.system_prompt.filter(|s| !s.trim().is_empty()) {
+            pkt.system_prompt = sys;
+        }
+        pkt
+    } else {
+        let sys = req.system_prompt.unwrap_or_else(|| {
+            role_opt
+                .as_ref()
+                .map(|r| r.standing_discipline.clone())
+                .unwrap_or_default()
+        });
+        ContextPacket {
+            system_prompt: sys,
+            user_prompt: user_raw,
+            referenced_ids: Vec::new(),
+            estimated_input_chars: 0,
+            history_turns: Vec::new(),
+            include_system: true,
+            context: PacketContextMeta {
+                role: role_opt.as_ref().map(|r| r.name.clone()),
+                provider: role_opt
+                    .as_ref()
+                    .map(|r| r.provider.as_str().to_string()),
+                model: role_opt.as_ref().and_then(|r| r.model.clone()),
+                ..Default::default()
+            },
+        }
+    };
+
+    packet_before.history_turns = req.history_turns;
+    packet_before.include_system = req.include_system.unwrap_or(true);
+    packet_before.estimated_input_chars = packet_before.total_estimated_chars();
+
+    let pipeline = OptimizationPipeline::from_config(&eff_opt);
+    match pipeline.run(packet_before.clone()).await {
+        Ok((packet_after, report)) => {
+            let rendered_prompt_after = packet_after.render_effective_prompt();
+            Json(OptimizerTestResult {
+                report,
+                packet_before,
+                packet_after,
+                rendered_prompt_after,
+            })
+            .into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M4: Multi-Machine RunnerNode Management API
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct RunnerUpsertRequest {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    transport: RunnerTransport,
+    #[serde(default)]
+    auth_token_env: Option<String>,
+    #[serde(default)]
+    auth_token: Option<String>,
+    #[serde(default)]
+    clear_auth_token: bool,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default = "default_true_api")]
+    enabled: bool,
+    #[serde(default = "default_runner_timeout_api")]
+    timeout_secs: u64,
+}
+
+fn default_true_api() -> bool {
+    true
+}
+
+fn default_runner_timeout_api() -> u64 {
+    30
+}
+
+#[derive(Deserialize, Default)]
+struct ProbeRunnersRequest {
+    #[serde(default)]
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RunnerResetSessionRequest {
+    #[serde(default = "default_conv_id")]
+    conversation_id: String,
+    role: String,
+}
+
+fn validate_runner_transport(t: &RunnerTransport) -> Result<(), String> {
+    match t {
+        RunnerTransport::Tcp { address } => {
+            if address.trim().is_empty() {
+                return Err("tcp address cannot be empty".into());
+            }
+        }
+        RunnerTransport::Ssh {
+            destination,
+            project_path,
+            ..
+        } => {
+            if destination.trim().is_empty() || project_path.trim().is_empty() {
+                return Err("ssh destination and project_path cannot be empty".into());
+            }
+        }
+        RunnerTransport::Stdio { program, .. } => {
+            if program.trim().is_empty() {
+                return Err("stdio program cannot be empty".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn list_runners_api(State(state): State<AppState>) -> Json<Vec<RunnerNodeView>> {
+    Json(state.runners.snapshot_views(&state).await)
+}
+
+async fn create_runner_api(
+    State(state): State<AppState>,
+    Json(req): Json<RunnerUpsertRequest>,
+) -> impl IntoResponse {
+    let raw_id = req.id.as_deref().unwrap_or("");
+    let id = match validate_runner_id(raw_id) {
+        Ok(v) => v,
+        Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    };
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return (StatusCode::BAD_REQUEST, "runner name cannot be empty").into_response();
+    }
+    if let Err(msg) = validate_runner_transport(&req.transport) {
+        return (StatusCode::BAD_REQUEST, msg).into_response();
+    }
+
+    let tags: Vec<String> = req
+        .tags
+        .into_iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let new_runner = RunnerNodeConfig {
+        id: id.clone(),
+        name,
+        transport: req.transport,
+        auth_token_env: normalize_opt_str(req.auth_token_env),
+        auth_token: normalize_opt_str(req.auth_token),
+        tags,
+        enabled: req.enabled,
+        timeout_secs: req.timeout_secs.max(3),
+    };
+
+    let cfg_to_save = {
+        let mut cfg = state.config.write().unwrap();
+        if cfg.runners.iter().any(|r| r.id.eq_ignore_ascii_case(&id)) {
+            return (
+                StatusCode::CONFLICT,
+                format!("runner `{id}` already exists"),
+            )
+                .into_response();
+        }
+        cfg.runners.push(new_runner);
+        cfg.clone()
+    };
+
+    if let Err(err) = cfg_to_save.save(&state.project_root) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed saving config.toml: {err}"),
+        )
+            .into_response();
+    }
+
+    state.runners.sync_from_config(&cfg_to_save.runners);
+    let views = state.runners.snapshot_views(&state).await;
+    state.broadcast_json(&serde_json::json!({
+        "type": "runners_updated",
+        "runners": views,
+    }));
+    let created = views.into_iter().find(|v| v.id.eq_ignore_ascii_case(&id));
+    (StatusCode::CREATED, Json(created)).into_response()
+}
+
+async fn update_runner_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RunnerUpsertRequest>,
+) -> impl IntoResponse {
+    if id.trim().eq_ignore_ascii_case("local") {
+        return (StatusCode::BAD_REQUEST, "cannot modify local hub runner").into_response();
+    }
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return (StatusCode::BAD_REQUEST, "runner name cannot be empty").into_response();
+    }
+    if let Err(msg) = validate_runner_transport(&req.transport) {
+        return (StatusCode::BAD_REQUEST, msg).into_response();
+    }
+
+    let tags: Vec<String> = req
+        .tags
+        .into_iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let cfg_to_save = {
+        let mut cfg = state.config.write().unwrap();
+        let Some(existing) = cfg
+            .runners
+            .iter_mut()
+            .find(|r| r.id.eq_ignore_ascii_case(&id))
+        else {
+            return (StatusCode::NOT_FOUND, format!("runner `{id}` not found")).into_response();
+        };
+        existing.name = name;
+        existing.transport = req.transport;
+        existing.auth_token_env = normalize_opt_str(req.auth_token_env);
+        if req.clear_auth_token {
+            existing.auth_token = None;
+        } else if let Some(tok) = normalize_opt_str(req.auth_token) {
+            existing.auth_token = Some(tok);
+        }
+        existing.tags = tags;
+        existing.enabled = req.enabled;
+        existing.timeout_secs = req.timeout_secs.max(3);
+        cfg.clone()
+    };
+
+    if let Err(err) = cfg_to_save.save(&state.project_root) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed saving config.toml: {err}"),
+        )
+            .into_response();
+    }
+
+    state.runners.sync_from_config(&cfg_to_save.runners);
+    let views = state.runners.snapshot_views(&state).await;
+    state.broadcast_json(&serde_json::json!({
+        "type": "runners_updated",
+        "runners": views,
+    }));
+    let updated = views.into_iter().find(|v| v.id.eq_ignore_ascii_case(&id));
+    Json(updated).into_response()
+}
+
+async fn delete_runner_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if id.trim().eq_ignore_ascii_case("local") {
+        return (StatusCode::BAD_REQUEST, "cannot delete local hub runner").into_response();
+    }
+    let cfg_to_save = {
+        let mut cfg = state.config.write().unwrap();
+        let before = cfg.runners.len();
+        cfg.runners.retain(|r| !r.id.eq_ignore_ascii_case(&id));
+        if cfg.runners.len() == before {
+            return (StatusCode::NOT_FOUND, format!("runner `{id}` not found")).into_response();
+        }
+        cfg.clone()
+    };
+
+    if let Err(err) = cfg_to_save.save(&state.project_root) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed saving config.toml: {err}"),
+        )
+            .into_response();
+    }
+
+    state.runners.sync_from_config(&cfg_to_save.runners);
+    let views = state.runners.snapshot_views(&state).await;
+    state.broadcast_json(&serde_json::json!({
+        "type": "runners_updated",
+        "runners": views,
+    }));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn probe_runners_api(
+    State(state): State<AppState>,
+    body: Option<Json<ProbeRunnersRequest>>,
+) -> impl IntoResponse {
+    let target = body.and_then(|b| normalize_opt_str(b.0.id));
+    let results: Vec<RunnerNodeStatus> = match target {
+        Some(id) => match state.runners.probe_one(&state, &id).await {
+            Ok(st) => vec![st],
+            Err(err) => return (StatusCode::NOT_FOUND, err.to_string()).into_response(),
+        },
+        None => state.runners.probe_all(&state).await,
+    };
+
+    let views = state.runners.snapshot_views(&state).await;
+    state.broadcast_json(&serde_json::json!({
+        "type": "runners_updated",
+        "runners": views,
+    }));
+    Json(results).into_response()
+}
+
+async fn runner_worktrees_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if id.trim().eq_ignore_ascii_case("local") {
+        return match state.worktrees.list_worktrees().await {
+            Ok(wts) => Json(wts).into_response(),
+            Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        };
+    }
+    let Some(runner) = state.runners.get_remote(&id) else {
+        return (StatusCode::NOT_FOUND, format!("runner `{id}` not found")).into_response();
+    };
+    match runner.list_worktrees().await {
+        Ok(wts) => Json(wts).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn runner_worktree_status_api(
+    State(state): State<AppState>,
+    Path((id, slug)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    if id.trim().eq_ignore_ascii_case("local") {
+        return match state
+            .worktrees
+            .worktree_status(&slug, &cfg.allowed_paths, &cfg.ignore_paths)
+            .await
+        {
+            Ok(detail) => Json(detail).into_response(),
+            Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        };
+    }
+    let Some(runner) = state.runners.get_remote(&id) else {
+        return (StatusCode::NOT_FOUND, format!("runner `{id}` not found")).into_response();
+    };
+    match runner
+        .worktree_status(&slug, &cfg.allowed_paths, &cfg.ignore_paths)
+        .await
+    {
+        Ok(detail) => Json(detail).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn runner_reset_session_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RunnerResetSessionRequest>,
+) -> impl IntoResponse {
+    if id.trim().eq_ignore_ascii_case("local") {
+        state
+            .sessions
+            .reset_session(&req.conversation_id, &req.role)
+            .await;
+        let _ = state
+            .store
+            .delete_agent_session(&req.conversation_id, &req.role);
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let Some(runner) = state.runners.get_remote(&id) else {
+        return (StatusCode::NOT_FOUND, format!("runner `{id}` not found")).into_response();
+    };
+    match runner.reset_session(&req.conversation_id, &req.role).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
 }

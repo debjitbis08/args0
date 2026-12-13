@@ -1,0 +1,634 @@
+use crate::kernel::{KernelHostCtx, KernelManager};
+use crate::runner::protocol::{
+    detect_hardware_info, read_frame, verify_auth_token, write_frame, Hello, HelloAck,
+    HubStreamFrame, RunnerDispatchOutcome, RunnerDispatchRequest, RunnerKernelOp,
+    RunnerKernelReply, RunnerNodeStatus, RunnerRequest, RunnerResponse, RunnerStreamEvent,
+    RunnerStreamFrame, RUNNER_PROTOCOL_VERSION,
+};
+use crate::state::{LiveSessionEntry, SessionPool};
+use anyhow::{bail, Context, Result};
+use args0_acp::client::{
+    binary_exists, probe_availability, resolve_effective_command, AcpSession, PermissionDecision,
+    PermissionRequest,
+};
+use args0_acp::worktree::WorktreeManager;
+use args0_core::config::ProjectConfig;
+use args0_core::models::{GitPolicy, SessionMode};
+use chrono::Utc;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
+use uuid::Uuid;
+
+pub struct RunnerDaemonState {
+    pub node_name: String,
+    pub project_root: PathBuf,
+    pub data_dir: PathBuf,
+    pub config: ProjectConfig,
+    pub worktrees: WorktreeManager,
+    pub sessions: Arc<SessionPool>,
+    pub kernel: Arc<KernelManager>,
+    pub auth_token: Option<String>,
+    pub active_runs: Arc<AtomicUsize>,
+}
+
+impl RunnerDaemonState {
+    pub fn new(
+        node_name: String,
+        project_root: PathBuf,
+        data_dir: PathBuf,
+        config: ProjectConfig,
+        auth_token: Option<String>,
+    ) -> Self {
+        let worktrees = WorktreeManager::new(&project_root, data_dir.join("worktrees"));
+        Self {
+            node_name,
+            project_root,
+            data_dir,
+            config,
+            worktrees,
+            sessions: Arc::new(SessionPool::new()),
+            kernel: Arc::new(KernelManager::new()),
+            auth_token: auth_token
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            active_runs: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn kernel_ctx(&self) -> KernelHostCtx<'_> {
+        KernelHostCtx {
+            project_root: &self.project_root,
+            data_dir: &self.data_dir,
+            config: &self.config.kernel,
+            worktrees: &self.worktrees,
+            node_id: &self.node_name,
+        }
+    }
+}
+
+struct ActiveRunGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub async fn serve_runner_tcp(state: Arc<RunnerDaemonState>, listener: TcpListener) -> Result<()> {
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let (reader, writer) = tokio::io::split(stream);
+            if let Err(err) = handle_runner_connection(st, reader, writer).await {
+                tracing::warn!(peer = %peer, error = %err, "Runner TCP connection ended with error");
+            }
+        });
+    }
+}
+
+pub async fn serve_runner_stdio(state: Arc<RunnerDaemonState>) -> Result<()> {
+    let stdin = tokio::io::stdin();
+    let stdout = tokio::io::stdout();
+    handle_runner_connection(state, stdin, stdout).await
+}
+
+pub async fn handle_runner_connection<R, W>(
+    state: Arc<RunnerDaemonState>,
+    mut reader: R,
+    mut writer: W,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(hello) = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        read_frame::<_, Hello>(&mut reader),
+    )
+    .await
+    .context("runner handshake read timed out")??
+    else {
+        return Ok(());
+    };
+
+    if !verify_auth_token(state.auth_token.as_deref(), hello.auth_token.as_deref()) {
+        let _ = write_frame(
+            &mut writer,
+            &HelloAck {
+                ok: false,
+                protocol_version: RUNNER_PROTOCOL_VERSION.to_string(),
+                error: Some("unauthorized: invalid runner auth token".into()),
+                node_name: Some(state.node_name.clone()),
+            },
+        )
+        .await;
+        return Ok(());
+    }
+
+    write_frame(
+        &mut writer,
+        &HelloAck {
+            ok: true,
+            protocol_version: RUNNER_PROTOCOL_VERSION.to_string(),
+            error: None,
+            node_name: Some(state.node_name.clone()),
+        },
+    )
+    .await?;
+
+    loop {
+        let Some(req) = read_frame::<_, RunnerRequest>(&mut reader).await? else {
+            break;
+        };
+        match req {
+            RunnerRequest::Probe => {
+                let status = build_daemon_status(&state).await;
+                write_frame(&mut writer, &RunnerResponse::Probe(status)).await?;
+            }
+            RunnerRequest::ResetSession {
+                conversation_id,
+                role,
+            } => {
+                state.sessions.reset_session(&conversation_id, &role).await;
+                write_frame(&mut writer, &RunnerResponse::Ok).await?;
+            }
+            RunnerRequest::ListWorktrees => {
+                let resp = match state.worktrees.list_worktrees().await {
+                    Ok(worktrees) => RunnerResponse::Worktrees { worktrees },
+                    Err(err) => RunnerResponse::Error {
+                        message: err.to_string(),
+                    },
+                };
+                write_frame(&mut writer, &resp).await?;
+            }
+            RunnerRequest::WorktreeStatus {
+                slug,
+                allowed_paths,
+                ignore_paths,
+            } => {
+                let resp = match state
+                    .worktrees
+                    .worktree_status(&slug, &allowed_paths, &ignore_paths)
+                    .await
+                {
+                    Ok(detail) => RunnerResponse::WorktreeStatus(detail),
+                    Err(err) => RunnerResponse::Error {
+                        message: err.to_string(),
+                    },
+                };
+                write_frame(&mut writer, &resp).await?;
+            }
+            RunnerRequest::KernelOp(op) => {
+                let resp = match handle_kernel_op(&state, op).await {
+                    Ok(reply) => RunnerResponse::KernelReply(reply),
+                    Err(err) => RunnerResponse::Error {
+                        message: err.to_string(),
+                    },
+                };
+                write_frame(&mut writer, &resp).await?;
+            }
+            RunnerRequest::Dispatch(dispatch_req) => {
+                handle_dispatch(&state, reader, writer, dispatch_req).await?;
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn build_daemon_status(state: &RunnerDaemonState) -> RunnerNodeStatus {
+    let wt_count = state
+        .worktrees
+        .list_worktrees()
+        .await
+        .map(|w| w.len())
+        .unwrap_or(0);
+    let (kernel_running, kernel_forks) = state.kernel.summary_snapshot();
+    let active_runs = state.active_runs.load(Ordering::SeqCst);
+    let hardware = detect_hardware_info().await;
+    RunnerNodeStatus {
+        id: state.node_name.clone(),
+        name: state.node_name.clone(),
+        online: true,
+        is_local: false,
+        latency_ms: Some(0),
+        project_root: Some(state.project_root.to_string_lossy().into_owned()),
+        hardware: Some(hardware),
+        acp: Some(probe_availability(&state.config.acp)),
+        worktree_count: wt_count,
+        kernel_running,
+        kernel_forks,
+        active_runs,
+        error: None,
+        checked_at: Utc::now().timestamp(),
+    }
+}
+
+async fn handle_kernel_op(state: &RunnerDaemonState, op: RunnerKernelOp) -> Result<RunnerKernelReply> {
+    let ctx = state.kernel_ctx();
+    match op {
+        RunnerKernelOp::Status => Ok(RunnerKernelReply::Status(
+            state.kernel.status_with_ctx(&ctx).await,
+        )),
+        RunnerKernelOp::Start {
+            python_bin,
+            worktree,
+        } => Ok(RunnerKernelReply::Status(
+            state
+                .kernel
+                .start_with_ctx(&ctx, python_bin, worktree)
+                .await?,
+        )),
+        RunnerKernelOp::Restart {
+            python_bin,
+            worktree,
+        } => Ok(RunnerKernelReply::Status(
+            state
+                .kernel
+                .restart_with_ctx(&ctx, python_bin, worktree)
+                .await?,
+        )),
+        RunnerKernelOp::Stop => Ok(RunnerKernelReply::Status(
+            state.kernel.stop_with_ctx(&ctx).await,
+        )),
+        RunnerKernelOp::Exec {
+            fork_id,
+            code,
+            timeout_secs,
+        } => Ok(RunnerKernelReply::Exec(
+            state
+                .kernel
+                .exec_with_ctx(&ctx, fork_id, code, timeout_secs)
+                .await?,
+        )),
+        RunnerKernelOp::CreateFork { label } => {
+            let (fork, _) = state.kernel.create_fork_with_ctx(&ctx, label).await?;
+            Ok(RunnerKernelReply::Fork(fork))
+        }
+        RunnerKernelOp::CloseFork { fork_id } => {
+            let _ = state.kernel.close_fork_with_ctx(&ctx, &fork_id).await?;
+            Ok(RunnerKernelReply::Ok)
+        }
+        RunnerKernelOp::PromoteBindings { fork_id, names } => {
+            let (res, _) = state
+                .kernel
+                .promote_bindings_with_ctx(&ctx, &fork_id, names)
+                .await?;
+            Ok(RunnerKernelReply::Promote(res))
+        }
+        RunnerKernelOp::InspectBinding { fork_id, name } => Ok(RunnerKernelReply::Inspect(
+            state
+                .kernel
+                .inspect_binding_with_ctx(fork_id.as_deref(), &name)
+                .await?,
+        )),
+        RunnerKernelOp::MarkCellRecorded {
+            cell_id,
+            message_id,
+        } => {
+            state.kernel.set_cell_message_id(&cell_id, message_id).await;
+            Ok(RunnerKernelReply::Ok)
+        }
+    }
+}
+
+async fn handle_dispatch<R, W>(
+    state: &RunnerDaemonState,
+    mut reader: R,
+    writer: W,
+    req: RunnerDispatchRequest,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    state.active_runs.fetch_add(1, Ordering::SeqCst);
+    let _active_guard = ActiveRunGuard(Arc::clone(&state.active_runs));
+    let writer_arc = Arc::new(AsyncMutex::new(writer));
+
+    let outcome_res = execute_daemon_dispatch(state, &mut reader, &writer_arc, req).await;
+    let frame = match outcome_res {
+        Ok(outcome) => RunnerStreamFrame::Finished(outcome),
+        Err(err) => RunnerStreamFrame::Error {
+            message: err.to_string(),
+        },
+    };
+    let mut w = writer_arc.lock().await;
+    write_frame(&mut *w, &frame).await
+}
+
+async fn execute_daemon_dispatch<R, W>(
+    state: &RunnerDaemonState,
+    reader: &mut R,
+    writer_arc: &Arc<AsyncMutex<W>>,
+    req: RunnerDispatchRequest,
+) -> Result<RunnerDispatchOutcome>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let mut slot_guard = if req.effective_mode == SessionMode::Continue {
+        let slot = state.sessions.slot(&req.conversation_id, &req.role.name);
+        Some(slot.lock_owned().await)
+    } else {
+        None
+    };
+
+    let effective_slug = if req.role.git_policy == GitPolicy::Scratch {
+        format!("scratch-{}", &req.run_id[..8.min(req.run_id.len())])
+    } else {
+        req.wt_slug.clone()
+    };
+
+    let wt = state
+        .worktrees
+        .prepare_worktree(&effective_slug, &req.role.git_policy)
+        .await
+        .with_context(|| format!("failed preparing remote worktree `{effective_slug}`"))?;
+
+    let before_tree = if wt.is_git {
+        state.worktrees.snapshot_tree(&wt.path).await.ok()
+    } else {
+        None
+    };
+
+    let remote_spec = resolve_effective_command(&state.config.acp, &req.role.provider);
+    let spec_choice = match (remote_spec, req.command_fallback.clone()) {
+        (Some(rs), Some(fb)) => {
+            if binary_exists(&rs.program) {
+                Some(rs)
+            } else if binary_exists(&fb.program) {
+                Some(fb)
+            } else {
+                Some(rs)
+            }
+        }
+        (Some(rs), None) => Some(rs),
+        (None, fb) => fb,
+    };
+    let spec = match spec_choice {
+        Some(s) => s,
+        None => {
+            if wt.ephemeral {
+                let _ = state.worktrees.cleanup_worktree(&wt.path).await;
+            }
+            bail!(
+                "No ACP command configured for provider `{}` on runner `{}`",
+                req.role.provider.as_str(),
+                state.node_name
+            );
+        }
+    };
+
+    if !binary_exists(&spec.program) {
+        if wt.ephemeral {
+            let _ = state.worktrees.cleanup_worktree(&wt.path).await;
+        }
+        bail!(
+            "ACP binary `{}` for @{} ({}) was not found on runner `{}`",
+            spec.program,
+            req.role.name,
+            req.role.provider.as_str(),
+            state.node_name
+        );
+    }
+
+    let (mut session, reused_live_session) = if req.effective_mode == SessionMode::Continue {
+        let existing = slot_guard.as_mut().and_then(|g| g.take());
+        if let Some(mut live) = existing {
+            if live.session.is_alive() && live.worktree_path == wt.path {
+                (live.session, true)
+            } else {
+                live.session.close_session().await;
+                let _ = live.session.shutdown().await;
+                let mut sess = AcpSession::spawn(&spec, &wt.path).await?;
+                sess.initialize().await?;
+                sess.new_session_detailed(&wt.path).await?;
+                let _ = sess.apply_role_config(&req.role).await;
+                (sess, false)
+            }
+        } else {
+            let mut sess = AcpSession::spawn(&spec, &wt.path).await?;
+            sess.initialize().await?;
+            sess.new_session_detailed(&wt.path).await?;
+            let _ = sess.apply_role_config(&req.role).await;
+            (sess, false)
+        }
+    } else {
+        let mut sess = AcpSession::spawn(&spec, &wt.path).await?;
+        sess.initialize().await?;
+        sess.new_session_detailed(&wt.path).await?;
+        let _ = sess.apply_role_config(&req.role).await;
+        (sess, false)
+    };
+
+    let prompt_text = if reused_live_session {
+        req.packet.user_prompt.clone()
+    } else if req.effective_mode == SessionMode::Continue {
+        req.packet.render_prompt(true, &req.packet.history_turns)
+    } else {
+        req.packet.render_prompt(true, &[])
+    };
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let pending_perms: Arc<Mutex<HashMap<String, oneshot::Sender<PermissionDecision>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    // Pump ACP events to Hub sequentially before Finished is sent.
+    let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<RunnerStreamEvent>();
+    let writer_evt = Arc::clone(writer_arc);
+    let evt_forwarder = tokio::spawn(async move {
+        while let Some(ev) = evt_rx.recv().await {
+            let mut w = writer_evt.lock().await;
+            if write_frame(&mut *w, &RunnerStreamFrame::Event { event: ev })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    // Concurrently pump incoming Hub frames (permission responses & cancel) while prompt runs.
+    let pending_for_reader = Arc::clone(&pending_perms);
+    let cancel_for_reader = cancel_tx.clone();
+    let prompt_res = {
+        let prompt_future = session.prompt(
+            &prompt_text,
+            cancel_rx,
+            |evt| {
+                if let Some(se) = RunnerStreamEvent::from_acp_event(evt) {
+                    let _ = evt_tx.send(se);
+                }
+            },
+            |perm_req| {
+                let w_arc = Arc::clone(writer_arc);
+                let pending = Arc::clone(&pending_for_reader);
+                let auto_approve = req.auto_approve;
+                async move {
+                    resolve_remote_permission(w_arc, pending, auto_approve, perm_req).await
+                }
+            },
+        );
+
+        tokio::pin!(prompt_future);
+        let mut hub_closed = false;
+        loop {
+            tokio::select! {
+                res = &mut prompt_future => break res,
+                frame_res = read_frame::<_, HubStreamFrame>(reader), if !hub_closed => {
+                    match frame_res {
+                        Ok(Some(HubStreamFrame::PermissionResponse { request_id, decision })) => {
+                            if let Some(tx) = pending_perms.lock().unwrap().remove(&request_id) {
+                                let _ = tx.send(decision);
+                            }
+                        }
+                        Ok(Some(HubStreamFrame::Cancel)) => {
+                            let _ = cancel_for_reader.send(true);
+                        }
+                        Ok(None) | Err(_) => {
+                            hub_closed = true;
+                            let _ = cancel_for_reader.send(true);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    drop(evt_tx);
+    let _ = evt_forwarder.await;
+
+    let (full_text, stop_reason, usage, error_str) = match prompt_res {
+        Ok(outcome) => {
+            let cancelled = outcome.stop_reason == "cancelled";
+            if req.effective_mode == SessionMode::Continue && !cancelled && session.is_alive() {
+                if let Some(guard) = slot_guard.as_mut() {
+                    **guard = Some(LiveSessionEntry {
+                        session,
+                        worktree_path: wt.path.clone(),
+                        sent_ref_hashes: HashMap::new(),
+                        last_cache_prefix_hash: None,
+                    });
+                } else {
+                    session.close_session().await;
+                    let _ = session.shutdown().await;
+                }
+            } else {
+                session.close_session().await;
+                let _ = session.shutdown().await;
+            }
+            let text = if cancelled {
+                if outcome.full_text.trim().is_empty() {
+                    "[Cancelled]".to_string()
+                } else {
+                    format!("{}\n\n[Cancelled]", outcome.full_text.trim_end())
+                }
+            } else {
+                outcome.full_text
+            };
+            (text, outcome.stop_reason, outcome.usage, None)
+        }
+        Err(err) => {
+            session.close_session().await;
+            let _ = session.shutdown().await;
+            (
+                format!("[ACP Error] {err}"),
+                "error".to_string(),
+                None,
+                Some(err.to_string()),
+            )
+        }
+    };
+
+    let turn_diff = if wt.is_git {
+        if let Some(ref from_tree) = before_tree {
+            match state.worktrees.snapshot_tree(&wt.path).await {
+                Ok(to_tree) => state
+                    .worktrees
+                    .diff_trees(&wt.path, from_tree, &to_tree, wt.base_commit.clone())
+                    .await
+                    .ok(),
+                Err(_) => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if wt.ephemeral {
+        let _ = state.worktrees.cleanup_worktree(&wt.path).await;
+    }
+
+    Ok(RunnerDispatchOutcome {
+        full_text,
+        stop_reason,
+        usage,
+        turn_diff,
+        worktree_slug: wt.slug,
+        base_commit: wt.base_commit,
+        error: error_str,
+        reused_live_session,
+    })
+}
+
+async fn resolve_remote_permission<W: AsyncWrite + Unpin>(
+    writer_arc: Arc<AsyncMutex<W>>,
+    pending: Arc<Mutex<HashMap<String, oneshot::Sender<PermissionDecision>>>>,
+    auto_approve: bool,
+    req: PermissionRequest,
+) -> PermissionDecision {
+    if auto_approve {
+        if let Some(opt) = req
+            .options
+            .iter()
+            .find(|o| o.kind == "allow_once" || o.kind == "allow_always")
+            .or_else(|| req.options.first())
+        {
+            return PermissionDecision::Selected {
+                option_id: opt.option_id.clone(),
+            };
+        }
+        return PermissionDecision::Cancelled;
+    }
+
+    let request_id = Uuid::new_v4().to_string();
+    let (tx, rx) = oneshot::channel();
+    pending.lock().unwrap().insert(request_id.clone(), tx);
+
+    let send_ok = {
+        let mut w = writer_arc.lock().await;
+        write_frame(
+            &mut *w,
+            &RunnerStreamFrame::PermissionRequest {
+                request_id: request_id.clone(),
+                request: req,
+            },
+        )
+        .await
+        .is_ok()
+    };
+
+    if !send_ok {
+        pending.lock().unwrap().remove(&request_id);
+        return PermissionDecision::Cancelled;
+    }
+
+    match rx.await {
+        Ok(decision) => decision,
+        Err(_) => {
+            pending.lock().unwrap().remove(&request_id);
+            PermissionDecision::Cancelled
+        }
+    }
+}

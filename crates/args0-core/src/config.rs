@@ -1,5 +1,5 @@
-use crate::models::{AcpProvider, GitPolicy, Role, RoleClass, SessionMode};
-use anyhow::{Context, Result};
+use crate::models::{AcpProvider, GitPolicy, Role, RoleClass, SessionMode, TokenUsage};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -28,6 +28,9 @@ pub struct ProjectConfig {
     pub artifacts: ArtifactConfig,
     #[serde(default)]
     pub backup: BackupConfig,
+    /// Optional per-role override of `AcpConfig::auto_approve_permissions`.
+    #[serde(default)]
+    pub runners: Vec<RunnerNodeConfig>,
     #[serde(default = "default_roles")]
     pub roles: Vec<Role>,
 }
@@ -151,7 +154,56 @@ fn default_kernel_timeout() -> u64 {
     60
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TokenPricing {
+    pub input_per_million_usd: f64,
+    pub output_per_million_usd: f64,
+    pub cached_per_million_usd: f64,
+}
+
+pub fn default_token_pricing(provider: &str, model: Option<&str>) -> TokenPricing {
+    let model_lower = model.unwrap_or("").to_ascii_lowercase();
+    let prov_lower = provider.to_ascii_lowercase();
+    if model_lower.contains("opus") {
+        TokenPricing {
+            input_per_million_usd: 15.0,
+            output_per_million_usd: 75.0,
+            cached_per_million_usd: 1.50,
+        }
+    } else if model_lower.contains("haiku") || model_lower.contains("flash") {
+        TokenPricing {
+            input_per_million_usd: 0.80,
+            output_per_million_usd: 4.0,
+            cached_per_million_usd: 0.08,
+        }
+    } else if prov_lower.contains("claude") || model_lower.contains("sonnet") {
+        TokenPricing {
+            input_per_million_usd: 3.0,
+            output_per_million_usd: 15.0,
+            cached_per_million_usd: 0.30,
+        }
+    } else if prov_lower.contains("agy") || model_lower.contains("gemini") || model_lower.contains("orchestrator") {
+        TokenPricing {
+            input_per_million_usd: 1.25,
+            output_per_million_usd: 10.0,
+            cached_per_million_usd: 0.31,
+        }
+    } else if prov_lower.contains("codex") || model_lower.contains("gpt") || model_lower.contains("o3") {
+        TokenPricing {
+            input_per_million_usd: 2.50,
+            output_per_million_usd: 10.0,
+            cached_per_million_usd: 0.625,
+        }
+    } else {
+        TokenPricing {
+            input_per_million_usd: 3.0,
+            output_per_million_usd: 15.0,
+            cached_per_million_usd: 0.30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OptimizerConfig {
     /// Maximum turns replayed on `continue` (0 = unlimited).
     #[serde(default = "default_thread_window")]
@@ -162,9 +214,45 @@ pub struct OptimizerConfig {
     /// Max characters of stdout/tool output included per referenced message.
     #[serde(default = "default_max_tool_chars")]
     pub max_tool_output_chars: usize,
-    /// Optional external/proprietary optimizer command speaking JSON-RPC over stdio.
+    /// Max overall packet characters (0 = auto: 6x `max_tool_output_chars`).
     #[serde(default)]
+    pub max_packet_chars: usize,
+    /// Deduplicate repeated `#ID` references in the same packet.
+    #[serde(default = "default_true")]
+    pub enable_ref_dedup: bool,
+    /// Replace unchanged `#ID` references already sent in the live `Continue` session.
+    #[serde(default = "default_true")]
+    pub enable_session_ref_dedup: bool,
+    /// Compact unified diffs (strip index lines, trim unchanged context lines, deduplicate full-file dumps).
+    #[serde(default = "default_true")]
+    pub enable_diff_compaction: bool,
+    /// Strip ANSI escape codes and compact oversized tool/code blocks.
+    #[serde(default = "default_true")]
+    pub enable_tool_compaction: bool,
+    /// Unchanged context lines kept around diff hunks during compaction.
+    #[serde(default = "default_diff_context_lines")]
+    pub diff_context_lines: usize,
+    /// Optional external/proprietary optimizer command speaking JSON-RPC over stdio.
+    #[serde(default, alias = "optimizer_cmd")]
     pub external_plugin_cmd: Option<Vec<String>>,
+    /// Timeout in milliseconds for external plugin execution (`probe` / `optimize`).
+    #[serde(default = "default_plugin_timeout_ms")]
+    pub external_plugin_timeout_ms: u64,
+    /// Whether dispatch continues with the built-in optimized packet if the external plugin fails.
+    #[serde(default = "default_true")]
+    pub external_plugin_fail_open: bool,
+    /// Extra environment variables passed to the external optimizer subprocess.
+    #[serde(default)]
+    pub external_plugin_env: HashMap<String, String>,
+    /// Optional daily token budget across all roles (input + output tokens).
+    #[serde(default)]
+    pub daily_token_budget: Option<u64>,
+    /// Percentage threshold (0-100) at which daily budget enters warning state.
+    #[serde(default = "default_budget_warn_pct")]
+    pub budget_warn_pct: u8,
+    /// Custom pricing table keyed by model name, provider name, or `"default"`.
+    #[serde(default)]
+    pub pricing: HashMap<String, TokenPricing>,
 }
 
 impl Default for OptimizerConfig {
@@ -173,8 +261,70 @@ impl Default for OptimizerConfig {
             max_thread_turns: default_thread_window(),
             thread_step: default_thread_step(),
             max_tool_output_chars: default_max_tool_chars(),
+            max_packet_chars: 0,
+            enable_ref_dedup: true,
+            enable_session_ref_dedup: true,
+            enable_diff_compaction: true,
+            enable_tool_compaction: true,
+            diff_context_lines: default_diff_context_lines(),
             external_plugin_cmd: None,
+            external_plugin_timeout_ms: default_plugin_timeout_ms(),
+            external_plugin_fail_open: true,
+            external_plugin_env: HashMap::new(),
+            daily_token_budget: None,
+            budget_warn_pct: default_budget_warn_pct(),
+            pricing: HashMap::new(),
         }
+    }
+}
+
+impl OptimizerConfig {
+    pub fn effective_max_packet_chars(&self) -> usize {
+        if self.max_packet_chars > 0 {
+            self.max_packet_chars
+        } else {
+            self.max_tool_output_chars.saturating_mul(6)
+        }
+    }
+
+    pub fn resolve_pricing(&self, provider: &str, model: Option<&str>) -> TokenPricing {
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(p) = self.pricing.get(m) {
+                return p.clone();
+            }
+        }
+        if let Some(p) = self.pricing.get(provider) {
+            return p.clone();
+        }
+        if let Some(p) = self.pricing.get("default") {
+            return p.clone();
+        }
+        default_token_pricing(provider, model)
+    }
+
+    /// Returns `(cost_equivalent_usd, saved_cost_equivalent_usd)`.
+    pub fn estimate_cost_usd(
+        &self,
+        provider: &str,
+        model: Option<&str>,
+        usage: &TokenUsage,
+    ) -> (f64, f64) {
+        let p = self.resolve_pricing(provider, model);
+        let uncached_in = usage.input_tokens.saturating_sub(usage.cached_tokens) as f64;
+        let cached = usage.cached_tokens as f64;
+        let output = usage.output_tokens as f64;
+        let saved = usage.saved_tokens_estimate as f64;
+
+        let cost = (uncached_in * p.input_per_million_usd
+            + cached * p.cached_per_million_usd
+            + output * p.output_per_million_usd)
+            / 1_000_000.0;
+
+        let cache_savings_rate = (p.input_per_million_usd - p.cached_per_million_usd).max(0.0);
+        let saved_cost = (saved * p.input_per_million_usd + cached * cache_savings_rate)
+            / 1_000_000.0;
+
+        (cost, saved_cost)
     }
 }
 
@@ -188,6 +338,116 @@ fn default_thread_step() -> usize {
 
 fn default_max_tool_chars() -> usize {
     4000
+}
+
+fn default_diff_context_lines() -> usize {
+    3
+}
+
+fn default_plugin_timeout_ms() -> u64 {
+    5000
+}
+
+fn default_budget_warn_pct() -> u8 {
+    80
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum RunnerTransport {
+    Tcp {
+        address: String,
+    },
+    Ssh {
+        destination: String,
+        #[serde(default)]
+        port: Option<u16>,
+        project_path: String,
+        #[serde(default)]
+        binary: Option<String>,
+    },
+    Stdio {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerNodeConfig {
+    pub id: String,
+    pub name: String,
+    pub transport: RunnerTransport,
+    #[serde(default)]
+    pub auth_token_env: Option<String>,
+    #[serde(default)]
+    pub auth_token: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_runner_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_runner_timeout_secs() -> u64 {
+    30
+}
+
+impl RunnerNodeConfig {
+    pub fn resolve_auth_token(&self) -> Option<String> {
+        if let Some(env_name) = self
+            .auth_token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(val) = std::env::var(env_name) {
+                if !val.trim().is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+        self.auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    }
+}
+
+pub fn validate_runner_id(id: &str) -> Result<String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        bail!("runner id cannot be empty");
+    }
+    if trimmed.len() > 64 {
+        bail!("runner id `{trimmed}` exceeds 64 characters");
+    }
+    if trimmed.eq_ignore_ascii_case("local") {
+        bail!("runner id `local` is reserved for the local hub");
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        bail!("runner id `{trimmed}` may only contain ASCII letters, digits, '-' or '_'");
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn verify_runner_token(expected: Option<&str>, provided: Option<&str>) -> bool {
+    let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let prov = provided.map(str::trim).unwrap_or("");
+    let exp_hash = Sha256::digest(exp.as_bytes());
+    let prov_hash = Sha256::digest(prov.as_bytes());
+    let mut diff = 0u8;
+    for (a, b) in exp_hash.iter().zip(prov_hash.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -258,6 +518,7 @@ pub fn default_roles() -> Vec<Role> {
             can_search_records: true,
             can_delegate: true,
             auto_approve_permissions: None,
+            runner_node: None,
             standing_discipline: "Design principled, domain-general mechanisms. Propose minimal falsifiable experiments and respect the repository's AGENTS.md workflow.".into(),
         },
         Role {
@@ -276,6 +537,7 @@ pub fn default_roles() -> Vec<Role> {
             can_search_records: true,
             can_delegate: false,
             auto_approve_permissions: None,
+            runner_node: None,
             standing_discipline: "Implement changes cleanly, run unit tests and startup gates first, record compute costs, and never relax tests or gates.".into(),
         },
         Role {
@@ -294,6 +556,7 @@ pub fn default_roles() -> Vec<Role> {
             can_search_records: false,
             can_delegate: false,
             auto_approve_permissions: None,
+            runner_node: None,
             standing_discipline: "Act as a cold, independent reviewer. Check for shortcuts, seed leakage, or artifacts; recompute discriminating nulls on a kernel fork and end with a structured verdict.".into(),
         },
     ]
@@ -317,6 +580,7 @@ impl ProjectConfig {
             optimizer: OptimizerConfig::default(),
             artifacts: ArtifactConfig::default(),
             backup: BackupConfig::default(),
+            runners: Vec::new(),
             roles: default_roles(),
         }
     }
@@ -474,5 +738,87 @@ remote = "s3://my-bucket/args0"
             expand_tilde(Path::new("rel/path")),
             PathBuf::from("rel/path")
         );
+    }
+
+    #[test]
+    fn optimizer_config_alias_pricing_and_runners_roundtrip() {
+        let toml_raw = r#"
+project_name = "sri"
+
+[optimizer]
+optimizer_cmd = ["python3", "opt.py"]
+daily_token_budget = 250000
+budget_warn_pct = 75
+
+[optimizer.pricing.claude-code]
+input_per_million_usd = 3.0
+output_per_million_usd = 15.0
+cached_per_million_usd = 0.30
+
+[[runners]]
+id = "gpu-a100"
+name = "Lab GPU Box"
+tags = ["gpu", "sri"]
+auth_token_env = "ARGS0_RUNNER_TOKEN"
+
+[runners.transport]
+kind = "tcp"
+address = "100.64.0.12:7421"
+
+[[runners]]
+id = "ssh-box"
+name = "SSH Box"
+
+[runners.transport]
+kind = "ssh"
+destination = "debjit@popos"
+port = 2222
+project_path = "~/code/sri"
+"#;
+        let parsed: ProjectConfig = toml::from_str(toml_raw).unwrap();
+        assert_eq!(
+            parsed.optimizer.external_plugin_cmd,
+            Some(vec!["python3".into(), "opt.py".into()])
+        );
+        assert_eq!(parsed.optimizer.daily_token_budget, Some(250_000));
+        assert_eq!(parsed.optimizer.budget_warn_pct, 75);
+        assert!(parsed.optimizer.enable_ref_dedup);
+        assert!(parsed.optimizer.external_plugin_fail_open);
+
+        let usage = TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 100_000,
+            cached_tokens: 400_000,
+            saved_tokens_estimate: 200_000,
+        };
+        let (cost, saved) = parsed
+            .optimizer
+            .estimate_cost_usd("claude-code", None, &usage);
+        // uncached = 600k * $3/M = $1.80; cached = 400k * $0.30/M = $0.12; output = 100k * $15/M = $1.50 => $3.42
+        assert!((cost - 3.42).abs() < 1e-6);
+        // saved = 200k * $3/M ($0.60) + 400k * ($3 - $0.30)/M ($1.08) = $1.68
+        assert!((saved - 1.68).abs() < 1e-6);
+
+        assert_eq!(parsed.runners.len(), 2);
+        assert_eq!(parsed.runners[0].id, "gpu-a100");
+        assert!(matches!(
+            parsed.runners[0].transport,
+            RunnerTransport::Tcp { .. }
+        ));
+        assert!(matches!(
+            parsed.runners[1].transport,
+            RunnerTransport::Ssh { port: Some(2222), .. }
+        ));
+
+        let roundtrip: ProjectConfig =
+            toml::from_str(&toml::to_string_pretty(&parsed).unwrap()).unwrap();
+        assert_eq!(roundtrip.runners, parsed.runners);
+        assert_eq!(roundtrip.optimizer, parsed.optimizer);
+
+        assert!(validate_runner_id("gpu-a100_1").is_ok());
+        assert!(validate_runner_id("local").is_err());
+        assert!(validate_runner_id("LOCAL").is_err());
+        assert!(validate_runner_id("").is_err());
+        assert!(validate_runner_id("bad/id").is_err());
     }
 }
