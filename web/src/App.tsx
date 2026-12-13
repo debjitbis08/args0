@@ -135,10 +135,17 @@ export default function App() {
   );
   const [kernelNodeToken, setKernelNodeToken] = createSignal(0);
   const [tab, setTab] = createSignal<Tab>("stream");
+  const [filesVisited, setFilesVisited] = createSignal(false);
   const [settingsSection, setSettingsSection] =
     createSignal<SettingsSection>("appearance");
   const [lastWorkspaceTab, setLastWorkspaceTab] =
     createSignal<WorkspaceTab>("stream");
+
+  createEffect(() => {
+    if (tab() === "files") {
+      setFilesVisited(true);
+    }
+  });
   const [pinnedToBottom, setPinnedToBottom] = createSignal(true);
   const [hasUnreadBelow, setHasUnreadBelow] = createSignal(false);
   const [inspectorOpen, setInspectorOpen] = createSignal(true);
@@ -2389,25 +2396,33 @@ export default function App() {
             </form>
           </Show>
 
-          <Show when={tab() === "files"}>
-            <FilesWorkspace
-              worktrees={worktrees()}
-              initialTarget={filesTarget()}
-              navToken={filesNavToken()}
-              worktreesTick={worktreesTick()}
-              defaultRole={defaultRole()}
-              onCitePath={(path) => {
-                selectWorkspaceTab("stream");
-                insertToken(`\`${path}\``);
-              }}
-              onAskRole={(promptText, mode) => {
-                setDraft(promptText);
-                if (mode === "fresh") setModeOverride("fresh");
-                selectWorkspaceTab("stream");
-              }}
-              onOpenWorktreeInReview={openWorktreeInReview}
-              onNotice={showNotice}
-            />
+          <Show when={filesVisited()}>
+            <div
+              class="workspace-pane-host"
+              classList={{ "is-hidden": tab() !== "files" }}
+              aria-hidden={tab() !== "files"}
+            >
+              <FilesWorkspace
+                active={tab() === "files"}
+                projectKey={configPath() || (connected() ? project() : "")}
+                worktrees={worktrees()}
+                initialTarget={filesTarget()}
+                navToken={filesNavToken()}
+                worktreesTick={worktreesTick()}
+                defaultRole={defaultRole()}
+                onCitePath={(path) => {
+                  selectWorkspaceTab("stream");
+                  insertToken(`\`${path}\``);
+                }}
+                onAskRole={(promptText, mode) => {
+                  setDraft(promptText);
+                  if (mode === "fresh") setModeOverride("fresh");
+                  selectWorkspaceTab("stream");
+                }}
+                onOpenWorktreeInReview={openWorktreeInReview}
+                onNotice={showNotice}
+              />
+            </div>
           </Show>
 
           <Show when={tab() === "review"}>

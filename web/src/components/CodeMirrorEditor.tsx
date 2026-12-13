@@ -239,6 +239,7 @@ export default function CodeMirrorEditor(props: EditorEngineProps) {
   let lastDocKey = "";
   let syncingFromProp = false;
   const stateCache = new Map<string, EditorState>();
+  const scrollCache = new Map<string, { top: number; left: number }>();
 
   const langComp = new Compartment();
   const readOnlyComp = new Compartment();
@@ -353,6 +354,9 @@ export default function CodeMirrorEditor(props: EditorEngineProps) {
         text: view.state.doc.sliceString(sel.from, sel.to),
       };
     },
+    refreshLayout() {
+      view?.requestMeasure();
+    },
   };
 
   onMount(() => {
@@ -380,9 +384,16 @@ export default function CodeMirrorEditor(props: EditorEngineProps) {
       if (lastDocKey) {
         if (stateCache.size >= 20) {
           const oldest = stateCache.keys().next().value;
-          if (oldest !== undefined) stateCache.delete(oldest);
+          if (oldest !== undefined) {
+            stateCache.delete(oldest);
+            scrollCache.delete(oldest);
+          }
         }
         stateCache.set(lastDocKey, view.state);
+        scrollCache.set(lastDocKey, {
+          top: view.scrollDOM.scrollTop,
+          left: view.scrollDOM.scrollLeft,
+        });
       }
 
       const cached = stateCache.get(nextKey);
@@ -413,6 +424,14 @@ export default function CodeMirrorEditor(props: EditorEngineProps) {
       }
       lastDocKey = nextKey;
       syncStatsFromState(view.state);
+      const targetScroll = scrollCache.get(nextKey) ?? { top: 0, left: 0 };
+      const expectedKey = nextKey;
+      requestAnimationFrame(() => {
+        if (!view || lastDocKey !== expectedKey) return;
+        view.scrollDOM.scrollTop = targetScroll.top;
+        view.scrollDOM.scrollLeft = targetScroll.left;
+        view.requestMeasure();
+      });
       return;
     }
 
@@ -451,6 +470,7 @@ export default function CodeMirrorEditor(props: EditorEngineProps) {
 
   onCleanup(() => {
     stateCache.clear();
+    scrollCache.clear();
     view?.destroy();
     view = undefined;
   });

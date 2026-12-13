@@ -89,6 +89,7 @@ export interface EditorHandle {
   jumpToLine(line: number): void;
   insertText(text: string): void;
   getSelection(): { start: number; end: number; text: string };
+  refreshLayout?(): void;
 }
 
 export interface EditorCapabilities {
@@ -143,4 +144,114 @@ export interface EditorTabBuffer {
   diskChanged?: boolean;
   error: string | null;
   viewMode: EditorViewMode;
+}
+
+export interface PersistedFilesTab {
+  path: string;
+  worktree: string;
+  viewMode: EditorViewMode;
+}
+
+export interface PersistedFilesState {
+  activeWorktree: string;
+  expandedDirsByWorktree: Record<string, string[]>;
+  includeIgnored: boolean;
+  tabs: PersistedFilesTab[];
+  activeTabKey: string | null;
+}
+
+export function filesStateStorageKey(projectKey: string): string {
+  return `args0.files.state:${projectKey || "default"}`;
+}
+
+function isValidEditorViewMode(val: unknown): val is EditorViewMode {
+  return val === "read" || val === "edit" || val === "preview" || val === "split";
+}
+
+export function loadFilesWorkspaceState(
+  projectKey: string
+): PersistedFilesState | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(filesStateStorageKey(projectKey));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    const obj = parsed as Record<string, unknown>;
+    const activeWorktree =
+      typeof obj.activeWorktree === "string" ? obj.activeWorktree : "";
+    const includeIgnored =
+      typeof obj.includeIgnored === "boolean" ? obj.includeIgnored : false;
+
+    const expandedDirsByWorktree: Record<string, string[]> = {};
+    if (
+      obj.expandedDirsByWorktree &&
+      typeof obj.expandedDirsByWorktree === "object" &&
+      !Array.isArray(obj.expandedDirsByWorktree)
+    ) {
+      for (const [wt, dirs] of Object.entries(
+        obj.expandedDirsByWorktree as Record<string, unknown>
+      )) {
+        if (!Array.isArray(dirs)) continue;
+        const cleanDirs: string[] = [];
+        for (const d of dirs) {
+          if (typeof d === "string" && d.length > 0 && !cleanDirs.includes(d)) {
+            cleanDirs.push(d);
+          }
+        }
+        expandedDirsByWorktree[wt] = cleanDirs;
+      }
+    }
+
+    const tabs: PersistedFilesTab[] = [];
+    const tabKeys = new Set<string>();
+    if (Array.isArray(obj.tabs)) {
+      for (const item of obj.tabs) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.path !== "string" || !rec.path) continue;
+        const worktree = typeof rec.worktree === "string" ? rec.worktree : "";
+        const key = `${worktree}::${rec.path}`;
+        if (tabKeys.has(key)) continue;
+        tabKeys.add(key);
+        const viewMode: EditorViewMode = isValidEditorViewMode(rec.viewMode)
+          ? rec.viewMode
+          : "read";
+        tabs.push({ path: rec.path, worktree, viewMode });
+        if (tabs.length >= 20) break;
+      }
+    }
+
+    const activeTabKey =
+      typeof obj.activeTabKey === "string" && tabKeys.has(obj.activeTabKey)
+        ? obj.activeTabKey
+        : null;
+
+    return {
+      activeWorktree,
+      expandedDirsByWorktree,
+      includeIgnored,
+      tabs,
+      activeTabKey,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveFilesWorkspaceState(
+  projectKey: string,
+  state: PersistedFilesState
+): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(
+      filesStateStorageKey(projectKey),
+      JSON.stringify(state)
+    );
+  } catch {
+    // ignore storage quota errors
+  }
 }

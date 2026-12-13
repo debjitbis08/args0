@@ -50,6 +50,10 @@ export default function FileTree(props: {
   selectedPath: string | null;
   gitStatus: Record<string, string>;
   refreshToken: number;
+  expandedDirs?: string[];
+  onExpandedDirsChange?: (dirs: string[]) => void;
+  includeIgnored?: boolean;
+  onIncludeIgnoredChange?: (next: boolean) => void;
   onChangeWorktree: (worktree: string) => void;
   onOpenFile: (path: string) => void;
   onCreateEntry: (path: string, isDir: boolean) => Promise<void>;
@@ -57,13 +61,37 @@ export default function FileTree(props: {
   onDeleteEntry: (path: string, isDir: boolean) => Promise<void>;
   onRefresh: () => void;
 }) {
-  const [expandedDirs, setExpandedDirs] = createSignal<Set<string>>(new Set());
+  const [internalExpandedDirs, setInternalExpandedDirs] = createSignal<string[]>([]);
   const [dirCache, setDirCache] = createSignal<Record<string, FileEntry[]>>({});
   const [truncatedDirs, setTruncatedDirs] = createSignal<Set<string>>(
     new Set()
   );
   const [loadingDirs, setLoadingDirs] = createSignal<Set<string>>(new Set());
-  const [includeIgnored, setIncludeIgnored] = createSignal(false);
+  const [internalIncludeIgnored, setInternalIncludeIgnored] = createSignal(false);
+
+  const expandedList = createMemo(() =>
+    props.expandedDirs !== undefined ? props.expandedDirs : internalExpandedDirs()
+  );
+  const expandedSet = createMemo(() => new Set(expandedList()));
+  const isIncludeIgnored = () =>
+    props.includeIgnored !== undefined
+      ? props.includeIgnored
+      : internalIncludeIgnored();
+
+  const updateExpandedDirs = (updater: (prev: Set<string>) => Set<string>) => {
+    const next = Array.from(updater(new Set(expandedList())));
+    if (props.expandedDirs === undefined) {
+      setInternalExpandedDirs(next);
+    }
+    props.onExpandedDirsChange?.(next);
+  };
+
+  const updateIncludeIgnored = (nextVal: boolean) => {
+    if (props.includeIgnored === undefined) {
+      setInternalIncludeIgnored(nextVal);
+    }
+    props.onIncludeIgnoredChange?.(nextVal);
+  };
   const [searchQuery, setSearchQuery] = createSignal("");
   const [searchResults, setSearchResults] = createSignal<FileEntry[] | null>(
     null
@@ -96,7 +124,7 @@ export default function FileTree(props: {
   const fetchDir = async (
     dir: string,
     wt = props.worktree,
-    ignored = includeIgnored()
+    ignored = isIncludeIgnored()
   ) => {
     setLoadingDirs((prev) => {
       const next = new Set(prev);
@@ -111,6 +139,17 @@ export default function FileTree(props: {
       if (ignored) params.set("include_ignored", "true");
       const res = await fetch(`/api/files?${params.toString()}`);
       if (!res.ok) {
+        if (res.status === 404 && dir !== "") {
+          if (wt === props.worktree) {
+            updateExpandedDirs((prev) => {
+              if (!prev.has(dir)) return prev;
+              const next = new Set(prev);
+              next.delete(dir);
+              return next;
+            });
+          }
+          return;
+        }
         setTreeError((await res.text()) || `HTTP ${res.status}`);
         return;
       }
@@ -137,7 +176,7 @@ export default function FileTree(props: {
   const runSearch = async (
     query: string,
     wt = props.worktree,
-    ignored = includeIgnored()
+    ignored = isIncludeIgnored()
   ) => {
     const q = query.trim();
     if (!q) {
@@ -165,29 +204,39 @@ export default function FileTree(props: {
     }
   };
 
-  // Reload root when worktree or includeIgnored changes.
-  let lastWorktree = "";
+  // Reload root & expanded dirs when worktree or includeIgnored changes,
+  // and fetch any newly hydrated/expanded directories that are not yet cached.
+  let lastWorktree: string | undefined = undefined;
+  let lastIgnored: boolean | undefined = undefined;
   createEffect(() => {
     const wt = props.worktree;
-    const ignored = includeIgnored();
-    if (wt !== lastWorktree) {
+    const ignored = isIncludeIgnored();
+    const expanded = expandedList();
+
+    if (wt !== lastWorktree || ignored !== lastIgnored) {
+      const worktreeChanged = wt !== lastWorktree;
       lastWorktree = wt;
-      setExpandedDirs(new Set<string>());
+      lastIgnored = ignored;
       setDirCache({});
-      setSearchResults(null);
-      void fetchDir("", wt, ignored);
-      const q = untrack(() => searchQuery().trim());
-      if (q) {
-        void runSearch(q, wt, ignored);
+      if (worktreeChanged) {
+        setSearchResults(null);
       }
-    } else {
-      const dirsToReload = ["", ...untrack(() => Array.from(expandedDirs()))];
+      const dirsToReload = ["", ...expanded];
       for (const d of dirsToReload) {
         void fetchDir(d, wt, ignored);
       }
       const q = untrack(() => searchQuery().trim());
       if (q) {
         void runSearch(q, wt, ignored);
+      }
+      return;
+    }
+
+    const cache = untrack(() => dirCache());
+    const loading = untrack(() => loadingDirs());
+    for (const d of expanded) {
+      if (d && !cache[d] && !loading.has(d)) {
+        void fetchDir(d, wt, ignored);
       }
     }
   });
@@ -203,8 +252,8 @@ export default function FileTree(props: {
     if (tok === lastRefreshToken) return;
     lastRefreshToken = tok;
     const wt = untrack(() => props.worktree);
-    const ignored = untrack(() => includeIgnored());
-    const dirsToReload = ["", ...untrack(() => Array.from(expandedDirs()))];
+    const ignored = untrack(() => isIncludeIgnored());
+    const dirsToReload = ["", ...untrack(() => expandedList())];
     for (const d of dirsToReload) {
       void fetchDir(d, wt, ignored);
     }
@@ -215,16 +264,13 @@ export default function FileTree(props: {
   });
 
   const toggleDir = (dirPath: string) => {
-    const currentlyOpen = expandedDirs().has(dirPath);
-    setExpandedDirs((prev) => {
+    const currentlyOpen = expandedSet().has(dirPath);
+    updateExpandedDirs((prev) => {
       const next = new Set(prev);
       if (currentlyOpen) next.delete(dirPath);
       else next.add(dirPath);
       return next;
     });
-    if (!currentlyOpen && !dirCache()[dirPath]) {
-      void fetchDir(dirPath);
-    }
   };
 
   const openCreateForm = (mode: "file" | "dir", baseDir = "") => {
@@ -249,7 +295,7 @@ export default function FileTree(props: {
       // Expand parent directories so newly created entry is visible
       const parts = target.split("/").filter(Boolean);
       if (parts.length > 1) {
-        setExpandedDirs((prev) => {
+        updateExpandedDirs((prev) => {
           const next = new Set(prev);
           for (let i = 1; i < parts.length; i++) {
             next.add(parts.slice(0, i).join("/"));
@@ -300,7 +346,7 @@ export default function FileTree(props: {
     return (
       <For each={entries()}>
         {(entry) => {
-          const isExpanded = () => expandedDirs().has(entry.path);
+          const isExpanded = () => expandedSet().has(entry.path);
           const isSelected = () => props.selectedPath === entry.path;
           const status = () => props.gitStatus[entry.path];
           const isRenaming = () => renamingPath() === entry.path;
@@ -518,9 +564,9 @@ export default function FileTree(props: {
           </button>
           <button
             type="button"
-            class={`compact-btn ${includeIgnored() ? "primary" : ""}`}
+            class={`compact-btn ${isIncludeIgnored() ? "primary" : ""}`}
             title="Toggle build/ignored directories (target, node_modules, .venv, dist)"
-            onClick={() => setIncludeIgnored((v) => !v)}
+            onClick={() => updateIncludeIgnored(!isIncludeIgnored())}
           >
             Ignored
           </button>

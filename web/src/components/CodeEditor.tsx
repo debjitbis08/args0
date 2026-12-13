@@ -168,6 +168,9 @@ export default function CodeEditor(props: EditorEngineProps) {
         text: textareaEl.value.slice(start, end),
       };
     },
+    refreshLayout() {
+      syncScroll();
+    },
   };
 
   onMount(() => {

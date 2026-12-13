@@ -18,7 +18,9 @@ import ReportViewer from "./ReportViewer";
 import {
   formatLineRangeRef,
   loadEditorSettings,
+  loadFilesWorkspaceState,
   saveEditorSettings,
+  saveFilesWorkspaceState,
   type EditorEngineProps,
   type EditorHandle,
   type EditorMode,
@@ -26,6 +28,7 @@ import {
   type EditorTabBuffer,
   type EditorViewMode,
   type LineRange,
+  type PersistedFilesState,
 } from "../editor/types";
 import type {
   FileConflictError,
@@ -140,6 +143,26 @@ function defaultViewMode(
   return "edit";
 }
 
+function clampRestoredViewMode(
+  data: FileContentResponse,
+  savedMode: EditorViewMode,
+  editorMode: EditorMode
+): EditorViewMode {
+  if (data.is_image || data.is_binary) return "preview";
+  const editable =
+    data.editable ?? (!data.is_image && !data.is_binary && !data.truncated);
+  if (!editable && (savedMode === "edit" || savedMode === "split")) {
+    return defaultViewMode(data, editorMode);
+  }
+  if (
+    (savedMode === "preview" || savedMode === "split") &&
+    !supportsPreviewKind(data.kind)
+  ) {
+    return "read";
+  }
+  return savedMode;
+}
+
 function tabFromResponse(
   worktree: string,
   data: FileContentResponse,
@@ -174,6 +197,8 @@ function tabFromResponse(
 }
 
 export default function FilesWorkspace(props: {
+  active?: boolean;
+  projectKey?: string;
   worktrees: WorktreeInfo[];
   initialTarget?: { path: string; worktree?: string | null } | null;
   navToken?: number;
@@ -187,6 +212,11 @@ export default function FilesWorkspace(props: {
   const [activeWorktree, setActiveWorktree] = createSignal<string>(
     props.initialTarget?.worktree ?? ""
   );
+  const [expandedDirsByWorktree, setExpandedDirsByWorktree] = createSignal<
+    Record<string, string[]>
+  >({});
+  const [includeIgnored, setIncludeIgnored] = createSignal(false);
+  const [hydrated, setHydrated] = createSignal(false);
   const [gitStatus, setGitStatus] = createSignal<Record<string, string>>({});
   const [treeRefreshToken, setTreeRefreshToken] = createSignal(0);
   const [tabs, setTabs] = createSignal<EditorTabBuffer[]>([]);
@@ -204,11 +234,28 @@ export default function FilesWorkspace(props: {
     loadEditorSettings()
   );
 
+  let workspaceEl: HTMLElement | undefined;
   let editorHandle: EditorHandle | null = null;
+  let pendingExternalRefresh = false;
+  let skipNextTabScrollRestore = false;
+  let hydratedForKey: string | null = null;
+  let userTouchedSelection = false;
+  let userTouchedWorktree = false;
+  const savedElementScrolls = new Map<
+    HTMLElement,
+    { top: number; left: number }
+  >();
+  const tabScrollPositions = new Map<string, { top: number; left: number }>();
 
   const activeTab = createMemo(
     () => tabs().find((t) => t.key === activeTabKey()) ?? null
   );
+
+  const storageScope = createMemo<string | null>(() => {
+    if (props.projectKey === undefined) return "default";
+    const trimmed = props.projectKey.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  });
 
   const isTabDirty = (t: EditorTabBuffer): boolean =>
     t.editable && t.content !== t.savedContent;
@@ -218,7 +265,17 @@ export default function FilesWorkspace(props: {
     saveEditorSettings(next);
   };
 
+  const clearTabScroll = (tabKey: string) => {
+    const prefix = `${tabKey}:`;
+    for (const k of Array.from(tabScrollPositions.keys())) {
+      if (k.startsWith(prefix)) {
+        tabScrollPositions.delete(k);
+      }
+    }
+  };
+
   const selectTab = (key: string | null) => {
+    userTouchedSelection = true;
     setActiveTabKey(key);
     setConfirmCloseKey(null);
     setConfirmExitEdit(false);
@@ -285,6 +342,9 @@ export default function FilesWorkspace(props: {
     if (!tab.editable) return;
     setConfirmExitEdit(false);
     const targetLine = jumpLine ?? selectedRange()?.startLine;
+    if (tab.viewMode !== "edit" && jumpLine && jumpLine > 1) {
+      skipNextTabScrollRestore = true;
+    }
     patchTab(tab.key, (t) => ({ ...t, viewMode: "edit" }));
     queueMicrotask(() => {
       if (targetLine && targetLine > 1) {
@@ -325,10 +385,34 @@ export default function FilesWorkspace(props: {
     }
   };
 
+  const resolveTabScrollSlot = (el: HTMLElement): string | null => {
+    if (el.classList.contains("editor-preview-scroll")) return "preview";
+    if (el.classList.contains("read-code-scroll")) return "read";
+    if (el.classList.contains("code-editor-textarea")) return "edit";
+    if (el.classList.contains("cm-scroller")) return "edit";
+    if (el.classList.contains("editor-split-preview")) return "split-preview";
+    return null;
+  };
+
   onMount(() => {
     void loadGitStatus(activeWorktree());
 
+    const onCaptureScroll = (e: Event) => {
+      if (props.active === false) return;
+      const target = e.target;
+      if (!(target instanceof HTMLElement)) return;
+      const pos = { top: target.scrollTop, left: target.scrollLeft };
+      savedElementScrolls.set(target, pos);
+      const cur = untrack(() => activeTab());
+      if (!cur) return;
+      const slot = resolveTabScrollSlot(target);
+      if (slot) {
+        tabScrollPositions.set(`${cur.key}:${slot}`, pos);
+      }
+    };
+
     const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (props.active === false) return;
       const tab = activeTab();
       if (!tab) return;
 
@@ -360,8 +444,211 @@ export default function FilesWorkspace(props: {
       }
     };
 
+    workspaceEl?.addEventListener("scroll", onCaptureScroll, true);
     window.addEventListener("keydown", onWindowKeyDown);
-    onCleanup(() => window.removeEventListener("keydown", onWindowKeyDown));
+    onCleanup(() => {
+      workspaceEl?.removeEventListener("scroll", onCaptureScroll, true);
+      window.removeEventListener("keydown", onWindowKeyDown);
+    });
+  });
+
+  // Hydrate persisted workspace state once projectKey resolves.
+  createEffect(() => {
+    const scope = storageScope();
+    if (!scope || hydratedForKey === scope) return;
+    hydratedForKey = scope;
+    const saved = loadFilesWorkspaceState(scope);
+    if (!saved) {
+      setHydrated(true);
+      return;
+    }
+
+    setExpandedDirsByWorktree((prev) => ({
+      ...saved.expandedDirsByWorktree,
+      ...prev,
+    }));
+    setIncludeIgnored(saved.includeIgnored);
+
+    const wts = untrack(() => props.worktrees);
+    const validWorktree =
+      saved.activeWorktree &&
+      (wts.length === 0 || wts.some((w) => w.slug === saved.activeWorktree))
+        ? saved.activeWorktree
+        : "";
+    if (!userTouchedWorktree && validWorktree && validWorktree !== untrack(() => activeWorktree())) {
+      setActiveWorktree(validWorktree);
+      void loadGitStatus(validWorktree);
+    }
+
+    if (saved.tabs.length === 0) {
+      setHydrated(true);
+      return;
+    }
+
+    const mode = untrack(() => editorSettings().editorMode);
+    void Promise.all(
+      saved.tabs.map(async (savedTab) => {
+        try {
+          const params = new URLSearchParams({ path: savedTab.path });
+          if (savedTab.worktree) params.set("worktree", savedTab.worktree);
+          const res = await fetch(`/api/files/content?${params.toString()}`);
+          if (!res.ok) return null;
+          const data: FileContentResponse = await res.json();
+          const buf = tabFromResponse(savedTab.worktree, data, mode);
+          buf.viewMode = clampRestoredViewMode(data, savedTab.viewMode, mode);
+          return buf;
+        } catch {
+          return null;
+        }
+      })
+    ).then((loaded) => {
+      if (hydratedForKey !== scope) return;
+      const restoredTabs = loaded.filter(
+        (t): t is EditorTabBuffer => t !== null
+      );
+      if (restoredTabs.length > 0) {
+        setTabs((prev) => {
+          const byKey = new Map(prev.map((t) => [t.key, t]));
+          const merged: EditorTabBuffer[] = [];
+          const seen = new Set<string>();
+          for (const r of restoredTabs) {
+            merged.push(byKey.get(r.key) ?? r);
+            seen.add(r.key);
+          }
+          for (const existing of prev) {
+            if (!seen.has(existing.key)) {
+              merged.push(existing);
+            }
+          }
+          return merged;
+        });
+      }
+      const allTabs = untrack(() => tabs());
+      if (!userTouchedSelection && !untrack(() => activeTabKey())) {
+        const nextActive =
+          saved.activeTabKey &&
+          allTabs.some((t) => t.key === saved.activeTabKey)
+            ? saved.activeTabKey
+            : allTabs[0]?.key ?? null;
+        if (nextActive) {
+          setActiveTabKey(nextActive);
+        }
+      }
+      setHydrated(true);
+    });
+  });
+
+  // Fall back to target repo if an active worktree no longer exists once worktrees load.
+  createEffect(() => {
+    const wts = props.worktrees;
+    const curWt = untrack(() => activeWorktree());
+    if (wts.length > 0 && curWt && !wts.some((w) => w.slug === curWt)) {
+      setActiveWorktree("");
+      void loadGitStatus("");
+    }
+  });
+
+  // Persist workspace metadata (not raw file content) once hydrated.
+  const persistedStateJson = createMemo(() =>
+    JSON.stringify({
+      activeWorktree: activeWorktree(),
+      expandedDirsByWorktree: expandedDirsByWorktree(),
+      includeIgnored: includeIgnored(),
+      tabs: tabs().map((t) => ({
+        path: t.path,
+        worktree: t.worktree,
+        viewMode: t.viewMode,
+      })),
+      activeTabKey: activeTabKey(),
+    } satisfies PersistedFilesState)
+  );
+
+  createEffect(() => {
+    const scope = storageScope();
+    const raw = persistedStateJson();
+    if (!scope || !hydrated()) return;
+    try {
+      saveFilesWorkspaceState(scope, JSON.parse(raw) as PersistedFilesState);
+    } catch {
+      // ignore serialization errors
+    }
+  });
+
+  // Flush pending refreshes and restore scroll positions when Files tab becomes active again.
+  let wasActive = props.active !== false;
+  createEffect(() => {
+    const active = props.active !== false;
+    if (active === wasActive) return;
+    wasActive = active;
+    if (!active) return;
+
+    if (pendingExternalRefresh) {
+      pendingExternalRefresh = false;
+      void loadGitStatus(untrack(() => activeWorktree()));
+      setTreeRefreshToken((n) => n + 1);
+      void refreshOpenTabsFromDisk();
+    }
+
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (props.active === false) return;
+        for (const [el, pos] of Array.from(savedElementScrolls.entries())) {
+          if (!el.isConnected) {
+            savedElementScrolls.delete(el);
+            continue;
+          }
+          el.scrollTop = pos.top;
+          el.scrollLeft = pos.left;
+        }
+        editorHandle?.refreshLayout?.();
+      });
+    });
+  });
+
+  // Restore non-CodeMirror content scrollers when switching tabs or view modes.
+  let lastRestoredViewSig = "";
+  createEffect(() => {
+    const active = props.active !== false;
+    const cur = activeTab();
+    if (!active || !cur) {
+      if (!cur) lastRestoredViewSig = "";
+      return;
+    }
+    const sig = `${cur.key}|${cur.viewMode}`;
+    if (sig === lastRestoredViewSig) return;
+    lastRestoredViewSig = sig;
+
+    if (skipNextTabScrollRestore) {
+      skipNextTabScrollRestore = false;
+      requestAnimationFrame(() => {
+        editorHandle?.refreshLayout?.();
+      });
+      return;
+    }
+
+    const key = cur.key;
+    requestAnimationFrame(() => {
+      if (!workspaceEl || props.active === false) return;
+      if (untrack(() => activeTab()?.key) !== key) return;
+      const selectors: Array<[string, string]> = [
+        [".editor-preview-scroll", "preview"],
+        [".read-code-scroll", "read"],
+        [".code-editor-textarea", "edit"],
+        [".editor-split-preview", "split-preview"],
+      ];
+      for (const [selector, slot] of selectors) {
+        const el = workspaceEl.querySelector(selector);
+        if (el instanceof HTMLElement) {
+          const pos = tabScrollPositions.get(`${key}:${slot}`) ?? {
+            top: 0,
+            left: 0,
+          };
+          el.scrollTop = pos.top;
+          el.scrollLeft = pos.left;
+        }
+      }
+      editorHandle?.refreshLayout?.();
+    });
   });
 
   // Refresh status, tree, and open tabs when workspace/worktree files change externally.
@@ -374,6 +661,10 @@ export default function FilesWorkspace(props: {
     }
     if (tick === lastTick) return;
     lastTick = tick;
+    if (props.active === false) {
+      pendingExternalRefresh = true;
+      return;
+    }
     void loadGitStatus(activeWorktree());
     setTreeRefreshToken((n) => n + 1);
     void refreshOpenTabsFromDisk();
@@ -421,6 +712,7 @@ export default function FilesWorkspace(props: {
     lastNavToken = tok;
     if (target) {
       const wt = target.worktree ?? "";
+      userTouchedWorktree = true;
       if (wt !== activeWorktree()) {
         setActiveWorktree(wt);
         void loadGitStatus(wt);
@@ -544,6 +836,7 @@ export default function FilesWorkspace(props: {
     const idx = list.findIndex((t) => t.key === key);
     if (idx === -1) return;
     const nextList = list.filter((t) => t.key !== key);
+    clearTabScroll(key);
     setTabs(nextList);
     setConfirmCloseKey(null);
     setConfirmExitEdit(false);
@@ -646,10 +939,12 @@ export default function FilesWorkspace(props: {
       throw new Error((await res.text()) || `HTTP ${res.status}`);
     }
     const prefix = `${path}/`;
-    const remaining = tabs().filter(
-      (t) =>
-        !(t.worktree === wt && (t.path === path || t.path.startsWith(prefix)))
-    );
+    const isDeletedTab = (t: EditorTabBuffer) =>
+      t.worktree === wt && (t.path === path || t.path.startsWith(prefix));
+    for (const t of tabs()) {
+      if (isDeletedTab(t)) clearTabScroll(t.key);
+    }
+    const remaining = tabs().filter((t) => !isDeletedTab(t));
     setTabs(remaining);
     if (
       activeTabKey() &&
@@ -682,7 +977,7 @@ export default function FilesWorkspace(props: {
   });
 
   return (
-    <section class="files-workspace">
+    <section class="files-workspace" ref={workspaceEl}>
       <div class="files-mobile-bar">
         <button
           type="button"
@@ -705,7 +1000,15 @@ export default function FilesWorkspace(props: {
           selectedPath={activeTab()?.path ?? null}
           gitStatus={gitStatus()}
           refreshToken={treeRefreshToken()}
+          expandedDirs={expandedDirsByWorktree()[activeWorktree()] ?? []}
+          onExpandedDirsChange={(dirs) => {
+            const wt = activeWorktree();
+            setExpandedDirsByWorktree((prev) => ({ ...prev, [wt]: dirs }));
+          }}
+          includeIgnored={includeIgnored()}
+          onIncludeIgnoredChange={setIncludeIgnored}
           onChangeWorktree={(wt) => {
+            userTouchedWorktree = true;
             setActiveWorktree(wt);
             void loadGitStatus(wt);
           }}
