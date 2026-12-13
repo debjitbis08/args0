@@ -1,5 +1,6 @@
-use crate::models::{Message, Role};
+use crate::models::{Message, Role, Turn};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// A self-contained, minimal packet sent to an ACP agent for a single invocation.
 /// Only explicitly cited `#ID` items are attached—never the whole room transcript.
@@ -15,11 +16,57 @@ const VERDICT_INSTRUCTION: &str = "\n\nOutput discipline: resolve to a structure
 (confirmed | artifact | needs-this-null | inconclusive) with concrete null test, null result, \
 evidence, and reasoning.";
 
+impl ContextPacket {
+    /// Renders the final prompt text sent to an ACP `session/prompt` turn.
+    ///
+    /// When continuing a live ACP session that already holds prior context,
+    /// callers pass `include_system = false` and `prior_turns = &[]` to avoid
+    /// duplicating system prompts and to preserve prompt-cache stability.
+    pub fn render_prompt(&self, include_system: bool, prior_turns: &[Turn]) -> String {
+        let has_system = include_system && !self.system_prompt.trim().is_empty();
+        if !has_system && prior_turns.is_empty() {
+            return self.user_prompt.clone();
+        }
+
+        let mut out = String::new();
+        if has_system {
+            out.push_str(self.system_prompt.trim());
+            out.push_str("\n\n");
+        }
+        if !prior_turns.is_empty() {
+            out.push_str("## Prior Thread Context\n");
+            for turn in prior_turns {
+                out.push_str(&format!("### {}\n{}\n\n", turn.role, turn.content.trim()));
+            }
+        }
+        out.push_str(self.user_prompt.trim());
+        out
+    }
+}
+
 pub fn assemble_packet(
     role: &Role,
     project_memory: Option<&str>,
     user_instruction: &str,
     referenced_messages: &[Message],
+) -> ContextPacket {
+    assemble_packet_with_diffs(
+        role,
+        project_memory,
+        user_instruction,
+        referenced_messages,
+        &HashMap::new(),
+        0,
+    )
+}
+
+pub fn assemble_packet_with_diffs(
+    role: &Role,
+    project_memory: Option<&str>,
+    user_instruction: &str,
+    referenced_messages: &[Message],
+    ref_diffs: &HashMap<i64, String>,
+    max_diff_chars: usize,
 ) -> ContextPacket {
     let mut sys = String::new();
     if let Some(mem) = project_memory {
@@ -55,6 +102,16 @@ pub fn assemble_packet(
                     .unwrap_or_default(),
                 m.content.trim()
             ));
+            if let Some(diff) = ref_diffs.get(&m.id) {
+                let trimmed = diff.trim();
+                if !trimmed.is_empty() {
+                    let bounded = truncate_utf8_with_marker(trimmed, max_diff_chars);
+                    body.push_str(&format!(
+                        "#### Captured Diff for #{}\n```diff\n{}\n```\n\n",
+                        m.id, bounded
+                    ));
+                }
+            }
         }
     }
 
@@ -67,5 +124,108 @@ pub fn assemble_packet(
         user_prompt: body,
         referenced_ids: ref_ids,
         estimated_input_chars,
+    }
+}
+
+fn truncate_utf8_with_marker(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 || text.len() <= max_chars {
+        return text.to_string();
+    }
+    let mut end = max_chars.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = text.len().saturating_sub(end);
+    format!("{}\n... [diff truncated: {omitted} bytes omitted]", &text[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AcpProvider, GitPolicy, MessageKind, RoleClass, SessionMode};
+
+    fn test_role() -> Role {
+        Role {
+            name: "Referee".into(),
+            provider: AcpProvider::ClaudeCode,
+            model: None,
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            role_class: RoleClass::Reviewer,
+            default_mode: SessionMode::Fresh,
+            git_policy: GitPolicy::Scratch,
+            kernel_access: true,
+            want_verdict: true,
+            can_record: false,
+            can_search_records: false,
+            can_delegate: false,
+            auto_approve_permissions: None,
+            standing_discipline: "Verify independently.".into(),
+        }
+    }
+
+    fn test_message(id: i64, content: &str) -> Message {
+        Message {
+            id,
+            conversation_id: "main".into(),
+            kind: MessageKind::Result,
+            role: Some("Runner".into()),
+            content: content.into(),
+            refs: vec![],
+            verdict: None,
+            diff_blob: Some("deadbeef".into()),
+            usage: None,
+            meta: HashMap::new(),
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn assembles_packet_with_bounded_diffs() {
+        let role = test_role();
+        let msg = test_message(7, "Implemented fast path");
+        let mut diffs = HashMap::new();
+        // Include multibyte UTF-8 characters near boundary to verify boundary safety.
+        diffs.insert(
+            7,
+            format!("--- a/lib.rs\n+++ b/lib.rs\n+// café — {}\n", "x".repeat(40)),
+        );
+
+        let pkt = assemble_packet_with_diffs(&role, Some("Repo rules"), "Check #7", &[msg], &diffs, 36);
+        assert_eq!(pkt.referenced_ids, vec![7]);
+        assert!(pkt.system_prompt.contains("Repo rules"));
+        assert!(pkt.system_prompt.contains("structured verdict"));
+        assert!(pkt.user_prompt.contains("#### Captured Diff for #7"));
+        assert!(pkt.user_prompt.contains("```diff"));
+        assert!(pkt.user_prompt.contains("diff truncated:"));
+        assert!(pkt.user_prompt.contains("## Instruction\nCheck #7"));
+    }
+
+    #[test]
+    fn renders_prompt_for_continue_and_fallback() {
+        let role = test_role();
+        let pkt = assemble_packet(&role, None, "Run check", &[]);
+
+        // Live continue turn: only user_prompt is sent.
+        assert_eq!(pkt.render_prompt(false, &[]), pkt.user_prompt);
+
+        // Respawned continue turn: includes system prompt and prior turns.
+        let turns = vec![
+            Turn {
+                role: "user".into(),
+                content: "Step 1".into(),
+            },
+            Turn {
+                role: "assistant".into(),
+                content: "Done 1".into(),
+            },
+        ];
+        let full = pkt.render_prompt(true, &turns);
+        assert!(full.contains("## Role Discipline (@Referee)"));
+        assert!(full.contains("## Prior Thread Context"));
+        assert!(full.contains("### user\nStep 1"));
+        assert!(full.contains("### assistant\nDone 1"));
+        assert!(full.ends_with("## Instruction\nRun check"));
     }
 }

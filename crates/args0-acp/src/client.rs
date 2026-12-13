@@ -1,11 +1,18 @@
 use anyhow::{Context, Result};
 use args0_core::config::{AcpCommandSpec, AcpConfig};
-use args0_core::models::AcpProvider;
+use args0_core::models::{AcpProvider, Role, TokenUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::watch;
+
+const MAX_STDERR_LINES: usize = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpAvailability {
@@ -17,20 +24,226 @@ pub struct AcpAvailability {
 pub fn probe_availability(cfg: &AcpConfig) -> AcpAvailability {
     AcpAvailability {
         agy: binary_exists(&cfg.agy.program),
-        claude_code: binary_exists(&cfg.claude_code.program),
+        claude_code: resolve_effective_command(cfg, &AcpProvider::ClaudeCode)
+            .is_some_and(|spec| binary_exists(&spec.program)),
         codex: binary_exists(&cfg.codex.program),
     }
 }
 
-fn binary_exists(program: &str) -> bool {
+pub fn binary_exists(program: &str) -> bool {
     if Path::new(program).is_file() {
         return true;
     }
     std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|dir| dir.join(program).is_file())
-        })
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
         .unwrap_or(false)
+}
+
+pub fn detect_native_cli(provider: &str) -> Option<String> {
+    match provider {
+        "agy" if binary_exists("agy") => Some("agy".into()),
+        "claude-code" if binary_exists("claude") => Some("claude".into()),
+        "codex" if binary_exists("codex") => Some("codex".into()),
+        _ => None,
+    }
+}
+
+pub fn inspect_external_defaults(provider: &str) -> Option<ExternalDefaultsInfo> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    inspect_external_defaults_in_home(provider, &home)
+}
+
+pub fn inspect_external_defaults_in_home(
+    provider: &str,
+    home_dir: &Path,
+) -> Option<ExternalDefaultsInfo> {
+    match provider {
+        "agy" => {
+            let path = home_dir
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("settings.json");
+            let exists = path.is_file();
+            let mut entries = Vec::new();
+            if exists {
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    if let Ok(json) = serde_json::from_str::<Value>(&raw) {
+                        collect_agy_safe_entries(&json, None, false, &mut entries);
+                    }
+                }
+            }
+            Some(ExternalDefaultsInfo {
+                settings_path: Some(path.to_string_lossy().into_owned()),
+                settings_exists: exists,
+                entries,
+                how_to_change: "Run `agy` in a terminal and use `/model` or `/config` (or edit `~/.gemini/antigravity-cli/settings.json`).".into(),
+            })
+        }
+        "codex" => {
+            let path = home_dir.join(".codex").join("config.toml");
+            let exists = path.is_file();
+            let mut entries = Vec::new();
+            if exists {
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    if let Ok(parsed) = toml::from_str::<toml::Value>(&raw) {
+                        if let Some(tbl) = parsed.as_table() {
+                            for key in [
+                                "model",
+                                "model_reasoning_effort",
+                                "model_reasoning_summary",
+                                "approval_policy",
+                                "sandbox_mode",
+                                "profile",
+                            ] {
+                                if let Some(val) = tbl.get(key).and_then(toml_scalar_to_string) {
+                                    entries.push(ExternalDefaultEntry {
+                                        label: key.to_string(),
+                                        value: val,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Some(ExternalDefaultsInfo {
+                settings_path: Some(path.to_string_lossy().into_owned()),
+                settings_exists: exists,
+                entries,
+                how_to_change: "Run `codex` in a terminal or edit `~/.codex/config.toml` (`model`, `model_reasoning_effort`).".into(),
+            })
+        }
+        "claude-code" => {
+            let path = home_dir.join(".claude").join("settings.json");
+            let exists = path.is_file();
+            let mut entries = Vec::new();
+            if exists {
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    if let Ok(json) = serde_json::from_str::<Value>(&raw) {
+                        for key in [
+                            "model",
+                            "alwaysThinkingEnabled",
+                            "effortLevel",
+                            "thinkingLevel",
+                        ] {
+                            if let Some(val) = json.get(key).and_then(json_scalar_to_string) {
+                                entries.push(ExternalDefaultEntry {
+                                    label: key.to_string(),
+                                    value: val,
+                                });
+                            }
+                        }
+                        if let Some(mode) = json
+                            .pointer("/permissions/defaultMode")
+                            .and_then(json_scalar_to_string)
+                        {
+                            entries.push(ExternalDefaultEntry {
+                                label: "permissions.defaultMode".into(),
+                                value: mode,
+                            });
+                        }
+                    }
+                }
+            }
+            Some(ExternalDefaultsInfo {
+                settings_path: Some(path.to_string_lossy().into_owned()),
+                settings_exists: exists,
+                entries,
+                how_to_change: "Run `claude` in a terminal and use `/model` or `/config` (or edit `~/.claude/settings.json`).".into(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn is_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    ["key", "token", "secret", "password", "credential", "auth", "cookie"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn is_agy_allowlisted_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    [
+        "orchestrator",
+        "planner",
+        "executor",
+        "thinking",
+        "thought",
+        "reasoning",
+        "effort",
+        "model",
+        "agentmode",
+        "toolpermission",
+        "sandbox",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn collect_agy_safe_entries(
+    val: &Value,
+    prefix: Option<&str>,
+    parent_allowlisted: bool,
+    out: &mut Vec<ExternalDefaultEntry>,
+) {
+    if out.len() >= 40 {
+        return;
+    }
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    let mut keys: Vec<&String> = obj.keys().collect();
+    keys.sort();
+    for k in keys {
+        if out.len() >= 40 {
+            break;
+        }
+        if is_secret_key(k) {
+            continue;
+        }
+        let allow = parent_allowlisted || is_agy_allowlisted_key(k);
+        let full_key = match prefix {
+            Some(p) => format!("{p}.{k}"),
+            None => k.clone(),
+        };
+        let child = &obj[k];
+        if child.is_object() {
+            collect_agy_safe_entries(child, Some(&full_key), allow, out);
+        } else if allow {
+            if let Some(s) = json_scalar_to_string(child) {
+                out.push(ExternalDefaultEntry {
+                    label: full_key,
+                    value: s,
+                });
+            }
+        }
+    }
+}
+
+fn json_scalar_to_string(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        Some(s.to_string())
+    } else if let Some(b) = v.as_bool() {
+        Some(b.to_string())
+    } else if let Some(n) = v.as_i64() {
+        Some(n.to_string())
+    } else if let Some(n) = v.as_u64() {
+        Some(n.to_string())
+    } else {
+        v.as_f64().map(|n| n.to_string())
+    }
+}
+
+fn toml_scalar_to_string(v: &toml::Value) -> Option<String> {
+    match v {
+        toml::Value::String(s) => Some(s.clone()),
+        toml::Value::Integer(n) => Some(n.to_string()),
+        toml::Value::Float(f) => Some(f.to_string()),
+        toml::Value::Boolean(b) => Some(b.to_string()),
+        _ => None,
+    }
 }
 
 pub fn resolve_command<'a>(cfg: &'a AcpConfig, provider: &AcpProvider) -> Option<&'a AcpCommandSpec> {
@@ -38,8 +251,254 @@ pub fn resolve_command<'a>(cfg: &'a AcpConfig, provider: &AcpProvider) -> Option
         AcpProvider::Agy => Some(&cfg.agy),
         AcpProvider::ClaudeCode => Some(&cfg.claude_code),
         AcpProvider::Codex => Some(&cfg.codex),
-        AcpProvider::Custom(_) => None,
+        AcpProvider::Custom(name) => cfg.custom.get(name),
     }
+}
+
+pub fn resolve_effective_command(cfg: &AcpConfig, provider: &AcpProvider) -> Option<AcpCommandSpec> {
+    let spec = resolve_command(cfg, provider)?.clone();
+    if matches!(provider, AcpProvider::ClaudeCode)
+        && spec.program == "claude-agent-acp"
+        && !binary_exists(&spec.program)
+        && binary_exists("claude-acp")
+    {
+        return Some(AcpCommandSpec {
+            program: "claude-acp".into(),
+            args: spec.args,
+            env: spec.env,
+        });
+    }
+    Some(spec)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthMethodInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentConfigChoice {
+    pub value: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentConfigOption {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    pub option_type: String,
+    pub current_value: Value,
+    #[serde(default)]
+    pub options: Vec<AgentConfigChoice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentModelInfo {
+    pub model_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentModeInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SessionInitInfo {
+    pub session_id: String,
+    #[serde(default)]
+    pub config_options: Vec<AgentConfigOption>,
+    #[serde(default)]
+    pub models: Vec<AgentModelInfo>,
+    #[serde(default)]
+    pub current_model_id: Option<String>,
+    #[serde(default)]
+    pub modes: Vec<AgentModeInfo>,
+    #[serde(default)]
+    pub current_mode_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalDefaultEntry {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ExternalDefaultsInfo {
+    #[serde(default)]
+    pub settings_path: Option<String>,
+    #[serde(default)]
+    pub settings_exists: bool,
+    #[serde(default)]
+    pub entries: Vec<ExternalDefaultEntry>,
+    #[serde(default)]
+    pub how_to_change: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderCatalog {
+    pub provider: String,
+    pub program: String,
+    pub available: bool,
+    pub probing: bool,
+    pub probed: bool,
+    #[serde(default)]
+    pub agent_name: Option<String>,
+    #[serde(default)]
+    pub agent_version: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub config_options: Vec<AgentConfigOption>,
+    #[serde(default)]
+    pub models: Vec<AgentModelInfo>,
+    #[serde(default)]
+    pub current_model_id: Option<String>,
+    #[serde(default)]
+    pub model_config_id: Option<String>,
+    #[serde(default)]
+    pub modes: Vec<AgentModeInfo>,
+    #[serde(default)]
+    pub current_mode_id: Option<String>,
+    #[serde(default)]
+    pub mode_config_id: Option<String>,
+    #[serde(default)]
+    pub thinking_config_id: Option<String>,
+    #[serde(default)]
+    pub thinking_levels: Vec<AgentConfigChoice>,
+    #[serde(default)]
+    pub current_thinking_level: Option<String>,
+    #[serde(default)]
+    pub auth_methods: Vec<AuthMethodInfo>,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub native_cli_detected: Option<String>,
+    #[serde(default)]
+    pub external_defaults: Option<ExternalDefaultsInfo>,
+}
+
+impl ProviderCatalog {
+    pub fn unprobed(provider: &str, program: &str, available: bool) -> Self {
+        Self {
+            provider: provider.to_string(),
+            program: program.to_string(),
+            available,
+            probing: false,
+            probed: false,
+            agent_name: None,
+            agent_version: None,
+            error: None,
+            config_options: Vec::new(),
+            models: Vec::new(),
+            current_model_id: None,
+            model_config_id: None,
+            modes: Vec::new(),
+            current_mode_id: None,
+            mode_config_id: None,
+            thinking_config_id: None,
+            thinking_levels: Vec::new(),
+            current_thinking_level: None,
+            auth_methods: Vec::new(),
+            latency_ms: None,
+            native_cli_detected: detect_native_cli(provider),
+            external_defaults: inspect_external_defaults(provider),
+        }
+    }
+
+    pub fn from_session_init(
+        provider: &str,
+        program: &str,
+        agent_info: &Value,
+        init: &SessionInitInfo,
+    ) -> Self {
+        let agent_name = agent_info
+            .get("name")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let agent_version = agent_info
+            .get("version")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+
+        let model_config_id = find_model_config_option(&init.config_options).map(|o| o.id.clone());
+        let mode_config_id = find_mode_config_option(&init.config_options).map(|o| o.id.clone());
+        let thinking_opt = extract_thinking_option(&init.config_options);
+        let thinking_config_id = thinking_opt.map(|o| o.id.clone());
+        let thinking_levels = thinking_opt.map(|o| o.options.clone()).unwrap_or_default();
+        let current_thinking_level = thinking_opt.and_then(|o| value_as_option_str(&o.current_value));
+
+        Self {
+            provider: provider.to_string(),
+            program: program.to_string(),
+            available: true,
+            probing: false,
+            probed: true,
+            agent_name,
+            agent_version,
+            error: None,
+            config_options: init.config_options.clone(),
+            models: init.models.clone(),
+            current_model_id: init.current_model_id.clone(),
+            model_config_id,
+            modes: init.modes.clone(),
+            current_mode_id: init.current_mode_id.clone(),
+            mode_config_id,
+            thinking_config_id,
+            thinking_levels,
+            current_thinking_level,
+            auth_methods: Vec::new(),
+            latency_ms: None,
+            native_cli_detected: detect_native_cli(provider),
+            external_defaults: inspect_external_defaults(provider),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermissionOption {
+    pub option_id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    pub tool_call: Value,
+    pub options: Vec<PermissionOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum PermissionDecision {
+    Selected { option_id: String },
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptOutcome {
+    pub full_text: String,
+    pub stop_reason: String,
+    pub usage: Option<TokenUsage>,
 }
 
 /// JSON-RPC 2.0 over stdio client for ACP-compliant coding agents
@@ -50,17 +509,47 @@ pub struct AcpSession {
     stdout: BufReader<ChildStdout>,
     next_id: u64,
     pub session_id: Option<String>,
+    pub agent_capabilities: Value,
+    pub agent_info: Value,
+    pub auth_methods: Vec<AuthMethodInfo>,
+    pub init_info: Option<SessionInitInfo>,
+    pub cwd: PathBuf,
+    recent_stderr: Arc<Mutex<VecDeque<String>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AcpEvent {
-    TextDelta { text: String },
-    ThinkingDelta { text: String },
-    ToolCall { name: String, input: Value },
-    ToolResult { name: String, output: Value },
-    Completed { full_text: String },
-    RawNotification { method: String, params: Value },
+    TextDelta {
+        text: String,
+    },
+    ThinkingDelta {
+        text: String,
+    },
+    ToolCall {
+        tool_call_id: String,
+        title: String,
+        kind: Option<String>,
+        status: String,
+        input: Value,
+    },
+    ToolCallUpdate {
+        tool_call_id: String,
+        status: Option<String>,
+        title: Option<String>,
+        output: Value,
+    },
+    Usage {
+        usage: TokenUsage,
+    },
+    Completed {
+        full_text: String,
+        stop_reason: String,
+    },
+    RawNotification {
+        method: String,
+        params: Value,
+    },
 }
 
 impl AcpSession {
@@ -71,13 +560,40 @@ impl AcpSession {
             .envs(&spec.env)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit());
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
 
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed spawning ACP agent `{}`", spec.program))?;
         let stdin = child.stdin.take().context("missing ACP stdin")?;
         let stdout = BufReader::new(child.stdout.take().context("missing ACP stdout")?);
+        let stderr = child.stderr.take().context("missing ACP stderr")?;
+
+        let recent_stderr = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
+        let stderr_buf = Arc::clone(&recent_stderr);
+        let prog_name = spec.program.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim_end();
+                        if !trimmed.is_empty() {
+                            tracing::debug!(program = %prog_name, stderr = %trimmed, "ACP stderr");
+                            let mut q = stderr_buf.lock().unwrap();
+                            if q.len() >= MAX_STDERR_LINES {
+                                q.pop_front();
+                            }
+                            q.push_back(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        });
 
         Ok(Self {
             child,
@@ -85,30 +601,77 @@ impl AcpSession {
             stdout,
             next_id: 1,
             session_id: None,
+            agent_capabilities: Value::Null,
+            agent_info: Value::Null,
+            auth_methods: Vec::new(),
+            init_info: None,
+            cwd: cwd.to_path_buf(),
+            recent_stderr,
         })
     }
 
-    pub async fn initialize(&mut self) -> Result<Value> {
-        self.rpc_call(
-            "initialize",
-            serde_json::json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {
-                    "fs": { "readTextFile": true, "writeTextFile": true },
-                    "terminal": true
-                },
-                "clientInfo": {
-                    "name": "args0",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }),
-        )
-        .await
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 
-    pub async fn new_session(&mut self, cwd: &Path) -> Result<String> {
+    pub fn supports_load_session(&self) -> bool {
+        self.agent_capabilities
+            .get("loadSession")
+            .and_then(Value::as_bool)
+            == Some(true)
+            || self
+                .agent_capabilities
+                .get("load_session")
+                .and_then(Value::as_bool)
+                == Some(true)
+            || self
+                .agent_capabilities
+                .pointer("/sessionCapabilities/load")
+                .is_some()
+            || self
+                .agent_capabilities
+                .pointer("/session_capabilities/load")
+                .is_some()
+    }
+
+    pub fn supports_close_session(&self) -> bool {
+        self.agent_capabilities
+            .pointer("/sessionCapabilities/close")
+            .is_some()
+            || self
+                .agent_capabilities
+                .pointer("/session_capabilities/close")
+                .is_some()
+    }
+
+    pub async fn initialize(&mut self) -> Result<Value> {
+        // Leave `fs` and `terminal` unadvertised so ACP agents execute tools directly
+        // inside our isolated worktree `cwd` instead of issuing client-side fs/terminal RPCs.
         let res = self
             .rpc_call(
+                "initialize",
+                serde_json::json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {
+                        "name": "args0",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            )
+            .await?;
+        self.agent_capabilities = res
+            .get("agentCapabilities")
+            .cloned()
+            .unwrap_or(Value::Null);
+        self.agent_info = res.get("agentInfo").cloned().unwrap_or(Value::Null);
+        self.auth_methods = parse_auth_methods(&res);
+        Ok(res)
+    }
+
+    pub async fn new_session_detailed(&mut self, cwd: &Path) -> Result<SessionInitInfo> {
+        let (res, pending_cfg) = self
+            .rpc_call_with_updates(
                 "session/new",
                 serde_json::json!({
                     "cwd": cwd.to_string_lossy(),
@@ -121,14 +684,279 @@ impl AcpSession {
             .and_then(Value::as_str)
             .context("ACP session/new missing sessionId")?
             .to_string();
-        self.session_id = Some(sid.clone());
-        Ok(sid)
+        let mut info = parse_session_init_info(&res, pending_cfg.as_ref());
+        info.session_id = sid.clone();
+        self.session_id = Some(sid);
+        self.cwd = cwd.to_path_buf();
+        self.init_info = Some(info.clone());
+        Ok(info)
     }
 
-    /// Sends a prompt turn and streams `AcpEvent` updates through `on_event`.
-    pub async fn prompt<F>(&mut self, text: &str, mut on_event: F) -> Result<String>
+    pub async fn new_session(&mut self, cwd: &Path) -> Result<String> {
+        let info = self.new_session_detailed(cwd).await?;
+        Ok(info.session_id)
+    }
+
+    pub async fn load_session(&mut self, session_id: &str, cwd: &Path) -> Result<bool> {
+        match self
+            .rpc_call_with_updates(
+                "session/load",
+                serde_json::json!({
+                    "sessionId": session_id,
+                    "cwd": cwd.to_string_lossy(),
+                    "mcpServers": []
+                }),
+            )
+            .await
+        {
+            Ok((res, pending_cfg)) => {
+                let resolved_sid = res
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(session_id)
+                    .to_string();
+                let mut info = parse_session_init_info(&res, pending_cfg.as_ref());
+                info.session_id = resolved_sid.clone();
+                self.session_id = Some(resolved_sid);
+                self.cwd = cwd.to_path_buf();
+                self.init_info = Some(info);
+                Ok(true)
+            }
+            Err(err) => {
+                tracing::warn!(session_id = %session_id, error = %err, "ACP session/load failed; falling back to new session");
+                Ok(false)
+            }
+        }
+    }
+
+    pub async fn set_config_option(
+        &mut self,
+        config_id: &str,
+        value: Value,
+    ) -> Result<Option<Vec<AgentConfigOption>>> {
+        let sid = self
+            .session_id
+            .clone()
+            .context("ACP session not initialized (call new_session first)")?;
+        let (res, pending_cfg) = self
+            .rpc_call_with_updates(
+                "session/set_config_option",
+                serde_json::json!({
+                    "sessionId": sid,
+                    "configId": config_id,
+                    "value": value,
+                }),
+            )
+            .await?;
+
+        let raw_opts = res
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+            .or_else(|| pending_cfg.as_ref().and_then(Value::as_array));
+
+        if let Some(arr) = raw_opts {
+            let parsed = parse_config_options(arr);
+            let mut info = self.init_info.take().unwrap_or_else(|| SessionInitInfo {
+                session_id: sid.clone(),
+                ..Default::default()
+            });
+            info.config_options = parsed.clone();
+            merge_config_options_into_models_and_modes(&mut info);
+            self.init_info = Some(info);
+            return Ok(Some(parsed));
+        }
+
+        if let Some(ref mut info) = self.init_info {
+            if let Some(opt) = info.config_options.iter_mut().find(|o| o.id == config_id) {
+                opt.current_value = value;
+            }
+            merge_config_options_into_models_and_modes(info);
+        }
+        Ok(None)
+    }
+
+    pub async fn try_set_model(&mut self, model: &str) {
+        let Some(sid) = self.session_id.clone() else {
+            return;
+        };
+        if let Err(err) = self
+            .rpc_call(
+                "session/set_model",
+                serde_json::json!({
+                    "sessionId": sid,
+                    "modelId": model,
+                }),
+            )
+            .await
+        {
+            tracing::warn!(model = %model, error = %err, "ACP session/set_model unsupported or failed");
+        } else if let Some(ref mut info) = self.init_info {
+            info.current_model_id = Some(model.to_string());
+        }
+    }
+
+    pub async fn try_set_mode(&mut self, mode_id: &str) {
+        let Some(sid) = self.session_id.clone() else {
+            return;
+        };
+        if let Err(err) = self
+            .rpc_call(
+                "session/set_mode",
+                serde_json::json!({
+                    "sessionId": sid,
+                    "modeId": mode_id,
+                }),
+            )
+            .await
+        {
+            tracing::warn!(mode_id = %mode_id, error = %err, "ACP session/set_mode unsupported or failed");
+        } else if let Some(ref mut info) = self.init_info {
+            info.current_mode_id = Some(mode_id.to_string());
+        }
+    }
+
+    /// Applies a `Role`'s `model`, `agent_mode`, `thinking_level`, and `acp_config`
+    /// overrides via ACP `session/set_config_option` (falling back to
+    /// `session/set_model` / `session/set_mode` when needed).
+    pub async fn apply_role_config(&mut self, role: &Role) -> Option<SessionInitInfo> {
+        if let Some(model) = role.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let model_cid = self
+                .init_info
+                .as_ref()
+                .and_then(|info| find_model_config_option(&info.config_options))
+                .map(|o| o.id.clone());
+            if let Some(cid) = model_cid {
+                if let Err(err) = self
+                    .set_config_option(&cid, Value::String(model.to_string()))
+                    .await
+                {
+                    tracing::warn!(config_id = %cid, model = %model, error = %err, "set_config_option for model failed; trying session/set_model");
+                    self.try_set_model(model).await;
+                }
+            } else {
+                self.try_set_model(model).await;
+            }
+        }
+
+        if let Some(mode) = role
+            .agent_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mode_cid = self
+                .init_info
+                .as_ref()
+                .and_then(|info| find_mode_config_option(&info.config_options))
+                .map(|o| o.id.clone());
+            if let Some(cid) = mode_cid {
+                if let Err(err) = self
+                    .set_config_option(&cid, Value::String(mode.to_string()))
+                    .await
+                {
+                    tracing::warn!(config_id = %cid, mode = %mode, error = %err, "set_config_option for mode failed; trying session/set_mode");
+                    self.try_set_mode(mode).await;
+                }
+            } else {
+                self.try_set_mode(mode).await;
+            }
+        }
+
+        if let Some(level) = role
+            .thinking_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let thinking_cid = match self.init_info.as_ref() {
+                Some(info) => {
+                    if let Some(opt) = extract_thinking_option(&info.config_options) {
+                        Some(opt.id.clone())
+                    } else if info.config_options.is_empty() {
+                        Some("thought_level".to_string())
+                    } else {
+                        tracing::debug!(
+                            level = %level,
+                            "Skipping thinking_level: active model exposes no thought_level config option"
+                        );
+                        None
+                    }
+                }
+                None => Some("thought_level".to_string()),
+            };
+            if let Some(thinking_cid) = thinking_cid {
+                if let Err(err) = self
+                    .set_config_option(&thinking_cid, Value::String(level.to_string()))
+                    .await
+                {
+                    tracing::warn!(config_id = %thinking_cid, level = %level, error = %err, "ACP thinking level config failed");
+                }
+            }
+        }
+
+        if !role.acp_config.is_empty() {
+            let mut keys: Vec<&String> = role.acp_config.keys().collect();
+            keys.sort();
+            for k in keys {
+                if let Some(val) = role.acp_config.get(k) {
+                    if let Err(err) = self.set_config_option(k, val.clone()).await {
+                        tracing::warn!(config_id = %k, value = %val, error = %err, "ACP extra config override failed");
+                    }
+                }
+            }
+        }
+
+        self.init_info.clone()
+    }
+
+    pub async fn close_session(&mut self) {
+        if !self.supports_close_session() {
+            return;
+        }
+        if let Some(sid) = self.session_id.take() {
+            let _ = self
+                .rpc_call(
+                    "session/close",
+                    serde_json::json!({
+                        "sessionId": sid
+                    }),
+                )
+                .await;
+        }
+    }
+
+    pub async fn cancel(&mut self) -> Result<()> {
+        if let Some(sid) = self.session_id.clone() {
+            self.send_cancel(&sid).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_cancel(&mut self, session_id: &str) -> Result<()> {
+        self.write_json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": {
+                "sessionId": session_id
+            }
+        }))
+        .await
+    }
+
+    /// Sends a prompt turn, streams `AcpEvent` updates, handles agent-to-client
+    /// `session/request_permission` calls, and honors `cancel_rx`.
+    pub async fn prompt<F, P, PFut>(
+        &mut self,
+        text: &str,
+        mut cancel_rx: watch::Receiver<bool>,
+        mut on_event: F,
+        mut on_permission: P,
+    ) -> Result<PromptOutcome>
     where
         F: FnMut(AcpEvent),
+        P: FnMut(PermissionRequest) -> PFut,
+        PFut: Future<Output = PermissionDecision>,
     {
         let sid = self
             .session_id
@@ -149,63 +977,159 @@ impl AcpSession {
         self.write_json(&req).await?;
 
         let mut full_text = String::new();
+        let mut last_usage: Option<TokenUsage> = None;
         let mut line = String::new();
+        let mut cancel_sent = false;
+        let mut cancel_deadline: Option<tokio::time::Instant> = None;
+
         loop {
-            line.clear();
-            let n = self.stdout.read_line(&mut line).await?;
-            if n == 0 {
-                anyhow::bail!("ACP agent exited before completing prompt");
+            if !cancel_sent && *cancel_rx.borrow() {
+                cancel_sent = true;
+                let _ = self.send_cancel(&sid).await;
+                cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
             }
+
+            line.clear();
+            let read_res = if let Some(deadline) = cancel_deadline {
+                match tokio::time::timeout_at(deadline, self.stdout.read_line(&mut line)).await {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        let stop_reason = "cancelled".to_string();
+                        on_event(AcpEvent::Completed {
+                            full_text: full_text.clone(),
+                            stop_reason: stop_reason.clone(),
+                        });
+                        return Ok(PromptOutcome {
+                            full_text,
+                            stop_reason,
+                            usage: last_usage,
+                        });
+                    }
+                }
+            } else {
+                tokio::select! {
+                    res = self.stdout.read_line(&mut line) => res?,
+                    changed = cancel_rx.changed() => {
+                        if changed.is_ok() && *cancel_rx.borrow() && !cancel_sent {
+                            cancel_sent = true;
+                            let _ = self.send_cancel(&sid).await;
+                            cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                        }
+                        continue;
+                    }
+                }
+            };
+
+            if read_res == 0 {
+                if cancel_sent {
+                    let stop_reason = "cancelled".to_string();
+                    on_event(AcpEvent::Completed {
+                        full_text: full_text.clone(),
+                        stop_reason: stop_reason.clone(),
+                    });
+                    return Ok(PromptOutcome {
+                        full_text,
+                        stop_reason,
+                        usage: last_usage,
+                    });
+                }
+                let tail = self.stderr_tail();
+                if tail.is_empty() {
+                    anyhow::bail!("ACP agent exited before completing prompt");
+                } else {
+                    anyhow::bail!("ACP agent exited before completing prompt (stderr: {tail})");
+                }
+            }
+
             let msg: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
 
-            if msg.get("id").and_then(Value::as_u64) == Some(id) {
+            // Disambiguate JSON-RPC response vs agent-to-client request:
+            // A response has NO `method` field, whereas an agent-to-client request HAS `method`.
+            if msg.get("method").is_none() && msg.get("id").and_then(Value::as_u64) == Some(id) {
                 if let Some(err) = msg.get("error") {
                     anyhow::bail!("ACP error: {err}");
                 }
+                let result = msg.get("result").cloned().unwrap_or(Value::Null);
+                let stop_reason = result
+                    .get("stopReason")
+                    .and_then(Value::as_str)
+                    .unwrap_or(if cancel_sent { "cancelled" } else { "end_turn" })
+                    .to_string();
+                if let Some(u) = parse_usage_from_result(&result) {
+                    last_usage = Some(u.clone());
+                    on_event(AcpEvent::Usage { usage: u });
+                }
                 on_event(AcpEvent::Completed {
                     full_text: full_text.clone(),
+                    stop_reason: stop_reason.clone(),
                 });
-                return Ok(full_text);
+                return Ok(PromptOutcome {
+                    full_text,
+                    stop_reason,
+                    usage: last_usage,
+                });
             }
 
             if let Some(method) = msg.get("method").and_then(Value::as_str) {
                 let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                if method == "session/update" {
-                    if let Some(update) = params.get("update") {
-                        let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
-                        match kind {
-                            "agent_message_chunk" => {
-                                if let Some(t) = update
-                                    .pointer("/content/text")
-                                    .and_then(Value::as_str)
-                                {
-                                    full_text.push_str(t);
-                                    on_event(AcpEvent::TextDelta {
-                                        text: t.to_string(),
-                                    });
+                if let Some(req_id) = msg.get("id").filter(|v| !v.is_null()).cloned() {
+                    // Agent-to-client JSON-RPC request (must receive a response with matching `req_id`).
+                    if method == "session/request_permission" {
+                        let perm_req = parse_permission_request(&params);
+                        let decision = if *cancel_rx.borrow() {
+                            PermissionDecision::Cancelled
+                        } else {
+                            tokio::select! {
+                                d = on_permission(perm_req) => d,
+                                changed = cancel_rx.changed() => {
+                                    if changed.is_ok() && *cancel_rx.borrow() && !cancel_sent {
+                                        cancel_sent = true;
+                                        let _ = self.send_cancel(&sid).await;
+                                        cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                                    }
+                                    PermissionDecision::Cancelled
                                 }
                             }
-                            "agent_thought_chunk" => {
-                                if let Some(t) = update
-                                    .pointer("/content/text")
-                                    .and_then(Value::as_str)
-                                {
-                                    on_event(AcpEvent::ThinkingDelta {
-                                        text: t.to_string(),
-                                    });
+                        };
+                        let outcome = match decision {
+                            PermissionDecision::Selected { option_id } => serde_json::json!({
+                                "outcome": {
+                                    "outcome": "selected",
+                                    "optionId": option_id
                                 }
+                            }),
+                            PermissionDecision::Cancelled => serde_json::json!({
+                                "outcome": {
+                                    "outcome": "cancelled"
+                                }
+                            }),
+                        };
+                        self.write_json(&serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": outcome
+                        }))
+                        .await?;
+                    } else {
+                        self.write_json(&serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": format!("Method `{method}` not supported by args0 client")
                             }
-                            _ => {
-                                on_event(AcpEvent::RawNotification {
-                                    method: method.to_string(),
-                                    params,
-                                });
-                            }
-                        }
+                        }))
+                        .await?;
                     }
+                    continue;
+                }
+
+                // Notification (no `id`).
+                if method == "session/update" {
+                    handle_session_update(&params, &mut full_text, &mut last_usage, &mut on_event);
                 } else {
                     on_event(AcpEvent::RawNotification {
                         method: method.to_string(),
@@ -217,6 +1141,15 @@ impl AcpSession {
     }
 
     async fn rpc_call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let (res, _) = self.rpc_call_with_updates(method, params).await?;
+        Ok(res)
+    }
+
+    async fn rpc_call_with_updates(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<(Value, Option<Value>)> {
         let id = self.next_id;
         self.next_id += 1;
         let req = serde_json::json!({
@@ -227,22 +1160,72 @@ impl AcpSession {
         });
         self.write_json(&req).await?;
 
+        let mut pending_config_updates: Option<Value> = None;
         let mut line = String::new();
         loop {
             line.clear();
             let n = self.stdout.read_line(&mut line).await?;
             if n == 0 {
-                anyhow::bail!("ACP process closed stdout during `{method}`");
+                let tail = self.stderr_tail();
+                if tail.is_empty() {
+                    anyhow::bail!("ACP process closed stdout during `{method}`");
+                } else {
+                    anyhow::bail!("ACP process closed stdout during `{method}` (stderr: {tail})");
+                }
             }
             let msg: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            if msg.get("id").and_then(Value::as_u64) == Some(id) {
+
+            if msg.get("method").is_none() && msg.get("id").and_then(Value::as_u64) == Some(id) {
                 if let Some(err) = msg.get("error") {
                     anyhow::bail!("ACP `{method}` error: {err}");
                 }
-                return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                return Ok((
+                    msg.get("result").cloned().unwrap_or(Value::Null),
+                    pending_config_updates,
+                ));
+            }
+
+            if msg.get("method").and_then(Value::as_str) == Some("session/update")
+                && msg.get("id").is_none()
+            {
+                if let Some(update) = msg.pointer("/params/update") {
+                    if update.get("sessionUpdate").and_then(Value::as_str)
+                        == Some("config_option_update")
+                    {
+                        if let Some(opts) = update.get("configOptions") {
+                            pending_config_updates = Some(opts.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Defensively respond to any unexpected agent-to-client requests so RPC never deadlocks.
+            if let (Some(req_method), Some(req_id)) = (
+                msg.get("method").and_then(Value::as_str),
+                msg.get("id").filter(|v| !v.is_null()).cloned(),
+            ) {
+                if req_method == "session/request_permission" {
+                    self.write_json(&serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": { "outcome": { "outcome": "cancelled" } }
+                    }))
+                    .await?;
+                } else {
+                    self.write_json(&serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("Method `{req_method}` not supported by args0 client")
+                        }
+                    }))
+                    .await?;
+                }
             }
         }
     }
@@ -255,8 +1238,1215 @@ impl AcpSession {
         Ok(())
     }
 
+    fn stderr_tail(&self) -> String {
+        let q = self.recent_stderr.lock().unwrap();
+        q.iter().cloned().collect::<Vec<_>>().join(" | ")
+    }
+
     pub async fn shutdown(mut self) -> Result<()> {
         let _ = self.child.kill().await;
         Ok(())
+    }
+}
+
+/// Probes an external ACP adapter subprocess (`initialize` -> `session/new` -> optional
+/// `session/set_config_option` overrides -> `session/close`) to extract its exact
+/// advertised models, thinking/reasoning levels, modes, and config options.
+pub async fn probe_provider_catalog(
+    provider_name: &str,
+    spec: &AcpCommandSpec,
+    cwd: &Path,
+    config_overrides: &HashMap<String, Value>,
+    timeout: Duration,
+) -> ProviderCatalog {
+    let started = std::time::Instant::now();
+    if !binary_exists(&spec.program) {
+        let mut cat = ProviderCatalog::unprobed(provider_name, &spec.program, false);
+        cat.probed = true;
+        cat.error = Some(format!("Binary `{}` not found in PATH", spec.program));
+        return cat;
+    }
+
+    let fut = async {
+        let mut session = AcpSession::spawn(spec, cwd).await?;
+        session.initialize().await?;
+
+        if let Err(err) = session.new_session_detailed(cwd).await {
+            let mut cat = ProviderCatalog::unprobed(provider_name, &spec.program, true);
+            cat.probed = true;
+            cat.agent_name = session
+                .agent_info
+                .get("name")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            cat.agent_version = session
+                .agent_info
+                .get("version")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            cat.auth_methods = session.auth_methods.clone();
+            cat.latency_ms = Some(started.elapsed().as_millis() as u64);
+            cat.error = Some(err.to_string());
+            let _ = session.shutdown().await;
+            return Ok::<ProviderCatalog, anyhow::Error>(cat);
+        }
+
+        if !config_overrides.is_empty() {
+            // Apply model selection overrides first so model-dependent options (e.g. thought_level)
+            // reflect the chosen model.
+            let model_cid = session
+                .init_info
+                .as_ref()
+                .and_then(|i| find_model_config_option(&i.config_options))
+                .map(|o| o.id.clone());
+            let mut ordered: Vec<(&String, &Value)> = config_overrides.iter().collect();
+            ordered.sort_by_key(|(k, _)| {
+                let is_model = model_cid.as_deref() == Some(k.as_str())
+                    || k.eq_ignore_ascii_case("model")
+                    || k.eq_ignore_ascii_case("models");
+                if is_model {
+                    (0, k.as_str())
+                } else {
+                    (1, k.as_str())
+                }
+            });
+            for (cid, val) in ordered {
+                if let Err(err) = session.set_config_option(cid, val.clone()).await {
+                    tracing::warn!(provider = %provider_name, config_id = %cid, error = %err, "probe set_config_option failed");
+                }
+            }
+        }
+
+        let init = session.init_info.clone().unwrap_or_default();
+        let mut catalog =
+            ProviderCatalog::from_session_init(provider_name, &spec.program, &session.agent_info, &init);
+        catalog.auth_methods = session.auth_methods.clone();
+        catalog.latency_ms = Some(started.elapsed().as_millis() as u64);
+        session.close_session().await;
+        let _ = session.shutdown().await;
+        Ok::<ProviderCatalog, anyhow::Error>(catalog)
+    };
+
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(cat)) => cat,
+        Ok(Err(err)) => {
+            let mut cat = ProviderCatalog::unprobed(provider_name, &spec.program, true);
+            cat.probed = true;
+            cat.latency_ms = Some(started.elapsed().as_millis() as u64);
+            cat.error = Some(err.to_string());
+            cat
+        }
+        Err(_) => {
+            let mut cat = ProviderCatalog::unprobed(provider_name, &spec.program, true);
+            cat.probed = true;
+            cat.latency_ms = Some(started.elapsed().as_millis() as u64);
+            cat.error = Some(format!(
+                "Timed out probing `{}` after {}s",
+                spec.program,
+                timeout.as_secs()
+            ));
+            cat
+        }
+    }
+}
+
+fn parse_auth_methods(init_result: &Value) -> Vec<AuthMethodInfo> {
+    let Some(arr) = init_result.get("authMethods").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?.to_string();
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(&id)
+                .to_string();
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            Some(AuthMethodInfo {
+                id,
+                name,
+                description,
+            })
+        })
+        .collect()
+}
+
+pub fn parse_session_init_info(
+    result: &Value,
+    pending_config_updates: Option<&Value>,
+) -> SessionInitInfo {
+    let session_id = result
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let raw_cfg = result
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .or_else(|| pending_config_updates.and_then(Value::as_array));
+
+    let config_options = raw_cfg
+        .map(|arr| parse_config_options(arr))
+        .unwrap_or_default();
+
+    let mut models = Vec::new();
+    let mut current_model_id = None;
+    if let Some(models_obj) = result.get("models") {
+        current_model_id = models_obj
+            .get("currentModelId")
+            .or_else(|| models_obj.get("current_model_id"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if let Some(arr) = models_obj
+            .get("availableModels")
+            .or_else(|| models_obj.get("available_models"))
+            .and_then(Value::as_array)
+        {
+            for item in arr {
+                let Some(mid) = item
+                    .get("modelId")
+                    .or_else(|| item.get("model_id"))
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(mid)
+                    .to_string();
+                let description = item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let group = item
+                    .get("group")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                models.push(AgentModelInfo {
+                    model_id: mid.to_string(),
+                    name,
+                    description,
+                    group,
+                });
+            }
+        }
+    }
+
+    let mut modes = Vec::new();
+    let mut current_mode_id = None;
+    if let Some(modes_obj) = result.get("modes") {
+        current_mode_id = modes_obj
+            .get("currentModeId")
+            .or_else(|| modes_obj.get("current_mode_id"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if let Some(arr) = modes_obj
+            .get("availableModes")
+            .or_else(|| modes_obj.get("available_modes"))
+            .and_then(Value::as_array)
+        {
+            for item in arr {
+                let Some(id) = item.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(id)
+                    .to_string();
+                let description = item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                modes.push(AgentModeInfo {
+                    id: id.to_string(),
+                    name,
+                    description,
+                });
+            }
+        }
+    }
+
+    let mut info = SessionInitInfo {
+        session_id,
+        config_options,
+        models,
+        current_model_id,
+        modes,
+        current_mode_id,
+    };
+    merge_config_options_into_models_and_modes(&mut info);
+    info
+}
+
+fn merge_config_options_into_models_and_modes(info: &mut SessionInitInfo) {
+    if let Some(model_opt) = find_model_config_option(&info.config_options) {
+        if !model_opt.options.is_empty() {
+            if let Some(cur) = value_as_option_str(&model_opt.current_value) {
+                info.current_model_id = Some(cur);
+            }
+            info.models = model_opt
+                .options
+                .iter()
+                .map(|ch| AgentModelInfo {
+                    model_id: ch.value.clone(),
+                    name: ch.name.clone(),
+                    description: ch.description.clone(),
+                    group: ch.group.clone(),
+                })
+                .collect();
+        }
+    }
+
+    if let Some(mode_opt) = find_mode_config_option(&info.config_options) {
+        if !mode_opt.options.is_empty() {
+            if let Some(cur) = value_as_option_str(&mode_opt.current_value) {
+                info.current_mode_id = Some(cur);
+            }
+            info.modes = mode_opt
+                .options
+                .iter()
+                .map(|ch| AgentModeInfo {
+                    id: ch.value.clone(),
+                    name: ch.name.clone(),
+                    description: ch.description.clone(),
+                })
+                .collect();
+        }
+    }
+}
+
+pub fn parse_config_options(arr: &[Value]) -> Vec<AgentConfigOption> {
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(id)
+            .to_string();
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let category = item
+            .get("category")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let current_value = item
+            .get("currentValue")
+            .or_else(|| item.get("current_value"))
+            .cloned()
+            .unwrap_or(Value::Null);
+
+        let mut options = Vec::new();
+        if let Some(opt_arr) = item.get("options").and_then(Value::as_array) {
+            for entry in opt_arr {
+                if let Some(sub) = entry.get("options").and_then(Value::as_array) {
+                    let group_name = entry
+                        .get("group")
+                        .or_else(|| entry.get("name"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    for sub_entry in sub {
+                        if let Some(choice) = parse_flat_choice(sub_entry, group_name.clone()) {
+                            options.push(choice);
+                        }
+                    }
+                } else if let Some(choice) = parse_flat_choice(
+                    entry,
+                    entry
+                        .get("group")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                ) {
+                    options.push(choice);
+                }
+            }
+        }
+
+        let option_type = item
+            .get("type")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                if !options.is_empty() {
+                    "select".to_string()
+                } else if current_value.is_boolean() {
+                    "boolean".to_string()
+                } else {
+                    "string".to_string()
+                }
+            });
+
+        out.push(AgentConfigOption {
+            id: id.to_string(),
+            name,
+            description,
+            category,
+            option_type,
+            current_value,
+            options,
+        });
+    }
+    out
+}
+
+fn parse_flat_choice(entry: &Value, group: Option<String>) -> Option<AgentConfigChoice> {
+    let val_raw = entry.get("value").or_else(|| entry.get("id"))?;
+    let value = value_as_option_str(val_raw)?;
+    let name = entry
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(&value)
+        .to_string();
+    let description = entry
+        .get("description")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    Some(AgentConfigChoice {
+        value,
+        name,
+        description,
+        group,
+    })
+}
+
+fn value_as_option_str(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        Some(s.to_string())
+    } else if let Some(b) = v.as_bool() {
+        Some(b.to_string())
+    } else if let Some(n) = v.as_i64() {
+        Some(n.to_string())
+    } else {
+        v.as_u64().map(|n| n.to_string())
+    }
+}
+
+pub fn find_model_config_option(opts: &[AgentConfigOption]) -> Option<&AgentConfigOption> {
+    opts.iter()
+        .find(|o| o.category.as_deref() == Some("model"))
+        .or_else(|| {
+            opts.iter()
+                .find(|o| o.id.eq_ignore_ascii_case("model") || o.id.eq_ignore_ascii_case("models"))
+        })
+}
+
+pub fn find_mode_config_option(opts: &[AgentConfigOption]) -> Option<&AgentConfigOption> {
+    opts.iter()
+        .find(|o| o.category.as_deref() == Some("mode"))
+        .or_else(|| opts.iter().find(|o| o.id.eq_ignore_ascii_case("mode")))
+}
+
+pub fn extract_thinking_option(opts: &[AgentConfigOption]) -> Option<&AgentConfigOption> {
+    opts.iter()
+        .find(|o| o.category.as_deref() == Some("thought_level"))
+        .or_else(|| {
+            opts.iter().find(|o| {
+                let id_l = o.id.to_ascii_lowercase();
+                id_l.contains("thought")
+                    || id_l.contains("thinking")
+                    || id_l.contains("reasoning")
+                    || id_l.contains("effort")
+            })
+        })
+}
+
+fn handle_session_update<F>(
+    params: &Value,
+    full_text: &mut String,
+    last_usage: &mut Option<TokenUsage>,
+    on_event: &mut F,
+) where
+    F: FnMut(AcpEvent),
+{
+    let Some(update) = params.get("update") else {
+        on_event(AcpEvent::RawNotification {
+            method: "session/update".into(),
+            params: params.clone(),
+        });
+        return;
+    };
+
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match kind {
+        "agent_message_chunk" => {
+            if let Some(t) = extract_update_text(update) {
+                full_text.push_str(&t);
+                on_event(AcpEvent::TextDelta { text: t });
+            }
+        }
+        "agent_thought_chunk" => {
+            if let Some(t) = extract_update_text(update) {
+                on_event(AcpEvent::ThinkingDelta { text: t });
+            }
+        }
+        "tool_call" => {
+            let tool_call_id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let title = update
+                .get("title")
+                .or_else(|| update.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let tool_kind = update
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let status = update
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending")
+                .to_string();
+            let input = update
+                .get("rawInput")
+                .or_else(|| update.get("input"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            on_event(AcpEvent::ToolCall {
+                tool_call_id,
+                title,
+                kind: tool_kind,
+                status,
+                input,
+            });
+        }
+        "tool_call_update" => {
+            let tool_call_id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let status = update
+                .get("status")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let title = update
+                .get("title")
+                .or_else(|| update.get("name"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let output = update
+                .get("rawOutput")
+                .or_else(|| update.get("content"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            on_event(AcpEvent::ToolCallUpdate {
+                tool_call_id,
+                status,
+                title,
+                output,
+            });
+        }
+        "usage_update" => {
+            if let Some(u) = parse_usage_obj(update) {
+                *last_usage = Some(u.clone());
+                on_event(AcpEvent::Usage { usage: u });
+            }
+        }
+        _ => {
+            on_event(AcpEvent::RawNotification {
+                method: "session/update".into(),
+                params: params.clone(),
+            });
+        }
+    }
+}
+
+fn extract_update_text(update: &Value) -> Option<String> {
+    if let Some(s) = update.pointer("/content/text").and_then(Value::as_str) {
+        return Some(s.to_string());
+    }
+    if let Some(arr) = update.get("content").and_then(Value::as_array) {
+        let mut combined = String::new();
+        for item in arr {
+            if let Some(t) = item.get("text").and_then(Value::as_str) {
+                combined.push_str(t);
+            }
+        }
+        if !combined.is_empty() {
+            return Some(combined);
+        }
+    }
+    None
+}
+
+fn parse_permission_request(params: &Value) -> PermissionRequest {
+    let tool_call = params.get("toolCall").cloned().unwrap_or(Value::Null);
+    let options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|opt| {
+                    let option_id = opt.get("optionId").and_then(Value::as_str)?.to_string();
+                    let name = opt
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&option_id)
+                        .to_string();
+                    let kind = opt
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("allow_once")
+                        .to_string();
+                    Some(PermissionOption {
+                        option_id,
+                        name,
+                        kind,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    PermissionRequest { tool_call, options }
+}
+
+fn parse_usage_from_result(result: &Value) -> Option<TokenUsage> {
+    if let Some(u) = result.get("usage").and_then(parse_usage_obj) {
+        return Some(u);
+    }
+    if let Some(u) = result
+        .pointer("/_meta/antigravity/turnUsage")
+        .and_then(parse_usage_obj)
+    {
+        return Some(u);
+    }
+    if let Some(u) = result.get("_meta").and_then(parse_usage_obj) {
+        return Some(u);
+    }
+    None
+}
+
+fn parse_usage_obj(obj: &Value) -> Option<TokenUsage> {
+    let input_tokens = obj
+        .get("inputTokens")
+        .or_else(|| obj.get("input_tokens"))
+        .or_else(|| obj.get("used"))
+        .and_then(Value::as_u64);
+    let output_tokens = obj
+        .get("outputTokens")
+        .or_else(|| obj.get("output_tokens"))
+        .and_then(Value::as_u64);
+    let cached_tokens = obj
+        .get("cachedReadTokens")
+        .or_else(|| obj.get("cachedTokens"))
+        .or_else(|| obj.get("cached_tokens"))
+        .and_then(Value::as_u64);
+
+    if input_tokens.is_none() && output_tokens.is_none() && cached_tokens.is_none() {
+        return None;
+    }
+    Some(TokenUsage {
+        input_tokens: input_tokens.unwrap_or(0),
+        output_tokens: output_tokens.unwrap_or(0),
+        cached_tokens: cached_tokens.unwrap_or(0),
+        saved_tokens_estimate: 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use args0_core::models::{GitPolicy, RoleClass, SessionMode};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use uuid::Uuid;
+
+    fn write_mock_acp_script(dir: &Path) -> PathBuf {
+        let script_path = dir.join("mock_acp.py");
+        let script = r#"import json, os, sys
+
+state = {
+    "model": "gemini-2.5-pro",
+    "thought_level": "medium",
+    "mode": "code",
+    "fast_mode": False,
+}
+
+def build_config_options():
+    if state["model"] == "orchestrator-neon":
+        thought_choices = [
+            {"value": "low", "name": "Low"},
+            {"value": "high", "name": "High"},
+            {"value": "max", "name": "Max"},
+        ]
+    else:
+        thought_choices = [
+            {"value": "low", "name": "Low"},
+            {"value": "medium", "name": "Medium"},
+            {"value": "high", "name": "High"},
+        ]
+    return [
+        {
+            "id": "models",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": state["model"],
+            "options": [
+                {
+                    "group": "Antigravity Modes",
+                    "options": [
+                        {"value": "orchestrator-neon", "name": "Orchestrator (Neon)", "description": "Multi-step planning + execution"},
+                    ],
+                },
+                {
+                    "group": "Gemini",
+                    "options": [
+                        {"value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"},
+                    ],
+                },
+            ],
+        },
+        {
+            "id": "thought_level",
+            "name": "Thinking Level",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": state["thought_level"],
+            "options": thought_choices,
+        },
+        {
+            "id": "mode",
+            "name": "Agent Mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": state["mode"],
+            "options": [
+                {"value": "code", "name": "Code"},
+                {"value": "plan", "name": "Plan"},
+            ],
+        },
+        {
+            "id": "fast_mode",
+            "name": "Fast Mode",
+            "category": "speed",
+            "type": "boolean",
+            "currentValue": state["fast_mode"],
+        },
+    ]
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+
+    if method == "initialize":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "Mock ACP", "version": "1.2.3"},
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"load": {}, "close": {}}
+                }
+            }
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": "mock-sess-1",
+                "configOptions": build_config_options(),
+            }
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/set_config_option":
+        cid = msg["params"]["configId"]
+        val = msg["params"]["value"]
+        if cid in ("model", "models"):
+            state["model"] = val
+        elif cid == "thought_level":
+            state["thought_level"] = val
+        elif cid == "mode":
+            state["mode"] = val
+        elif cid == "fast_mode":
+            state["fast_mode"] = val
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"configOptions": build_config_options()}
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/close":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {}
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0]["text"]
+        if "SLEEP" in prompt_text:
+            for cancel_line in sys.stdin:
+                cmsg = json.loads(cancel_line.strip())
+                if cmsg.get("method") == "session/cancel":
+                    sys.stdout.write(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"stopReason": "cancelled"}
+                    }) + "\n")
+                    sys.stdout.flush()
+                    break
+            continue
+
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "mock-sess-1",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"text": "Thinking about edit..."}
+                }
+            }
+        }) + "\n")
+        sys.stdout.flush()
+
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "mock-sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_1",
+                    "title": "Write output.txt",
+                    "kind": "edit",
+                    "status": "pending",
+                    "rawInput": {"path": "output.txt"}
+                }
+            }
+        }) + "\n")
+        sys.stdout.flush()
+
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "mock-sess-1",
+                "toolCall": {"toolCallId": "call_1", "title": "Write output.txt"},
+                "options": [
+                    {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}
+                ]
+            }
+        }) + "\n")
+        sys.stdout.flush()
+
+        perm_resp = json.loads(sys.stdin.readline())
+        assert perm_resp["id"] == 1
+        assert perm_resp["result"]["outcome"]["outcome"] == "selected"
+        assert perm_resp["result"]["outcome"]["optionId"] == "allow_once"
+
+        with open(os.path.join(os.getcwd(), "output.txt"), "w") as f:
+            f.write(f"{state['model']}:{state['thought_level']}:{state['mode']}:{state['fast_mode']}\n")
+
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "mock-sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_1",
+                    "status": "completed",
+                    "rawOutput": "wrote output.txt"
+                }
+            }
+        }) + "\n")
+        sys.stdout.flush()
+
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "mock-sess-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"text": "Done writing output.txt."}
+                }
+            }
+        }) + "\n")
+        sys.stdout.flush()
+
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "mock-sess-1",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "inputTokens": 120,
+                    "outputTokens": 35,
+                    "cachedReadTokens": 40
+                }
+            }
+        }) + "\n")
+        sys.stdout.flush()
+
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"stopReason": "end_turn"}
+        }) + "\n")
+        sys.stdout.flush()
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        script_path
+    }
+
+    #[tokio::test]
+    async fn streams_events_handles_id_collision_permissions_and_cancel() {
+        let dir = std::env::temp_dir().join(format!("args0-acp-client-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = write_mock_acp_script(&dir);
+
+        let spec = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+
+        // 1. Verify probe_provider_catalog discovers models (including grouped Orchestrator),
+        //    modes, thinking levels, and refreshes model-dependent options on override.
+        let base_catalog =
+            probe_provider_catalog("agy", &spec, &dir, &HashMap::new(), Duration::from_secs(5))
+                .await;
+        assert!(base_catalog.available);
+        assert!(base_catalog.probed);
+        assert_eq!(base_catalog.agent_name.as_deref(), Some("Mock ACP"));
+        assert_eq!(base_catalog.models.len(), 2);
+        assert_eq!(base_catalog.models[0].model_id, "orchestrator-neon");
+        assert_eq!(base_catalog.models[0].name, "Orchestrator (Neon)");
+        assert_eq!(
+            base_catalog.models[0].group.as_deref(),
+            Some("Antigravity Modes")
+        );
+        assert_eq!(base_catalog.model_config_id.as_deref(), Some("models"));
+        assert_eq!(
+            base_catalog.thinking_config_id.as_deref(),
+            Some("thought_level")
+        );
+        assert_eq!(base_catalog.thinking_levels.len(), 3);
+        assert_eq!(base_catalog.modes.len(), 2);
+
+        let mut overrides = HashMap::new();
+        overrides.insert("models".into(), Value::String("orchestrator-neon".into()));
+        let neon_catalog =
+            probe_provider_catalog("agy", &spec, &dir, &overrides, Duration::from_secs(5)).await;
+        assert_eq!(
+            neon_catalog.current_model_id.as_deref(),
+            Some("orchestrator-neon")
+        );
+        assert!(neon_catalog
+            .thinking_levels
+            .iter()
+            .any(|t| t.value == "max"));
+
+        // 2. Verify apply_role_config applies model -> mode -> thinking_level -> acp_config
+        //    and streaming + permission + cancel continue working cleanly.
+        let mut session = AcpSession::spawn(&spec, &dir).await.unwrap();
+        session.initialize().await.unwrap();
+        assert!(session.supports_load_session());
+        let init = session.new_session_detailed(&dir).await.unwrap();
+        assert_eq!(init.session_id, "mock-sess-1");
+
+        let mut extra = HashMap::new();
+        extra.insert("fast_mode".into(), Value::Bool(true));
+        let role = Role {
+            name: "Proposer".into(),
+            provider: AcpProvider::Agy,
+            model: Some("orchestrator-neon".into()),
+            thinking_level: Some("max".into()),
+            agent_mode: Some("plan".into()),
+            acp_config: extra,
+            role_class: RoleClass::Worker,
+            default_mode: SessionMode::Continue,
+            git_policy: GitPolicy::ReviewGated,
+            kernel_access: true,
+            want_verdict: false,
+            can_record: true,
+            can_search_records: true,
+            can_delegate: true,
+            auto_approve_permissions: None,
+            standing_discipline: String::new(),
+        };
+        let applied = session.apply_role_config(&role).await.unwrap();
+        assert_eq!(applied.current_model_id.as_deref(), Some("orchestrator-neon"));
+        assert_eq!(applied.current_mode_id.as_deref(), Some("plan"));
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut events = Vec::new();
+        let perm_called = Arc::new(AtomicBool::new(false));
+        let perm_flag = Arc::clone(&perm_called);
+
+        let outcome = session
+            .prompt(
+                "Please edit",
+                cancel_rx,
+                |evt| events.push(evt),
+                move |req| {
+                    let flag = Arc::clone(&perm_flag);
+                    async move {
+                        flag.store(true, Ordering::SeqCst);
+                        assert_eq!(req.options[0].option_id, "allow_once");
+                        PermissionDecision::Selected {
+                            option_id: "allow_once".into(),
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(perm_called.load(Ordering::SeqCst));
+        assert_eq!(outcome.stop_reason, "end_turn");
+        assert_eq!(outcome.full_text, "Done writing output.txt.");
+        let usage = outcome.usage.unwrap();
+        assert_eq!(usage.input_tokens, 120);
+        assert_eq!(usage.output_tokens, 35);
+        assert_eq!(usage.cached_tokens, 40);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("output.txt")).unwrap(),
+            "orchestrator-neon:max:plan:True\n"
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AcpEvent::ThinkingDelta { .. })));
+        assert!(events.iter().any(|e| matches!(e, AcpEvent::ToolCall { .. })));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AcpEvent::ToolCallUpdate { .. })));
+        assert!(events.iter().any(|e| matches!(e, AcpEvent::TextDelta { .. })));
+        assert!(events.iter().any(|e| matches!(e, AcpEvent::Completed { .. })));
+
+        // Verify cancellation cleanly interrupts a long-running prompt.
+        let (cancel_tx2, cancel_rx2) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = cancel_tx2.send(true);
+        });
+        let cancel_outcome = session
+            .prompt("SLEEP", cancel_rx2, |_| {}, |_| async {
+                PermissionDecision::Cancelled
+            })
+            .await
+            .unwrap();
+        assert_eq!(cancel_outcome.stop_reason, "cancelled");
+
+        session.close_session().await;
+        session.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefers_config_options_over_legacy_flattened_models() {
+        let both_payload = serde_json::json!({
+            "sessionId": "s1",
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    {"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+                    {"modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)"},
+                    {"modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"}
+                ]
+            },
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [
+                    {"id": "legacy-mode", "name": "Legacy Mode"}
+                ]
+            },
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                        {"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"}
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "name": "Thinking Level",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [
+                        {"value": "low", "name": "Low"},
+                        {"value": "high", "name": "High"}
+                    ]
+                },
+                {
+                    "id": "mode",
+                    "name": "Mode",
+                    "category": "mode",
+                    "type": "select",
+                    "currentValue": "default",
+                    "options": [
+                        {"value": "default", "name": "Default", "description": "Ask before edits"},
+                        {"value": "plan", "name": "Plan"}
+                    ]
+                }
+            ]
+        });
+
+        let info = parse_session_init_info(&both_payload, None);
+        assert_eq!(info.models.len(), 2);
+        assert_eq!(info.models[0].model_id, "gemini-4-neon");
+        assert_eq!(info.models[1].model_id, "gemini-pro-orchestrator-neon");
+        assert!(!info.models.iter().any(|m| m.model_id == "gemini-4-neon-high"));
+        assert_eq!(info.current_model_id.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(info.modes.len(), 2);
+        assert!(!info.modes.iter().any(|m| m.id == "legacy-mode"));
+
+        let legacy_only_payload = serde_json::json!({
+            "sessionId": "s2",
+            "models": {
+                "currentModelId": "legacy-m1",
+                "availableModels": [
+                    {"modelId": "legacy-m1", "name": "Legacy M1"}
+                ]
+            }
+        });
+        let legacy_info = parse_session_init_info(&legacy_only_payload, None);
+        assert_eq!(legacy_info.models.len(), 1);
+        assert_eq!(legacy_info.models[0].model_id, "legacy-m1");
+        assert_eq!(legacy_info.current_model_id.as_deref(), Some("legacy-m1"));
+    }
+
+    #[test]
+    fn inspects_safe_external_defaults_and_redacts_secrets() {
+        let home = std::env::temp_dir().join(format!("args0-ext-def-{}", Uuid::new_v4()));
+
+        // Missing files still return path + instructions cleanly.
+        let missing_agy = inspect_external_defaults_in_home("agy", &home).unwrap();
+        assert!(!missing_agy.settings_exists);
+        assert!(missing_agy.entries.is_empty());
+        assert!(missing_agy.how_to_change.contains("/model"));
+        assert!(inspect_external_defaults_in_home("custom-x", &home).is_none());
+
+        // Populate agy settings.json including nested orchestrator settings + secrets.
+        let agy_dir = home.join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        std::fs::write(
+            agy_dir.join("settings.json"),
+            r#"{
+                "apiKey": "SECRET-MUST-NOT-LEAK",
+                "authToken": "SECRET-TOKEN",
+                "model": "gemini-pro-orchestrator-neon",
+                "agentMode": "auto",
+                "orchestrator": {
+                    "plannerModel": "gemini-4-carbon",
+                    "plannerThinkingLevel": "high",
+                    "executorModel": "gemini-4-neon",
+                    "executorThinkingLevel": "medium",
+                    "secretToken": "NOPE"
+                },
+                "modelThinking": {
+                    "gemini-4-neon": "high",
+                    "gemini-4-carbon": "medium",
+                    "gemini-4-hydrogen": "low",
+                    "gemini-pro-orchestrator-neon": "xhigh",
+                    "gemini-pro-orchestrator": "high",
+                    "gemini-pro-orchestrator-argon": "medium",
+                    "claude-opus-5-5": "high",
+                    "claude-sonnet-5-5": "medium",
+                    "model-9": "low",
+                    "model-10": "medium",
+                    "model-11": "high",
+                    "model-12": "low",
+                    "model-13": "medium",
+                    "model-14": "high"
+                },
+                "unrelatedSetting": 123
+            }"#,
+        )
+        .unwrap();
+
+        let agy_info = inspect_external_defaults_in_home("agy", &home).unwrap();
+        assert!(agy_info.settings_exists);
+        let serialized = serde_json::to_string(&agy_info).unwrap();
+        assert!(!serialized.contains("SECRET"));
+        assert!(!serialized.contains("NOPE"));
+        assert!(!serialized.contains("unrelatedSetting"));
+        assert!(
+            agy_info.entries.len() > 12,
+            "expected > 12 safe entries so multi-model settings are not truncated at 12, got {}",
+            agy_info.entries.len()
+        );
+        assert!(agy_info
+            .entries
+            .iter()
+            .any(|e| e.label == "orchestrator.plannerThinkingLevel" && e.value == "high"));
+        assert!(agy_info
+            .entries
+            .iter()
+            .any(|e| e.label == "orchestrator.executorThinkingLevel" && e.value == "medium"));
+        assert!(agy_info
+            .entries
+            .iter()
+            .any(|e| e.label == "modelThinking.model-14" && e.value == "high"));
+
+        // Populate codex config.toml and claude settings.json.
+        let codex_dir = home.join(".codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(
+            codex_dir.join("config.toml"),
+            "model = \"gpt-5-codex\"\nmodel_reasoning_effort = \"high\"\nsecret_key = \"nope\"\n",
+        )
+        .unwrap();
+        let codex_info = inspect_external_defaults_in_home("codex", &home).unwrap();
+        assert!(codex_info.settings_exists);
+        assert_eq!(codex_info.entries.len(), 2);
+        assert_eq!(codex_info.entries[0].label, "model");
+        assert_eq!(codex_info.entries[1].label, "model_reasoning_effort");
+
+        let claude_dir = home.join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join("settings.json"),
+            r#"{"model": "claude-sonnet-4-6", "alwaysThinkingEnabled": true, "permissions": {"defaultMode": "plan"}}"#,
+        )
+        .unwrap();
+        let claude_info = inspect_external_defaults_in_home("claude-code", &home).unwrap();
+        assert!(claude_info.settings_exists);
+        assert_eq!(claude_info.entries.len(), 3);
+        assert!(claude_info
+            .entries
+            .iter()
+            .any(|e| e.label == "permissions.defaultMode" && e.value == "plan"));
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

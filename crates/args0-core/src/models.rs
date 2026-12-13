@@ -10,6 +10,17 @@ pub enum AcpProvider {
     Custom(String),
 }
 
+impl AcpProvider {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Agy => "agy",
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+            Self::Custom(name) => name.as_str(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum SessionMode {
@@ -74,13 +85,22 @@ pub struct Verdict {
     pub reasoning: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Role {
     pub name: String,
     pub provider: AcpProvider,
-    /// Optional model hint passed to the ACP agent if supported.
+    /// Optional model ID passed to the ACP agent (`session/set_config_option` / `session/set_model`).
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional thinking/reasoning level value (e.g., from ACP `thought_level` config option).
+    #[serde(default)]
+    pub thinking_level: Option<String>,
+    /// Optional ACP mode ID (e.g., from ACP `mode` config option or `session/set_mode`).
+    #[serde(default)]
+    pub agent_mode: Option<String>,
+    /// Additional ACP `session/set_config_option` overrides keyed by `configId`.
+    #[serde(default)]
+    pub acp_config: HashMap<String, serde_json::Value>,
     #[serde(default = "default_role_class")]
     pub role_class: RoleClass,
     #[serde(default = "default_session_mode")]
@@ -97,6 +117,9 @@ pub struct Role {
     pub can_search_records: bool,
     #[serde(default)]
     pub can_delegate: bool,
+    /// Optional per-role override of `AcpConfig::auto_approve_permissions`.
+    #[serde(default)]
+    pub auto_approve_permissions: Option<bool>,
     #[serde(default)]
     pub standing_discipline: String,
 }

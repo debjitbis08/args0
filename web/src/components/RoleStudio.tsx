@@ -1,0 +1,1294 @@
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import {
+  formatProvider,
+  toAcpProviderValue,
+  type AgentConfigOption,
+  type AgentModelInfo,
+  type ExternalDefaultEntry,
+  type ProviderCatalog,
+  type Role,
+  type SessionMode,
+} from "../types";
+
+function cloneRole(r: Role): Role {
+  return {
+    ...r,
+    acp_config: r.acp_config ? { ...r.acp_config } : {},
+  };
+}
+
+function groupModels(models: AgentModelInfo[]): {
+  ungrouped: AgentModelInfo[];
+  groups: { label: string; items: AgentModelInfo[] }[];
+} {
+  const ungrouped: AgentModelInfo[] = [];
+  const byGroup = new Map<string, AgentModelInfo[]>();
+  for (const m of models) {
+    const g = m.group?.trim();
+    if (!g) {
+      ungrouped.push(m);
+    } else {
+      const list = byGroup.get(g);
+      if (list) list.push(m);
+      else byGroup.set(g, [m]);
+    }
+  }
+  const groups = Array.from(byGroup.entries()).map(([label, items]) => ({
+    label,
+    items,
+  }));
+  return { ungrouped, groups };
+}
+
+function isPrimaryCategoryOpt(
+  opt: AgentConfigOption,
+  catalog: ProviderCatalog | undefined
+): boolean {
+  if (!catalog) return false;
+  return (
+    catalog.model_config_id === opt.id ||
+    catalog.mode_config_id === opt.id ||
+    catalog.thinking_config_id === opt.id
+  );
+}
+
+function friendlyModelName(
+  cat: ProviderCatalog | undefined,
+  modelId: string | null | undefined
+): string | null {
+  if (!modelId) return null;
+  return cat?.models.find((m) => m.model_id === modelId)?.name ?? modelId;
+}
+
+function friendlyThinkingName(
+  cat: ProviderCatalog | undefined,
+  val: string | null | undefined
+): string | null {
+  if (!val) return null;
+  return cat?.thinking_levels.find((t) => t.value === val)?.name ?? val;
+}
+
+const GLOBAL_DEFAULT_MODEL_KEYS = new Set([
+  "model",
+  "defaultmodel",
+  "selectedmodel",
+  "model.name",
+  "model.default",
+  "model.id",
+]);
+
+const GLOBAL_THINKING_KEYWORDS = [
+  "orchestrator",
+  "planner",
+  "executor",
+  "thinking",
+  "thought",
+  "reasoning",
+  "effort",
+];
+
+function filterEntriesForModel(
+  entries: ExternalDefaultEntry[],
+  allModels: AgentModelInfo[],
+  effectiveModelId: string | null,
+  isOrchestrator: boolean
+): {
+  modelSpecific: ExternalDefaultEntry[];
+  globalRelevant: ExternalDefaultEntry[];
+} {
+  const sortedModels = [...allModels].sort(
+    (a, b) => b.model_id.length - a.model_id.length
+  );
+  const effLower = effectiveModelId?.toLowerCase() ?? "";
+  let selectedVariant: "neon" | "argon" | "carbon" | null = null;
+  if (isOrchestrator && effLower) {
+    if (effLower.includes("neon")) {
+      selectedVariant = "neon";
+    } else if (effLower.includes("argon")) {
+      selectedVariant = "argon";
+    } else if (
+      effLower.includes("carbon") ||
+      effLower === "gemini-pro-orchestrator"
+    ) {
+      selectedVariant = "carbon";
+    }
+  }
+
+  const modelSpecific: ExternalDefaultEntry[] = [];
+  const globalRelevant: ExternalDefaultEntry[] = [];
+
+  for (const entry of entries) {
+    const labelLower = entry.label.toLowerCase();
+    const segments = labelLower.split(".");
+    const matchedModel = sortedModels.find((m) => {
+      const midLower = m.model_id.toLowerCase();
+      return segments.includes(midLower) || labelLower.includes(midLower);
+    });
+
+    if (matchedModel) {
+      if (matchedModel.model_id === effectiveModelId) {
+        const prefixToken = `${matchedModel.model_id.toLowerCase()}.`;
+        const idxPos = labelLower.indexOf(prefixToken);
+        const remainder =
+          idxPos !== -1 ? entry.label.slice(idxPos + prefixToken.length) : "";
+        modelSpecific.push({
+          label: remainder.trim() ? remainder : entry.label,
+          value: entry.value,
+        });
+      }
+      continue;
+    }
+
+    if (labelLower.includes("orchestrator")) {
+      const tokens = labelLower.split(/[._-]+/);
+      const variantToken = tokens.find(
+        (t) => t === "neon" || t === "carbon" || t === "argon"
+      );
+      if (variantToken) {
+        if (isOrchestrator && variantToken === selectedVariant) {
+          modelSpecific.push(entry);
+        }
+        continue;
+      }
+    }
+
+    if (GLOBAL_DEFAULT_MODEL_KEYS.has(labelLower)) {
+      continue;
+    }
+
+    if (GLOBAL_THINKING_KEYWORDS.some((kw) => labelLower.includes(kw))) {
+      globalRelevant.push(entry);
+    }
+  }
+
+  return { modelSpecific, globalRelevant };
+}
+
+function friendlyModeName(
+  cat: ProviderCatalog | undefined,
+  val: string | null | undefined
+): string | null {
+  if (!val) return null;
+  return cat?.modes.find((m) => m.id === val)?.name ?? val;
+}
+
+export default function RoleStudio(props: {
+  roles: Role[];
+  defaultRole: string;
+  configPath: string;
+  catalogs: ProviderCatalog[];
+  onSaveRoles: (roles: Role[], defaultRole: string) => Promise<void>;
+  onProbeAll: () => Promise<void>;
+  onProbeProvider: (
+    provider: string,
+    overrides?: Record<string, unknown>
+  ) => Promise<ProviderCatalog | null>;
+  onResetSession: (roleName: string) => void;
+  onManageAgents?: () => void;
+}) {
+  const [draftRoles, setDraftRoles] = createSignal<Role[]>([]);
+  const [draftDefaultRole, setDraftDefaultRole] = createSignal("");
+  const [dirty, setDirty] = createSignal(false);
+  const [saving, setSaving] = createSignal(false);
+  const [saveError, setSaveError] = createSignal<string | null>(null);
+  const [saveSuccess, setSaveSuccess] = createSignal<string | null>(null);
+  const [probingAll, setProbingAll] = createSignal(false);
+  const [probingKey, setProbingKey] = createSignal<string | null>(null);
+  const [overrideCatalogs, setOverrideCatalogs] = createSignal<
+    Record<string, ProviderCatalog>
+  >({});
+
+  createEffect(() => {
+    const incoming = props.roles;
+    const def = props.defaultRole;
+    if (!dirty()) {
+      setDraftRoles(incoming.map(cloneRole));
+      setDraftDefaultRole(def);
+    }
+  });
+
+  const catalogByProvider = createMemo(() => {
+    const map = new Map<string, ProviderCatalog>();
+    for (const c of props.catalogs) {
+      map.set(c.provider, c);
+    }
+    return map;
+  });
+
+  const effectiveCatalogFor = (
+    providerKey: string,
+    modelId: string | null | undefined
+  ): ProviderCatalog | undefined => {
+    if (modelId) {
+      const ov = overrideCatalogs()[`${providerKey}:${modelId}`];
+      if (ov) return ov;
+    }
+    return catalogByProvider().get(providerKey);
+  };
+
+  const autoProbedKeys = new Set<string>();
+
+  createEffect(() => {
+    const roles = draftRoles();
+    const byProv = catalogByProvider();
+    const overrides = overrideCatalogs();
+    for (const r of roles) {
+      const modelId = r.model?.trim();
+      if (!modelId) continue;
+      const provKey = formatProvider(r.provider);
+      const baseCat = byProv.get(provKey);
+      if (!baseCat || !baseCat.available || !baseCat.probed || baseCat.error) {
+        continue;
+      }
+      if (modelId === baseCat.current_model_id) continue;
+      const cacheKey = `${provKey}:${modelId}`;
+      if (overrides[cacheKey] || autoProbedKeys.has(cacheKey)) continue;
+
+      autoProbedKeys.add(cacheKey);
+      const modelConfigId = baseCat.model_config_id ?? "model";
+      void props
+        .onProbeProvider(provKey, { [modelConfigId]: modelId })
+        .then((probed) => {
+          if (probed) {
+            setOverrideCatalogs((prev) => ({ ...prev, [cacheKey]: probed }));
+          }
+        })
+        .catch(() => {
+          autoProbedKeys.delete(cacheKey);
+        });
+    }
+  });
+
+  const providerOptions = createMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const c of props.catalogs) {
+      if (!seen.has(c.provider)) {
+        seen.add(c.provider);
+        list.push(c.provider);
+      }
+    }
+    for (const r of draftRoles()) {
+      const p = formatProvider(r.provider);
+      if (!seen.has(p)) {
+        seen.add(p);
+        list.push(p);
+      }
+    }
+    return list;
+  });
+
+  const updateRole = (idx: number, patch: Partial<Role>) => {
+    setDirty(true);
+    setSaveError(null);
+    setSaveSuccess(null);
+    setDraftRoles((prev) =>
+      prev.map((r, i) => (i === idx ? { ...r, ...patch } : r))
+    );
+  };
+
+  const handleProviderChange = (idx: number, nextProvider: string) => {
+    updateRole(idx, {
+      provider: toAcpProviderValue(nextProvider),
+      model: null,
+      thinking_level: null,
+      agent_mode: null,
+      acp_config: {},
+    });
+  };
+
+  const reconcileRoleForCatalog = (
+    idx: number,
+    expectedModel: string | null,
+    cat: ProviderCatalog
+  ) => {
+    if (!cat.probed || cat.error) return;
+    const cur = draftRoles()[idx];
+    if (!cur || (cur.model ?? null) !== expectedModel) return;
+    const patch: Partial<Role> = {};
+    if (
+      cur.thinking_level &&
+      (cat.thinking_levels.length === 0 ||
+        !cat.thinking_levels.some((t) => t.value === cur.thinking_level))
+    ) {
+      patch.thinking_level = null;
+    }
+    if (
+      cur.agent_mode &&
+      cat.modes.length > 0 &&
+      !cat.modes.some((m) => m.id === cur.agent_mode)
+    ) {
+      patch.agent_mode = null;
+    }
+    if (Object.keys(patch).length > 0) {
+      updateRole(idx, patch);
+    }
+  };
+
+  const handleModelChange = async (
+    idx: number,
+    providerKey: string,
+    nextModelRaw: string
+  ) => {
+    const nextModel = nextModelRaw.trim() || null;
+    updateRole(idx, { model: nextModel });
+    const baseCat = catalogByProvider().get(providerKey);
+    if (!nextModel) {
+      if (baseCat) reconcileRoleForCatalog(idx, null, baseCat);
+      return;
+    }
+    if (!baseCat?.available) return;
+    if (nextModel === baseCat.current_model_id) {
+      reconcileRoleForCatalog(idx, nextModel, baseCat);
+      return;
+    }
+
+    const cacheKey = `${providerKey}:${nextModel}`;
+    const cached = overrideCatalogs()[cacheKey];
+    if (cached?.probed && !cached.error) {
+      reconcileRoleForCatalog(idx, nextModel, cached);
+      return;
+    }
+
+    const modelConfigId = baseCat.model_config_id ?? "model";
+    setProbingKey(cacheKey);
+    try {
+      const probed = await props.onProbeProvider(providerKey, {
+        [modelConfigId]: nextModel,
+      });
+      if (probed) {
+        setOverrideCatalogs((prev) => ({ ...prev, [cacheKey]: probed }));
+        reconcileRoleForCatalog(idx, nextModel, probed);
+      }
+    } finally {
+      if (probingKey() === cacheKey) setProbingKey(null);
+    }
+  };
+
+  const updateExtraConfig = (
+    idx: number,
+    configId: string,
+    val: unknown | undefined
+  ) => {
+    const role = draftRoles()[idx];
+    if (!role) return;
+    const next = { ...(role.acp_config ?? {}) };
+    if (val === undefined) {
+      delete next[configId];
+    } else {
+      next[configId] = val;
+    }
+    updateRole(idx, { acp_config: next });
+  };
+
+  const addRole = () => {
+    const existing = new Set(draftRoles().map((r) => r.name.toLowerCase()));
+    let n = draftRoles().length + 1;
+    let name = `Agent${n}`;
+    while (existing.has(name.toLowerCase())) {
+      n += 1;
+      name = `Agent${n}`;
+    }
+    const defaultProv =
+      props.catalogs.find((c) => c.available)?.provider ?? "agy";
+    setDirty(true);
+    setSaveError(null);
+    setSaveSuccess(null);
+    setDraftRoles((prev) => [
+      ...prev,
+      {
+        name,
+        provider: toAcpProviderValue(defaultProv),
+        model: null,
+        thinking_level: null,
+        agent_mode: null,
+        acp_config: {},
+        role_class: "worker",
+        default_mode: "continue",
+        git_policy: "review-gated",
+        kernel_access: true,
+        want_verdict: false,
+        can_record: true,
+        can_search_records: true,
+        can_delegate: false,
+        auto_approve_permissions: null,
+        standing_discipline: "",
+      },
+    ]);
+  };
+
+  const deleteRole = (idx: number) => {
+    if (draftRoles().length <= 1) return;
+    const removed = draftRoles()[idx];
+    const next = draftRoles().filter((_, i) => i !== idx);
+    setDirty(true);
+    setSaveError(null);
+    setSaveSuccess(null);
+    setDraftRoles(next);
+    if (
+      removed &&
+      draftDefaultRole().toLowerCase() === removed.name.toLowerCase()
+    ) {
+      setDraftDefaultRole(next[0]?.name ?? "");
+    }
+  };
+
+  const discardChanges = () => {
+    setDraftRoles(props.roles.map(cloneRole));
+    setDraftDefaultRole(props.defaultRole);
+    setDirty(false);
+    setSaveError(null);
+    setSaveSuccess(null);
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    setSaveError(null);
+    setSaveSuccess(null);
+    try {
+      const sanitized = draftRoles().map((r) => {
+        const cat = effectiveCatalogFor(formatProvider(r.provider), r.model);
+        if (
+          cat?.probed &&
+          !cat.error &&
+          cat.thinking_levels.length === 0 &&
+          r.thinking_level
+        ) {
+          return { ...r, thinking_level: null };
+        }
+        return r;
+      });
+      await props.onSaveRoles(sanitized, draftDefaultRole());
+      setDraftRoles(sanitized);
+      setDirty(false);
+      setSaveSuccess("Saved to config.toml and applied live");
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const triggerProbeAll = async () => {
+    setProbingAll(true);
+    autoProbedKeys.clear();
+    setOverrideCatalogs({});
+    try {
+      await props.onProbeAll();
+    } finally {
+      setProbingAll(false);
+    }
+  };
+
+  const triggerProbeOne = async (provider: string) => {
+    setProbingKey(provider);
+    const prefix = `${provider}:`;
+    for (const key of Array.from(autoProbedKeys)) {
+      if (key.startsWith(prefix)) autoProbedKeys.delete(key);
+    }
+    setOverrideCatalogs((prev) => {
+      const next: Record<string, ProviderCatalog> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (!k.startsWith(prefix)) next[k] = v;
+      }
+      return next;
+    });
+    try {
+      await props.onProbeProvider(provider);
+    } finally {
+      if (probingKey() === provider) setProbingKey(null);
+    }
+  };
+
+  return (
+    <section class="panel role-studio">
+      <div class="studio-section">
+        <div class="review-topbar">
+          <div>
+            <h3>External ACP Agents</h3>
+            <p class="muted studio-sub">
+              Live models, modes, and thinking levels probed directly from your
+              installed ACP harnesses.
+            </p>
+          </div>
+          <div class="studio-actions">
+            <Show when={props.onManageAgents}>
+              <button
+                type="button"
+                class="secondary"
+                onClick={() => props.onManageAgents?.()}
+              >
+                Manage Agents →
+              </button>
+            </Show>
+            <button
+              type="button"
+              class="secondary"
+              disabled={probingAll()}
+              onClick={() => void triggerProbeAll()}
+            >
+              {probingAll() ? "Probing..." : "Probe All"}
+            </button>
+          </div>
+        </div>
+
+        <div class="catalog-grid">
+          <For each={props.catalogs}>
+            {(cat) => {
+              const statusLabel = () => {
+                if (cat.probing || probingKey() === cat.provider)
+                  return "probing";
+                if (!cat.available) return "missing";
+                if (cat.error) return "error";
+                if (cat.probed) return "ready";
+                return "unprobed";
+              };
+              return (
+                <article class="card catalog-card">
+                  <div class="card-meta role-card-hdr">
+                    <div class="run-hdr-left">
+                      <span
+                        class={`dot ${
+                          statusLabel() === "ready"
+                            ? "ok"
+                            : statusLabel() === "probing"
+                              ? "live"
+                              : "off"
+                        }`}
+                      />
+                      <strong>{cat.provider}</strong>
+                      <span class="pill muted">{cat.program}</span>
+                      <Show when={cat.agent_name}>
+                        <span class="pill">
+                          {cat.agent_name}
+                          {cat.agent_version ? ` ${cat.agent_version}` : ""}
+                        </span>
+                      </Show>
+                    </div>
+                    <button
+                      type="button"
+                      class="secondary compact-btn"
+                      disabled={!cat.available || probingKey() === cat.provider}
+                      onClick={() => void triggerProbeOne(cat.provider)}
+                    >
+                      {probingKey() === cat.provider ? "Probing..." : "Probe"}
+                    </button>
+                  </div>
+
+                  <div class="catalog-stats">
+                    <span class="pill muted">{cat.models.length} models</span>
+                    <span class="pill muted">
+                      {cat.thinking_levels.length} thinking levels
+                    </span>
+                    <span class="pill muted">{cat.modes.length} modes</span>
+                    <Show when={cat.current_model_id}>
+                      {(m) => <span class="pill">default: {m()}</span>}
+                    </Show>
+                  </div>
+
+                  <Show when={cat.error}>
+                    {(err) => <div class="catalog-err">{err()}</div>}
+                  </Show>
+                </article>
+              );
+            }}
+          </For>
+        </div>
+      </div>
+
+      <div class="studio-section">
+        <div class="review-topbar studio-roles-hdr">
+          <div>
+            <h3>Configured Roles</h3>
+            <Show when={props.configPath}>
+              <p class="muted studio-sub mono-small">{props.configPath}</p>
+            </Show>
+          </div>
+          <div class="studio-actions">
+            <button type="button" class="secondary" onClick={addRole}>
+              + Add Role
+            </button>
+            <Show when={dirty()}>
+              <button type="button" class="secondary" onClick={discardChanges}>
+                Discard
+              </button>
+            </Show>
+            <button
+              type="button"
+              class="primary"
+              disabled={!dirty() || saving()}
+              onClick={() => void handleSave()}
+            >
+              {saving() ? "Saving..." : dirty() ? "Save Changes" : "Saved"}
+            </button>
+          </div>
+        </div>
+
+        <Show when={saveError()}>
+          {(err) => <div class="banner-err">{err()}</div>}
+        </Show>
+        <Show when={saveSuccess()}>
+          {(ok) => <div class="banner-ok">{ok()}</div>}
+        </Show>
+
+        <div class="role-cards-grid">
+          <For each={draftRoles()}>
+            {(role, idx) => {
+              const provKey = () => formatProvider(role.provider);
+              const baseCat = () => catalogByProvider().get(provKey());
+              const effCat = () => effectiveCatalogFor(provKey(), role.model);
+              const grouped = () => groupModels(baseCat()?.models ?? []);
+              const hasConfiguredModelInList = () =>
+                Boolean(
+                  role.model &&
+                    (baseCat()?.models ?? []).some(
+                      (m) => m.model_id === role.model
+                    )
+                );
+              const thinkingLevels = () => effCat()?.thinking_levels ?? [];
+              const hasThinkingInList = () =>
+                Boolean(
+                  role.thinking_level &&
+                    thinkingLevels().some(
+                      (t) => t.value === role.thinking_level
+                    )
+                );
+              const modes = () => effCat()?.modes ?? [];
+              const hasModeInList = () =>
+                Boolean(
+                  role.agent_mode &&
+                    modes().some((m) => m.id === role.agent_mode)
+                );
+              const extraOpts = () =>
+                (effCat()?.config_options ?? []).filter(
+                  (o) => !isPrimaryCategoryOpt(o, effCat())
+                );
+              const selectedModelDesc = () =>
+                (baseCat()?.models ?? []).find(
+                  (m) =>
+                    m.model_id ===
+                    (role.model || baseCat()?.current_model_id || "")
+                )?.description;
+              const selectedModeDesc = () =>
+                modes().find(
+                  (m) =>
+                    m.id ===
+                    (role.agent_mode || effCat()?.current_mode_id || "")
+                )?.description;
+              const extDefaults = () =>
+                effCat()?.external_defaults ?? baseCat()?.external_defaults;
+              const effectiveModelId = () =>
+                role.model || effCat()?.current_model_id || baseCat()?.current_model_id || null;
+              const effectiveModelLabel = () =>
+                friendlyModelName(baseCat(), effectiveModelId());
+              const effectiveThinkingLabel = () => {
+                if (
+                  effCat()?.probed &&
+                  !effCat()?.error &&
+                  thinkingLevels().length === 0
+                ) {
+                  return null;
+                }
+                return friendlyThinkingName(
+                  effCat(),
+                  role.thinking_level || effCat()?.current_thinking_level || null
+                );
+              };
+              const effectiveModeLabel = () =>
+                friendlyModeName(
+                  effCat(),
+                  role.agent_mode || effCat()?.current_mode_id || null
+                );
+              const isOrchestratorModel = () =>
+                (effectiveModelId() ?? "").toLowerCase().includes("orchestrator");
+              const showDefaultsNote = () => {
+                const ed = extDefaults();
+                if (!ed) return false;
+                return (
+                  isOrchestratorModel() ||
+                  (Boolean(effCat()?.probed) &&
+                    !effCat()?.error &&
+                    thinkingLevels().length === 0)
+                );
+              };
+              const filteredExt = () =>
+                filterEntriesForModel(
+                  extDefaults()?.entries ?? [],
+                  baseCat()?.models ?? [],
+                  effectiveModelId(),
+                  isOrchestratorModel()
+                );
+              const isDefault = () =>
+                draftDefaultRole().toLowerCase() === role.name.toLowerCase();
+
+              return (
+                <article class="card role-editor-card">
+                  <div class="role-editor-top">
+                    <div class="role-name-row">
+                      <span class="role-at">@</span>
+                      <input
+                        type="text"
+                        class="role-name-input"
+                        value={role.name}
+                        onInput={(e) => {
+                          const prevName = role.name;
+                          const nextName = e.currentTarget.value;
+                          updateRole(idx(), { name: nextName });
+                          if (
+                            draftDefaultRole().toLowerCase() ===
+                            prevName.toLowerCase()
+                          ) {
+                            setDraftDefaultRole(nextName);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        class={`chip-btn ${isDefault() ? "active-chip" : ""}`}
+                        onClick={() => {
+                          setDirty(true);
+                          setDraftDefaultRole(role.name);
+                        }}
+                      >
+                        {isDefault() ? "Default Role" : "Set Default"}
+                      </button>
+                    </div>
+                    <div class="role-top-btns">
+                      <Show when={role.default_mode === "continue"}>
+                        <button
+                          type="button"
+                          class="secondary compact-btn"
+                          onClick={() => props.onResetSession(role.name)}
+                        >
+                          Reset Session
+                        </button>
+                      </Show>
+                      <Show when={draftRoles().length > 1}>
+                        <button
+                          type="button"
+                          class="danger-btn"
+                          onClick={() => deleteRole(idx())}
+                        >
+                          Delete
+                        </button>
+                      </Show>
+                    </div>
+                  </div>
+
+                  <Show
+                    when={
+                      effectiveModelLabel() ||
+                      effectiveThinkingLabel() ||
+                      effectiveModeLabel()
+                    }
+                  >
+                    <div class="effective-bar">
+                      <span class="effective-label">Active on dispatch:</span>
+                      <Show when={effectiveModelLabel()}>
+                        {(m) => (
+                          <span class="pill model-pill">
+                            Model: {m()}
+                            <Show when={!role.model}> (default)</Show>
+                          </span>
+                        )}
+                      </Show>
+                      <Show when={effectiveThinkingLabel()}>
+                        {(t) => (
+                          <span class="pill thinking-pill">
+                            Thinking: {t()}
+                            <Show when={!role.thinking_level}> (default)</Show>
+                          </span>
+                        )}
+                      </Show>
+                      <Show when={effectiveModeLabel()}>
+                        {(am) => (
+                          <span class="pill muted">
+                            Mode: {am()}
+                            <Show when={!role.agent_mode}> (default)</Show>
+                          </span>
+                        )}
+                      </Show>
+                    </div>
+                  </Show>
+
+                  <div class="field-grid">
+                    <label class="field">
+                      <span>External Agent</span>
+                      <select
+                        value={provKey()}
+                        onChange={(e) =>
+                          handleProviderChange(idx(), e.currentTarget.value)
+                        }
+                      >
+                        <For each={providerOptions()}>
+                          {(p) => <option value={p}>{p}</option>}
+                        </For>
+                      </select>
+                    </label>
+
+                    <label class="field">
+                      <span>
+                        Model / Mode
+                        <Show
+                          when={
+                            probingKey() === `${provKey()}:${role.model ?? ""}`
+                          }
+                        >
+                          {" "}
+                          (refreshing options...)
+                        </Show>
+                      </span>
+                      <select
+                        value={role.model ?? ""}
+                        onChange={(e) =>
+                          void handleModelChange(
+                            idx(),
+                            provKey(),
+                            e.currentTarget.value
+                          )
+                        }
+                      >
+                        <option value="">
+                          Agent Default
+                          {baseCat()?.current_model_id
+                            ? ` — ${friendlyModelName(baseCat(), baseCat()?.current_model_id)}`
+                            : ""}
+                        </option>
+                        <For each={grouped().ungrouped}>
+                          {(m) => (
+                            <option value={m.model_id}>{m.name}</option>
+                          )}
+                        </For>
+                        <For each={grouped().groups}>
+                          {(g) => (
+                            <optgroup label={g.label}>
+                              <For each={g.items}>
+                                {(m) => (
+                                  <option value={m.model_id}>{m.name}</option>
+                                )}
+                              </For>
+                            </optgroup>
+                          )}
+                        </For>
+                        <Show when={role.model && !hasConfiguredModelInList()}>
+                          <option value={role.model ?? ""}>
+                            {role.model} (configured)
+                          </option>
+                        </Show>
+                      </select>
+                      <Show when={(baseCat()?.models.length ?? 0) === 0}>
+                        <input
+                          type="text"
+                          placeholder="Custom model ID (optional, agent unprobed)"
+                          value={role.model ?? ""}
+                          onInput={(e) =>
+                            updateRole(idx(), {
+                              model: e.currentTarget.value.trim() || null,
+                            })
+                          }
+                        />
+                      </Show>
+                      <Show when={selectedModelDesc()}>
+                        {(d) => <span class="field-hint">{d()}</span>}
+                      </Show>
+                    </label>
+
+                    <label class="field">
+                      <span>Thinking Level</span>
+                      <Show
+                        when={thinkingLevels().length > 0}
+                        fallback={
+                          <Show
+                            when={effCat()?.probed && !effCat()?.error}
+                            fallback={
+                              <input
+                                type="text"
+                                placeholder={
+                                  effCat()?.current_thinking_level
+                                    ? `Default (${effCat()?.current_thinking_level})`
+                                    : "Agent Default (e.g. low, medium, high)"
+                                }
+                                value={role.thinking_level ?? ""}
+                                onInput={(e) =>
+                                  updateRole(idx(), {
+                                    thinking_level:
+                                      e.currentTarget.value.trim() || null,
+                                  })
+                                }
+                              />
+                            }
+                          >
+                            <div class="field-static-row">
+                              <span class="muted">
+                                {isOrchestratorModel()
+                                  ? "Managed in Antigravity CLI (not via ACP)"
+                                  : "Not configurable via ACP for this model"}
+                              </span>
+                            </div>
+                            <Show when={role.thinking_level}>
+                              <span class="field-hint">
+                                Saved value <code>{role.thinking_level}</code>{" "}
+                                is ignored by this model.{" "}
+                                <button
+                                  type="button"
+                                  class="link-btn"
+                                  onClick={() =>
+                                    updateRole(idx(), { thinking_level: null })
+                                  }
+                                >
+                                  Remove unused setting
+                                </button>
+                              </span>
+                            </Show>
+                          </Show>
+                        }
+                      >
+                        <select
+                          value={role.thinking_level ?? ""}
+                          onChange={(e) =>
+                            updateRole(idx(), {
+                              thinking_level:
+                                e.currentTarget.value.trim() || null,
+                            })
+                          }
+                        >
+                          <option value="">
+                            Agent Default
+                            {effCat()?.current_thinking_level
+                              ? ` — ${friendlyThinkingName(effCat(), effCat()?.current_thinking_level)}`
+                              : ""}
+                          </option>
+                          <For each={thinkingLevels()}>
+                            {(t) => <option value={t.value}>{t.name}</option>}
+                          </For>
+                          <Show
+                            when={
+                              role.thinking_level && !hasThinkingInList()
+                            }
+                          >
+                            <option value={role.thinking_level ?? ""}>
+                              {role.thinking_level} (configured)
+                            </option>
+                          </Show>
+                        </select>
+                      </Show>
+                    </label>
+
+                    <Show when={modes().length > 0 || role.agent_mode}>
+                      <label class="field">
+                        <span>Agent Mode</span>
+                        <Show
+                          when={modes().length > 0}
+                          fallback={
+                            <input
+                              type="text"
+                              placeholder="Agent Default"
+                              value={role.agent_mode ?? ""}
+                              onInput={(e) =>
+                                updateRole(idx(), {
+                                  agent_mode:
+                                    e.currentTarget.value.trim() || null,
+                                })
+                              }
+                            />
+                          }
+                        >
+                          <select
+                            value={role.agent_mode ?? ""}
+                            onChange={(e) =>
+                              updateRole(idx(), {
+                                agent_mode:
+                                  e.currentTarget.value.trim() || null,
+                              })
+                            }
+                          >
+                            <option value="">
+                              Agent Default
+                              {effCat()?.current_mode_id
+                                ? ` — ${friendlyModeName(effCat(), effCat()?.current_mode_id)}`
+                                : ""}
+                            </option>
+                            <For each={modes()}>
+                              {(m) => <option value={m.id}>{m.name}</option>}
+                            </For>
+                            <Show when={role.agent_mode && !hasModeInList()}>
+                              <option value={role.agent_mode ?? ""}>
+                                {role.agent_mode} (configured)
+                              </option>
+                            </Show>
+                          </select>
+                        </Show>
+                        <Show when={selectedModeDesc()}>
+                          {(d) => <span class="field-hint">{d()}</span>}
+                        </Show>
+                      </label>
+                    </Show>
+
+                    <label class="field">
+                      <span>Thread Session</span>
+                      <select
+                        value={role.default_mode}
+                        onChange={(e) =>
+                          updateRole(idx(), {
+                            default_mode: e.currentTarget.value as SessionMode,
+                          })
+                        }
+                      >
+                        <option value="continue">continue (persistent)</option>
+                        <option value="fresh">fresh (cold per turn)</option>
+                      </select>
+                    </label>
+
+                    <label class="field">
+                      <span>Git Policy</span>
+                      <select
+                        value={role.git_policy}
+                        onChange={(e) =>
+                          updateRole(idx(), {
+                            git_policy: e.currentTarget.value,
+                          })
+                        }
+                      >
+                        <option value="review-gated">review-gated</option>
+                        <option value="branch-auto">branch-auto</option>
+                        <option value="workspace-repo">workspace-repo</option>
+                        <option value="scratch">scratch</option>
+                      </select>
+                    </label>
+
+                    <label class="field">
+                      <span>Tool Permissions</span>
+                      <select
+                        value={
+                          role.auto_approve_permissions === true
+                            ? "true"
+                            : role.auto_approve_permissions === false
+                              ? "false"
+                              : "inherit"
+                        }
+                        onChange={(e) => {
+                          const v = e.currentTarget.value;
+                          updateRole(idx(), {
+                            auto_approve_permissions:
+                              v === "true" ? true : v === "false" ? false : null,
+                          });
+                        }}
+                      >
+                        <option value="inherit">Inherit global default</option>
+                        <option value="false">Prompt in UI</option>
+                        <option value="true">Auto-approve</option>
+                      </select>
+                    </label>
+
+                    <label class="field checkbox-field">
+                      <span>Structured Verdict</span>
+                      <div class="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={role.want_verdict}
+                          onChange={(e) =>
+                            updateRole(idx(), {
+                              want_verdict: e.currentTarget.checked,
+                            })
+                          }
+                        />
+                        <span class="muted">Require referee verdict</span>
+                      </div>
+                    </label>
+
+                    <For each={extraOpts()}>
+                      {(opt) => {
+                        const rawVal = () => role.acp_config?.[opt.id];
+                        return (
+                          <label class="field">
+                            <span>{opt.name}</span>
+                            <Show
+                              when={opt.option_type === "boolean"}
+                              fallback={
+                                <Show
+                                  when={opt.options.length > 0}
+                                  fallback={
+                                    <input
+                                      type="text"
+                                      placeholder={`Default (${String(
+                                        opt.current_value ?? ""
+                                      )})`}
+                                      value={
+                                        rawVal() !== undefined
+                                          ? String(rawVal())
+                                          : ""
+                                      }
+                                      onInput={(e) => {
+                                        const v = e.currentTarget.value.trim();
+                                        updateExtraConfig(
+                                          idx(),
+                                          opt.id,
+                                          v || undefined
+                                        );
+                                      }}
+                                    />
+                                  }
+                                >
+                                  <select
+                                    value={
+                                      rawVal() !== undefined
+                                        ? String(rawVal())
+                                        : ""
+                                    }
+                                    onChange={(e) => {
+                                      const v = e.currentTarget.value;
+                                      updateExtraConfig(
+                                        idx(),
+                                        opt.id,
+                                        v ? v : undefined
+                                      );
+                                    }}
+                                  >
+                                    <option value="">
+                                      Agent Default ({String(opt.current_value)}
+                                      )
+                                    </option>
+                                    <For each={opt.options}>
+                                      {(ch) => (
+                                        <option value={ch.value}>
+                                          {ch.name}
+                                        </option>
+                                      )}
+                                    </For>
+                                  </select>
+                                </Show>
+                              }
+                            >
+                              <select
+                                value={
+                                  rawVal() === true
+                                    ? "true"
+                                    : rawVal() === false
+                                      ? "false"
+                                      : ""
+                                }
+                                onChange={(e) => {
+                                  const v = e.currentTarget.value;
+                                  updateExtraConfig(
+                                    idx(),
+                                    opt.id,
+                                    v === "true"
+                                      ? true
+                                      : v === "false"
+                                        ? false
+                                        : undefined
+                                  );
+                                }}
+                              >
+                                <option value="">
+                                  Agent Default ({String(opt.current_value)})
+                                </option>
+                                <option value="true">Enabled</option>
+                                <option value="false">Disabled</option>
+                              </select>
+                            </Show>
+                          </label>
+                        );
+                      }}
+                    </For>
+                  </div>
+
+                  <Show when={showDefaultsNote() && extDefaults()}>
+                    {(ed) => (
+                      <div class="defaults-note">
+                        <div class="defaults-note-hdr">
+                          <strong>
+                            {isOrchestratorModel()
+                              ? "Orchestrator Thinking Levels"
+                              : "External CLI Settings"}
+                          </strong>
+                          <Show when={ed().settings_path}>
+                            {(sp) => (
+                              <span class="pill muted mono-small">{sp()}</span>
+                            )}
+                          </Show>
+                        </div>
+                        <Show when={isOrchestratorModel()}>
+                          <p class="field-hint">
+                            All Orchestrator models pair a planner and executor
+                            model. ACP doesn't expose per-model thinking
+                            controls, so Antigravity reads your CLI settings and
+                            uses built-in defaults for anything not customized.
+                          </p>
+                        </Show>
+                        <Show when={filteredExt().modelSpecific.length > 0}>
+                          <p class="field-hint">
+                            Custom overrides in <code>settings.json</code> for{" "}
+                            {effectiveModelLabel()}:
+                          </p>
+                          <div class="kv-pills">
+                            <For each={filteredExt().modelSpecific}>
+                              {(entry) => (
+                                <span class="kv-pill">
+                                  <span class="muted">{entry.label}=</span>
+                                  <span>{entry.value}</span>
+                                </span>
+                              )}
+                            </For>
+                          </div>
+                        </Show>
+                        <Show when={filteredExt().globalRelevant.length > 0}>
+                          <p class="field-hint">
+                            Global thinking overrides in{" "}
+                            <code>settings.json</code>:
+                          </p>
+                          <div class="kv-pills">
+                            <For each={filteredExt().globalRelevant}>
+                              {(entry) => (
+                                <span class="kv-pill">
+                                  <span class="muted">{entry.label}=</span>
+                                  <span>{entry.value}</span>
+                                </span>
+                              )}
+                            </For>
+                          </div>
+                        </Show>
+                        <Show
+                          when={
+                            filteredExt().modelSpecific.length === 0 &&
+                            filteredExt().globalRelevant.length === 0
+                          }
+                        >
+                          <p class="field-hint">
+                            Using built-in agent defaults for{" "}
+                            <strong>
+                              {effectiveModelLabel() ?? "this model"}
+                            </strong>{" "}
+                            — no custom overrides saved in{" "}
+                            <code>settings.json</code> (built-in values aren't
+                            reported over ACP).
+                          </p>
+                        </Show>
+                        <p class="field-hint">
+                          <strong>How to change:</strong> {ed().how_to_change}
+                        </p>
+                      </div>
+                    )}
+                  </Show>
+
+                  <label class="field full-width">
+                    <span>Standing Discipline</span>
+                    <textarea
+                      rows={2}
+                      value={role.standing_discipline}
+                      onInput={(e) =>
+                        updateRole(idx(), {
+                          standing_discipline: e.currentTarget.value,
+                        })
+                      }
+                    />
+                  </label>
+                </article>
+              );
+            }}
+          </For>
+        </div>
+      </div>
+    </section>
+  );
+}

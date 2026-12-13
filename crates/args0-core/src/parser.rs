@@ -10,7 +10,12 @@ pub fn parse_tokens(text: &str) -> ParsedInput {
     let mut refs = Vec::new();
 
     for token in text.split_whitespace() {
-        let cleaned = token.trim_matches(|c: char| matches!(c, ',' | '.' | ':' | ';' | '(' | ')' | '[' | ']' | '?' | '!'));
+        let cleaned = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                ',' | '.' | ':' | ';' | '(' | ')' | '[' | ']' | '?' | '!' | '`' | '\'' | '"'
+            )
+        });
         if let Some(role) = cleaned.strip_prefix('@') {
             if !role.is_empty()
                 && role
@@ -41,5 +46,12 @@ mod tests {
         let p = parse_tokens("@Referee check #12 and #45, compare with #12!");
         assert_eq!(p.roles, vec!["Referee"]);
         assert_eq!(p.refs, vec![12, 45]);
+    }
+
+    #[test]
+    fn parses_quoted_backticked_and_multiple_roles() {
+        let p = parse_tokens("\"@Proposer\" and `@Referee`: compare `#12`, '#7', and \"#12\".");
+        assert_eq!(p.roles, vec!["Proposer", "Referee"]);
+        assert_eq!(p.refs, vec![12, 7]);
     }
 }

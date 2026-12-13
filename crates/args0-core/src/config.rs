@@ -72,6 +72,11 @@ pub struct AcpConfig {
     pub claude_code: AcpCommandSpec,
     #[serde(default = "default_codex_cmd")]
     pub codex: AcpCommandSpec,
+    #[serde(default)]
+    pub custom: HashMap<String, AcpCommandSpec>,
+    /// Global default for whether `session/request_permission` auto-selects an allow option.
+    #[serde(default)]
+    pub auto_approve_permissions: bool,
 }
 
 impl Default for AcpConfig {
@@ -80,6 +85,8 @@ impl Default for AcpConfig {
             agy: default_agy_cmd(),
             claude_code: default_claude_cmd(),
             codex: default_codex_cmd(),
+            custom: HashMap::new(),
+            auto_approve_permissions: false,
         }
     }
 }
@@ -94,7 +101,7 @@ fn default_agy_cmd() -> AcpCommandSpec {
 
 fn default_claude_cmd() -> AcpCommandSpec {
     AcpCommandSpec {
-        program: "claude-acp".into(),
+        program: "claude-agent-acp".into(),
         args: vec![],
         env: HashMap::new(),
     }
@@ -236,6 +243,9 @@ pub fn default_roles() -> Vec<Role> {
             name: "Proposer".into(),
             provider: AcpProvider::Agy,
             model: None,
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
             role_class: RoleClass::Worker,
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
@@ -244,12 +254,16 @@ pub fn default_roles() -> Vec<Role> {
             can_record: true,
             can_search_records: true,
             can_delegate: true,
+            auto_approve_permissions: None,
             standing_discipline: "Design principled, domain-general mechanisms. Propose minimal falsifiable experiments and respect the repository's AGENTS.md workflow.".into(),
         },
         Role {
             name: "Runner".into(),
             provider: AcpProvider::Codex,
             model: None,
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
             role_class: RoleClass::Worker,
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
@@ -258,12 +272,16 @@ pub fn default_roles() -> Vec<Role> {
             can_record: true,
             can_search_records: true,
             can_delegate: false,
+            auto_approve_permissions: None,
             standing_discipline: "Implement changes cleanly, run unit tests and startup gates first, record compute costs, and never relax tests or gates.".into(),
         },
         Role {
             name: "Referee".into(),
             provider: AcpProvider::ClaudeCode,
             model: None,
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
             role_class: RoleClass::Reviewer,
             default_mode: SessionMode::Fresh,
             git_policy: GitPolicy::Scratch,
@@ -272,6 +290,7 @@ pub fn default_roles() -> Vec<Role> {
             can_record: false,
             can_search_records: false,
             can_delegate: false,
+            auto_approve_permissions: None,
             standing_discipline: "Act as a cold, independent reviewer. Check for shortcuts, seed leakage, or artifacts; recompute discriminating nulls on a kernel fork and end with a structured verdict.".into(),
         },
     ]
@@ -321,6 +340,14 @@ impl ProjectConfig {
     }
 }
 
+fn args0_data_base() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from(".args0-data"));
+    base.join("args0")
+}
+
 /// Returns the external data directory for a project:
 /// `~/.local/share/args0/projects/<name>-<short_sha256>/`
 /// Keeps multi-year SQLite state and blobs completely outside the Git repo.
@@ -337,12 +364,57 @@ pub fn external_data_dir(project_root: &Path) -> PathBuf {
         .and_then(|s| s.to_str())
         .unwrap_or("project");
 
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from(".args0-data"));
-
-    base.join("args0")
+    args0_data_base()
         .join("projects")
         .join(format!("{name}-{short_hash}"))
+}
+
+/// Returns the shared global directory for installed ACP Registry agents:
+/// `~/.local/share/args0/agents/`
+pub fn global_agents_dir() -> PathBuf {
+    args0_data_base().join("agents")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrips_role_with_model_thinking_mode_and_acp_config() {
+        let mut cfg = ProjectConfig::default_for_project(Path::new("/tmp/demo"));
+        cfg.roles[0].model = Some("orchestrator-neon".into());
+        cfg.roles[0].thinking_level = Some("high".into());
+        cfg.roles[0].agent_mode = Some("code".into());
+        cfg.roles[0]
+            .acp_config
+            .insert("speed".into(), serde_json::json!("fast"));
+
+        let toml_str = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: ProjectConfig = toml::from_str(&toml_str).unwrap();
+        assert_eq!(parsed.roles[0].model.as_deref(), Some("orchestrator-neon"));
+        assert_eq!(parsed.roles[0].thinking_level.as_deref(), Some("high"));
+        assert_eq!(parsed.roles[0].agent_mode.as_deref(), Some("code"));
+        assert_eq!(
+            parsed.roles[0].acp_config.get("speed"),
+            Some(&serde_json::json!("fast"))
+        );
+    }
+
+    #[test]
+    fn loads_legacy_toml_role_without_new_fields() {
+        let legacy = r#"
+project_name = "sri"
+
+[[roles]]
+name = "Proposer"
+provider = "agy"
+model = "gemini-2.5-pro"
+"#;
+        let parsed: ProjectConfig = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.roles.len(), 1);
+        assert_eq!(parsed.roles[0].model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(parsed.roles[0].thinking_level, None);
+        assert_eq!(parsed.roles[0].agent_mode, None);
+        assert!(parsed.roles[0].acp_config.is_empty());
+    }
 }
