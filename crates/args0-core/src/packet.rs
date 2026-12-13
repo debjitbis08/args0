@@ -49,7 +49,7 @@ const VERDICT_INSTRUCTION: &str = "\n\nOutput discipline: end your response with
 
 const RECORD_INSTRUCTION: &str = "\n\nOptional research ledger recording: to persist durable findings, emit fenced `args0-record`, `args0-citation`, or `args0-knowledge` JSON blocks with `{\"title\": \"...\", \"content\": \"...\", \"tags\": [...], \"refs\": [...]}`.";
 
-const QUESTION_BLOCK_INSTRUCTION: &str = "\nInteractive user choices: when asking the user to pick between options mid-turn, call MCP `ask_user`; for turn-end follow-up choices, emit a fenced `args0-question` JSON block (`{\"question\": \"...\", \"options\": [{\"id\": \"...\", \"label\": \"...\", \"recommended\": true}], \"multi_select\": false}`).";
+const QUESTION_BLOCK_INSTRUCTION: &str = "\nInteractive user choices: when asking the user to pick between options mid-turn, call MCP `ask_user`; for turn-end follow-up choices, emit a fenced `args0-question` JSON block (`{\"question\": \"...\", \"options\": [{\"id\": \"...\", \"label\": \"...\", \"recommended\": true}], \"multi_select\": false}`). Do not repeat the same question or option list in plain text when using `ask_user` or `args0-question`, because the workbench renders them interactively.";
 
 const DELEGATION_INSTRUCTION: &str = "\nRole delegation: to hand off work to another `@Role`, call MCP `delegate_to_role` or emit a fenced `args0-delegate` JSON block (`{\"target_role\": \"...\", \"instruction\": \"...\", \"refs\": [...]}`). Cold reviewer roles only receive explicitly cited `#ID` references.";
 

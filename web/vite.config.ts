@@ -8,16 +8,16 @@ export default defineConfig({
     VitePWA({
       registerType: "autoUpdate",
       manifest: {
-        name: "args0 Workbench",
-        short_name: "args0",
+        name: "args[0] Workbench",
+        short_name: "args[0]",
         description: "Speed-first ACP multi-agent research workbench",
-        theme_color: "#0b0e14",
-        background_color: "#0b0e14",
+        theme_color: "#181825",
+        background_color: "#1e1e2e",
         display: "standalone",
         start_url: "/",
       },
       workbox: {
-        globIgnores: ["**/codemirror-*.js"],
+        globIgnores: ["**/codemirror-*.js", "**/KaTeX_*.ttf", "**/KaTeX_*.woff"],
       },
     }),
   ],
@@ -33,6 +33,9 @@ export default defineConfig({
             id.includes("node_modules/crelt")
           ) {
             return "codemirror";
+          }
+          if (id.includes("node_modules/katex/")) {
+            return "katex";
           }
         },
       },

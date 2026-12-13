@@ -4611,4 +4611,246 @@ for raw in sys.stdin:
         server_task.abort();
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn answer_question_and_dispatch_do_not_trigger_mid_sentence_role_mentions() {
+        let root = std::env::temp_dir().join(format!("args0-question-dispatch-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        run_git(&repo, &["init"]);
+        std::fs::write(repo.join("README.md"), "# test\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        let mut reviewer_role = cfg
+            .roles
+            .iter()
+            .find(|r| r.name == "Referee")
+            .cloned()
+            .unwrap();
+        reviewer_role.name = "Reviewer".into();
+        cfg.roles.push(reviewer_role);
+        cfg.acp.agy.program = "nonexistent-args0-test-bin".into();
+        cfg.acp.claude_code.program = "nonexistent-args0-test-bin".into();
+        cfg.acp.codex.program = "nonexistent-args0-test-bin".into();
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        async fn wait_for_conv_results(
+            rx: &mut tokio::sync::broadcast::Receiver<String>,
+            conv_id: &str,
+            expected_results: usize,
+        ) {
+            let mut count = 0usize;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            while tokio::time::Instant::now() < deadline {
+                let wait_dur = if count >= expected_results {
+                    std::time::Duration::from_millis(200)
+                } else {
+                    std::time::Duration::from_secs(5)
+                };
+                match tokio::time::timeout(wait_dur, rx.recv()).await {
+                    Ok(Ok(raw)) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                            if val["type"] == "message"
+                                && val["message"]["conversation_id"].as_str() == Some(conv_id)
+                                && val["message"]["kind"] == "result"
+                            {
+                                count += 1;
+                            }
+                        }
+                    }
+                    _ if count >= expected_results => break,
+                    Err(_) => break,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                }
+            }
+            assert!(
+                count >= expected_results,
+                "expected at least {expected_results} result messages in `{conv_id}`, saw {count}"
+            );
+        }
+
+        // 1. Turn-end question option mentioning @Reviewer must only dispatch the asking @Proposer role.
+        let question_content = r#"Ready to proceed.
+
+```args0-question
+{
+  "question": "With Reviewer #27's final two pre-freeze corrections applied, how would you like to proceed?",
+  "options": [
+    {
+      "id": "rereview-k10-27",
+      "label": "Have @Reviewer run the final verification pass on the updated K.10 contract and proposal",
+      "recommended": true
+    },
+    {
+      "id": "design-chess-c1",
+      "label": "Start designing the Chess C.1 pre-contract proposal and prior-work survey next",
+      "recommended": false
+    }
+  ],
+  "multi_select": false
+}
+```"#;
+        let q_msg = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Proposer"),
+                question_content,
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        let mut rx = state.tx.subscribe();
+        let (code, ans_body) = http_request(
+            addr,
+            "POST",
+            &format!("/api/messages/{}/answer-question", q_msg.id),
+            Some(r#"{"selected_ids":["rereview-k10-27"],"dispatch_reply":true}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "answer-question failed: {ans_body}");
+        wait_for_conv_results(&mut rx, "main", 1).await;
+
+        let main_msgs: Vec<_> = state
+            .store
+            .list_messages(Some("main"), 50)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.id > q_msg.id)
+            .collect();
+        let main_invs: Vec<_> = main_msgs
+            .iter()
+            .filter(|m| m.kind == MessageKind::Invocation)
+            .collect();
+        let main_results: Vec<_> = main_msgs
+            .iter()
+            .filter(|m| m.kind == MessageKind::Result)
+            .collect();
+        assert_eq!(main_invs.len(), 1);
+        assert_eq!(main_invs[0].role.as_deref(), Some("Proposer"));
+        assert_eq!(main_results.len(), 1);
+        assert_eq!(main_results[0].role.as_deref(), Some("Proposer"));
+        assert!(
+            !main_msgs
+                .iter()
+                .any(|m| m.role.as_deref() == Some("Reviewer")),
+            "Reviewer must not be dispatched when answering Proposer's question: {main_msgs:?}"
+        );
+
+        // 2. Leading @Proposer with mid-sentence @Reviewer must only dispatch Proposer.
+        state
+            .store
+            .create_conversation(Some("conv-mid"), "Mid mention")
+            .unwrap();
+        let mut rx_mid = state.tx.subscribe();
+        dispatch::spawn_dispatch(
+            state.clone(),
+            "conv-mid".into(),
+            "@Proposer Have @Reviewer verify #1".into(),
+            None,
+            None,
+        );
+        wait_for_conv_results(&mut rx_mid, "conv-mid", 1).await;
+        let mid_msgs = state.store.list_messages(Some("conv-mid"), 50).unwrap();
+        assert_eq!(
+            mid_msgs
+                .iter()
+                .filter(|m| m.kind == MessageKind::Result)
+                .count(),
+            1
+        );
+        assert!(mid_msgs
+            .iter()
+            .all(|m| m.role.as_deref() == Some("Proposer")));
+
+        // 3. No leading @Role prefix routes to default_role (Proposer), not mid-sentence @Reviewer.
+        state
+            .store
+            .create_conversation(Some("conv-default"), "Default role")
+            .unwrap();
+        let mut rx_def = state.tx.subscribe();
+        dispatch::spawn_dispatch(
+            state.clone(),
+            "conv-default".into(),
+            "Have @Reviewer verify #1".into(),
+            None,
+            None,
+        );
+        wait_for_conv_results(&mut rx_def, "conv-default", 1).await;
+        let def_msgs = state.store.list_messages(Some("conv-default"), 50).unwrap();
+        assert_eq!(
+            def_msgs
+                .iter()
+                .filter(|m| m.kind == MessageKind::Result)
+                .count(),
+            1
+        );
+        assert!(def_msgs
+            .iter()
+            .all(|m| m.role.as_deref() == Some("Proposer")));
+
+        // 4. Explicit leading multi-role prefix dispatches both Proposer and Reviewer.
+        state
+            .store
+            .create_conversation(Some("conv-multi"), "Multi prefix")
+            .unwrap();
+        let mut rx_multi = state.tx.subscribe();
+        dispatch::spawn_dispatch(
+            state.clone(),
+            "conv-multi".into(),
+            "@Proposer @Reviewer verify #1".into(),
+            None,
+            None,
+        );
+        wait_for_conv_results(&mut rx_multi, "conv-multi", 2).await;
+        let multi_results: Vec<_> = state
+            .store
+            .list_messages(Some("conv-multi"), 50)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == MessageKind::Result)
+            .collect();
+        assert_eq!(multi_results.len(), 2);
+        let result_roles: Vec<_> = multi_results
+            .iter()
+            .filter_map(|m| m.role.as_deref())
+            .collect();
+        assert!(result_roles.contains(&"Proposer"));
+        assert!(result_roles.contains(&"Reviewer"));
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

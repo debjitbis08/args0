@@ -7,20 +7,20 @@ import {
   onMount,
   Show,
 } from "solid-js";
-import AgentsPanel from "./components/AgentsPanel";
+import BrandLogo from "./components/BrandLogo";
 import DelegationCard from "./components/DelegationCard";
 import DiffViewer from "./components/DiffViewer";
 import FilesWorkspace from "./components/FilesWorkspace";
 import KernelPanel from "./components/KernelPanel";
 import LedgerPanel, { type LedgerPromoteDraft } from "./components/LedgerPanel";
-import OptimizerPanel from "./components/OptimizerPanel";
+import MarkdownView from "./components/MarkdownView";
 import QuestionCard, { formatQaSummary } from "./components/QuestionCard";
 import ReviewConsole, { type ReviewSubTab } from "./components/ReviewConsole";
-import RoleStudio from "./components/RoleStudio";
 import RunCard from "./components/RunCard";
-import RunnersPanel from "./components/RunnersPanel";
+import SettingsPanel, { type SettingsSection } from "./components/SettingsPanel";
 import VaultPanel from "./components/VaultPanel";
 import VerdictCard from "./components/VerdictCard";
+import { resolveMessageDisplay } from "./utils/markdown";
 import {
   formatProvider,
   type AcpAvailability,
@@ -48,17 +48,15 @@ import {
   type WorktreeInfo,
 } from "./types";
 
-type Tab =
+type WorkspaceTab =
   | "stream"
   | "files"
   | "review"
   | "ledger"
   | "kernel"
-  | "vault"
-  | "optimizer"
-  | "runners"
-  | "agents"
-  | "roles";
+  | "vault";
+
+type Tab = WorkspaceTab | "settings";
 
 const COLLAPSED_GROUPS_KEY = "args0.collapsed_thread_groups";
 
@@ -137,6 +135,12 @@ export default function App() {
   );
   const [kernelNodeToken, setKernelNodeToken] = createSignal(0);
   const [tab, setTab] = createSignal<Tab>("stream");
+  const [settingsSection, setSettingsSection] =
+    createSignal<SettingsSection>("appearance");
+  const [lastWorkspaceTab, setLastWorkspaceTab] =
+    createSignal<WorkspaceTab>("stream");
+  const [pinnedToBottom, setPinnedToBottom] = createSignal(true);
+  const [hasUnreadBelow, setHasUnreadBelow] = createSignal(false);
   const [inspectorOpen, setInspectorOpen] = createSignal(true);
   const [diffList, setDiffList] = createSignal<DiffSummaryItem[]>([]);
   const [worktrees, setWorktrees] = createSignal<WorktreeInfo[]>([]);
@@ -172,15 +176,95 @@ export default function App() {
   const [backupStatusEvent, setBackupStatusEvent] =
     createSignal<BackupStatusView | null>(null);
 
+  const BOTTOM_THRESHOLD_PX = 48;
   let ws: WebSocket | undefined;
   let streamEl: HTMLElement | undefined;
+  let lastStreamScrollTop = 0;
+  let savedStreamScrollTop = 0;
+  let scrollRafId: number | null = null;
+  let programmaticScrollUntil = 0;
+  let initialSnapshotLoaded = false;
 
-  const scrollStreamToBottom = () => {
-    queueMicrotask(() => {
-      if (streamEl) {
-        streamEl.scrollTop = streamEl.scrollHeight;
+  const isNearBottom = (el: HTMLElement): boolean =>
+    el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_THRESHOLD_PX;
+
+  const cancelPendingScroll = () => {
+    if (scrollRafId !== null) {
+      cancelAnimationFrame(scrollRafId);
+      scrollRafId = null;
+    }
+  };
+
+  const scheduleScrollToBottom = (force = false) => {
+    if (force) {
+      setPinnedToBottom(true);
+      setHasUnreadBelow(false);
+    } else if (!pinnedToBottom()) {
+      setHasUnreadBelow(true);
+      return;
+    }
+
+    cancelPendingScroll();
+    scrollRafId = requestAnimationFrame(() => {
+      scrollRafId = null;
+      if (!streamEl || !streamEl.isConnected) return;
+      if (!force && !pinnedToBottom()) {
+        setHasUnreadBelow(true);
+        return;
       }
+      programmaticScrollUntil = performance.now() + 120;
+      streamEl.scrollTop = streamEl.scrollHeight;
+      lastStreamScrollTop = streamEl.scrollTop;
+      savedStreamScrollTop = streamEl.scrollTop;
     });
+  };
+
+  const handleStreamWheel = (e: WheelEvent) => {
+    if (!streamEl) return;
+    if (e.deltaY < 0 && streamEl.scrollHeight > streamEl.clientHeight + 4) {
+      cancelPendingScroll();
+      setPinnedToBottom(false);
+    }
+  };
+
+  const handleStreamScroll = () => {
+    if (!streamEl) return;
+    const curTop = streamEl.scrollTop;
+    savedStreamScrollTop = curTop;
+
+    if (isNearBottom(streamEl)) {
+      setPinnedToBottom(true);
+      setHasUnreadBelow(false);
+    } else if (
+      curTop < lastStreamScrollTop - 1 ||
+      (curTop !== lastStreamScrollTop &&
+        performance.now() > programmaticScrollUntil)
+    ) {
+      cancelPendingScroll();
+      setPinnedToBottom(false);
+    }
+
+    lastStreamScrollTop = curTop;
+  };
+
+  const selectWorkspaceTab = (next: WorkspaceTab) => {
+    setLastWorkspaceTab(next);
+    setTab(next);
+  };
+
+  const openSettings = (section?: SettingsSection) => {
+    const cur = tab();
+    if (cur !== "settings") {
+      setLastWorkspaceTab(cur);
+    }
+    if (section) {
+      setSettingsSection(section);
+    }
+    setTab("settings");
+  };
+
+  const closeSettings = () => {
+    setTab(lastWorkspaceTab());
   };
 
   const showNotice = (msg: string) => {
@@ -218,7 +302,7 @@ export default function App() {
   const openKernelOnNode = (nodeId: string) => {
     setKernelNodeTarget(nodeId);
     setKernelNodeToken((n) => n + 1);
-    setTab("kernel");
+    selectWorkspaceTab("kernel");
   };
 
   const fetchConversationMessages = async (cid: string) => {
@@ -227,7 +311,7 @@ export default function App() {
     );
     if (res.ok) {
       setMessages(await res.json());
-      scrollStreamToBottom();
+      scheduleScrollToBottom(true);
     }
   };
 
@@ -303,7 +387,7 @@ export default function App() {
         prev.some((c) => c.id === created.id) ? prev : [...prev, created]
       );
       await switchConversation(created.id);
-      setTab("stream");
+      selectWorkspaceTab("stream");
     } else {
       showNotice((await res.text()) || "Failed creating thread");
     }
@@ -427,10 +511,11 @@ export default function App() {
           }
           if (activeConversationId() === "main") {
             setMessages(data.messages ?? []);
-            scrollStreamToBottom();
+            scheduleScrollToBottom(!initialSnapshotLoaded);
           } else {
             void fetchConversationMessages(activeConversationId());
           }
+          initialSnapshotLoaded = true;
           setActiveRuns(data.active_runs ?? []);
           setPendingPermissions(data.pending_permissions ?? []);
           setPendingQuestions(data.pending_questions ?? []);
@@ -531,7 +616,7 @@ export default function App() {
               setMessages((prev) =>
                 prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
               );
-              scrollStreamToBottom();
+              scheduleScrollToBottom(false);
             }
             if (msg.diff_blob) {
               void refreshReviewData(false).then(() => {
@@ -559,13 +644,29 @@ export default function App() {
             void refreshReviewData(false);
           }
           break;
+        case "sync_pending":
+          if (Array.isArray(data.active_runs)) {
+            setActiveRuns(data.active_runs);
+          }
+          if (Array.isArray(data.pending_permissions)) {
+            setPendingPermissions(data.pending_permissions);
+          }
+          if (Array.isArray(data.pending_questions)) {
+            setPendingQuestions(data.pending_questions);
+          }
+          if (Array.isArray(data.pending_delegations)) {
+            setPendingDelegations(data.pending_delegations);
+          }
+          break;
         case "run_started":
           if (data.run) {
             const run: ActiveRunView = data.run;
             setActiveRuns((prev) =>
               prev.some((r) => r.run_id === run.run_id) ? prev : [...prev, run]
             );
-            scrollStreamToBottom();
+            if (run.conversation_id === activeConversationId()) {
+              scheduleScrollToBottom(false);
+            }
           }
           break;
         case "run_delta":
@@ -578,7 +679,15 @@ export default function App() {
               return { ...r, text: r.text + (data.text ?? "") };
             })
           );
-          scrollStreamToBottom();
+          if (
+            activeRuns().some(
+              (r) =>
+                r.run_id === data.run_id &&
+                r.conversation_id === activeConversationId()
+            )
+          ) {
+            scheduleScrollToBottom(false);
+          }
           break;
         case "run_tool_call":
           if (data.tool_call) {
@@ -598,6 +707,15 @@ export default function App() {
                 return { ...r, tool_calls: nextCalls };
               })
             );
+            if (
+              activeRuns().some(
+                (r) =>
+                  r.run_id === data.run_id &&
+                  r.conversation_id === activeConversationId()
+              )
+            ) {
+              scheduleScrollToBottom(false);
+            }
           }
           break;
         case "run_tool_update":
@@ -634,6 +752,15 @@ export default function App() {
               return { ...r, tool_calls: nextCalls };
             })
           );
+          if (
+            activeRuns().some(
+              (r) =>
+                r.run_id === data.run_id &&
+                r.conversation_id === activeConversationId()
+            )
+          ) {
+            scheduleScrollToBottom(false);
+          }
           break;
         case "run_usage":
           if (data.usage) {
@@ -652,7 +779,9 @@ export default function App() {
                 ? prev
                 : [...prev, perm]
             );
-            scrollStreamToBottom();
+            if (perm.conversation_id === activeConversationId()) {
+              scheduleScrollToBottom(false);
+            }
           }
           break;
         case "permission_resolved":
@@ -667,6 +796,9 @@ export default function App() {
             ...prev.filter((q) => q.request_id !== item.request_id),
             item,
           ]);
+          if (item.conversation_id === activeConversationId()) {
+            scheduleScrollToBottom(false);
+          }
           break;
         }
         case "question_resolved":
@@ -681,6 +813,9 @@ export default function App() {
             ...prev.filter((d) => d.request_id !== item.request_id),
             item,
           ]);
+          if (item.conversation_id === activeConversationId()) {
+            scheduleScrollToBottom(false);
+          }
           break;
         }
         case "delegation_resolved":
@@ -720,7 +855,10 @@ export default function App() {
   };
 
   onMount(connect);
-  onCleanup(() => ws?.close());
+  onCleanup(() => {
+    cancelPendingScroll();
+    ws?.close();
+  });
 
   createEffect(() => {
     if (tab() === "review") {
@@ -750,6 +888,7 @@ export default function App() {
     }
     if (sendWs(payload)) {
       setDraft("");
+      scheduleScrollToBottom(true);
     }
   };
 
@@ -949,6 +1088,51 @@ export default function App() {
     setDraft(`${cur}${prefix}${token} `);
   };
 
+  const insertRoleMention = (roleName: string) => {
+    const cleanRole = roleName.trim().replace(/^@+/, "");
+    if (!cleanRole) return;
+    const mention = `@${cleanRole}`;
+    const trimmedStart = draft().trimStart();
+    if (!trimmedStart) {
+      setDraft(`${mention} `);
+      return;
+    }
+
+    const lineBreakIdx = trimmedStart.search(/\r?\n/);
+    const firstLine =
+      lineBreakIdx >= 0 ? trimmedStart.slice(0, lineBreakIdx) : trimmedStart;
+    const restOfDraft =
+      lineBreakIdx >= 0 ? trimmedStart.slice(lineBreakIdx) : "";
+
+    const prefixMatch = firstLine.match(
+      /^(?:["'`]?@[A-Za-z0-9_-]+["'`]?(?:(?:,\s*|\s+(?:and|&)\s+|\s+)(?=["'`]?@[A-Za-z0-9_-]+["'`]?))*)(?::)?/
+    );
+    if (!prefixMatch || !prefixMatch[0]) {
+      setDraft(`${mention} ${trimmedStart}`);
+      return;
+    }
+
+    const rawPrefix = prefixMatch[0];
+    const hasTrailingColon = rawPrefix.endsWith(":");
+    const prefixBody = hasTrailingColon ? rawPrefix.slice(0, -1) : rawPrefix;
+    const existingRoles = [...prefixBody.matchAll(/@([A-Za-z0-9_-]+)/g)].map(
+      (m) => m[1].toLowerCase()
+    );
+    if (existingRoles.includes(cleanRole.toLowerCase())) {
+      return;
+    }
+
+    const afterPrefix = firstLine.slice(rawPrefix.length);
+    const updatedPrefix = `${prefixBody} ${mention}${hasTrailingColon ? ":" : ""}`;
+    if (!afterPrefix && !restOfDraft) {
+      setDraft(`${updatedPrefix} `);
+      return;
+    }
+    const spacer =
+      afterPrefix.length > 0 && !/^[\s,.:;!?]/.test(afterPrefix) ? " " : "";
+    setDraft(`${updatedPrefix}${spacer}${afterPrefix}${restOfDraft}`);
+  };
+
   const inspectMessageDiff = (messageId: number) => {
     const isWideDesktop =
       typeof window !== "undefined" &&
@@ -961,14 +1145,14 @@ export default function App() {
     setReviewFileTarget(null);
     setReviewWorktreeSlug(null);
     setReviewNavToken((n) => n + 1);
-    setTab("review");
+    selectWorkspaceTab("review");
     void refreshReviewData(false).then(() => openDiff(messageId));
   };
 
   const openFileInWorkspace = (path: string, worktree?: string | null) => {
     setFilesTarget({ path, worktree: worktree ?? null });
     setFilesNavToken((n) => n + 1);
-    setTab("files");
+    selectWorkspaceTab("files");
   };
 
   const openWorktreeInReview = (slug: string) => {
@@ -976,13 +1160,13 @@ export default function App() {
     setReviewFileTarget(null);
     setReviewWorktreeSlug(slug);
     setReviewNavToken((n) => n + 1);
-    setTab("review");
+    selectWorkspaceTab("review");
   };
 
   const askReferee = (promptText: string) => {
     setDraft(promptText);
     setModeOverride("fresh");
-    setTab("stream");
+    selectWorkspaceTab("stream");
   };
 
   const promoteMessageToLedger = (m: Message) => {
@@ -992,33 +1176,35 @@ export default function App() {
         : m.role
         ? `@${m.role} #${m.id}`
         : `Note #${m.id}`;
+    const cleanedContent = resolveMessageDisplay(m).content;
     setPromoteDraft({
       refs: [m.id],
       title,
-      content: m.content.slice(0, 800),
+      content: cleanedContent.slice(0, 800),
       token: Date.now(),
     });
-    setTab("ledger");
+    selectWorkspaceTab("ledger");
   };
 
-  const streamActiveRuns = createMemo(() =>
-    activeRuns().filter((r) => r.conversation_id === activeConversationId())
-  );
+  let prevStreamRunIds: string[] = [];
+  const streamActiveRunIds = createMemo(() => {
+    const ids = activeRuns()
+      .filter((r) => r.conversation_id === activeConversationId())
+      .map((r) => r.run_id);
+    if (
+      ids.length === prevStreamRunIds.length &&
+      ids.every((id, idx) => id === prevStreamRunIds[idx])
+    ) {
+      return prevStreamRunIds;
+    }
+    prevStreamRunIds = ids;
+    return ids;
+  });
 
   const selectedDiff = createMemo(() => {
     const id = selectedDiffId();
     return id !== null ? diffCache()[id] : undefined;
   });
-
-  const modelDisplayName = (
-    providerKey: string,
-    modelId: string | null | undefined
-  ): string | null => {
-    if (!modelId) return null;
-    const cat = catalogs().find((c) => c.provider === providerKey);
-    const match = cat?.models.find((m) => m.model_id === modelId);
-    return match ? match.name : modelId;
-  };
 
   const messageMetaStr = (m: Message, key: string): string | null => {
     const val = m.meta?.[key];
@@ -1091,7 +1277,7 @@ export default function App() {
           class="thread-select-btn"
           onClick={() => {
             void switchConversation(c.id);
-            setTab("stream");
+            selectWorkspaceTab("stream");
           }}
         >
           <span class="thread-title">{c.title}</span>
@@ -1130,7 +1316,7 @@ export default function App() {
       <header class="topbar">
         <div class="brand">
           <span class={`dot ${connected() ? "ok" : "off"}`} />
-          <strong>args0</strong>
+          <BrandLogo onClick={() => selectWorkspaceTab("stream")} />
           <span class="pill">{project()}</span>
           <span class="pill muted">{gitPolicy()}</span>
           <Show when={activeRuns().length > 0}>
@@ -1145,7 +1331,7 @@ export default function App() {
                 if (first && first.conversation_id !== activeConversationId()) {
                   void switchConversation(first.conversation_id);
                 }
-                setTab("stream");
+                selectWorkspaceTab("stream");
               }}
               title="Jump to pending agent question(s)"
             >
@@ -1162,7 +1348,7 @@ export default function App() {
                 if (first && first.conversation_id !== activeConversationId()) {
                   void switchConversation(first.conversation_id);
                 }
-                setTab("stream");
+                selectWorkspaceTab("stream");
               }}
               title="Jump to pending role delegation(s)"
             >
@@ -1188,7 +1374,7 @@ export default function App() {
             type="button"
             class={`badge badge-btn ${acp().agy ? "on" : ""}`}
             title="Configure Antigravity ACP"
-            onClick={() => setTab("agents")}
+            onClick={() => openSettings("agents")}
           >
             agy
           </button>
@@ -1196,7 +1382,7 @@ export default function App() {
             type="button"
             class={`badge badge-btn ${acp().claude_code ? "on" : ""}`}
             title="Configure Claude Code ACP"
-            onClick={() => setTab("agents")}
+            onClick={() => openSettings("agents")}
           >
             claude
           </button>
@@ -1204,105 +1390,99 @@ export default function App() {
             type="button"
             class={`badge badge-btn ${acp().codex ? "on" : ""}`}
             title="Configure Codex ACP"
-            onClick={() => setTab("agents")}
+            onClick={() => openSettings("agents")}
           >
             codex
+          </button>
+          <button
+            type="button"
+            class={`settings-btn ${tab() === "settings" ? "active" : ""}`}
+            title="Settings & Themes"
+            onClick={() =>
+              tab() === "settings" ? closeSettings() : openSettings()
+            }
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+            <span>Settings</span>
           </button>
         </div>
       </header>
 
       <div
-        class={`workspace ${showRightInspector() ? "has-inspector" : ""}`}
+        class={`workspace ${showRightInspector() ? "has-inspector" : ""} ${
+          tab() === "settings" ? "settings-mode" : ""
+        }`}
       >
-        <aside class="sidebar">
-          <nav class="side-nav">
-            <button
-              type="button"
-              class={tab() === "stream" ? "active" : ""}
-              onClick={() => setTab("stream")}
-            >
-              <span>Stream</span>
-              <Show when={activeRuns().length > 0}>
-                <span class="pill running">{activeRuns().length}</span>
-              </Show>
-            </button>
-            <button
-              type="button"
-              class={tab() === "files" ? "active" : ""}
-              onClick={() => setTab("files")}
-            >
-              <span>Files</span>
-            </button>
-            <button
-              type="button"
-              class={tab() === "review" ? "active" : ""}
-              onClick={() => setTab("review")}
-            >
-              <span>Review</span>
-              <Show when={diffList().length > 0}>
-                <span class="pill muted">{diffList().length}</span>
-              </Show>
-            </button>
-            <button
-              type="button"
-              class={tab() === "ledger" ? "active" : ""}
-              onClick={() => setTab("ledger")}
-            >
-              <span>Ledger</span>
-            </button>
-            <button
-              type="button"
-              class={tab() === "kernel" ? "active" : ""}
-              onClick={() => setTab("kernel")}
-            >
-              <span>Kernel</span>
-              <Show when={kernelRunning()}>
-                <span class="pill ok-pill">
-                  {kernelForksCount() > 0 ? `${kernelForksCount()}f` : "on"}
-                </span>
-              </Show>
-            </button>
-            <button
-              type="button"
-              class={tab() === "vault" ? "active" : ""}
-              onClick={() => setTab("vault")}
-            >
-              <span>Artifacts & Backups</span>
-            </button>
-            <button
-              type="button"
-              class={tab() === "optimizer" ? "active" : ""}
-              onClick={() => setTab("optimizer")}
-            >
-              <span>Tokens & Optimizer</span>
-            </button>
-            <button
-              type="button"
-              class={tab() === "runners" ? "active" : ""}
-              onClick={() => setTab("runners")}
-            >
-              <span>Runner Nodes</span>
-              <Show when={runners().filter((r) => !r.is_local).length > 0}>
-                <span class="pill muted">
-                  {runners().filter((r) => !r.is_local).length}
-                </span>
-              </Show>
-            </button>
-            <button
-              type="button"
-              class={tab() === "agents" ? "active" : ""}
-              onClick={() => setTab("agents")}
-            >
-              <span>Agents</span>
-            </button>
-            <button
-              type="button"
-              class={tab() === "roles" ? "active" : ""}
-              onClick={() => setTab("roles")}
-            >
-              <span>Roles & Models</span>
-            </button>
-          </nav>
+        <Show when={tab() !== "settings"}>
+          <aside class="sidebar">
+            <nav class="side-nav">
+              <button
+                type="button"
+                class={tab() === "stream" ? "active" : ""}
+                onClick={() => selectWorkspaceTab("stream")}
+              >
+                <span>Stream</span>
+                <Show when={activeRuns().length > 0}>
+                  <span class="pill running">{activeRuns().length}</span>
+                </Show>
+              </button>
+              <button
+                type="button"
+                class={tab() === "files" ? "active" : ""}
+                onClick={() => selectWorkspaceTab("files")}
+              >
+                <span>Files</span>
+              </button>
+              <button
+                type="button"
+                class={tab() === "review" ? "active" : ""}
+                onClick={() => selectWorkspaceTab("review")}
+              >
+                <span>Review</span>
+                <Show when={diffList().length > 0}>
+                  <span class="pill muted">{diffList().length}</span>
+                </Show>
+              </button>
+              <button
+                type="button"
+                class={tab() === "ledger" ? "active" : ""}
+                onClick={() => selectWorkspaceTab("ledger")}
+              >
+                <span>Ledger</span>
+              </button>
+              <button
+                type="button"
+                class={tab() === "kernel" ? "active" : ""}
+                onClick={() => selectWorkspaceTab("kernel")}
+              >
+                <span>Kernel</span>
+                <Show when={kernelRunning()}>
+                  <span class="pill ok-pill">
+                    {kernelForksCount() > 0 ? `${kernelForksCount()}f` : "on"}
+                  </span>
+                </Show>
+              </button>
+              <button
+                type="button"
+                class={tab() === "vault" ? "active" : ""}
+                onClick={() => selectWorkspaceTab("vault")}
+              >
+                <span>Artifacts &amp; Backups</span>
+              </button>
+            </nav>
 
           <datalist id="thread-group-options">
             <For each={existingThreadGroups()}>
@@ -1452,57 +1632,6 @@ export default function App() {
 
           <div class="side-section">
             <div class="side-section-hdr">
-              <span>Roles</span>
-              <button
-                type="button"
-                class="link-btn"
-                onClick={() => setTab("roles")}
-              >
-                Configure
-              </button>
-            </div>
-            <div class="side-role-list">
-              <For each={roles()}>
-                {(r) => {
-                  const prov = formatProvider(r.provider);
-                  const modelLabel = modelDisplayName(prov, r.model);
-                  return (
-                    <button
-                      type="button"
-                      class="side-role-item"
-                      onClick={() => {
-                        setTab("stream");
-                        insertToken(`@${r.name}`);
-                      }}
-                    >
-                      <div class="side-role-top">
-                        <span class="role">@{r.name}</span>
-                        <Show
-                          when={
-                            defaultRole().toLowerCase() === r.name.toLowerCase()
-                          }
-                        >
-                          <span class="pill muted">default</span>
-                        </Show>
-                      </div>
-                      <div class="side-role-sub">
-                        <span>{prov}</span>
-                        <Show when={modelLabel}>
-                          <span>· {modelLabel}</span>
-                        </Show>
-                        <Show when={r.thinking_level}>
-                          <span>· {r.thinking_level}</span>
-                        </Show>
-                      </div>
-                    </button>
-                  );
-                }}
-              </For>
-            </div>
-          </div>
-
-          <div class="side-section">
-            <div class="side-section-hdr">
               <span>Worktrees</span>
               <button
                 type="button"
@@ -1534,7 +1663,8 @@ export default function App() {
               </div>
             </Show>
           </div>
-        </aside>
+          </aside>
+        </Show>
 
         <main class="main">
           <Show when={tab() === "stream"}>
@@ -1670,26 +1800,47 @@ export default function App() {
               )}
             </Show>
 
-            <section class="stream" ref={streamEl}>
-              <Show
-                when={
-                  messages().length > 0 ||
-                  streamActiveRuns().length > 0 ||
-                  pendingDelegations().some(
-                    (d) => d.conversation_id === activeConversationId()
-                  )
-                }
-                fallback={
-                  <div class="empty">
-                    <h3>No dispatches yet</h3>
-                    <p>
-                      Cite specific items with <code>#ID</code> and route to{" "}
-                      <code>@Proposer</code>, <code>@Runner</code>, or cold{" "}
-                      <code>@Referee</code>.
-                    </p>
-                  </div>
-                }
+            <div class="stream-wrap">
+              <section
+                class="stream"
+                ref={(el) => {
+                  streamEl = el;
+                  if (!el) return;
+                  queueMicrotask(() => {
+                    if (streamEl !== el) return;
+                    if (pinnedToBottom()) {
+                      scheduleScrollToBottom(true);
+                    } else {
+                      el.scrollTop = savedStreamScrollTop;
+                      lastStreamScrollTop = el.scrollTop;
+                    }
+                  });
+                }}
+                onWheel={handleStreamWheel}
+                onScroll={handleStreamScroll}
               >
+                <Show
+                  when={
+                    messages().length > 0 ||
+                    streamActiveRunIds().length > 0 ||
+                    pendingQuestions().some(
+                      (q) => q.conversation_id === activeConversationId()
+                    ) ||
+                    pendingDelegations().some(
+                      (d) => d.conversation_id === activeConversationId()
+                    )
+                  }
+                  fallback={
+                    <div class="empty">
+                      <h3>No dispatches yet</h3>
+                      <p>
+                        Cite specific items with <code>#ID</code> and route to{" "}
+                        <code>@Proposer</code>, <code>@Runner</code>, or cold{" "}
+                        <code>@Referee</code>.
+                      </p>
+                    </div>
+                  }
+                >
                 <For each={messages()}>
                   {(m) => {
                     const provider = messageMetaStr(m, "provider");
@@ -1721,6 +1872,9 @@ export default function App() {
                     const diffFiles = messageDiffFiles(m);
                     const adds = messageMetaNum(m, "diff_additions");
                     const dels = messageMetaNum(m, "diff_deletions");
+
+                    const resolved = resolveMessageDisplay(m);
+                    const displayContent = resolved.content;
 
                     return (
                       <article
@@ -1889,7 +2043,9 @@ export default function App() {
                           </div>
                         </Show>
 
-                        <pre class="card-body">{m.content}</pre>
+                        <Show when={displayContent.length > 0}>
+                          <MarkdownView content={displayContent} breaks={true} />
+                        </Show>
 
                         <Show
                           when={
@@ -1919,14 +2075,9 @@ export default function App() {
                           </div>
                         </Show>
 
-                        <Show
-                          when={
-                            Array.isArray(m.meta?.questions) &&
-                            (m.meta?.questions as QuestionPrompt[]).length > 0
-                          }
-                        >
+                        <Show when={resolved.questions.length > 0}>
                           <div class="turn-end-questions">
-                            <For each={m.meta?.questions as QuestionPrompt[]}>
+                            <For each={resolved.questions}>
                               {(q) => {
                                 const qKey = `${m.id}:${q.id}`;
                                 const qaList = () =>
@@ -2023,7 +2174,7 @@ export default function App() {
                             <button
                               type="button"
                               class="link-btn"
-                              onClick={() => setTab("vault")}
+                              onClick={() => selectWorkspaceTab("vault")}
                             >
                               Open Vault
                             </button>
@@ -2032,7 +2183,7 @@ export default function App() {
                             <button
                               type="button"
                               class="link-btn"
-                              onClick={() => setTab("kernel")}
+                              onClick={() => selectWorkspaceTab("kernel")}
                             >
                               Open Kernel
                             </button>
@@ -2052,27 +2203,59 @@ export default function App() {
                   }}
                 </For>
 
-                <For each={streamActiveRuns()}>
-                  {(run) => (
-                    <RunCard
-                      run={run}
-                      permissions={pendingPermissions().filter(
-                        (p) => p.run_id === run.run_id
-                      )}
-                      questions={pendingQuestions().filter(
-                        (q) => q.run_id === run.run_id
-                      )}
-                      delegations={pendingDelegations().filter(
-                        (d) =>
-                          d.parent_run_id === run.run_id &&
-                          d.source === "mcp_delegate"
-                      )}
-                      roles={roles()}
-                      runners={runners()}
-                      onCancel={cancelRun}
-                      onRespondPermission={respondPermission}
-                      onRespondQuestion={respondQuestion}
-                      onRespondDelegation={respondDelegation}
+                <For each={streamActiveRunIds()}>
+                  {(runId) => {
+                    const run = createMemo(() =>
+                      activeRuns().find((r) => r.run_id === runId)
+                    );
+                    return (
+                      <Show when={run()}>
+                        {(r) => (
+                          <RunCard
+                            run={r()}
+                            permissions={pendingPermissions().filter(
+                              (p) => p.run_id === runId
+                            )}
+                            questions={pendingQuestions().filter(
+                              (q) => q.run_id === runId
+                            )}
+                            delegations={pendingDelegations().filter(
+                              (d) =>
+                                d.parent_run_id === runId &&
+                                d.source === "mcp_delegate"
+                            )}
+                            roles={roles()}
+                            runners={runners()}
+                            onCancel={cancelRun}
+                            onRespondPermission={respondPermission}
+                            onRespondQuestion={respondQuestion}
+                            onRespondDelegation={respondDelegation}
+                          />
+                        )}
+                      </Show>
+                    );
+                  }}
+                </For>
+
+                <For
+                  each={pendingQuestions().filter(
+                    (q) =>
+                      q.conversation_id === activeConversationId() &&
+                      !streamActiveRunIds().includes(q.run_id)
+                  )}
+                >
+                  {(q) => (
+                    <QuestionCard
+                      mode="live"
+                      prompt={q.prompt}
+                      role={q.role}
+                      source={q.source}
+                      onSubmit={(ids, labels, other) =>
+                        respondQuestion(q.request_id, ids, labels, other, false)
+                      }
+                      onCancel={() =>
+                        respondQuestion(q.request_id, [], [], null, true)
+                      }
                     />
                   )}
                 </For>
@@ -2083,9 +2266,8 @@ export default function App() {
                       d.conversation_id === activeConversationId() &&
                       !(
                         d.source === "mcp_delegate" &&
-                        streamActiveRuns().some(
-                          (r) => r.run_id === d.parent_run_id
-                        )
+                        d.parent_run_id &&
+                        streamActiveRunIds().includes(d.parent_run_id)
                       ) &&
                       !(
                         d.delegated_by_message_id &&
@@ -2105,7 +2287,19 @@ export default function App() {
                   )}
                 </For>
               </Show>
-            </section>
+              </section>
+
+              <Show when={!pinnedToBottom()}>
+                <button
+                  type="button"
+                  class={`scroll-bottom-btn ${hasUnreadBelow() ? "unread" : ""}`}
+                  onClick={() => scheduleScrollToBottom(true)}
+                  title="Jump to latest output"
+                >
+                  {hasUnreadBelow() ? "↓ New output" : "↓ Jump to bottom"}
+                </button>
+              </Show>
+            </div>
 
             <form
               class="composer"
@@ -2126,7 +2320,7 @@ export default function App() {
                             ? `${formatProvider(r.provider)} · ${r.model}`
                             : formatProvider(r.provider)
                         }
-                        onClick={() => insertToken(`@${r.name}`)}
+                        onClick={() => insertRoleMention(r.name)}
                       >
                         @{r.name}
                       </button>
@@ -2203,13 +2397,13 @@ export default function App() {
               worktreesTick={worktreesTick()}
               defaultRole={defaultRole()}
               onCitePath={(path) => {
-                setTab("stream");
+                selectWorkspaceTab("stream");
                 insertToken(`\`${path}\``);
               }}
               onAskRole={(promptText, mode) => {
                 setDraft(promptText);
                 if (mode === "fresh") setModeOverride("fresh");
-                setTab("stream");
+                selectWorkspaceTab("stream");
               }}
               onOpenWorktreeInReview={openWorktreeInReview}
               onNotice={showNotice}
@@ -2231,7 +2425,7 @@ export default function App() {
               onRefresh={() => void refreshReviewData(false)}
               onAskReferee={askReferee}
               onCiteId={(id) => {
-                setTab("stream");
+                selectWorkspaceTab("stream");
                 insertToken(`#${id}`);
               }}
               onOpenInEditor={(path, wt) => openFileInWorkspace(path, wt)}
@@ -2245,7 +2439,7 @@ export default function App() {
               promoteDraft={promoteDraft()}
               onClearPromoteDraft={() => setPromoteDraft(null)}
               onCiteId={(id) => {
-                setTab("stream");
+                selectWorkspaceTab("stream");
                 insertToken(`#${id}`);
               }}
               onInspectDiff={(id) => inspectMessageDiff(id)}
@@ -2261,7 +2455,7 @@ export default function App() {
               nodeSelectToken={kernelNodeToken()}
               statusEvent={kernelStatusEvent()}
               onCiteId={(id) => {
-                setTab("stream");
+                selectWorkspaceTab("stream");
                 insertToken(`#${id}`);
               }}
               onAskReferee={askReferee}
@@ -2283,35 +2477,11 @@ export default function App() {
             />
           </Show>
 
-          <Show when={tab() === "optimizer"}>
-            <OptimizerPanel
-              activeConversationId={activeConversationId()}
-              roles={roles()}
-              optimizerTick={optimizerTick()}
-              onCiteId={(id) => {
-                setTab("stream");
-                insertToken(`#${id}`);
-              }}
-            />
-          </Show>
-
-          <Show when={tab() === "runners"}>
-            <RunnersPanel
-              runners={runners()}
-              onRefreshRunners={() => void refreshRunners()}
-              onOpenKernel={openKernelOnNode}
-            />
-          </Show>
-
-          <Show when={tab() === "agents"}>
-            <AgentsPanel
-              catalogs={catalogs()}
-              onCatalogUpdated={upsertCatalog}
-            />
-          </Show>
-
-          <Show when={tab() === "roles"}>
-            <RoleStudio
+          <Show when={tab() === "settings"}>
+            <SettingsPanel
+              section={settingsSection()}
+              onSelectSection={setSettingsSection}
+              onBack={closeSettings}
               roles={roles()}
               defaultRole={defaultRole()}
               configPath={configPath()}
@@ -2324,7 +2494,15 @@ export default function App() {
               onProbeAll={probeAllCatalogs}
               onProbeProvider={probeProviderCatalog}
               onResetSession={resetRoleSession}
-              onManageAgents={() => setTab("agents")}
+              onCatalogUpdated={upsertCatalog}
+              onRefreshRunners={() => void refreshRunners()}
+              onOpenKernel={openKernelOnNode}
+              activeConversationId={activeConversationId()}
+              optimizerTick={optimizerTick()}
+              onCiteId={(id) => {
+                selectWorkspaceTab("stream");
+                insertToken(`#${id}`);
+              }}
             />
           </Show>
         </main>
@@ -2336,7 +2514,7 @@ export default function App() {
               <button
                 type="button"
                 class="link-btn"
-                onClick={() => setTab("review")}
+                onClick={() => selectWorkspaceTab("review")}
               >
                 Open Review
               </button>
@@ -2388,63 +2566,45 @@ export default function App() {
       <nav class="bottom-nav">
         <button
           class={tab() === "stream" ? "active" : ""}
-          onClick={() => setTab("stream")}
+          onClick={() => selectWorkspaceTab("stream")}
         >
           Stream
         </button>
         <button
           class={tab() === "files" ? "active" : ""}
-          onClick={() => setTab("files")}
+          onClick={() => selectWorkspaceTab("files")}
         >
           Files
         </button>
         <button
           class={tab() === "review" ? "active" : ""}
-          onClick={() => setTab("review")}
+          onClick={() => selectWorkspaceTab("review")}
         >
           Review
         </button>
         <button
           class={tab() === "kernel" ? "active" : ""}
-          onClick={() => setTab("kernel")}
+          onClick={() => selectWorkspaceTab("kernel")}
         >
           Kernel
         </button>
         <button
           class={tab() === "vault" ? "active" : ""}
-          onClick={() => setTab("vault")}
+          onClick={() => selectWorkspaceTab("vault")}
         >
           Vault
         </button>
         <button
-          class={tab() === "optimizer" ? "active" : ""}
-          onClick={() => setTab("optimizer")}
-        >
-          Tokens
-        </button>
-        <button
-          class={tab() === "runners" ? "active" : ""}
-          onClick={() => setTab("runners")}
-        >
-          Nodes
-        </button>
-        <button
           class={tab() === "ledger" ? "active" : ""}
-          onClick={() => setTab("ledger")}
+          onClick={() => selectWorkspaceTab("ledger")}
         >
           Ledger
         </button>
         <button
-          class={tab() === "agents" ? "active" : ""}
-          onClick={() => setTab("agents")}
+          class={tab() === "settings" ? "active" : ""}
+          onClick={() => openSettings()}
         >
-          Agents
-        </button>
-        <button
-          class={tab() === "roles" ? "active" : ""}
-          onClick={() => setTab("roles")}
-        >
-          Roles
+          Settings
         </button>
       </nav>
     </div>

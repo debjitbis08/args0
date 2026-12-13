@@ -1,5 +1,6 @@
 import { createSignal, For, Show } from "solid-js";
 import type { QaInteractionRecord, QuestionPrompt } from "../types";
+import MarkdownView from "./MarkdownView";
 
 export function formatQaSummary(qa: QaInteractionRecord): string {
   if (qa.response.status === "cancelled") {
@@ -109,8 +110,10 @@ export default function QuestionCard(props: {
                 props.prompt.options.find((o) => o.recommended)?.label ??
                 props.prompt.options[0]?.label ??
                 "";
+              const cleanRole = props.role?.trim().replace(/^@+/, "");
+              const rolePrefix = cleanRole ? `@${cleanRole} ` : "";
               props.onEditInComposer?.(
-                `Regarding "${props.prompt.question}": ${firstRec}`
+                `${rolePrefix}Regarding "${props.prompt.question}": ${firstRec}`
               );
             }}
           >
@@ -119,10 +122,20 @@ export default function QuestionCard(props: {
         </Show>
       </div>
 
-      <div class="question-text">{props.prompt.question}</div>
+      <div class="question-text">
+        <MarkdownView
+          content={props.prompt.question}
+          breaks={true}
+          class="md-compact"
+        />
+      </div>
 
       <Show when={props.prompt.context}>
-        {(ctx) => <div class="question-context muted">{ctx()}</div>}
+        {(ctx) => (
+          <div class="question-context muted">
+            <MarkdownView content={ctx()} breaks={true} class="md-compact" />
+          </div>
+        )}
       </Show>
 
       <Show when={props.prompt.options.length > 0}>
@@ -150,7 +163,13 @@ export default function QuestionCard(props: {
                 </div>
                 <Show when={opt.description}>
                   {(desc) => (
-                    <span class="question-opt-desc">{desc()}</span>
+                    <span class="question-opt-desc">
+                      <MarkdownView
+                        content={desc()}
+                        breaks={true}
+                        class="md-compact"
+                      />
+                    </span>
                   )}
                 </Show>
               </button>

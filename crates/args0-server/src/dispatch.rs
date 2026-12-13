@@ -88,9 +88,42 @@ pub fn spawn_dispatch(
     mode_override: Option<SessionMode>,
     runner_override: Option<String>,
 ) {
+    spawn_dispatch_with_roles(
+        state,
+        conversation_id,
+        content,
+        None,
+        mode_override,
+        runner_override,
+    );
+}
+
+pub fn spawn_dispatch_with_roles(
+    state: AppState,
+    conversation_id: String,
+    content: String,
+    explicit_roles: Option<Vec<String>>,
+    mode_override: Option<SessionMode>,
+    runner_override: Option<String>,
+) {
     let cfg = state.config_snapshot();
     let parsed = parse_tokens(&content);
-    let target_roles = if parsed.roles.is_empty() {
+    let mut explicit_target_roles: Vec<String> = Vec::new();
+    if let Some(roles) = explicit_roles {
+        for raw in roles {
+            let cleaned = raw.trim().trim_start_matches('@').trim();
+            if !cleaned.is_empty()
+                && !explicit_target_roles
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(cleaned))
+            {
+                explicit_target_roles.push(cleaned.to_string());
+            }
+        }
+    }
+    let target_roles = if !explicit_target_roles.is_empty() {
+        explicit_target_roles
+    } else if parsed.roles.is_empty() {
         vec![cfg.default_role.clone()]
     } else {
         parsed.roles.clone()

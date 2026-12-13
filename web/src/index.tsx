@@ -1,6 +1,21 @@
 import { render } from "solid-js/web";
+import "katex/dist/katex.min.css";
 import App from "./App";
+import { initTheme } from "./themes";
 import "./styles.css";
+
+initTheme();
+
+if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (hadController && !reloaded) {
+      reloaded = true;
+      window.location.reload();
+    }
+  });
+}
 
 const root = document.getElementById("root");
 if (root) {

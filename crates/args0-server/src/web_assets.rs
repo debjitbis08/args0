@@ -37,6 +37,7 @@ pub fn mime_for_path(path: &str) -> &'static str {
         Some("ico") => "image/x-icon",
         Some("woff2") => "font/woff2",
         Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
         Some("wasm") => "application/wasm",
         Some("txt" | "map") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
@@ -119,6 +120,8 @@ mod tests {
         );
         assert_eq!(mime_for_path("icon.svg"), "image/svg+xml");
         assert_eq!(mime_for_path("favicon.ico"), "image/x-icon");
+        assert_eq!(mime_for_path("KaTeX_Main-Regular.woff2"), "font/woff2");
+        assert_eq!(mime_for_path("KaTeX_Main-Regular.ttf"), "font/ttf");
         assert_eq!(mime_for_path("unknown.bin"), "application/octet-stream");
     }
 

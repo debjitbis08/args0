@@ -16,6 +16,7 @@ import { rust } from "@codemirror/lang-rust";
 import { sql } from "@codemirror/lang-sql";
 import { yaml } from "@codemirror/lang-yaml";
 import {
+  HighlightStyle,
   bracketMatching,
   defaultHighlightStyle,
   foldGutter,
@@ -30,7 +31,10 @@ import {
   searchKeymap,
 } from "@codemirror/search";
 import { Compartment, EditorState, type Extension } from "@codemirror/state";
-import { oneDark } from "@codemirror/theme-one-dark";
+import {
+  color as oneDarkColor,
+  oneDarkHighlightStyle,
+} from "@codemirror/theme-one-dark";
 import {
   EditorView,
   crosshairCursor,
@@ -44,6 +48,7 @@ import {
   rectangularSelection,
 } from "@codemirror/view";
 import { createEffect, createSignal, onCleanup, onMount, Show } from "solid-js";
+import { activeTheme } from "../themes";
 import type {
   EditorCursor,
   EditorEngineProps,
@@ -85,34 +90,107 @@ function resolveLanguageExtension(language: string | null): Extension {
   }
 }
 
-const args0Theme = EditorView.theme({
-  "&": {
-    height: "100%",
-    backgroundColor: "var(--bg)",
-    color: "var(--text)",
-  },
-  ".cm-scroller": {
-    overflow: "auto",
-    fontFamily:
-      "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
-    lineHeight: "1.5",
-  },
-  ".cm-gutters": {
-    backgroundColor: "var(--surface-alt)",
-    color: "var(--muted)",
-    borderRight: "1px solid var(--border)",
-  },
-  ".cm-activeLineGutter": {
-    backgroundColor: "rgba(88, 166, 255, 0.12)",
-    color: "var(--text)",
-  },
-  ".cm-activeLine": {
-    backgroundColor: "rgba(88, 166, 255, 0.06)",
-  },
-  "&.cm-focused": {
-    outline: "none",
-  },
-});
+const ONE_DARK_TO_CSS_VAR: Record<string, string> = {
+  [oneDarkColor.violet]: "var(--syn-keyword)",
+  [oneDarkColor.coral]: "var(--syn-variable)",
+  [oneDarkColor.malibu]: "var(--syn-function)",
+  [oneDarkColor.whiskey]: "var(--syn-number)",
+  [oneDarkColor.ivory]: "var(--text)",
+  [oneDarkColor.chalky]: "var(--syn-type)",
+  [oneDarkColor.cyan]: "var(--syn-operator)",
+  [oneDarkColor.stone]: "var(--syn-comment)",
+  [oneDarkColor.sage]: "var(--syn-string)",
+  [oneDarkColor.invalid]: "var(--danger)",
+};
+
+const args0HighlightStyle = HighlightStyle.define(
+  oneDarkHighlightStyle.specs.map((spec) => {
+    if (typeof spec.color === "string" && spec.color in ONE_DARK_TO_CSS_VAR) {
+      return { ...spec, color: ONE_DARK_TO_CSS_VAR[spec.color] };
+    }
+    return spec;
+  })
+);
+
+function buildArgs0EditorTheme(isDark: boolean): Extension {
+  return EditorView.theme(
+    {
+      "&": {
+        height: "100%",
+        backgroundColor: "var(--bg)",
+        color: "var(--text)",
+      },
+      ".cm-content": {
+        caretColor: "var(--cm-cursor)",
+      },
+      ".cm-cursor, .cm-dropCursor": {
+        borderLeftColor: "var(--cm-cursor)",
+      },
+      "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection":
+        {
+          backgroundColor: "var(--cm-selection)",
+        },
+      ".cm-scroller": {
+        overflow: "auto",
+        fontFamily:
+          "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+        lineHeight: "1.5",
+      },
+      ".cm-gutters": {
+        backgroundColor: "var(--surface-alt)",
+        color: "var(--muted)",
+        borderRight: "1px solid var(--border)",
+      },
+      ".cm-activeLineGutter": {
+        backgroundColor: "var(--cm-active-line)",
+        color: "var(--text)",
+      },
+      ".cm-activeLine": {
+        backgroundColor: "var(--cm-active-line)",
+      },
+      ".cm-panels": {
+        backgroundColor: "var(--surface)",
+        color: "var(--text)",
+        borderColor: "var(--border)",
+      },
+      ".cm-searchMatch": {
+        backgroundColor: "color-mix(in srgb, var(--warn) 28%, transparent)",
+        outline: "1px solid var(--warn)",
+      },
+      ".cm-searchMatch.cm-searchMatch-selected": {
+        backgroundColor: "color-mix(in srgb, var(--accent) 32%, transparent)",
+      },
+      ".cm-selectionMatch": {
+        backgroundColor: "color-mix(in srgb, var(--ok) 20%, transparent)",
+      },
+      "&.cm-focused .cm-matchingBracket, &.cm-focused .cm-nonmatchingBracket":
+        {
+          backgroundColor: "color-mix(in srgb, var(--accent) 26%, transparent)",
+          outline: "1px solid color-mix(in srgb, var(--accent) 55%, transparent)",
+        },
+      ".cm-foldPlaceholder": {
+        backgroundColor: "var(--surface-alt)",
+        border: "1px solid var(--border)",
+        color: "var(--muted)",
+      },
+      ".cm-tooltip": {
+        border: "1px solid var(--border)",
+        backgroundColor: "var(--surface)",
+        color: "var(--text)",
+      },
+      ".cm-tooltip-autocomplete": {
+        "& > ul > li[aria-selected]": {
+          backgroundColor: "color-mix(in srgb, var(--accent) 20%, transparent)",
+          color: "var(--text)",
+        },
+      },
+      "&.cm-focused": {
+        outline: "none",
+      },
+    },
+    { dark: isDark }
+  );
+}
 
 function buildFontExtension(fontSize: number): Extension {
   return EditorView.theme({
@@ -167,6 +245,7 @@ export default function CodeMirrorEditor(props: EditorEngineProps) {
   const wrapComp = new Compartment();
   const indentComp = new Compartment();
   const fontComp = new Compartment();
+  const themeComp = new Compartment();
 
   const [cursor, setCursor] = createSignal<EditorCursor>({
     line: 1,
@@ -193,6 +272,7 @@ export default function CodeMirrorEditor(props: EditorEngineProps) {
     dropCursor(),
     EditorState.allowMultipleSelections.of(true),
     indentOnInput(),
+    syntaxHighlighting(args0HighlightStyle),
     syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
     bracketMatching(),
     closeBrackets(),
@@ -200,8 +280,7 @@ export default function CodeMirrorEditor(props: EditorEngineProps) {
     crosshairCursor(),
     highlightActiveLine(),
     highlightSelectionMatches(),
-    oneDark,
-    args0Theme,
+    themeComp.of(buildArgs0EditorTheme(activeTheme().mode === "dark")),
     langComp.of(resolveLanguageExtension(props.language)),
     readOnlyComp.of(buildReadOnlyExtension(Boolean(props.readOnly))),
     wrapComp.of(props.settings.wordWrap ? EditorView.lineWrapping : []),
@@ -320,6 +399,9 @@ export default function CodeMirrorEditor(props: EditorEngineProps) {
             ),
             indentComp.reconfigure(buildIndentExtension(props.settings)),
             fontComp.reconfigure(buildFontExtension(props.settings.fontSize)),
+            themeComp.reconfigure(
+              buildArgs0EditorTheme(activeTheme().mode === "dark")
+            ),
           ],
         });
       } else {
@@ -348,11 +430,12 @@ export default function CodeMirrorEditor(props: EditorEngineProps) {
     }
   });
 
-  // Reactively update language, readOnly, wrap, indentation, and font size.
+  // Reactively update language, readOnly, wrap, indentation, font size, and theme.
   createEffect(() => {
     const lang = props.language;
     const ro = Boolean(props.readOnly);
     const settings = props.settings;
+    const isDark = activeTheme().mode === "dark";
     if (!view) return;
     view.dispatch({
       effects: [
@@ -361,6 +444,7 @@ export default function CodeMirrorEditor(props: EditorEngineProps) {
         wrapComp.reconfigure(settings.wordWrap ? EditorView.lineWrapping : []),
         indentComp.reconfigure(buildIndentExtension(settings)),
         fontComp.reconfigure(buildFontExtension(settings.fontSize)),
+        themeComp.reconfigure(buildArgs0EditorTheme(isDark)),
       ],
     });
   });

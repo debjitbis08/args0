@@ -135,44 +135,219 @@ pub(crate) struct FencedBlock {
     pub(crate) body: String,
 }
 
+fn match_fence_open(line: &str) -> Option<(u8, usize, String)> {
+    let trimmed_start = line.trim_start();
+    let ch = *trimmed_start.as_bytes().first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let len = trimmed_start.bytes().take_while(|&b| b == ch).count();
+    if len < 3 {
+        return None;
+    }
+    let info = trimmed_start[len..].trim();
+    if ch == b'`' && info.contains('`') {
+        return None;
+    }
+    let tag = info
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    Some((ch, len, tag))
+}
+
+fn is_fence_close(line: &str, ch: u8, min_len: usize) -> bool {
+    let trimmed_start = line.trim_start();
+    let len = trimmed_start.bytes().take_while(|&b| b == ch).count();
+    len >= min_len && trimmed_start[len..].trim().is_empty()
+}
+
+fn find_inline_args0_fence_split(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim_end();
+    if trimmed.is_empty() || match_fence_open(trimmed).is_some() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for tag in [
+        "args0-question",
+        "args0-verdict",
+        "args0-delegate",
+        "args0-record",
+        "args0-citation",
+        "args0-knowledge",
+    ] {
+        if !lower.ends_with(tag) {
+            continue;
+        }
+        let tag_start = trimmed.len() - tag.len();
+        let before_tag = &trimmed[..tag_start];
+        let fence_char = before_tag.bytes().rev().next()?;
+        if fence_char != b'`' && fence_char != b'~' {
+            continue;
+        }
+        let fence_count = before_tag
+            .bytes()
+            .rev()
+            .take_while(|&b| b == fence_char)
+            .count();
+        if fence_count < 3 {
+            continue;
+        }
+        let fence_start = tag_start - fence_count;
+        let prefix = trimmed[..fence_start].trim_end();
+        if prefix.is_empty() {
+            continue;
+        }
+        return Some((prefix, &trimmed[fence_start..]));
+    }
+    None
+}
+
+fn split_inline_args0_openers(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut active: Option<(u8, usize)> = None;
+    for line in text.lines() {
+        if let Some((ch, len)) = active {
+            out.push(line.to_string());
+            if is_fence_close(line, ch, len) {
+                active = None;
+            }
+            continue;
+        }
+        if let Some((prefix, fence_line)) = find_inline_args0_fence_split(line) {
+            out.push(prefix.to_string());
+            out.push(fence_line.to_string());
+            if let Some((ch, len, _)) = match_fence_open(fence_line) {
+                active = Some((ch, len));
+            }
+            continue;
+        }
+        out.push(line.to_string());
+        if let Some((ch, len, _)) = match_fence_open(line) {
+            active = Some((ch, len));
+        }
+    }
+    out
+}
+
 pub(crate) fn extract_fenced_blocks(text: &str) -> Vec<FencedBlock> {
     let mut blocks = Vec::new();
-    let mut active_tag: Option<String> = None;
-    let mut active_fence_len = 0usize;
-    let mut buf = Vec::new();
+    let mut active: Option<(String, u8, usize)> = None;
+    let mut buf: Vec<String> = Vec::new();
 
-    for line in text.lines() {
-        let trimmed_start = line.trim_start();
-        if let Some(tag) = active_tag.as_ref() {
-            let tick_count = trimmed_start.bytes().take_while(|&b| b == b'`').count();
-            if tick_count >= active_fence_len && trimmed_start[tick_count..].trim().is_empty() {
+    for line in split_inline_args0_openers(text) {
+        if let Some((ref tag, ch, fence_len)) = active {
+            if is_fence_close(&line, ch, fence_len) {
                 blocks.push(FencedBlock {
                     tag: tag.clone(),
                     body: buf.join("\n"),
                 });
-                active_tag = None;
-                active_fence_len = 0;
+                active = None;
                 buf.clear();
                 continue;
             }
             buf.push(line);
-        } else {
-            let tick_count = trimmed_start.bytes().take_while(|&b| b == b'`').count();
-            if tick_count >= 3 {
-                let info = trimmed_start[tick_count..].trim();
-                let tag = info
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                active_tag = Some(tag);
-                active_fence_len = tick_count;
-                buf.clear();
-            }
+        } else if let Some((ch, len, tag)) = match_fence_open(&line) {
+            active = Some((tag, ch, len));
+            buf.clear();
+        }
+    }
+
+    if let Some((tag, _, _)) = active {
+        if tag.starts_with("args0-") || tag == "question" {
+            blocks.push(FencedBlock {
+                tag,
+                body: buf.join("\n"),
+            });
         }
     }
 
     blocks
+}
+
+pub(crate) fn strip_json_trailing_commas(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += ch_len;
+            continue;
+        }
+
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += ch_len;
+            continue;
+        }
+
+        // Skip `//` line comments outside strings
+        if ch == '/' && input[i + ch_len..].starts_with('/') {
+            i += ch_len + 1;
+            while i < bytes.len() {
+                let c = input[i..].chars().next().unwrap();
+                let cl = c.len_utf8();
+                i += cl;
+                if c == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Omit trailing commas before `}` or `]`
+        if ch == ',' {
+            let mut j = i + ch_len;
+            while j < bytes.len() {
+                let next_c = input[j..].chars().next().unwrap();
+                if next_c.is_whitespace() {
+                    j += next_c.len_utf8();
+                    continue;
+                }
+                if next_c == '/' && input[j + 1..].starts_with('/') {
+                    j += 2;
+                    while j < bytes.len() {
+                        let lc = input[j..].chars().next().unwrap();
+                        j += lc.len_utf8();
+                        if lc == '\n' {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                break;
+            }
+            if j < bytes.len() {
+                let next_non_ws = input[j..].chars().next().unwrap();
+                if next_non_ws == '}' || next_non_ws == ']' {
+                    i += ch_len;
+                    continue;
+                }
+            }
+        }
+
+        out.push(ch);
+        i += ch_len;
+    }
+
+    out
 }
 
 pub(crate) fn parse_lenient_json(raw: &str) -> Option<Value> {
@@ -180,20 +355,32 @@ pub(crate) fn parse_lenient_json(raw: &str) -> Option<Value> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+    let try_variants = |s: &str| -> Option<Value> {
+        if let Ok(val) = serde_json::from_str::<Value>(s) {
+            return Some(val);
+        }
+        let cleaned = strip_json_trailing_commas(s);
+        if let Ok(val) = serde_json::from_str::<Value>(&cleaned) {
+            return Some(val);
+        }
+        None
+    };
+
+    if let Some(val) = try_variants(trimmed) {
         return Some(val);
     }
+
     // Try extracting outer `{...}` or `[...]` slice in case of stray comments/text.
     if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
         if start < end {
-            if let Ok(val) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
+            if let Some(val) = try_variants(&trimmed[start..=end]) {
                 return Some(val);
             }
         }
     }
     if let (Some(start), Some(end)) = (trimmed.find('['), trimmed.rfind(']')) {
         if start < end {
-            if let Ok(val) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
+            if let Some(val) = try_variants(&trimmed[start..=end]) {
                 return Some(val);
             }
         }

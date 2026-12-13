@@ -1,4 +1,5 @@
 import { createEffect, createSignal, For, onMount, Show } from "solid-js";
+import MarkdownView from "./MarkdownView";
 import VerdictCard from "./VerdictCard";
 import type {
   Conversation,
@@ -6,6 +7,7 @@ import type {
   Message,
   SearchHit,
 } from "../types";
+import { resolveMessageDisplay } from "../utils/markdown";
 
 type CategoryTab =
   | "all"
@@ -521,6 +523,7 @@ export default function LedgerPanel(props: {
               const authors = msgStr(m, "authors");
               const venue = msgStr(m, "venue");
               const year = m.meta?.year;
+              const displayContent = resolveMessageDisplay(m).content;
 
               return (
                 <article class={`card ledger-card kind-${m.kind}`}>
@@ -604,7 +607,9 @@ export default function LedgerPanel(props: {
                     )}
                   </Show>
 
-                  <pre class="card-body">{m.content}</pre>
+                  <Show when={displayContent.length > 0}>
+                    <MarkdownView content={displayContent} breaks={true} />
+                  </Show>
 
                   <div class="ledger-card-actions">
                     <button

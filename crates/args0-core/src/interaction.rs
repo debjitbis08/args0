@@ -1,6 +1,8 @@
 use crate::models::SessionMode;
 use crate::parser::parse_tokens;
-use crate::verdict::{extract_fenced_blocks, json_value_to_text, parse_lenient_json};
+use crate::verdict::{
+    extract_fenced_blocks, json_value_to_text, parse_lenient_json, strip_json_trailing_commas,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -158,6 +160,8 @@ pub fn parse_question_option(val: &Value, index: usize) -> Option<QuestionOption
                 .or_else(|| map.get("name"))
                 .or_else(|| map.get("title"))
                 .or_else(|| map.get("text"))
+                .or_else(|| map.get("option"))
+                .or_else(|| map.get("choice"))
                 .or_else(|| map.get("value"))
                 .map(json_value_to_text)
                 .unwrap_or_default();
@@ -222,7 +226,7 @@ pub fn question_prompt_from_object(
     map: &Map<String, Value>,
     fallback_idx: usize,
 ) -> Option<QuestionPrompt> {
-    let question = ["question", "prompt", "title", "message"]
+    let question = ["question", "prompt", "title", "message", "text", "header", "ask"]
         .iter()
         .find_map(|k| map.get(*k).map(json_value_to_text))
         .filter(|s| !s.is_empty())?;
@@ -239,12 +243,44 @@ pub fn question_prompt_from_object(
         .unwrap_or_else(|| format!("q{}", fallback_idx + 1));
 
     let mut options = Vec::new();
-    if let Some(Value::Array(arr)) = map.get("options").or_else(|| map.get("choices")) {
-        for (idx, item) in arr.iter().enumerate() {
-            if let Some(opt) = parse_question_option(item, idx) {
-                options.push(opt);
+    match map.get("options").or_else(|| map.get("choices")) {
+        Some(Value::Array(arr)) => {
+            for (idx, item) in arr.iter().enumerate() {
+                if let Some(opt) = parse_question_option(item, idx) {
+                    options.push(opt);
+                }
             }
         }
+        Some(Value::Object(opt_map)) => {
+            for (idx, (k, v)) in opt_map.iter().enumerate() {
+                let key = k.trim();
+                match v {
+                    Value::String(s) if !s.trim().is_empty() => {
+                        let (label, recommended) = detect_recommended_label(s);
+                        options.push(QuestionOption {
+                            id: if key.is_empty() {
+                                format!("opt_{}", idx + 1)
+                            } else {
+                                key.to_string()
+                            },
+                            label,
+                            description: None,
+                            recommended,
+                        });
+                    }
+                    Value::Object(_) => {
+                        if let Some(mut opt) = parse_question_option(v, idx) {
+                            if opt.id == format!("opt_{}", idx + 1) && !key.is_empty() {
+                                opt.id = key.to_string();
+                            }
+                            options.push(opt);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
     }
 
     let multi_select = map
@@ -278,34 +314,183 @@ pub fn question_prompt_from_object(
     })
 }
 
-/// Extracts optional fenced `args0-question` JSON blocks from agent output.
-pub fn extract_question_blocks(text: &str) -> Vec<QuestionPrompt> {
+/// Extracts one or more `QuestionPrompt` values from a parsed JSON value,
+/// supporting single objects, arrays, and `{"questions": [...]}` wrappers.
+pub fn extract_questions_from_json_value(
+    val: &Value,
+    start_idx: usize,
+) -> Vec<QuestionPrompt> {
     let mut out = Vec::new();
-    for b in extract_fenced_blocks(text) {
-        if b.tag != "args0-question" {
-            continue;
-        }
-        let Some(val) = parse_lenient_json(&b.body) else {
-            continue;
-        };
-        match val {
-            Value::Object(map) => {
-                if let Some(q) = question_prompt_from_object(&map, out.len()) {
+    match val {
+        Value::Object(map) => {
+            for key in ["questions", "prompts", "items"] {
+                if let Some(Value::Array(arr)) = map.get(key) {
+                    for item in arr {
+                        let sub = extract_questions_from_json_value(item, start_idx + out.len());
+                        out.extend(sub);
+                    }
+                    if !out.is_empty() {
+                        return out;
+                    }
+                }
+            }
+            if let Some(q) = question_prompt_from_object(map, start_idx) {
+                out.push(q);
+                return out;
+            }
+            if let Some(Value::Object(inner)) = map.get("question") {
+                if let Some(q) = question_prompt_from_object(inner, start_idx) {
                     out.push(q);
                 }
             }
-            Value::Array(arr) => {
-                for item in arr {
-                    if let Value::Object(map) = item {
-                        if let Some(q) = question_prompt_from_object(&map, out.len()) {
-                            out.push(q);
-                        }
-                    }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                let sub = extract_questions_from_json_value(item, start_idx + out.len());
+                out.extend(sub);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn extract_questions_from_raw_body(body: &str, start_idx: usize) -> Vec<QuestionPrompt> {
+    if let Some(val) = parse_lenient_json(body) {
+        let qs = extract_questions_from_json_value(&val, start_idx);
+        if !qs.is_empty() {
+            return qs;
+        }
+    }
+
+    // Stream fallback for NDJSON or multiple concatenated JSON objects inside one block.
+    let cleaned = strip_json_trailing_commas(body.trim());
+    let mut out = Vec::new();
+    let stream = serde_json::Deserializer::from_str(&cleaned).into_iter::<Value>();
+    for item in stream {
+        match item {
+            Ok(val) => {
+                let sub = extract_questions_from_json_value(&val, start_idx + out.len());
+                out.extend(sub);
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn forward_balanced_json_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let open = *bytes.first()?;
+    if open != b'{' && open != b'[' {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
                 }
             }
             _ => {}
         }
+        i += 1;
     }
+    None
+}
+
+fn extract_trailing_raw_json(text: &str) -> Option<&str> {
+    let trimmed = text.trim_end();
+    if !trimmed.ends_with('}') && !trimmed.ends_with(']') {
+        return None;
+    }
+
+    let mut candidates = Vec::new();
+    for (idx, b) in trimmed.bytes().enumerate() {
+        if b == b'{' || b == b'[' {
+            let valid_boundary = idx == 0
+                || trimmed[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+            if valid_boundary {
+                candidates.push(idx);
+            }
+        }
+    }
+
+    for &idx in candidates.iter().rev().take(48) {
+        let slice = &trimmed[idx..];
+        if forward_balanced_json_end(slice) == Some(slice.len()) {
+            return Some(slice);
+        }
+    }
+    None
+}
+
+/// Extracts question prompts from agent output via explicit `args0-question`/`question`
+/// blocks, falling back to generic `json`/untagged blocks or trailing raw JSON with options.
+pub fn extract_question_blocks(text: &str) -> Vec<QuestionPrompt> {
+    let blocks = extract_fenced_blocks(text);
+    let mut out = Vec::new();
+
+    // Pass 1: explicit `args0-question` or `question` fenced blocks.
+    for b in &blocks {
+        if matches!(b.tag.as_str(), "args0-question" | "question") {
+            let sub = extract_questions_from_raw_body(&b.body, out.len());
+            out.extend(sub);
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    // Pass 2: generic `json` or untagged fenced blocks that clearly encode optioned choices.
+    for b in &blocks {
+        if matches!(b.tag.as_str(), "json" | "") {
+            for q in extract_questions_from_raw_body(&b.body, out.len()) {
+                if !q.question.trim().is_empty() && !q.options.is_empty() {
+                    out.push(q);
+                }
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    // Pass 3: trailing unfenced JSON object/array at the end of output with options.
+    if let Some(raw_slice) = extract_trailing_raw_json(text) {
+        for q in extract_questions_from_raw_body(raw_slice, 0) {
+            if !q.question.trim().is_empty() && !q.options.is_empty() {
+                out.push(q);
+            }
+        }
+    }
+
     out
 }
 
@@ -530,5 +715,58 @@ Ready for implementation and cold verification.
         assert_eq!(dels[1].target_role, "Referee");
         assert_eq!(dels[1].refs, vec![15]);
         assert!(dels[1].await_result);
+    }
+
+    #[test]
+    fn extracts_wrapped_trailing_commas_tilde_unclosed_and_fallbacks() {
+        // 1. Wrapped {"questions": [...]}, trailing commas, option object map, tilde fence
+        let wrapped = r#"
+Done.~~~args0-question
+{
+  "questions": [
+    {
+      "text": "Pick dataset split",
+      "options": {
+        "val": "(Recommended) Validation set",
+        "test": "Holdout test set",
+      },
+    },
+  ],
+}
+~~~
+"#;
+        let q1 = extract_question_blocks(wrapped);
+        assert_eq!(q1.len(), 1);
+        assert_eq!(q1[0].question, "Pick dataset split");
+        assert_eq!(q1[0].options.len(), 2);
+        assert!(q1[0].options.iter().any(|o| o.id == "val" && o.recommended));
+
+        // 2. Missing newline before fence + unclosed trailing fence + NDJSON
+        let unclosed_ndjson = "Summary ready.```args0-question\n{\"question\":\"Q1\",\"options\":[\"A\"]}\n{\"question\":\"Q2\",\"options\":[\"B\"]}";
+        let q2 = extract_question_blocks(unclosed_ndjson);
+        assert_eq!(q2.len(), 2);
+        assert_eq!(q2[0].question, "Q1");
+        assert_eq!(q2[1].question, "Q2");
+
+        // 3. `question` tag fence
+        let q_tag = "```question\n{\"question\":\"Proceed?\",\"options\":[\"Yes\",\"No\"]}\n```";
+        let q3 = extract_question_blocks(q_tag);
+        assert_eq!(q3.len(), 1);
+        assert_eq!(q3[0].question, "Proceed?");
+
+        // 4. Generic `json` fence fallback requires options; arbitrary json without options is ignored
+        let json_no_opts = "```json\n{\"title\":\"Config Summary\",\"status\":\"ok\"}\n```";
+        assert!(extract_question_blocks(json_no_opts).is_empty());
+
+        let json_with_opts = "```json\n{\"question\":\"Which runner?\",\"options\":[\"local\",\"gpu\"]}\n```";
+        let q4 = extract_question_blocks(json_with_opts);
+        assert_eq!(q4.len(), 1);
+        assert_eq!(q4[0].options.len(), 2);
+
+        // 5. Trailing unfenced raw JSON with options
+        let trailing_raw = "Analysis finished.\n\n{\"question\":\"Run ablation next?\",\"options\":[\"Yes\",\"Skip\"]}";
+        let q5 = extract_question_blocks(trailing_raw);
+        assert_eq!(q5.len(), 1);
+        assert_eq!(q5[0].question, "Run ablation next?");
     }
 }

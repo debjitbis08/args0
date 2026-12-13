@@ -1,4 +1,4 @@
-import { For, Show } from "solid-js";
+import { createMemo, For, Show } from "solid-js";
 import type {
   ActiveRunView,
   DelegationProposalPatch,
@@ -8,7 +8,12 @@ import type {
   Role,
   RunnerNodeView,
 } from "../types";
+import {
+  extractQuestionBlocksFromText,
+  stripProtocolBlocks,
+} from "../utils/markdown";
 import DelegationCard from "./DelegationCard";
+import MarkdownView from "./MarkdownView";
 import QuestionCard from "./QuestionCard";
 
 export default function RunCard(props: {
@@ -45,6 +50,36 @@ export default function RunCard(props: {
       return JSON.stringify(val, null, 2);
     } catch {
       return String(val);
+    }
+  };
+
+  const cleanedText = createMemo(() => {
+    const hasQuestions =
+      props.questions.length > 0 ||
+      extractQuestionBlocksFromText(props.run.text).length > 0;
+    return stripProtocolBlocks(props.run.text, {
+      stripIncomplete: true,
+      hasQuestions,
+      stripLedgerBlocks: true,
+      forceAllProtocol: true,
+    });
+  });
+
+  const pendingProtocolLabel = () => {
+    switch (cleanedText().pendingProtocolTag) {
+      case "args0-question":
+        return "Preparing interactive question…";
+      case "args0-verdict":
+      case "verdict":
+        return "Formatting verdict…";
+      case "args0-delegate":
+        return "Preparing role handoff…";
+      case "args0-record":
+      case "args0-citation":
+      case "args0-knowledge":
+        return "Recording to ledger…";
+      default:
+        return null;
     }
   };
 
@@ -199,9 +234,28 @@ export default function RunCard(props: {
         )}
       </For>
 
-      <pre class="card-body">
-        {props.run.text || "Waiting for agent response..."}
-      </pre>
+      <Show
+        when={cleanedText().text.length > 0}
+        fallback={
+          <Show
+            when={
+              props.questions.length === 0 &&
+              !cleanedText().pendingProtocolTag &&
+              cleanedText().strippedCount === 0
+            }
+          >
+            <pre class="card-body muted">Waiting for agent response...</pre>
+          </Show>
+        }
+      >
+        <MarkdownView content={cleanedText().text} breaks={true} />
+      </Show>
+
+      <Show when={pendingProtocolLabel()}>
+        {(label) => (
+          <div class="pill muted run-preparing-pill">{label()}</div>
+        )}
+      </Show>
     </article>
   );
 }

@@ -1,6 +1,6 @@
 use crate::backup::BackupStatusView;
 use crate::delegation::{resolve_pending_delegation, DelegationProposalPatch};
-use crate::dispatch::spawn_dispatch;
+use crate::dispatch::{spawn_dispatch, spawn_dispatch_with_roles};
 use crate::kernel::{
     record_cell_to_store, record_promote_to_store, CreateForkRequest, KernelExecRequest,
     KernelStartRequest, PromoteBindingsRequest, RecordCellRequest,
@@ -29,7 +29,8 @@ use args0_core::config::{
     McpBridgeConfig, OptimizerConfig, RunnerNodeConfig, RunnerTransport,
 };
 use args0_core::interaction::{
-    format_question_response_summary, QaInteractionRecord, QuestionPrompt, QuestionResponse,
+    extract_question_blocks, format_question_response_summary, QaInteractionRecord, QuestionPrompt,
+    QuestionResponse,
 };
 use args0_core::models::{
     AcpProvider, ArtifactManifest, Conversation, Message, MessageKind, Role, SessionMode, Turn,
@@ -2164,6 +2165,7 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl
 }
 
 async fn handle_socket(mut socket: WebSocket, state: AppState) {
+    let mut rx = state.tx.subscribe();
     let cfg = state.config_snapshot();
     let (kernel_running, kernel_forks_count) = state.kernel.summary_snapshot();
     let runners = state.runners.snapshot_views(&state).await;
@@ -2200,7 +2202,6 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         return;
     }
 
-    let mut rx = state.tx.subscribe();
     loop {
         tokio::select! {
             recv = rx.recv() => {
@@ -2212,6 +2213,20 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "WebSocket subscriber lagged behind stream");
+                        let sync_msg = serde_json::json!({
+                            "type": "sync_pending",
+                            "active_runs": state.snapshot_active_runs(),
+                            "pending_permissions": state.snapshot_pending_permissions(),
+                            "pending_questions": state.snapshot_pending_questions(),
+                            "pending_delegations": state.snapshot_pending_delegations(),
+                        });
+                        if socket
+                            .send(WsMessage::Text(sync_msg.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                         continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -4238,11 +4253,14 @@ async fn answer_message_question_api(
         return (StatusCode::NOT_FOUND, format!("message #{id} not found")).into_response();
     };
 
-    let prompts: Vec<QuestionPrompt> = msg
+    let mut prompts: Vec<QuestionPrompt> = msg
         .meta
         .get("questions")
         .and_then(|v| serde_json::from_value::<Vec<QuestionPrompt>>(v.clone()).ok())
         .unwrap_or_default();
+    if prompts.is_empty() {
+        prompts = extract_question_blocks(&msg.content);
+    }
 
     let prompt = req
         .question_id
@@ -4324,6 +4342,8 @@ async fn answer_message_question_api(
     if req.dispatch_reply {
         let cfg = state.config_snapshot();
         let target_role = normalize_opt_str(req.target_role)
+            .map(|s| s.trim_start_matches('@').trim().to_string())
+            .filter(|s| !s.is_empty())
             .or_else(|| msg.role.clone())
             .unwrap_or(cfg.default_role);
         let conv_id = normalize_opt_str(req.conversation_id).unwrap_or(msg.conversation_id.clone());
@@ -4331,7 +4351,14 @@ async fn answer_message_question_api(
             "@{target_role} Regarding #{id} (\"{}\"): {summary}",
             prompt.question
         );
-        spawn_dispatch(state.clone(), conv_id, reply_prompt, None, None);
+        spawn_dispatch_with_roles(
+            state.clone(),
+            conv_id,
+            reply_prompt,
+            Some(vec![target_role]),
+            None,
+            None,
+        );
     }
 
     Json(serde_json::json!({

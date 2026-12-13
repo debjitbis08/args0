@@ -5,8 +5,8 @@ use crate::state::{AppState, HubServices};
 use anyhow::{bail, Context, Result};
 use args0_acp::client::{McpEnvVar, McpHttpHeader, McpServerSpec};
 use args0_core::interaction::{
-    delegation_proposal_from_object, format_question_response_summary, question_prompt_from_object,
-    DelegationProvenance,
+    delegation_proposal_from_object, extract_questions_from_json_value,
+    format_question_response_summary, DelegationProvenance, QuestionResponse,
 };
 use args0_core::models::{McpTransport, MessageKind, Role};
 use args0_core::parser::parse_tokens;
@@ -1241,27 +1241,66 @@ pub fn execute_hub_tool<'a>(
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         "ask_user" => {
-            let obj = args
-                .as_object()
-                .ok_or_else(|| "ask_user arguments must be a JSON object".to_string())?;
-            let prompt = question_prompt_from_object(obj, 0)
-                .ok_or_else(|| "ask_user requires a non-empty `question`".to_string())?;
-            let resp = crate::dispatch::resolve_question(
-                state,
-                &turn.run_id,
-                conversation_id,
-                &session_role.name,
-                "mcp_ask_user",
-                prompt.clone(),
-                turn.cancel_rx.clone(),
-            )
-            .await;
-            let summary = format_question_response_summary(&prompt, &resp);
-            let mut val = serde_json::to_value(&resp).map_err(|e| e.to_string())?;
-            if let Some(m) = val.as_object_mut() {
-                m.insert("summary".into(), Value::String(summary));
+            if !args.is_object() {
+                return Err("ask_user arguments must be a JSON object".to_string());
             }
-            Ok(val)
+            let prompts = extract_questions_from_json_value(&args, 0);
+            if prompts.is_empty() {
+                return Err("ask_user requires a non-empty `question`".to_string());
+            }
+            if prompts.len() == 1 {
+                let prompt = prompts.into_iter().next().unwrap();
+                let resp = crate::dispatch::resolve_question(
+                    state,
+                    &turn.run_id,
+                    conversation_id,
+                    &session_role.name,
+                    "mcp_ask_user",
+                    prompt.clone(),
+                    turn.cancel_rx.clone(),
+                )
+                .await;
+                let summary = format_question_response_summary(&prompt, &resp);
+                let mut val = serde_json::to_value(&resp).map_err(|e| e.to_string())?;
+                if let Some(m) = val.as_object_mut() {
+                    m.insert("summary".into(), Value::String(summary));
+                }
+                Ok(val)
+            } else {
+                let mut answers = Vec::with_capacity(prompts.len());
+                let mut summaries = Vec::with_capacity(prompts.len());
+                let mut all_cancelled = true;
+                for prompt in prompts {
+                    let resp = crate::dispatch::resolve_question(
+                        state,
+                        &turn.run_id,
+                        conversation_id,
+                        &session_role.name,
+                        "mcp_ask_user",
+                        prompt.clone(),
+                        turn.cancel_rx.clone(),
+                    )
+                    .await;
+                    let summary = format_question_response_summary(&prompt, &resp);
+                    if !matches!(resp, QuestionResponse::Cancelled) {
+                        all_cancelled = false;
+                    }
+                    let mut item = serde_json::to_value(&resp).map_err(|e| e.to_string())?;
+                    if let Some(m) = item.as_object_mut() {
+                        m.insert("id".into(), Value::String(prompt.id.clone()));
+                        m.insert("question".into(), Value::String(prompt.question.clone()));
+                        m.insert("summary".into(), Value::String(summary.clone()));
+                    }
+                    summaries.push(format!("{}: {}", prompt.question, summary));
+                    answers.push(item);
+                }
+                let status = if all_cancelled { "cancelled" } else { "answered" };
+                Ok(json!({
+                    "status": status,
+                    "summary": summaries.join(" | "),
+                    "answers": answers,
+                }))
+            }
         }
         "delegate_to_role" => {
             let obj = args

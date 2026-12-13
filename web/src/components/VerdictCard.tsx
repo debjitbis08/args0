@@ -1,5 +1,6 @@
 import { For, Show } from "solid-js";
 import type { Verdict, VerdictKind } from "../types";
+import MarkdownView from "./MarkdownView";
 
 export function verdictLabel(kind: VerdictKind): string {
   switch (kind) {
@@ -43,25 +44,49 @@ export default function VerdictCard(props: {
       <Show when={props.verdict.null_test.trim()}>
         <div class="verdict-row">
           <dt>Null Test</dt>
-          <dd>{props.verdict.null_test}</dd>
+          <dd>
+            <MarkdownView
+              content={props.verdict.null_test}
+              breaks={true}
+              class="md-compact"
+            />
+          </dd>
         </div>
       </Show>
       <Show when={props.verdict.null_result.trim()}>
         <div class="verdict-row">
           <dt>Null Result</dt>
-          <dd>{props.verdict.null_result}</dd>
+          <dd>
+            <MarkdownView
+              content={props.verdict.null_result}
+              breaks={true}
+              class="md-compact"
+            />
+          </dd>
         </div>
       </Show>
       <Show when={props.verdict.evidence.trim()}>
         <div class="verdict-row">
           <dt>Evidence</dt>
-          <dd>{props.verdict.evidence}</dd>
+          <dd>
+            <MarkdownView
+              content={props.verdict.evidence}
+              breaks={true}
+              class="md-compact"
+            />
+          </dd>
         </div>
       </Show>
       <Show when={props.verdict.reasoning.trim()}>
         <div class="verdict-row">
           <dt>Reasoning</dt>
-          <dd>{props.verdict.reasoning}</dd>
+          <dd>
+            <MarkdownView
+              content={props.verdict.reasoning}
+              breaks={true}
+              class="md-compact"
+            />
+          </dd>
         </div>
       </Show>
     </dl>

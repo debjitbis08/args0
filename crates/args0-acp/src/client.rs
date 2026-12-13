@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use args0_core::config::{AcpCommandSpec, AcpConfig};
 use args0_core::interaction::{
-    format_question_response_summary, parse_question_option, question_prompt_from_object,
-    QuestionOption, QuestionPrompt, QuestionResponse,
+    extract_questions_from_json_value, format_question_response_summary, parse_question_option,
+    question_prompt_from_object, QuestionOption, QuestionPrompt, QuestionResponse,
 };
 use args0_core::models::{AcpProvider, Role, TokenUsage};
 use serde::{Deserialize, Serialize};
@@ -1265,6 +1265,7 @@ impl AcpSession {
                         }))
                         .await?;
                     } else {
+                        tracing::warn!(method, "Unsupported ACP agent-to-client request");
                         self.write_json(&serde_json::json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
@@ -1996,14 +1997,33 @@ fn is_acp_question_method(method: &str) -> bool {
     matches!(
         method,
         "session/ask_user"
+            | "session/ask_question"
             | "session/request_input"
             | "session/elicit"
+            | "session/elicit_input"
+            | "session/question"
             | "elicitation/create"
             | "client/ask_user"
+            | "client/ask_question"
+            | "ask_user"
+            | "ask_question"
     )
 }
 
 fn parse_acp_question_request(_method: &str, params: &Value) -> QuestionPrompt {
+    if let Some(mut prompt) = extract_questions_from_json_value(params, 0).into_iter().next() {
+        if prompt.options.is_empty() {
+            if let Some(schema) = params.get("requestedSchema").or_else(|| params.get("schema")) {
+                let (opts, multi) = extract_options_from_json_schema(schema);
+                if !opts.is_empty() {
+                    prompt.options = opts;
+                    prompt.multi_select = prompt.multi_select || multi;
+                }
+            }
+        }
+        return prompt;
+    }
+
     if let Some(obj) = params.as_object() {
         if let Some(mut prompt) = question_prompt_from_object(obj, 0) {
             if prompt.options.is_empty() {

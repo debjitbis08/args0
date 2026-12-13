@@ -27,9 +27,14 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/theme-one-dark": "^6.1.3",
     "@codemirror/view": "^6.44.3",
+    "dompurify": "^3.5.1",
+    "katex": "^0.19.1",
+    "marked": "^18.4.1",
     "solid-js": "^1.9.5"
   },
   "devDependencies": {
+    "@types/dompurify": "^3.2.0",
+    "@types/katex": "^0.16.8",
     "typescript": "^5.7.3",
     "vite": "^6.1.0",
     "vite-plugin-pwa": "^0.21.1",
