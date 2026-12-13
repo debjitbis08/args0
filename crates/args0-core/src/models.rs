@@ -54,6 +54,26 @@ impl Default for GitPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DelegationPolicy {
+    /// Human reviews/approves/edits proposed handoffs before dispatch.
+    #[default]
+    ApprovalGated,
+    /// Automatically dispatches valid delegations within depth/cycle/token bounds.
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpTransport {
+    /// Injects an `args0 mcp-bridge` stdio command per ACP session.
+    #[default]
+    Stdio,
+    /// Uses an authenticated loopback HTTP MCP endpoint when the agent supports it.
+    Http,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum MessageKind {
@@ -158,6 +178,12 @@ pub struct Message {
     pub usage: Option<TokenUsage>,
     #[serde(default)]
     pub meta: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
+    #[serde(default)]
+    pub delegated_by_message_id: Option<i64>,
+    #[serde(default)]
+    pub delegation_depth: usize,
     pub created_at: i64,
 }
 

@@ -1,14 +1,41 @@
 import { For, Show } from "solid-js";
-import type { ActiveRunView, PendingPermissionView } from "../types";
+import type {
+  ActiveRunView,
+  DelegationProposalPatch,
+  PendingDelegationView,
+  PendingPermissionView,
+  PendingQuestionView,
+  Role,
+  RunnerNodeView,
+} from "../types";
+import DelegationCard from "./DelegationCard";
+import QuestionCard from "./QuestionCard";
 
 export default function RunCard(props: {
   run: ActiveRunView;
   permissions: PendingPermissionView[];
+  questions: PendingQuestionView[];
+  delegations: PendingDelegationView[];
+  roles: Role[];
+  runners: RunnerNodeView[];
   onCancel: (runId: string) => void;
   onRespondPermission: (
     requestId: string,
     optionId: string | null,
     cancel: boolean
+  ) => void;
+  onRespondQuestion: (
+    requestId: string,
+    selectedIds: string[],
+    selectedLabels: string[],
+    otherText: string | null,
+    cancel: boolean
+  ) => void;
+  onRespondDelegation: (
+    requestId: string,
+    approve: boolean,
+    patch?: DelegationProposalPatch,
+    reason?: string
   ) => void;
 }) {
   const formatJson = (val: unknown): string => {
@@ -41,6 +68,15 @@ export default function RunCard(props: {
           <span class="pill muted">{props.run.worktree}</span>
           <Show when={props.run.runner_node && props.run.runner_node !== "local"}>
             {(rn) => <span class="pill model-pill">node:{rn()}</span>}
+          </Show>
+          <Show when={(props.run.delegation_depth ?? 0) > 0}>
+            <span class="pill provenance-pill">
+              ↳ from @{props.run.delegated_by_role ?? "agent"} · d
+              {props.run.delegation_depth}
+            </span>
+          </Show>
+          <Show when={props.run.cold_reviewer_enforced}>
+            <span class="pill ok-pill">cold review</span>
           </Show>
           <Show when={props.run.usage}>
             {(u) => (
@@ -132,6 +168,34 @@ export default function RunCard(props: {
               </button>
             </div>
           </div>
+        )}
+      </For>
+
+      <For each={props.questions}>
+        {(q) => (
+          <QuestionCard
+            mode="live"
+            prompt={q.prompt}
+            role={q.role}
+            source={q.source}
+            onSubmit={(ids, labels, other) =>
+              props.onRespondQuestion(q.request_id, ids, labels, other, false)
+            }
+            onCancel={() =>
+              props.onRespondQuestion(q.request_id, [], [], null, true)
+            }
+          />
+        )}
+      </For>
+
+      <For each={props.delegations}>
+        {(del) => (
+          <DelegationCard
+            delegation={del}
+            roles={props.roles}
+            runners={props.runners}
+            onRespond={props.onRespondDelegation}
+          />
         )}
       </For>
 

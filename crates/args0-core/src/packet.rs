@@ -49,6 +49,33 @@ const VERDICT_INSTRUCTION: &str = "\n\nOutput discipline: end your response with
 
 const RECORD_INSTRUCTION: &str = "\n\nOptional research ledger recording: to persist durable findings, emit fenced `args0-record`, `args0-citation`, or `args0-knowledge` JSON blocks with `{\"title\": \"...\", \"content\": \"...\", \"tags\": [...], \"refs\": [...]}`.";
 
+const QUESTION_BLOCK_INSTRUCTION: &str = "\nInteractive user choices: when asking the user to pick between options mid-turn, call MCP `ask_user`; for turn-end follow-up choices, emit a fenced `args0-question` JSON block (`{\"question\": \"...\", \"options\": [{\"id\": \"...\", \"label\": \"...\", \"recommended\": true}], \"multi_select\": false}`).";
+
+const DELEGATION_INSTRUCTION: &str = "\nRole delegation: to hand off work to another `@Role`, call MCP `delegate_to_role` or emit a fenced `args0-delegate` JSON block (`{\"target_role\": \"...\", \"instruction\": \"...\", \"refs\": [...]}`). Cold reviewer roles only receive explicitly cited `#ID` references.";
+
+fn build_mcp_workbench_instruction(role: &Role) -> String {
+    let mut capabilities = Vec::new();
+    if role.kernel_access {
+        capabilities.push("Python COW Kernel (`kernel_status`, `kernel_start`, `kernel_fork`, `kernel_exec`, `kernel_inspect`, `kernel_promote`, `kernel_close_fork`)");
+    }
+    if role.can_search_records {
+        capabilities.push("Research Ledger read (`ledger_search`, `ledger_get`)");
+    }
+    if role.can_record {
+        capabilities.push("Research Ledger write (`ledger_record`)");
+    }
+    capabilities.push("Sealed Artifacts CAS (`artifact_list`, `artifact_verify`, `artifact_link`)");
+    capabilities.push("Human Q&A (`ask_user`)");
+    if role.can_delegate {
+        capabilities.push("Role Delegation (`delegate_to_role`)");
+    }
+    format!(
+        "\n\n## Workbench Tools (MCP)\nAvailable tools for @{}: {}.",
+        role.name,
+        capabilities.join("; ")
+    )
+}
+
 impl ContextPacket {
     /// Renders the final prompt text sent to an ACP `session/prompt` turn.
     ///
@@ -170,6 +197,11 @@ pub fn assemble_packet_with_diffs(
     }
     if role.can_record {
         sys.push_str(RECORD_INSTRUCTION);
+    }
+    sys.push_str(&build_mcp_workbench_instruction(role));
+    sys.push_str(QUESTION_BLOCK_INSTRUCTION);
+    if role.can_delegate {
+        sys.push_str(DELEGATION_INSTRUCTION);
     }
 
     let mut body = String::new();
@@ -316,6 +348,9 @@ mod tests {
             diff_blob: Some("deadbeef".into()),
             usage: None,
             meta: HashMap::new(),
+            parent_run_id: None,
+            delegated_by_message_id: None,
+            delegation_depth: 0,
             created_at: 0,
         }
     }
@@ -392,5 +427,29 @@ mod tests {
         assert!(full.contains("### user\nStep 1"));
         assert!(full.contains("### assistant\nDone 1"));
         assert!(full.ends_with("## Instruction\nRun check"));
+    }
+
+    #[test]
+    fn includes_role_gated_mcp_and_delegation_instructions() {
+        let referee = test_role();
+        let ref_pkt = assemble_packet(&referee, None, "Check #1", &[]);
+        assert!(ref_pkt.system_prompt.contains("kernel_fork"));
+        assert!(ref_pkt.system_prompt.contains("artifact_verify"));
+        assert!(ref_pkt.system_prompt.contains("ask_user"));
+        assert!(!ref_pkt.system_prompt.contains("ledger_search"));
+        assert!(!ref_pkt.system_prompt.contains("ledger_record"));
+        assert!(!ref_pkt.system_prompt.contains("delegate_to_role"));
+
+        let mut proposer = test_role();
+        proposer.name = "Proposer".into();
+        proposer.can_search_records = true;
+        proposer.can_record = true;
+        proposer.can_delegate = true;
+        let prop_pkt = assemble_packet(&proposer, None, "Design gate", &[]);
+        assert!(prop_pkt.system_prompt.contains("ledger_search"));
+        assert!(prop_pkt.system_prompt.contains("ledger_record"));
+        assert!(prop_pkt.system_prompt.contains("delegate_to_role"));
+        assert!(prop_pkt.system_prompt.contains("args0-question"));
+        assert!(prop_pkt.system_prompt.contains("args0-delegate"));
     }
 }

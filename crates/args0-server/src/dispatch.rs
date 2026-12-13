@@ -1,8 +1,9 @@
+use crate::mcp::McpTurnContext;
 use crate::runner::protocol::{RunnerDispatchRequest, RunnerStreamEvent};
-use crate::runner::{PermissionCallback, RunnerNode};
+use crate::runner::{McpToolCallback, PermissionCallback, QuestionCallback, RunnerNode};
 use crate::state::{
     ActiveRunState, ActiveRunView, AppState, LiveSessionEntry, PendingPermissionEntry,
-    PendingPermissionView, ToolCallState,
+    PendingPermissionView, PendingQuestionEntry, PendingQuestionView, ToolCallState,
 };
 use args0_acp::client::{
     binary_exists, resolve_effective_command, AcpEvent, AcpSession, PermissionDecision,
@@ -10,7 +11,11 @@ use args0_acp::client::{
 };
 use args0_acp::worktree::TurnDiff;
 use args0_core::config::ProjectConfig;
-use args0_core::models::{Message, MessageKind, Role, SessionMode, TokenUsage, Turn};
+use args0_core::interaction::{
+    extract_delegation_blocks, extract_question_blocks, DelegationProvenance, QaInteractionRecord,
+    QuestionPrompt, QuestionResponse,
+};
+use args0_core::models::{Message, MessageKind, Role, RoleClass, SessionMode, TokenUsage, Turn};
 use args0_core::optimizer::{OptimizationPipeline, OptimizationReport};
 use args0_core::packet::{assemble_packet_with_diffs, ContextPacket};
 use args0_core::parser::parse_tokens;
@@ -19,6 +24,7 @@ use args0_store::db::{SavedAgentSession, TokenLedgerEntry};
 use chrono::Utc;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
@@ -43,6 +49,31 @@ impl Drop for PendingPermCleanup {
         if removed {
             self.state.broadcast_json(&serde_json::json!({
                 "type": "permission_resolved",
+                "request_id": self.request_id,
+                "run_id": self.run_id,
+            }));
+        }
+    }
+}
+
+struct PendingQuestionCleanup {
+    state: AppState,
+    request_id: String,
+    run_id: String,
+}
+
+impl Drop for PendingQuestionCleanup {
+    fn drop(&mut self) {
+        let removed = self
+            .state
+            .pending_questions
+            .lock()
+            .unwrap()
+            .remove(&self.request_id)
+            .is_some();
+        if removed {
+            self.state.broadcast_json(&serde_json::json!({
+                "type": "question_resolved",
                 "request_id": self.request_id,
                 "run_id": self.run_id,
             }));
@@ -146,10 +177,52 @@ pub async fn run_role_dispatch(
     mode_override: Option<SessionMode>,
     runner_override: Option<String>,
 ) -> Option<Message> {
+    run_role_dispatch_with_provenance(
+        state,
+        conversation_id,
+        invocation_id,
+        role,
+        content,
+        refs,
+        mode_override,
+        runner_override,
+        DelegationProvenance::default(),
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_role_dispatch_with_provenance(
+    state: AppState,
+    conversation_id: String,
+    invocation_id: i64,
+    role: Role,
+    content: String,
+    refs: Vec<i64>,
+    mode_override: Option<SessionMode>,
+    runner_override: Option<String>,
+    provenance: DelegationProvenance,
+    run_id_override: Option<String>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Message>> + Send>> {
+    Box::pin(async move {
     let cfg = state.config_snapshot();
-    let effective_mode = mode_override.unwrap_or_else(|| role.default_mode.clone());
-    let run_id = Uuid::new_v4().to_string();
-    let run8 = &run_id[..8];
+    let is_delegated = provenance.delegation_depth > 0;
+    let cold_reviewer_enforced =
+        is_delegated && (role.role_class == RoleClass::Reviewer || role.default_mode == SessionMode::Fresh);
+    let effective_mode = if cold_reviewer_enforced {
+        SessionMode::Fresh
+    } else {
+        mode_override.unwrap_or_else(|| role.default_mode.clone())
+    };
+    let run_id = run_id_override.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let effective_chain_id = provenance
+        .chain_id
+        .clone()
+        .unwrap_or_else(|| run_id.clone());
+    let mut effective_provenance = provenance.clone();
+    effective_provenance.chain_id = Some(effective_chain_id.clone());
+    let run8 = &run_id[..8.min(run_id.len())];
 
     let target_node = runner_override
         .as_deref()
@@ -201,6 +274,8 @@ pub async fn run_role_dispatch(
             &run_id,
             &wt_slug,
             &target_node,
+            &effective_provenance,
+            cold_reviewer_enforced,
         )
         .await;
     }
@@ -230,6 +305,8 @@ pub async fn run_role_dispatch(
                 &wt_slug,
                 "local",
                 &refs,
+                &effective_provenance,
+                cold_reviewer_enforced,
                 format!("Failed preparing worktree `{wt_slug}`: {err}"),
             );
         }
@@ -261,6 +338,8 @@ pub async fn run_role_dispatch(
             &wt.slug,
             "local",
             &refs,
+            &effective_provenance,
+            cold_reviewer_enforced,
             format!(
                 "No ACP command configured for provider `{}` in `.args0/config.toml`.",
                 role.provider.as_str()
@@ -282,6 +361,8 @@ pub async fn run_role_dispatch(
             &wt.slug,
             "local",
             &refs,
+            &effective_provenance,
+            cold_reviewer_enforced,
             format!(
                 "ACP binary `{}` for @{} ({}) was not found in PATH. Install it or update `[acp]` in `.args0/config.toml`.",
                 spec.program,
@@ -292,6 +373,8 @@ pub async fn run_role_dispatch(
     }
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    let cancel_rx_mcp = cancel_tx.subscribe();
+    let cancel_rx_q = cancel_tx.subscribe();
     let initial_view = ActiveRunView {
         run_id: run_id.clone(),
         conversation_id: conversation_id.clone(),
@@ -309,6 +392,12 @@ pub async fn run_role_dispatch(
         thinking: String::new(),
         tool_calls: Vec::new(),
         usage: None,
+        parent_run_id: effective_provenance.parent_run_id.clone(),
+        delegated_by_message_id: effective_provenance.delegated_by_message_id,
+        delegated_by_role: effective_provenance.delegated_by_role.clone(),
+        delegation_depth: effective_provenance.delegation_depth,
+        chain_id: Some(effective_chain_id.clone()),
+        cold_reviewer_enforced,
         started_at: Utc::now().timestamp(),
     };
 
@@ -319,6 +408,9 @@ pub async fn run_role_dispatch(
             ActiveRunState {
                 view: initial_view.clone(),
                 cancel_tx,
+                qa_interactions: Vec::new(),
+                delegations: Vec::new(),
+                child_message_ids: Vec::new(),
             },
         );
     }
@@ -327,9 +419,10 @@ pub async fn run_role_dispatch(
         "run": initial_view,
     }));
 
-    // Acquire live session (Continue) or spawn fresh session.
+    // Acquire live session (Continue) or spawn fresh session (with role-gated MCP servers).
     let session_setup = acquire_or_spawn_session(
         &state,
+        &cfg,
         &conversation_id,
         &role,
         &content,
@@ -340,35 +433,58 @@ pub async fn run_role_dispatch(
     )
     .await;
 
-    let (mut session, include_system, raw_prior_turns, already_sent_refs, live_cache_hash) =
-        match session_setup {
-            Ok(res) => res,
-            Err(err) => {
-                remove_active_run(&state, &run_id);
-                if wt.ephemeral {
-                    let _ = state.worktrees.cleanup_worktree(&wt.path).await;
-                }
-                let msg = persist_failure_message(
-                    &state,
-                    &conversation_id,
-                    invocation_id,
-                    &role,
-                    &effective_mode,
-                    &run_id,
-                    &wt.slug,
-                    "local",
-                    &refs,
-                    format!("Failed starting ACP session for @{}: {err}", role.name),
-                );
-                state.broadcast_json(&serde_json::json!({
-                    "type": "run_finished",
-                    "run_id": run_id,
-                    "message_id": msg.as_ref().map(|m| m.id),
-                    "status": "error",
-                }));
-                return msg;
+    let (
+        mut session,
+        include_system,
+        raw_prior_turns,
+        already_sent_refs,
+        live_cache_hash,
+        mcp_token,
+    ) = match session_setup {
+        Ok(res) => res,
+        Err(err) => {
+            remove_active_run(&state, &run_id);
+            if wt.ephemeral {
+                let _ = state.worktrees.cleanup_worktree(&wt.path).await;
             }
-        };
+            let msg = persist_failure_message(
+                &state,
+                &conversation_id,
+                invocation_id,
+                &role,
+                &effective_mode,
+                &run_id,
+                &wt.slug,
+                "local",
+                &refs,
+                &effective_provenance,
+                cold_reviewer_enforced,
+                format!("Failed starting ACP session for @{}: {err}", role.name),
+            );
+            state.broadcast_json(&serde_json::json!({
+                "type": "run_finished",
+                "run_id": run_id,
+                "message_id": msg.as_ref().map(|m| m.id),
+                "status": "error",
+            }));
+            return msg;
+        }
+    };
+
+    if let Some(ref tok) = mcp_token {
+        state.mcp.update_turn_context(
+            tok,
+            McpTurnContext {
+                run_id: run_id.clone(),
+                invocation_id,
+                worktree_slug: wt.slug.clone(),
+                worktree_path: wt.path.clone(),
+                target_node: "local".into(),
+                provenance: effective_provenance.clone(),
+                cancel_rx: cancel_rx_mcp,
+            },
+        );
+    }
 
     let prev_cache_hash = live_cache_hash.or_else(|| {
         state
@@ -396,6 +512,10 @@ pub async fn run_role_dispatch(
     {
         Ok(res) => res,
         Err(err) => {
+            if let Some(ref tok) = mcp_token {
+                state.mcp.clear_turn_context(tok);
+                state.mcp.unregister_session(tok);
+            }
             session.close_session().await;
             let _ = session.shutdown().await;
             remove_active_run(&state, &run_id);
@@ -412,6 +532,8 @@ pub async fn run_role_dispatch(
                 &wt.slug,
                 "local",
                 &refs,
+                &effective_provenance,
+                cold_reviewer_enforced,
                 format!("Packet optimization failed: {err}"),
             );
             state.broadcast_json(&serde_json::json!({
@@ -436,9 +558,13 @@ pub async fn run_role_dispatch(
     let conv_perm = conversation_id.clone();
     let role_perm = role.name.clone();
     let state_perm = state.clone();
+    let run_id_q = run_id.clone();
+    let conv_q = conversation_id.clone();
+    let role_q = role.name.clone();
+    let state_q = state.clone();
 
     let prompt_result = session
-        .prompt(
+        .prompt_with_callbacks(
             &prompt_text,
             cancel_rx,
             |evt| handle_acp_event(&state_evt, &run_id_evt, evt),
@@ -459,8 +585,31 @@ pub async fn run_role_dispatch(
                     .await
                 }
             },
+            |q_prompt| {
+                let state_c = state_q.clone();
+                let run_id_c = run_id_q.clone();
+                let conv_c = conv_q.clone();
+                let role_c = role_q.clone();
+                let c_rx = cancel_rx_q.clone();
+                async move {
+                    resolve_question(
+                        &state_c,
+                        &run_id_c,
+                        &conv_c,
+                        &role_c,
+                        "acp_elicit",
+                        q_prompt,
+                        c_rx,
+                    )
+                    .await
+                }
+            },
         )
         .await;
+
+    if let Some(ref tok) = mcp_token {
+        state.mcp.clear_turn_context(tok);
+    }
 
     // Session lifecycle cleanup.
     let (final_text, stop_reason, usage, error_str) = match prompt_result {
@@ -477,12 +626,19 @@ pub async fn run_role_dispatch(
                         worktree_path: wt.path.clone(),
                         sent_ref_hashes: merged_refs,
                         last_cache_prefix_hash: opt_report.cache_prefix_hash.clone(),
+                        mcp_session_token: mcp_token,
                     });
                 } else {
+                    if let Some(ref tok) = mcp_token {
+                        state.mcp.unregister_session(tok);
+                    }
                     session.close_session().await;
                     let _ = session.shutdown().await;
                 }
             } else {
+                if let Some(ref tok) = mcp_token {
+                    state.mcp.unregister_session(tok);
+                }
                 session.close_session().await;
                 let _ = session.shutdown().await;
                 if effective_mode == SessionMode::Continue {
@@ -503,6 +659,9 @@ pub async fn run_role_dispatch(
             (text, outcome.stop_reason, outcome.usage, None)
         }
         Err(err) => {
+            if let Some(ref tok) = mcp_token {
+                state.mcp.unregister_session(tok);
+            }
             session.close_session().await;
             let _ = session.shutdown().await;
             if effective_mode == SessionMode::Continue {
@@ -525,7 +684,7 @@ pub async fn run_role_dispatch(
         }
     };
 
-    let finished_view = remove_active_run(&state, &run_id);
+    let finished_state = remove_active_run(&state, &run_id);
 
     // Capture per-turn git diff.
     let turn_diff = if wt.is_git {
@@ -571,8 +730,11 @@ pub async fn run_role_dispatch(
         usage,
         turn_diff,
         error_str,
-        finished_view,
+        finished_state,
+        &effective_provenance,
+        cold_reviewer_enforced,
     )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -588,6 +750,8 @@ async fn run_remote_dispatch(
     run_id: &str,
     wt_slug: &str,
     target_node: &str,
+    provenance: &DelegationProvenance,
+    cold_reviewer_enforced: bool,
 ) -> Option<Message> {
     let Some(runner) = state.runners.get_remote(target_node) else {
         return persist_failure_message(
@@ -600,6 +764,8 @@ async fn run_remote_dispatch(
             wt_slug,
             target_node,
             refs,
+            provenance,
+            cold_reviewer_enforced,
             format!("Runner node `{target_node}` is not configured in `.args0/config.toml`."),
         );
     };
@@ -615,6 +781,8 @@ async fn run_remote_dispatch(
             wt_slug,
             target_node,
             refs,
+            provenance,
+            cold_reviewer_enforced,
             format!("Runner node `{target_node}` is currently disabled."),
         );
     }
@@ -668,6 +836,8 @@ async fn run_remote_dispatch(
                 wt_slug,
                 target_node,
                 refs,
+                provenance,
+                cold_reviewer_enforced,
                 format!("Packet optimization failed: {err}"),
             );
         }
@@ -675,6 +845,8 @@ async fn run_remote_dispatch(
 
     let packet_blob = state.blobs.put(opt_packet.user_prompt.as_bytes()).ok();
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    let cancel_rx_q = cancel_tx.subscribe();
+    let cancel_rx_mcp = cancel_tx.subscribe();
     let initial_view = ActiveRunView {
         run_id: run_id.to_string(),
         conversation_id: conversation_id.to_string(),
@@ -692,6 +864,12 @@ async fn run_remote_dispatch(
         thinking: String::new(),
         tool_calls: Vec::new(),
         usage: None,
+        parent_run_id: provenance.parent_run_id.clone(),
+        delegated_by_message_id: provenance.delegated_by_message_id,
+        delegated_by_role: provenance.delegated_by_role.clone(),
+        delegation_depth: provenance.delegation_depth,
+        chain_id: provenance.chain_id.clone(),
+        cold_reviewer_enforced,
         started_at: Utc::now().timestamp(),
     };
 
@@ -702,6 +880,9 @@ async fn run_remote_dispatch(
             ActiveRunState {
                 view: initial_view.clone(),
                 cancel_tx,
+                qa_interactions: Vec::new(),
+                delegations: Vec::new(),
+                child_message_ids: Vec::new(),
             },
         );
     }
@@ -734,6 +915,65 @@ async fn run_remote_dispatch(
         Box::pin(async move { resolve_permission(&s, &rid, &cid, &rn, auto_approve, req).await })
     });
 
+    let state_q = state.clone();
+    let run_id_q = run_id.to_string();
+    let conv_q = conversation_id.to_string();
+    let role_q = role.name.clone();
+    let question_handler: QuestionCallback = Arc::new(move |prompt| {
+        let s = state_q.clone();
+        let rid = run_id_q.clone();
+        let cid = conv_q.clone();
+        let rn = role_q.clone();
+        let crx = cancel_rx_q.clone();
+        Box::pin(async move {
+            resolve_question(&s, &rid, &cid, &rn, "acp_elicit", prompt, crx).await
+        })
+    });
+
+    let state_mcp = state.clone();
+    let run_id_mcp = run_id.to_string();
+    let conv_mcp = conversation_id.to_string();
+    let role_mcp = role.clone();
+    let wt_slug_mcp = wt_slug.to_string();
+    let node_mcp = target_node.to_string();
+    let prov_mcp = provenance.clone();
+    let kernel_enabled = cfg.kernel.enabled;
+    let mcp_handler: McpToolCallback = Arc::new(move |tool_name, arguments, worktree_path| {
+        let s = state_mcp.clone();
+        let rid = run_id_mcp.clone();
+        let cid = conv_mcp.clone();
+        let role = role_mcp.clone();
+        let wt_slug = wt_slug_mcp.clone();
+        let node = node_mcp.clone();
+        let prov = prov_mcp.clone();
+        let crx = cancel_rx_mcp.clone();
+        Box::pin(async move {
+            let turn = McpTurnContext {
+                run_id: rid,
+                invocation_id,
+                worktree_slug: wt_slug,
+                worktree_path: PathBuf::from(worktree_path),
+                target_node: node,
+                provenance: prov,
+                cancel_rx: crx,
+            };
+            match crate::mcp::execute_hub_tool(
+                &s,
+                &role,
+                &cid,
+                kernel_enabled,
+                &turn,
+                &tool_name,
+                arguments,
+            )
+            .await
+            {
+                Ok(val) => serde_json::json!({ "ok": val }),
+                Err(err) => serde_json::json!({ "error": err }),
+            }
+        })
+    });
+
     let req = RunnerDispatchRequest {
         run_id: run_id.to_string(),
         conversation_id: conversation_id.to_string(),
@@ -743,13 +983,23 @@ async fn run_remote_dispatch(
         packet: opt_packet,
         command_fallback: resolve_effective_command(&cfg.acp, &role.provider),
         auto_approve,
+        mcp_enabled: cfg.mcp.enabled,
+        mcp_transport: cfg.mcp.transport,
+        kernel_enabled: cfg.kernel.enabled,
     };
 
     let remote_res = runner
-        .execute_dispatch(req, cancel_rx, evt_tx, perm_handler)
+        .execute_dispatch(
+            req,
+            cancel_rx,
+            evt_tx,
+            perm_handler,
+            question_handler,
+            mcp_handler,
+        )
         .await;
     let _ = evt_task.await;
-    let finished_view = remove_active_run(state, run_id);
+    let finished_state = remove_active_run(state, run_id);
 
     let (final_text, stop_reason, usage, turn_diff, base_commit, effective_wt, error_str) =
         match remote_res {
@@ -763,9 +1013,9 @@ async fn run_remote_dispatch(
                 outcome.error,
             ),
             Err(err) => {
-                let partial = finished_view
+                let partial = finished_state
                     .as_ref()
-                    .map(|v| v.text.clone())
+                    .map(|s| s.view.text.clone())
                     .unwrap_or_default();
                 let msg = if partial.trim().is_empty() {
                     format!("[Runner `{target_node}` Error] {err}")
@@ -803,7 +1053,9 @@ async fn run_remote_dispatch(
         usage,
         turn_diff,
         error_str,
-        finished_view,
+        finished_state,
+        provenance,
+        cold_reviewer_enforced,
     )
 }
 
@@ -882,7 +1134,9 @@ fn finalize_turn_output(
     mut usage: Option<TokenUsage>,
     turn_diff: Option<TurnDiff>,
     error_str: Option<String>,
-    finished_view: Option<ActiveRunView>,
+    finished_state: Option<ActiveRunState>,
+    provenance: &DelegationProvenance,
+    cold_reviewer_enforced: bool,
 ) -> Option<Message> {
     let (diff_blob, diff_meta) = extract_diff_blob(state, turn_diff.as_ref());
 
@@ -948,12 +1202,44 @@ fn finalize_turn_output(
     if let Ok(opt_val) = serde_json::to_value(opt_report) {
         meta.insert("optimization".into(), opt_val);
     }
-    if let Some(view) = &finished_view {
-        if !view.tool_calls.is_empty() {
-            if let Ok(tcs) = serde_json::to_value(&view.tool_calls) {
+    if let Some(ref pid) = provenance.parent_run_id {
+        meta.insert("parent_run_id".into(), Value::String(pid.clone()));
+    }
+    if let Some(mid) = provenance.delegated_by_message_id {
+        meta.insert("delegated_by_message_id".into(), Value::from(mid));
+    }
+    if let Some(ref by_role) = provenance.delegated_by_role {
+        meta.insert("delegated_by_role".into(), Value::String(by_role.clone()));
+    }
+    if provenance.delegation_depth > 0 {
+        meta.insert(
+            "delegation_depth".into(),
+            Value::from(provenance.delegation_depth as u64),
+        );
+    }
+    if let Some(ref cid) = provenance.chain_id {
+        meta.insert("chain_id".into(), Value::String(cid.clone()));
+    }
+    if cold_reviewer_enforced {
+        meta.insert("cold_reviewer_enforced".into(), Value::Bool(true));
+    }
+
+    let mut child_message_ids: Vec<i64> = Vec::new();
+    if let Some(fs) = finished_state {
+        if !fs.view.tool_calls.is_empty() {
+            if let Ok(tcs) = serde_json::to_value(&fs.view.tool_calls) {
                 meta.insert("tool_calls".into(), tcs);
             }
         }
+        if !fs.qa_interactions.is_empty() {
+            if let Ok(qas) = serde_json::to_value(&fs.qa_interactions) {
+                meta.insert("qa_interactions".into(), qas);
+            }
+        }
+        if !fs.delegations.is_empty() {
+            meta.insert("delegations".into(), Value::Array(fs.delegations));
+        }
+        child_message_ids = fs.child_message_ids;
     }
 
     let is_clean_completion = error_str.is_none() && stop_reason != "cancelled";
@@ -969,6 +1255,31 @@ fn finalize_turn_output(
         }
     } else {
         None
+    };
+
+    let turn_end_questions = if is_clean_completion {
+        let qs = extract_question_blocks(&final_text);
+        if !qs.is_empty() {
+            if let Ok(val) = serde_json::to_value(&qs) {
+                meta.insert("questions".into(), val);
+            }
+        }
+        qs
+    } else {
+        Vec::new()
+    };
+    let _ = turn_end_questions;
+
+    let turn_end_delegations = if is_clean_completion && role.can_delegate {
+        let dels = extract_delegation_blocks(&final_text);
+        if !dels.is_empty() {
+            if let Ok(val) = serde_json::to_value(&dels) {
+                meta.insert("delegation_proposals".into(), val);
+            }
+        }
+        dels
+    } else {
+        Vec::new()
     };
 
     if let Some(err) = error_str {
@@ -998,6 +1309,15 @@ fn finalize_turn_output(
             "type": "message",
             "message": msg,
         }));
+
+        for child_id in child_message_ids {
+            if let Ok(Some(patched)) = state.store.update_delegated_by_message(child_id, msg.id) {
+                state.broadcast_json(&serde_json::json!({
+                    "type": "message_updated",
+                    "message": patched,
+                }));
+            }
+        }
 
         let usage_for_cost = usage.clone().unwrap_or(TokenUsage {
             input_tokens: 0,
@@ -1038,6 +1358,10 @@ fn finalize_turn_output(
             external_plugin_fallback: opt_report.external_plugin_fallback,
             cost_equivalent_usd: cost_usd,
             saved_cost_equivalent_usd: saved_cost_usd,
+            parent_run_id: provenance.parent_run_id.clone(),
+            delegated_by_message_id: provenance.delegated_by_message_id,
+            delegation_depth: provenance.delegation_depth,
+            chain_id: provenance.chain_id.clone(),
             created_at: msg.created_at,
         };
         if state.store.insert_token_ledger(&ledger_entry).is_ok() {
@@ -1084,6 +1408,19 @@ fn finalize_turn_output(
                 }
             }
         }
+
+        if !turn_end_delegations.is_empty() {
+            crate::delegation::handle_turn_end_delegations(
+                state,
+                cfg,
+                conversation_id,
+                msg,
+                role,
+                run_id,
+                provenance,
+                turn_end_delegations,
+            );
+        }
     }
 
     if diff_blob.is_some() {
@@ -1105,6 +1442,7 @@ fn finalize_turn_output(
 #[allow(clippy::too_many_arguments)]
 async fn acquire_or_spawn_session(
     state: &AppState,
+    cfg: &ProjectConfig,
     conversation_id: &str,
     role: &Role,
     current_prompt: &str,
@@ -1118,18 +1456,24 @@ async fn acquire_or_spawn_session(
     Vec<Turn>,
     HashMap<i64, String>,
     Option<String>,
+    Option<String>,
 )> {
     if *effective_mode == SessionMode::Continue {
         if let Some(guard) = slot_guard {
             if let Some(mut live) = guard.take() {
-                if live.session.is_alive() && live.worktree_path == wt_path {
+                let mcp_matches = live.mcp_session_token.is_some() == cfg.mcp.enabled;
+                if live.session.is_alive() && live.worktree_path == wt_path && mcp_matches {
                     return Ok((
                         live.session,
                         false,
                         Vec::new(),
                         live.sent_ref_hashes,
                         live.last_cache_prefix_hash,
+                        live.mcp_session_token,
                     ));
+                }
+                if let Some(ref tok) = live.mcp_session_token {
+                    state.mcp.unregister_session(tok);
                 }
                 live.session.close_session().await;
                 let _ = live.session.shutdown().await;
@@ -1139,12 +1483,40 @@ async fn acquire_or_spawn_session(
         let mut session = AcpSession::spawn(spec, wt_path).await?;
         session.initialize().await?;
 
+        let mut mcp_token: Option<String> = None;
+        let mcp_servers = if cfg.mcp.enabled {
+            let tok = state.mcp.register_session(
+                role.clone(),
+                conversation_id.to_string(),
+                cfg.kernel.enabled,
+            );
+            let mspec = match state
+                .mcp
+                .build_mcp_server_spec(&tok, cfg.mcp.transport, session.supports_http_mcp())
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    state.mcp.unregister_session(&tok);
+                    let _ = session.shutdown().await;
+                    return Err(err);
+                }
+            };
+            mcp_token = Some(tok);
+            vec![mspec]
+        } else {
+            Vec::new()
+        };
+
         let wt_str = wt_path.to_string_lossy().into_owned();
         if let Ok(Some(saved)) = state.store.get_agent_session(conversation_id, &role.name) {
             if saved.worktree_path == wt_str
                 && saved.provider == role.provider.as_str()
                 && session.supports_load_session()
-                && session.load_session(&saved.acp_session_id, wt_path).await?
+                && session
+                    .load_session_with_mcp(&saved.acp_session_id, wt_path, &mcp_servers)
+                    .await
+                    .unwrap_or(false)
             {
                 let applied = session.apply_role_config(role).await;
                 maybe_update_catalog_from_session(
@@ -1165,11 +1537,20 @@ async fn acquire_or_spawn_session(
                     worktree_path: wt_str,
                     updated_at: Utc::now().timestamp(),
                 });
-                return Ok((session, false, Vec::new(), HashMap::new(), None));
+                return Ok((session, false, Vec::new(), HashMap::new(), None, mcp_token));
             }
         }
 
-        let init = session.new_session_detailed(wt_path).await?;
+        let init = match session.new_session_with_mcp(wt_path, &mcp_servers).await {
+            Ok(i) => i,
+            Err(err) => {
+                if let Some(ref tok) = mcp_token {
+                    state.mcp.unregister_session(tok);
+                }
+                let _ = session.shutdown().await;
+                return Err(err);
+            }
+        };
         let sid = init.session_id.clone();
         let applied = session.apply_role_config(role).await;
         maybe_update_catalog_from_session(state, role, &spec.program, &session, applied.as_ref());
@@ -1194,15 +1575,46 @@ async fn acquire_or_spawn_session(
             turns.pop();
         }
 
-        return Ok((session, true, turns, HashMap::new(), None));
+        return Ok((session, true, turns, HashMap::new(), None, mcp_token));
     }
 
     let mut session = AcpSession::spawn(spec, wt_path).await?;
     session.initialize().await?;
-    session.new_session_detailed(wt_path).await?;
+    let mut mcp_token: Option<String> = None;
+    let mcp_servers = if cfg.mcp.enabled {
+        let tok = state.mcp.register_session(
+            role.clone(),
+            conversation_id.to_string(),
+            cfg.kernel.enabled,
+        );
+        let mspec = match state
+            .mcp
+            .build_mcp_server_spec(&tok, cfg.mcp.transport, session.supports_http_mcp())
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                state.mcp.unregister_session(&tok);
+                let _ = session.shutdown().await;
+                return Err(err);
+            }
+        };
+        mcp_token = Some(tok);
+        vec![mspec]
+    } else {
+        Vec::new()
+    };
+
+    if let Err(err) = session.new_session_with_mcp(wt_path, &mcp_servers).await {
+        if let Some(ref tok) = mcp_token {
+            state.mcp.unregister_session(tok);
+        }
+        let _ = session.shutdown().await;
+        return Err(err);
+    }
     let applied = session.apply_role_config(role).await;
     maybe_update_catalog_from_session(state, role, &spec.program, &session, applied.as_ref());
-    Ok((session, true, Vec::new(), HashMap::new(), None))
+    Ok((session, true, Vec::new(), HashMap::new(), None, mcp_token))
 }
 
 fn maybe_update_catalog_from_session(
@@ -1420,13 +1832,80 @@ async fn resolve_permission(
     }
 }
 
-fn remove_active_run(state: &AppState, run_id: &str) -> Option<ActiveRunView> {
-    state
-        .active_runs
-        .lock()
-        .unwrap()
-        .remove(run_id)
-        .map(|s| s.view)
+pub async fn resolve_question(
+    state: &AppState,
+    run_id: &str,
+    conversation_id: &str,
+    role_name: &str,
+    source: &str,
+    prompt: QuestionPrompt,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> QuestionResponse {
+    if *cancel_rx.borrow() {
+        return QuestionResponse::Cancelled;
+    }
+
+    let request_id = Uuid::new_v4().to_string();
+    let (tx, rx) = oneshot::channel();
+    let view = PendingQuestionView {
+        request_id: request_id.clone(),
+        run_id: run_id.to_string(),
+        conversation_id: conversation_id.to_string(),
+        role: role_name.to_string(),
+        source: source.to_string(),
+        prompt: prompt.clone(),
+        created_at: Utc::now().timestamp(),
+    };
+
+    {
+        let mut qs = state.pending_questions.lock().unwrap();
+        qs.insert(
+            request_id.clone(),
+            PendingQuestionEntry {
+                view: view.clone(),
+                tx,
+            },
+        );
+    }
+
+    let _cleanup = PendingQuestionCleanup {
+        state: state.clone(),
+        request_id: request_id.clone(),
+        run_id: run_id.to_string(),
+    };
+
+    state.broadcast_json(&serde_json::json!({
+        "type": "question_request",
+        "question": view,
+    }));
+
+    let resp = tokio::select! {
+        r = rx => r.unwrap_or(QuestionResponse::Cancelled),
+        changed = cancel_rx.changed() => {
+            if changed.is_ok() && *cancel_rx.borrow() {
+                QuestionResponse::Cancelled
+            } else {
+                QuestionResponse::Cancelled
+            }
+        }
+    };
+
+    let record = QaInteractionRecord {
+        request_id: request_id.clone(),
+        source: source.to_string(),
+        prompt,
+        response: resp.clone(),
+        answered_at: Utc::now().timestamp(),
+    };
+    if let Some(run) = state.active_runs.lock().unwrap().get_mut(run_id) {
+        run.qa_interactions.push(record);
+    }
+
+    resp
+}
+
+fn remove_active_run(state: &AppState, run_id: &str) -> Option<ActiveRunState> {
+    state.active_runs.lock().unwrap().remove(run_id)
 }
 
 fn extract_diff_blob(
@@ -1466,6 +1945,8 @@ fn persist_failure_message(
     wt_slug: &str,
     runner_node: &str,
     refs: &[i64],
+    provenance: &DelegationProvenance,
+    cold_reviewer_enforced: bool,
     error_text: String,
 ) -> Option<Message> {
     let mut meta = HashMap::new();
@@ -1491,6 +1972,27 @@ fn persist_failure_message(
     meta.insert("stop_reason".into(), Value::String("error".into()));
     meta.insert("worktree".into(), Value::String(wt_slug.to_string()));
     meta.insert("error".into(), Value::String(error_text.clone()));
+    if let Some(ref pid) = provenance.parent_run_id {
+        meta.insert("parent_run_id".into(), Value::String(pid.clone()));
+    }
+    if let Some(mid) = provenance.delegated_by_message_id {
+        meta.insert("delegated_by_message_id".into(), Value::from(mid));
+    }
+    if let Some(ref by_role) = provenance.delegated_by_role {
+        meta.insert("delegated_by_role".into(), Value::String(by_role.clone()));
+    }
+    if provenance.delegation_depth > 0 {
+        meta.insert(
+            "delegation_depth".into(),
+            Value::from(provenance.delegation_depth as u64),
+        );
+    }
+    if let Some(ref cid) = provenance.chain_id {
+        meta.insert("chain_id".into(), Value::String(cid.clone()));
+    }
+    if cold_reviewer_enforced {
+        meta.insert("cold_reviewer_enforced".into(), Value::Bool(true));
+    }
 
     let stored = state
         .store

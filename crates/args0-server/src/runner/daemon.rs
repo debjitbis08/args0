@@ -1,4 +1,5 @@
 use crate::kernel::{KernelHostCtx, KernelManager};
+use crate::mcp::{McpBridgeHub, RemoteMcpProxy};
 use crate::runner::protocol::{
     detect_hardware_info, read_frame, verify_auth_token, write_frame, Hello, HelloAck,
     HubStreamFrame, RunnerDispatchOutcome, RunnerDispatchRequest, RunnerKernelOp,
@@ -13,8 +14,10 @@ use args0_acp::client::{
 };
 use args0_acp::worktree::WorktreeManager;
 use args0_core::config::ProjectConfig;
+use args0_core::interaction::{QuestionPrompt, QuestionResponse};
 use args0_core::models::{GitPolicy, SessionMode};
 use chrono::Utc;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,6 +35,7 @@ pub struct RunnerDaemonState {
     pub worktrees: WorktreeManager,
     pub sessions: Arc<SessionPool>,
     pub kernel: Arc<KernelManager>,
+    pub mcp: Arc<McpBridgeHub>,
     pub auth_token: Option<String>,
     pub active_runs: Arc<AtomicUsize>,
 }
@@ -45,14 +49,17 @@ impl RunnerDaemonState {
         auth_token: Option<String>,
     ) -> Self {
         let worktrees = WorktreeManager::new(&project_root, data_dir.join("worktrees"));
+        let mcp = McpBridgeHub::new_remote_runner();
+        let sessions = Arc::new(SessionPool::with_mcp(Arc::downgrade(&mcp)));
         Self {
             node_name,
             project_root,
             data_dir,
             config,
             worktrees,
-            sessions: Arc::new(SessionPool::new()),
+            sessions,
             kernel: Arc::new(KernelManager::new()),
+            mcp,
             auth_token: auth_token
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
@@ -401,33 +408,30 @@ where
         );
     }
 
-    let (mut session, reused_live_session) = if req.effective_mode == SessionMode::Continue {
+    let (mut session, reused_live_session, mcp_token) = if req.effective_mode == SessionMode::Continue {
         let existing = slot_guard.as_mut().and_then(|g| g.take());
         if let Some(mut live) = existing {
-            if live.session.is_alive() && live.worktree_path == wt.path {
-                (live.session, true)
+            if live.session.is_alive()
+                && live.worktree_path == wt.path
+                && (!req.mcp_enabled || live.mcp_session_token.is_some())
+            {
+                (live.session, true, live.mcp_session_token)
             } else {
+                if let Some(ref old_tok) = live.mcp_session_token {
+                    state.mcp.unregister_session(old_tok);
+                }
                 live.session.close_session().await;
                 let _ = live.session.shutdown().await;
-                let mut sess = AcpSession::spawn(&spec, &wt.path).await?;
-                sess.initialize().await?;
-                sess.new_session_detailed(&wt.path).await?;
-                let _ = sess.apply_role_config(&req.role).await;
-                (sess, false)
+                let (sess, tok) = spawn_daemon_acp_session(state, &req, &spec, &wt.path).await?;
+                (sess, false, tok)
             }
         } else {
-            let mut sess = AcpSession::spawn(&spec, &wt.path).await?;
-            sess.initialize().await?;
-            sess.new_session_detailed(&wt.path).await?;
-            let _ = sess.apply_role_config(&req.role).await;
-            (sess, false)
+            let (sess, tok) = spawn_daemon_acp_session(state, &req, &spec, &wt.path).await?;
+            (sess, false, tok)
         }
     } else {
-        let mut sess = AcpSession::spawn(&spec, &wt.path).await?;
-        sess.initialize().await?;
-        sess.new_session_detailed(&wt.path).await?;
-        let _ = sess.apply_role_config(&req.role).await;
-        (sess, false)
+        let (sess, tok) = spawn_daemon_acp_session(state, &req, &spec, &wt.path).await?;
+        (sess, false, tok)
     };
 
     let prompt_text = if reused_live_session {
@@ -441,6 +445,52 @@ where
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let pending_perms: Arc<Mutex<HashMap<String, oneshot::Sender<PermissionDecision>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let pending_questions: Arc<Mutex<HashMap<String, oneshot::Sender<QuestionResponse>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let pending_mcp_calls: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    if let Some(ref tok) = mcp_token {
+        let w_arc = Arc::clone(writer_arc);
+        let calls_map = Arc::clone(&pending_mcp_calls);
+        let wt_str = wt.path.to_string_lossy().into_owned();
+        let proxy: RemoteMcpProxy = Arc::new(move |tool_name, arguments| {
+            let w_arc = Arc::clone(&w_arc);
+            let calls = Arc::clone(&calls_map);
+            let wt_path = wt_str.clone();
+            Box::pin(async move {
+                let call_id = Uuid::new_v4().to_string();
+                let (tx, rx) = oneshot::channel();
+                calls.lock().unwrap().insert(call_id.clone(), tx);
+                let send_ok = {
+                    let mut w = w_arc.lock().await;
+                    write_frame(
+                        &mut *w,
+                        &RunnerStreamFrame::McpToolCall {
+                            call_id: call_id.clone(),
+                            tool_name,
+                            arguments,
+                            worktree_path: wt_path,
+                        },
+                    )
+                    .await
+                    .is_ok()
+                };
+                if !send_ok {
+                    calls.lock().unwrap().remove(&call_id);
+                    return serde_json::json!({"error": "failed forwarding MCP tool call to Hub"});
+                }
+                match rx.await {
+                    Ok(val) => val,
+                    Err(_) => {
+                        calls.lock().unwrap().remove(&call_id);
+                        serde_json::json!({"error": "MCP tool call cancelled"})
+                    }
+                }
+            })
+        });
+        state.mcp.attach_remote_proxy(tok, proxy);
+    }
 
     // Pump ACP events to Hub sequentially before Finished is sent.
     let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<RunnerStreamEvent>();
@@ -457,11 +507,12 @@ where
         }
     });
 
-    // Concurrently pump incoming Hub frames (permission responses & cancel) while prompt runs.
+    // Concurrently pump incoming Hub frames (permission/question responses, MCP tool results & cancel) while prompt runs.
     let pending_for_reader = Arc::clone(&pending_perms);
+    let pending_q_for_reader = Arc::clone(&pending_questions);
     let cancel_for_reader = cancel_tx.clone();
     let prompt_res = {
-        let prompt_future = session.prompt(
+        let prompt_future = session.prompt_with_callbacks(
             &prompt_text,
             cancel_rx,
             |evt| {
@@ -477,6 +528,11 @@ where
                     resolve_remote_permission(w_arc, pending, auto_approve, perm_req).await
                 }
             },
+            |q_prompt| {
+                let w_arc = Arc::clone(writer_arc);
+                let pending = Arc::clone(&pending_q_for_reader);
+                async move { resolve_remote_question(w_arc, pending, q_prompt).await }
+            },
         );
 
         tokio::pin!(prompt_future);
@@ -491,18 +547,36 @@ where
                                 let _ = tx.send(decision);
                             }
                         }
+                        Ok(Some(HubStreamFrame::QuestionResponse { request_id, response })) => {
+                            if let Some(tx) = pending_questions.lock().unwrap().remove(&request_id) {
+                                let _ = tx.send(response);
+                            }
+                        }
+                        Ok(Some(HubStreamFrame::McpToolResult { call_id, result })) => {
+                            if let Some(tx) = pending_mcp_calls.lock().unwrap().remove(&call_id) {
+                                let _ = tx.send(result);
+                            }
+                        }
                         Ok(Some(HubStreamFrame::Cancel)) => {
                             let _ = cancel_for_reader.send(true);
+                            pending_questions.lock().unwrap().clear();
+                            pending_mcp_calls.lock().unwrap().clear();
                         }
                         Ok(None) | Err(_) => {
                             hub_closed = true;
                             let _ = cancel_for_reader.send(true);
+                            pending_questions.lock().unwrap().clear();
+                            pending_mcp_calls.lock().unwrap().clear();
                         }
                     }
                 }
             }
         }
     };
+
+    if let Some(ref tok) = mcp_token {
+        state.mcp.clear_turn_context(tok);
+    }
 
     drop(evt_tx);
     let _ = evt_forwarder.await;
@@ -517,12 +591,19 @@ where
                         worktree_path: wt.path.clone(),
                         sent_ref_hashes: HashMap::new(),
                         last_cache_prefix_hash: None,
+                        mcp_session_token: mcp_token,
                     });
                 } else {
+                    if let Some(ref tok) = mcp_token {
+                        state.mcp.unregister_session(tok);
+                    }
                     session.close_session().await;
                     let _ = session.shutdown().await;
                 }
             } else {
+                if let Some(ref tok) = mcp_token {
+                    state.mcp.unregister_session(tok);
+                }
                 session.close_session().await;
                 let _ = session.shutdown().await;
             }
@@ -538,6 +619,9 @@ where
             (text, outcome.stop_reason, outcome.usage, None)
         }
         Err(err) => {
+            if let Some(ref tok) = mcp_token {
+                state.mcp.unregister_session(tok);
+            }
             session.close_session().await;
             let _ = session.shutdown().await;
             (
@@ -629,6 +713,77 @@ async fn resolve_remote_permission<W: AsyncWrite + Unpin>(
         Err(_) => {
             pending.lock().unwrap().remove(&request_id);
             PermissionDecision::Cancelled
+        }
+    }
+}
+
+async fn spawn_daemon_acp_session(
+    state: &RunnerDaemonState,
+    req: &RunnerDispatchRequest,
+    spec: &args0_core::config::AcpCommandSpec,
+    wt_path: &std::path::Path,
+) -> Result<(AcpSession, Option<String>)> {
+    let mut sess = AcpSession::spawn(spec, wt_path).await?;
+    sess.initialize().await?;
+    let mut mcp_token = None;
+    let mcp_servers = if req.mcp_enabled {
+        let tok = state.mcp.register_session(
+            req.role.clone(),
+            req.conversation_id.clone(),
+            req.kernel_enabled,
+        );
+        let spec = state
+            .mcp
+            .build_mcp_server_spec(&tok, req.mcp_transport, sess.supports_http_mcp())
+            .await?;
+        mcp_token = Some(tok);
+        vec![spec]
+    } else {
+        Vec::new()
+    };
+
+    if let Err(err) = sess.new_session_with_mcp(wt_path, &mcp_servers).await {
+        if let Some(ref tok) = mcp_token {
+            state.mcp.unregister_session(tok);
+        }
+        return Err(err);
+    }
+    let _ = sess.apply_role_config(&req.role).await;
+    Ok((sess, mcp_token))
+}
+
+async fn resolve_remote_question<W: AsyncWrite + Unpin>(
+    writer_arc: Arc<AsyncMutex<W>>,
+    pending: Arc<Mutex<HashMap<String, oneshot::Sender<QuestionResponse>>>>,
+    prompt: QuestionPrompt,
+) -> QuestionResponse {
+    let request_id = Uuid::new_v4().to_string();
+    let (tx, rx) = oneshot::channel();
+    pending.lock().unwrap().insert(request_id.clone(), tx);
+
+    let send_ok = {
+        let mut w = writer_arc.lock().await;
+        write_frame(
+            &mut *w,
+            &RunnerStreamFrame::QuestionRequest {
+                request_id: request_id.clone(),
+                prompt,
+            },
+        )
+        .await
+        .is_ok()
+    };
+
+    if !send_ok {
+        pending.lock().unwrap().remove(&request_id);
+        return QuestionResponse::Cancelled;
+    }
+
+    match rx.await {
+        Ok(resp) => resp,
+        Err(_) => {
+            pending.lock().unwrap().remove(&request_id);
+            QuestionResponse::Cancelled
         }
     }
 }

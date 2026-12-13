@@ -1,7 +1,9 @@
 mod api;
 mod backup;
+mod delegation;
 mod dispatch;
 mod kernel;
+mod mcp;
 mod runner;
 mod state;
 mod web_assets;
@@ -98,6 +100,15 @@ enum Commands {
     Optimizer {
         #[command(subcommand)]
         action: OptimizerCommands,
+    },
+    /// Relay stdio MCP JSON-RPC requests to a local authenticated args0 HTTP MCP bridge.
+    McpBridge {
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long, default_value = "ARGS0_MCP_TOKEN")]
+        token_env: String,
     },
 }
 
@@ -215,14 +226,24 @@ enum ArtifactCommands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "args0=info,tower_http=info".into()),
-        )
-        .init();
-
     let cli = Cli::parse();
+    let use_stderr_logs = matches!(
+        &cli.command,
+        Commands::McpBridge { .. } | Commands::Runner { stdio: true, .. }
+    );
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "args0=info,tower_http=info".into());
+    if use_stderr_logs {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_writer(std::io::stderr)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .init();
+    }
+
     match cli.command {
         Commands::Init { project } => {
             let cfg = ProjectConfig::default_for_project(&project);
@@ -255,6 +276,18 @@ async fn main() -> Result<()> {
         }
         Commands::Optimizer { action } => {
             handle_optimizer_cli(action).await?;
+        }
+        Commands::McpBridge {
+            endpoint,
+            token,
+            token_env,
+        } => {
+            let resolved_token = token
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| std::env::var(&token_env).ok())
+                .unwrap_or_default();
+            mcp::run_mcp_bridge_stdio(&endpoint, &resolved_token).await?;
         }
         Commands::Serve {
             project,
@@ -3138,6 +3171,1257 @@ for raw in sys.stdin:
         )
         .await;
         assert_eq!(code, 200);
+
+        daemon_task.abort();
+        hub_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn m5_role_gated_mcp_tools_kernel_ledger_artifacts_and_ask_user() {
+        let root = std::env::temp_dir().join(format!("args0-m5-mcp-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(repo.join("seed_dir")).unwrap();
+        std::fs::write(repo.join("README.md"), "# args0 m5 test\n").unwrap();
+        std::fs::write(repo.join("seed_dir/weights.bin"), b"seed-artifact-bytes-123").unwrap();
+
+        for args in [
+            vec!["init"],
+            vec!["config", "user.email", "test@args0.dev"],
+            vec!["config", "user.name", "args0-test"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            StdCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .output()
+                .unwrap();
+        }
+
+        let proposer_acp = root.join("proposer_mcp_acp.py");
+        std::fs::write(
+            &proposer_acp,
+            r#"import json, os, sys, urllib.request
+
+def mcp_post(endpoint, token, payload):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = resp.read().decode("utf-8")
+        if not raw.strip():
+            return resp.status, None
+        return resp.status, json.loads(raw)
+
+def call_tool(endpoint, token, rpc_id, name, arguments):
+    status, body = mcp_post(
+        endpoint,
+        token,
+        {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        },
+    )
+    assert status == 200, f"unexpected status {status}"
+    res = body["result"]
+    txt = res["content"][0]["text"]
+    if res.get("isError"):
+        return True, txt
+    return False, json.loads(txt)
+
+mcp_endpoint = None
+mcp_token = None
+sess_new_calls = 0
+prompt_turn = 0
+state_file = os.path.join(os.path.dirname(__file__), "proposer_state.json")
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif method == "session/new":
+        sess_new_calls += 1
+        servers = msg.get("params", {}).get("mcpServers", [])
+        assert len(servers) == 1, f"expected 1 mcpServer, got {servers}"
+        srv = servers[0]
+        assert srv["name"] == "args0"
+        assert "type" not in srv, f"stdio mcpServer must not have type field: {srv}"
+        args = srv["args"]
+        assert "mcp-bridge" in args and "--endpoint" in args, f"unexpected args: {args}"
+        mcp_endpoint = args[args.index("--endpoint") + 1]
+        env_map = {e["name"]: e["value"] for e in srv.get("env", [])}
+        mcp_token = env_map["ARGS0_MCP_TOKEN"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"sessionId":"m5-proposer-sess"}}) + "\n")
+    elif method == "session/prompt":
+        prompt_turn += 1
+        if prompt_turn == 1:
+            # 1. MCP initialize + notification + tools/list
+            _, init_res = mcp_post(mcp_endpoint, mcp_token, {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+            assert init_res["result"]["serverInfo"]["name"] == "args0-mcp"
+            st_notif, body_notif = mcp_post(mcp_endpoint, mcp_token, {"jsonrpc":"2.0","method":"notifications/initialized"})
+            assert st_notif == 204 and body_notif is None
+            _, list_res = mcp_post(mcp_endpoint, mcp_token, {"jsonrpc":"2.0","id":2,"method":"tools/list"})
+            tool_names = {t["name"] for t in list_res["result"]["tools"]}
+            for expected in [
+                "kernel_start", "kernel_exec", "kernel_fork", "kernel_promote",
+                "kernel_inspect", "kernel_close_fork", "ledger_search", "ledger_get",
+                "ledger_record", "artifact_list", "artifact_verify", "artifact_link",
+                "ask_user", "delegate_to_role",
+            ]:
+                assert expected in tool_names, f"missing tool {expected} in {tool_names}"
+
+            # 2. Kernel tools end-to-end
+            is_err, kst = call_tool(mcp_endpoint, mcp_token, 10, "kernel_start", {"worktree": "current"})
+            assert not is_err, kst
+            is_err, _ = call_tool(mcp_endpoint, mcp_token, 11, "kernel_exec", {"code": "x = 40 + 2"})
+            assert not is_err
+            is_err, fork_res = call_tool(mcp_endpoint, mcp_token, 12, "kernel_fork", {"label": "m5-fork"})
+            assert not is_err
+            fid = fork_res["fork_id"]
+            is_err, _ = call_tool(mcp_endpoint, mcp_token, 13, "kernel_exec", {"code": "y = x * 2", "fork_id": fid})
+            assert not is_err
+            is_err, prom_res = call_tool(mcp_endpoint, mcp_token, 14, "kernel_promote", {"fork_id": fid, "names": ["y"]})
+            assert not is_err and "y" in prom_res["promoted"]
+            is_err, insp_res = call_tool(mcp_endpoint, mcp_token, 15, "kernel_inspect", {"name": "y"})
+            assert not is_err and insp_res["repr"] == "84"
+            is_err, _ = call_tool(mcp_endpoint, mcp_token, 16, "kernel_close_fork", {"fork_id": fid})
+            assert not is_err
+
+            # 3. Ledger tools
+            is_err, rec_res = call_tool(mcp_endpoint, mcp_token, 20, "ledger_record", {
+                "kind": "record",
+                "title": "Kernel Check Y84",
+                "content": "Promoted binding y equals 84 from fork.",
+                "tags": ["m5-kernel"]
+            })
+            assert not is_err
+            rec_id = rec_res["id"]
+            is_err, srch_res = call_tool(mcp_endpoint, mcp_token, 21, "ledger_search", {"query": "Promoted binding"})
+            assert not is_err and any(h["id"] == rec_id for h in srch_res["hits"])
+            is_err, get_res = call_tool(mcp_endpoint, mcp_token, 22, "ledger_get", {"id": rec_id})
+            assert not is_err and get_res["id"] == rec_id
+
+            # 4. Artifact CAS tools + path traversal rejection
+            is_err, alist = call_tool(mcp_endpoint, mcp_token, 30, "artifact_list", {})
+            assert not is_err and len(alist["artifacts"]) >= 1
+            art_name = alist["artifacts"][0]["name"]
+            is_err, aver = call_tool(mcp_endpoint, mcp_token, 31, "artifact_verify", {"name_or_root": art_name})
+            assert not is_err and aver["ok"] is True
+            is_err, alink = call_tool(mcp_endpoint, mcp_token, 32, "artifact_link", {"name_or_root": art_name, "dest": "linked_art"})
+            assert not is_err, alink
+            is_err, bad_link = call_tool(mcp_endpoint, mcp_token, 33, "artifact_link", {"name_or_root": art_name, "dest": "../escape_outside"})
+            assert is_err, f"path traversal must fail, got {bad_link}"
+
+            # 5. Mid-turn MCP ask_user (blocking until resolved)
+            is_err, q1 = call_tool(mcp_endpoint, mcp_token, 40, "ask_user", {
+                "question": "Select optimization mode?",
+                "options": [
+                    {"id": "opt_fast", "label": "Fast"},
+                    {"id": "opt_safe", "label": "Safe", "recommended": True}
+                ]
+            })
+            assert not is_err and "Safe" in q1["summary"]
+
+            # 6. ACP session/ask_user callback mid-turn
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0",
+                "id": 901,
+                "method": "session/ask_user",
+                "params": {
+                    "question": "Confirm ACP precision?",
+                    "options": [{"id": "fp16", "label": "FP16"}, {"id": "fp32", "label": "FP32"}]
+                }
+            }) + "\n")
+            sys.stdout.flush()
+            q2_reply = json.loads(sys.stdin.readline())
+            assert q2_reply["id"] == 901
+
+            out_text = (
+                f"Inspected y={insp_res['repr']} rec=#{rec_id} q1={q1['summary']}.\n\n"
+                "```args0-question\n"
+                "{\n"
+                '  "id": "turn_end_q1",\n'
+                '  "question": "Follow up with which step?",\n'
+                '  "options": [\n'
+                '    {"id": "opt_a", "label": "Option A"},\n'
+                '    {"id": "opt_b", "label": "Option B", "recommended": true}\n'
+                "  ]\n"
+                "}\n"
+                "```\n"
+            )
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"m5-proposer-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":out_text}}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"stopReason":"end_turn","usage":{"inputTokens":200,"outputTokens":80,"cachedReadTokens":0}}}) + "\n")
+        else:
+            prompt_txt = json.dumps(msg.get("params", {}).get("prompt", []))
+            assert "Option B" in prompt_txt, f"expected follow-up answer in prompt: {prompt_txt}"
+            with open(state_file, "w") as f:
+                json.dump({"sess_new_calls": sess_new_calls, "prompt_turn": prompt_turn}, f)
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"m5-proposer-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Follow-up confirmed on live session."}}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"stopReason":"end_turn","usage":{"inputTokens":120,"outputTokens":30,"cachedReadTokens":50}}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let referee_acp = root.join("referee_mcp_acp.py");
+        std::fs::write(
+            &referee_acp,
+            r#"import json, sys, urllib.request
+
+def mcp_post(endpoint, token, payload):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+mcp_endpoint = None
+mcp_token = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif method == "session/new":
+        srv = msg["params"]["mcpServers"][0]
+        args = srv["args"]
+        mcp_endpoint = args[args.index("--endpoint") + 1]
+        mcp_token = {e["name"]: e["value"] for e in srv["env"]}["ARGS0_MCP_TOKEN"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"sessionId":"m5-referee-sess"}}) + "\n")
+    elif method == "session/prompt":
+        _, list_res = mcp_post(mcp_endpoint, mcp_token, {"jsonrpc":"2.0","id":1,"method":"tools/list"})
+        tools = {t["name"] for t in list_res["result"]["tools"]}
+        assert "ledger_search" in tools and "artifact_verify" in tools and "ask_user" in tools
+        for forbidden in ["kernel_exec", "kernel_start", "ledger_record", "delegate_to_role"]:
+            assert forbidden not in tools, f"{forbidden} must NOT be exposed to restricted Referee: {tools}"
+            _, call_res = mcp_post(mcp_endpoint, mcp_token, {
+                "jsonrpc":"2.0",
+                "id":2,
+                "method":"tools/call",
+                "params":{"name": forbidden, "arguments": {}}
+            })
+            assert call_res["result"]["isError"] is True, f"direct call to {forbidden} must fail"
+        verdict = "Cold tool audit clean.\n```args0-verdict\n{\"verdict\":\"confirmed\",\"confidence\":0.95,\"summary\":\"Role gating verified\"}\n```\n"
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"m5-referee-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":verdict}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"stopReason":"end_turn","usage":{"inputTokens":90,"outputTokens":40,"cachedReadTokens":0}}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.mcp.enabled = true;
+        cfg.kernel.enabled = true;
+        cfg.roles[0].provider = args0_core::models::AcpProvider::Agy;
+        cfg.roles[0].default_mode = args0_core::models::SessionMode::Continue;
+        cfg.roles[0].kernel_access = true;
+        cfg.roles[0].can_search_records = true;
+        cfg.roles[0].can_record = true;
+        cfg.roles[0].can_delegate = true;
+
+        cfg.roles[2].provider = args0_core::models::AcpProvider::ClaudeCode;
+        cfg.roles[2].role_class = args0_core::models::RoleClass::Reviewer;
+        cfg.roles[2].default_mode = args0_core::models::SessionMode::Fresh;
+        cfg.roles[2].kernel_access = false;
+        cfg.roles[2].can_record = false;
+        cfg.roles[2].can_search_records = true;
+        cfg.roles[2].can_delegate = false;
+
+        cfg.acp.agy = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![proposer_acp.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.acp.claude_code = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![referee_acp.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Seed an artifact in CAS via REST
+        let (code, _) = http_request(
+            addr,
+            "POST",
+            "/api/artifacts/seal",
+            Some(r#"{"name":"seed-art","dir":"seed_dir","record_message":false}"#),
+        )
+        .await;
+        assert_eq!(code, 201);
+
+        let mut rx = state.tx.subscribe();
+        let q_responder = tokio::spawn(async move {
+            let mut answered = 0usize;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while tokio::time::Instant::now() < deadline {
+                let Ok(Ok(raw)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+                else {
+                    break;
+                };
+                let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                if val["type"] == "question_request" {
+                    let req_id = val["question"]["request_id"].as_str().unwrap();
+                    let source = val["question"]["source"].as_str().unwrap();
+                    let body = if source == "mcp_ask_user" {
+                        r#"{"selected_ids":["opt_safe"],"selected_labels":["Safe"]}"#
+                    } else {
+                        r#"{"selected_ids":["fp32"],"selected_labels":["FP32"]}"#
+                    };
+                    let (c, _) = http_request(
+                        addr,
+                        "POST",
+                        &format!("/api/questions/{req_id}/respond"),
+                        Some(body),
+                    )
+                    .await;
+                    assert_eq!(c, 200);
+                    answered += 1;
+                    if answered >= 2 {
+                        break;
+                    }
+                }
+            }
+            answered
+        });
+
+        // Run @Proposer turn 1
+        let inv1 = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Proposer"),
+                "@Proposer inspect kernel, ledger, artifacts and ask user",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let role_proposer = state.config_snapshot().roles[0].clone();
+        let msg1 = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv1.id,
+            role_proposer,
+            "@Proposer inspect kernel, ledger, artifacts and ask user".into(),
+            vec![],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(q_responder.await.unwrap(), 2);
+        assert!(msg1.content.contains("Inspected y=84"));
+        let qa_list = msg1.meta["qa_interactions"].as_array().unwrap();
+        assert_eq!(qa_list.len(), 2);
+        let q_blocks = msg1.meta["questions"].as_array().unwrap();
+        assert_eq!(q_blocks.len(), 1);
+
+        // Answer turn-end question -> triggers follow-up Continue turn on same live ACP session!
+        let mut rx2 = state.tx.subscribe();
+        let (code, ans_body) = http_request(
+            addr,
+            "POST",
+            &format!("/api/messages/{}/answer-question", msg1.id),
+            Some(r#"{"question_id":"turn_end_q1","selected_ids":["opt_b"],"selected_labels":["Option B"],"dispatch_reply":true}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "answer-question body: {ans_body}");
+
+        let mut saw_followup = false;
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline2 {
+            let Ok(Ok(raw)) = tokio::time::timeout(Duration::from_secs(2), rx2.recv()).await else {
+                break;
+            };
+            let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            if val["type"] == "message"
+                && val["message"]["kind"] == "result"
+                && val["message"]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Follow-up confirmed on live session")
+            {
+                saw_followup = true;
+                break;
+            }
+        }
+        assert!(saw_followup, "follow-up Continue turn did not finish");
+        let sess_state: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("proposer_state.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sess_state["sess_new_calls"], 1);
+        assert_eq!(sess_state["prompt_turn"], 2);
+
+        // Dispatch restricted @Referee and verify unauthorized MCP tools are neither listed nor callable
+        let inv_ref = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Referee"),
+                "@Referee verify tool gating",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let role_referee = state.config_snapshot().roles[2].clone();
+        let msg_ref = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv_ref.id,
+            role_referee,
+            "@Referee verify tool gating".into(),
+            vec![],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            msg_ref.verdict.as_ref().map(|v| v.verdict.clone()),
+            Some(args0_core::models::VerdictKind::Confirmed)
+        );
+
+        let _ = state.kernel.stop(&state).await;
+        srv_task.abort();
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn m5_role_delegation_approval_auto_guardrails_cold_reviewer_and_provenance() {
+        let root = std::env::temp_dir().join(format!("args0-m5-del-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("README.md"), "# args0 m5 delegation\n").unwrap();
+        for args in [
+            vec!["init"],
+            vec!["config", "user.email", "test@args0.dev"],
+            vec!["config", "user.name", "args0-test"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            StdCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .output()
+                .unwrap();
+        }
+
+        let proposer_acp = root.join("del_proposer.py");
+        std::fs::write(
+            &proposer_acp,
+            r##"import json, re, sys, urllib.request
+
+def call_mcp(endpoint, token, rpc_id, method, params=None):
+    payload = {"jsonrpc": "2.0", "id": rpc_id, "method": method}
+    if params is not None:
+        payload["params"] = params
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+mcp_endpoint = None
+mcp_token = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif method == "session/new":
+        srv = msg["params"]["mcpServers"][0]
+        args = srv["args"]
+        mcp_endpoint = args[args.index("--endpoint") + 1]
+        mcp_token = {e["name"]: e["value"] for e in srv["env"]}["ARGS0_MCP_TOKEN"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"sessionId":"del-prop-sess"}}) + "\n")
+    elif method == "session/prompt":
+        prompt_str = json.dumps(msg["params"]["prompt"])
+        if "PHASE_APPROVAL" in prompt_str:
+            res = call_mcp(mcp_endpoint, mcp_token, 1, "tools/call", {
+                "name": "delegate_to_role",
+                "arguments": {
+                    "target_role": "Runner",
+                    "instruction": "Original Runner task",
+                    "await_result": True,
+                    "reason": "Need Runner execution"
+                }
+            })["result"]
+            assert not res.get("isError"), res
+            child = json.loads(res["content"][0]["text"])
+            assert "Patched Runner task" in child["content"], child
+            out = (
+                f"Proposer got child result: {child['content']}\n\n"
+                "```args0-delegate\n"
+                '{"target_role":"Runner","instruction":"Turn-end proposal to reject","reason":"Optional"}\n'
+                "```\n"
+            )
+        elif "PHASE_AUTO_CHAIN" in prompt_str:
+            cited_id = int(re.search(r"CITED_REC=(\d+)", prompt_str).group(1))
+            res = call_mcp(mcp_endpoint, mcp_token, 2, "tools/call", {
+                "name": "delegate_to_role",
+                "arguments": {
+                    "target_role": "Runner",
+                    "instruction": f"CHAIN_STEP_1 #{cited_id}",
+                    "refs": [cited_id],
+                    "await_result": True
+                }
+            })["result"]
+            assert not res.get("isError"), res
+            child = json.loads(res["content"][0]["text"])
+            assert "REVIEW_OK" in child["content"], child
+            out = f"Chain finished: {child['content']}"
+        else:
+            # Token cap check: first child succeeds and spends >20 tokens, second must fail cap
+            res1 = call_mcp(mcp_endpoint, mcp_token, 3, "tools/call", {
+                "name": "delegate_to_role",
+                "arguments": {
+                    "target_role": "Runner",
+                    "instruction": "TOKEN_SPEND_STEP",
+                    "await_result": True
+                }
+            })["result"]
+            assert not res1.get("isError"), res1
+            res2 = call_mcp(mcp_endpoint, mcp_token, 4, "tools/call", {
+                "name": "delegate_to_role",
+                "arguments": {
+                    "target_role": "Runner",
+                    "instruction": "SHOULD_FAIL_TOKEN_CAP",
+                    "await_result": True
+                }
+            })["result"]
+            assert res2.get("isError") is True, res2
+            assert "token cap" in res2["content"][0]["text"].lower(), res2
+            out = f"Token cap enforced: {res2['content'][0]['text']}"
+
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"del-prop-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":out}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":20,"cachedReadTokens":0}}}) + "\n")
+    sys.stdout.flush()
+"##,
+        )
+        .unwrap();
+
+        let runner_acp = root.join("del_runner.py");
+        std::fs::write(
+            &runner_acp,
+            r##"import json, re, sys, urllib.request
+
+def call_mcp(endpoint, token, rpc_id, method, params=None):
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps({"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params or {}}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+mcp_endpoint = None
+mcp_token = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif method == "session/new":
+        srv = msg["params"]["mcpServers"][0]
+        args = srv["args"]
+        mcp_endpoint = args[args.index("--endpoint") + 1]
+        mcp_token = {e["name"]: e["value"] for e in srv["env"]}["ARGS0_MCP_TOKEN"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"sessionId":"del-run-sess"}}) + "\n")
+    elif method == "session/prompt":
+        prompt_str = json.dumps(msg["params"]["prompt"])
+        if "CHAIN_STEP_1" in prompt_str:
+            # 1. Cycle check back to Proposer must error
+            cyc = call_mcp(mcp_endpoint, mcp_token, 1, "tools/call", {
+                "name": "delegate_to_role",
+                "arguments": {"target_role": "Proposer", "instruction": "cycle attempt", "await_result": True}
+            })["result"]
+            assert cyc.get("isError") is True and "cycle" in cyc["content"][0]["text"].lower(), cyc
+
+            # 2. Depth=2 delegation to Helper (can_delegate=True) which tests max_depth=2 -> d=3 failure
+            cited_id = int(re.search(r"#(\d+)", prompt_str).group(1))
+            deep = call_mcp(mcp_endpoint, mcp_token, 2, "tools/call", {
+                "name": "delegate_to_role",
+                "arguments": {
+                    "target_role": "Helper",
+                    "instruction": "TRY_DEPTH_3",
+                    "refs": [cited_id],
+                    "await_result": True
+                }
+            })["result"]
+            assert not deep.get("isError"), deep
+
+            # 3. Cold-reviewer delegation to Referee even with mode="continue" requested
+            rev = call_mcp(mcp_endpoint, mcp_token, 3, "tools/call", {
+                "name": "delegate_to_role",
+                "arguments": {
+                    "target_role": "Referee",
+                    "instruction": f"Cold review #{cited_id}",
+                    "refs": [cited_id],
+                    "mode": "continue",
+                    "await_result": True
+                }
+            })["result"]
+            assert not rev.get("isError"), rev
+            rev_json = json.loads(rev["content"][0]["text"])
+            assert rev_json["cold_reviewer_enforced"] is True
+            out = f"Runner delegated cold review: {rev_json['content']}"
+        else:
+            out = f"Executed prompt: {prompt_str}"
+
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"del-run-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":out}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"stopReason":"end_turn","usage":{"inputTokens":250,"outputTokens":50,"cachedReadTokens":0}}}) + "\n")
+    sys.stdout.flush()
+"##,
+        )
+        .unwrap();
+
+        let helper_acp = root.join("del_helper.py");
+        std::fs::write(
+            &helper_acp,
+            r#"import json, sys, urllib.request
+
+def call_mcp(endpoint, token, rpc_id, method, params=None):
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps({"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params or {}}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+mcp_endpoint = None
+mcp_token = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif method == "session/new":
+        srv = msg["params"]["mcpServers"][0]
+        args = srv["args"]
+        mcp_endpoint = args[args.index("--endpoint") + 1]
+        mcp_token = {e["name"]: e["value"] for e in srv["env"]}["ARGS0_MCP_TOKEN"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"sessionId":"del-help-sess"}}) + "\n")
+    elif method == "session/prompt":
+        res = call_mcp(mcp_endpoint, mcp_token, 1, "tools/call", {
+            "name": "delegate_to_role",
+            "arguments": {"target_role": "Referee", "instruction": "Depth 3 overflow", "await_result": True}
+        })["result"]
+        assert res.get("isError") is True and "max depth" in res["content"][0]["text"].lower(), res
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"del-help-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Depth 3 blocked cleanly"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"stopReason":"end_turn","usage":{"inputTokens":60,"outputTokens":15,"cachedReadTokens":0}}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let referee_acp = root.join("del_referee.py");
+        std::fs::write(
+            &referee_acp,
+            r#"import json, sys
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"sessionId":"del-ref-sess"}}) + "\n")
+    elif method == "session/prompt":
+        prompt_str = json.dumps(msg["params"]["prompt"])
+        assert "ONLY_THIS_CITED_RECORD" in prompt_str, f"missing cited record: {prompt_str}"
+        assert "UNREFERENCED_SECRET_XYZ" not in prompt_str, f"cold reviewer leaked unreferenced context: {prompt_str}"
+        out = "REVIEW_OK: Cold isolation confirmed.\n```args0-verdict\n{\"verdict\":\"confirmed\",\"confidence\":1.0,\"summary\":\"Cold review clean\"}\n```\n"
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"del-ref-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":out}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"stopReason":"end_turn","usage":{"inputTokens":80,"outputTokens":20,"cachedReadTokens":0}}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.mcp.enabled = true;
+        cfg.delegation.policy = args0_core::models::DelegationPolicy::ApprovalGated;
+        cfg.roles[0].provider = args0_core::models::AcpProvider::Agy;
+        cfg.roles[0].can_delegate = true;
+        cfg.roles[1].provider = args0_core::models::AcpProvider::Codex;
+        cfg.roles[1].can_delegate = true;
+        cfg.roles[2].provider = args0_core::models::AcpProvider::ClaudeCode;
+        cfg.roles[2].role_class = args0_core::models::RoleClass::Reviewer;
+        cfg.roles[2].default_mode = args0_core::models::SessionMode::Fresh;
+        cfg.roles[2].can_delegate = false;
+
+        let mut helper_role = cfg.roles[1].clone();
+        helper_role.name = "Helper".into();
+        helper_role.provider = args0_core::models::AcpProvider::Custom("helper_py".into());
+        helper_role.can_delegate = true;
+        cfg.roles.push(helper_role);
+
+        cfg.acp.agy = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![proposer_acp.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.acp.codex = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![runner_acp.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.acp.claude_code = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![referee_acp.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.acp.custom.insert(
+            "helper_py".into(),
+            AcpCommandSpec {
+                program: "python3".into(),
+                args: vec![helper_acp.to_string_lossy().into_owned()],
+                env: HashMap::new(),
+            },
+        );
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Approval-gated MCP delegate (with DelegationProposalPatch) + turn-end block rejection
+        let mut rx = state.tx.subscribe();
+        let approver = tokio::spawn(async move {
+            let mut approved_mcp = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+            while tokio::time::Instant::now() < deadline {
+                let Ok(Ok(raw)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+                else {
+                    break;
+                };
+                let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                if val["type"] == "delegation_request"
+                    && val["delegation"]["source"] == "mcp_delegate"
+                {
+                    let req_id = val["delegation"]["request_id"].as_str().unwrap();
+                    let (c, _) = http_request(
+                        addr,
+                        "POST",
+                        &format!("/api/delegations/{req_id}/respond"),
+                        Some(r#"{"approve":true,"patch":{"instruction":"Patched Runner task"}}"#),
+                    )
+                    .await;
+                    assert_eq!(c, 200);
+                    approved_mcp = true;
+                } else if val["type"] == "run_finished"
+                    && val["status"] == "end_turn"
+                    && approved_mcp
+                {
+                    // Continue only until parent Proposer finishes
+                }
+            }
+            approved_mcp
+        });
+
+        let inv1 = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Proposer"),
+                "@Proposer PHASE_APPROVAL",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let role_proposer = state.config_snapshot().roles[0].clone();
+        let msg_prop = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv1.id,
+            role_proposer.clone(),
+            "@Proposer PHASE_APPROVAL".into(),
+            vec![],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(msg_prop.content.contains("Patched Runner task"));
+
+        // Stop listener after parent finishes, and check turn-end delegation survived run_finished
+        drop(approver);
+        let (code, pend_body) = http_get(addr, "/api/delegations").await;
+        assert_eq!(code, 200);
+        let pend_list: Vec<serde_json::Value> = serde_json::from_str(&pend_body).unwrap();
+        assert_eq!(pend_list.len(), 1);
+        assert_eq!(pend_list[0]["source"], "turn_end_block");
+        assert_eq!(pend_list[0]["delegated_by_message_id"], msg_prop.id);
+        let turn_end_req_id = pend_list[0]["request_id"].as_str().unwrap().to_string();
+
+        let (code, _) = http_request(
+            addr,
+            "POST",
+            &format!("/api/delegations/{turn_end_req_id}/respond"),
+            Some(r#"{"approve":false,"reason":"Not needed"}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let (_, pend_after) = http_get(addr, "/api/delegations").await;
+        assert_eq!(pend_after, "[]");
+
+        // Verify provenance in SQLite & token_ledger for Runner child of Phase 1
+        let msgs = state.store.list_messages(Some("main"), 50).unwrap();
+        let child_runner_msg = msgs
+            .iter()
+            .find(|m| {
+                m.kind == MessageKind::Result
+                    && m.role.as_deref() == Some("Runner")
+                    && m.content.contains("Patched Runner task")
+            })
+            .expect("Runner child message missing");
+        assert_eq!(
+            child_runner_msg.parent_run_id.as_deref(),
+            msg_prop.meta.get("run_id").and_then(serde_json::Value::as_str)
+        );
+        assert_eq!(child_runner_msg.delegated_by_message_id, Some(msg_prop.id));
+        assert_eq!(child_runner_msg.delegation_depth, 1);
+
+        let (mcode, metrics_body) = http_get(addr, "/api/optimizer/metrics?days=14").await;
+        assert_eq!(mcode, 200);
+        let dash: Value = serde_json::from_str(&metrics_body).unwrap();
+        let ledger_runner = dash["recent_runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["message_id"].as_i64() == Some(child_runner_msg.id))
+            .expect("Runner ledger entry missing");
+        assert_eq!(ledger_runner["delegation_depth"], 1);
+        assert_eq!(ledger_runner["delegated_by_message_id"], msg_prop.id);
+        assert!(ledger_runner["chain_id"].as_str().is_some());
+
+        // 2. Auto policy chain: Proposer(d0) -> Runner(d1) -> Helper(d2 -> d3 blocked) + Referee(d2 cold review)
+        let _secret_note = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Note,
+                None,
+                "UNREFERENCED_SECRET_XYZ must never leak into cold reviewer",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let cited_rec = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Record,
+                Some("Proposer"),
+                "ONLY_THIS_CITED_RECORD accuracy=99.1%",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        let (code, _) = http_request(
+            addr,
+            "PUT",
+            "/api/delegation/config",
+            Some(r#"{"delegation":{"policy":"auto","max_depth":2,"max_chain_runs":6,"detect_cycles":true}}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        let inv2 = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Proposer"),
+                &format!("@Proposer PHASE_AUTO_CHAIN CITED_REC={}", cited_rec.id),
+                &[cited_rec.id],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let msg_chain = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv2.id,
+            role_proposer.clone(),
+            format!("@Proposer PHASE_AUTO_CHAIN CITED_REC={}", cited_rec.id),
+            vec![cited_rec.id],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(msg_chain.content.contains("REVIEW_OK"));
+
+        let msgs_after = state.store.list_messages(Some("main"), 50).unwrap();
+        let cold_ref_msg = msgs_after
+            .iter()
+            .find(|m| m.kind == MessageKind::Result && m.role.as_deref() == Some("Referee"))
+            .expect("Referee cold result missing");
+        assert_eq!(cold_ref_msg.delegation_depth, 2);
+        assert_eq!(
+            cold_ref_msg.meta.get("cold_reviewer_enforced").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            cold_ref_msg.meta.get("session_mode").and_then(serde_json::Value::as_str),
+            Some("fresh")
+        );
+
+        // 3. Enforce max_chain_tokens cap
+        let (code, _) = http_request(
+            addr,
+            "PUT",
+            "/api/delegation/config",
+            Some(r#"{"delegation":{"policy":"auto","max_depth":3,"max_chain_runs":8,"max_chain_tokens":50,"detect_cycles":true}}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        let inv3 = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Proposer"),
+                "@Proposer PHASE_TOKEN_CAP",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let msg_cap = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv3.id,
+            role_proposer,
+            "@Proposer PHASE_TOKEN_CAP".into(),
+            vec![],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(msg_cap.content.contains("Token cap enforced"));
+
+        srv_task.abort();
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn m5_remote_runner_mcp_bridge_and_interactive_question() {
+        let root = std::env::temp_dir().join(format!("args0-m5-rem-mcp-{}", Uuid::new_v4()));
+        let hub_repo = root.join("hub-repo");
+        let hub_data = root.join("hub-data");
+        let rem_repo = root.join("rem-repo");
+        let rem_data = root.join("rem-data");
+        std::fs::create_dir_all(&hub_repo).unwrap();
+        std::fs::create_dir_all(&rem_repo).unwrap();
+
+        for r in [&hub_repo, &rem_repo] {
+            StdCommand::new("git").arg("-C").arg(r).args(["init"]).output().unwrap();
+            StdCommand::new("git")
+                .arg("-C")
+                .arg(r)
+                .args(["config", "user.email", "test@args0.dev"])
+                .output()
+                .unwrap();
+            StdCommand::new("git")
+                .arg("-C")
+                .arg(r)
+                .args(["config", "user.name", "args0-test"])
+                .output()
+                .unwrap();
+            std::fs::write(r.join("README.md"), "# repo\n").unwrap();
+            StdCommand::new("git").arg("-C").arg(r).args(["add", "."]).output().unwrap();
+            StdCommand::new("git").arg("-C").arg(r).args(["commit", "-m", "init"]).output().unwrap();
+        }
+
+        let rem_acp = root.join("remote_mcp_acp.py");
+        std::fs::write(
+            &rem_acp,
+            r#"import json, sys, urllib.request
+
+def call_mcp(endpoint, token, rpc_id, method, params=None):
+    payload = {"jsonrpc": "2.0", "id": rpc_id, "method": method}
+    if params is not None:
+        payload["params"] = params
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw.strip() else None
+
+mcp_endpoint = None
+mcp_token = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif method == "session/new":
+        srv = msg["params"]["mcpServers"][0]
+        args = srv["args"]
+        mcp_endpoint = args[args.index("--endpoint") + 1]
+        mcp_token = {e["name"]: e["value"] for e in srv["env"]}["ARGS0_MCP_TOKEN"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"sessionId":"rem-mcp-sess"}}) + "\n")
+    elif method == "session/prompt":
+        call_mcp(mcp_endpoint, mcp_token, 1, "initialize", {})
+        call_mcp(mcp_endpoint, mcp_token, None, "notifications/initialized")
+        rec = call_mcp(mcp_endpoint, mcp_token, 2, "tools/call", {
+            "name": "ledger_record",
+            "arguments": {
+                "kind": "record",
+                "title": "Remote MCP Finding",
+                "content": "Recorded over remote runner stream from GPU node",
+                "tags": ["remote-mcp"]
+            }
+        })["result"]
+        assert not rec.get("isError"), rec
+        rec_id = json.loads(rec["content"][0]["text"])["id"]
+
+        ask = call_mcp(mcp_endpoint, mcp_token, 3, "tools/call", {
+            "name": "ask_user",
+            "arguments": {
+                "question": "Proceed on remote GPU?",
+                "options": [{"id": "yes", "label": "Proceed"}, {"id": "no", "label": "Stop"}]
+            }
+        })["result"]
+        assert not ask.get("isError"), ask
+        summary = json.loads(ask["content"][0]["text"])["summary"]
+        out = f"Remote MCP rec=#{rec_id} answer={summary}"
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rem-mcp-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":out}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{"stopReason":"end_turn","usage":{"inputTokens":300,"outputTokens":60,"cachedReadTokens":0}}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let mut rem_cfg = ProjectConfig::default_for_project(&rem_repo);
+        rem_cfg.mcp.enabled = true;
+        rem_cfg.acp.codex = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![rem_acp.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        let daemon_state = Arc::new(RunnerDaemonState::new(
+            "gpu-mcp-host".into(),
+            rem_repo.clone(),
+            rem_data.clone(),
+            rem_cfg,
+            Some("secret-m5-token".into()),
+        ));
+        let rem_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rem_addr = rem_listener.local_addr().unwrap();
+        let daemon_task = tokio::spawn(async move {
+            let _ = serve_runner_tcp(daemon_state, rem_listener).await;
+        });
+
+        let mut hub_cfg = ProjectConfig::default_for_project(&hub_repo);
+        hub_cfg.mcp.enabled = true;
+        hub_cfg.roles[1].provider = args0_core::models::AcpProvider::Codex;
+        hub_cfg.roles[1].auto_approve_permissions = Some(true);
+        let store = Store::open(hub_data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(hub_data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&hub_repo, hub_data.join("worktrees"));
+        let hub_state = AppState::new(hub_repo.clone(), hub_cfg, store, blobs, worktrees);
+
+        let app = api::router(hub_state.clone());
+        let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = hub_listener.local_addr().unwrap();
+        let hub_task = tokio::spawn(async move {
+            let _ = axum::serve(hub_listener, app).await;
+        });
+
+        let (code, _) = http_request(
+            hub_addr,
+            "POST",
+            "/api/runners",
+            Some(&format!(
+                r#"{{"id":"gpu-sim","name":"GPU MCP","transport":{{"kind":"tcp","address":"{rem_addr}"}},"auth_token":"secret-m5-token"}}"#
+            )),
+        )
+        .await;
+        assert_eq!(code, 201);
+
+        let mut rx = hub_state.tx.subscribe();
+        let q_responder = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+            while tokio::time::Instant::now() < deadline {
+                let Ok(Ok(raw)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+                else {
+                    break;
+                };
+                let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                if val["type"] == "question_request" {
+                    let req_id = val["question"]["request_id"].as_str().unwrap();
+                    let (c, _) = http_request(
+                        hub_addr,
+                        "POST",
+                        &format!("/api/questions/{req_id}/respond"),
+                        Some(r#"{"selected_ids":["yes"],"selected_labels":["Proceed"]}"#),
+                    )
+                    .await;
+                    assert_eq!(c, 200);
+                    return true;
+                }
+            }
+            false
+        });
+
+        let runner_role = hub_state
+            .config_snapshot()
+            .roles
+            .into_iter()
+            .find(|r| r.name == "Runner")
+            .unwrap();
+        let inv = hub_state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Runner"),
+                "@Runner remote mcp task",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        let res_msg = dispatch::run_role_dispatch(
+            hub_state.clone(),
+            "main".into(),
+            inv.id,
+            runner_role,
+            "@Runner remote mcp task".into(),
+            vec![],
+            None,
+            Some("gpu-sim".into()),
+        )
+        .await
+        .unwrap();
+
+        assert!(q_responder.await.unwrap());
+        assert_eq!(
+            res_msg.meta.get("runner_node").and_then(serde_json::Value::as_str),
+            Some("gpu-sim")
+        );
+        assert!(res_msg.content.contains("answer=Proceed"));
+        let qa_list = res_msg.meta["qa_interactions"].as_array().unwrap();
+        assert_eq!(qa_list.len(), 1);
+        assert_eq!(qa_list[0]["source"], "mcp_ask_user");
+
+        let hub_msgs = hub_state.store.list_messages(Some("main"), 50).unwrap();
+        assert!(hub_msgs.iter().any(|m| {
+            m.kind == MessageKind::Record
+                && m.content.contains("Recorded over remote runner stream from GPU node")
+        }));
 
         daemon_task.abort();
         hub_task.abort();

@@ -2530,3 +2530,357 @@ button.danger-btn {
   justify-content: space-between;
   gap: 8px;
 }
+
+/* M5: Interactive Agent Q&A, MCP Capabilities & Role Delegation */
+.pill-btn {
+  background: transparent;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.pill-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.pill.warning {
+  border-color: rgba(210, 153, 34, 0.55);
+  color: var(--warn);
+  background: rgba(210, 153, 34, 0.12);
+}
+
+.pill.accent {
+  border-color: rgba(88, 166, 255, 0.55);
+  color: var(--accent);
+  background: rgba(88, 166, 255, 0.12);
+}
+
+.provenance-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 4px 0 6px;
+}
+
+.provenance-pill {
+  border-color: rgba(88, 166, 255, 0.45);
+  color: var(--accent);
+  background: rgba(88, 166, 255, 0.08);
+}
+
+.qa-provenance {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.qa-provenance-head {
+  font-weight: 600;
+  font-size: 11px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.qa-provenance-item {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: baseline;
+}
+
+.qa-provenance-q {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.qa-provenance-a {
+  color: var(--ok);
+}
+
+.turn-end-questions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.question-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(88, 166, 255, 0.45);
+  background: rgba(88, 166, 255, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.question-box.turn-end {
+  border-color: var(--border);
+  background: var(--surface-alt);
+}
+
+.question-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.question-hdr-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.question-title {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.question-text {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.question-context {
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+}
+
+.question-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.question-opt-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  width: 100%;
+  min-height: 40px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.question-opt-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: rgba(88, 166, 255, 0.08);
+}
+
+.question-opt-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.question-opt-btn.recommended {
+  border-color: rgba(63, 185, 80, 0.55);
+}
+
+.question-opt-btn.selected {
+  border-color: var(--accent);
+  background: rgba(88, 166, 255, 0.16);
+}
+
+.question-opt-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.question-opt-label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.question-opt-desc {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.question-other-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.question-other-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 40px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+}
+
+.question-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.compact-btn {
+  min-height: 40px;
+  padding: 6px 12px;
+}
+
+.delegation-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(210, 153, 34, 0.5);
+  background: rgba(210, 153, 34, 0.07);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.delegation-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.delegation-hdr-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.delegation-title {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.delegation-reason {
+  font-size: 12px;
+}
+
+.delegation-refs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.delegation-instr {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.delegation-edit-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.delegation-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.delegation-actions button {
+  min-height: 40px;
+}
+
+.checkbox-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.role-caps-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.role-caps-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 6px 12px;
+}
+
+.mcp-tool-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+
+.policy-card {
+  padding: 14px;
+}
+
+@media (max-width: 720px) {
+  .delegation-edit-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .question-other-row {
+    flex-wrap: wrap;
+  }
+
+  .question-other-row button {
+    width: 100%;
+  }
+}

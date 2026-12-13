@@ -120,6 +120,25 @@ Token efficiency is a first-class architectural constraint:
 - **v1 driver:** `kernels/python/worker.py` — COW `os.fork()` Python kernel launched with the target project's Python venv (e.g., `../sri/.venv/bin/python`), enabling instant isolated recomputation for reviewers and explicit binding promotion.
 - Future drivers (Julia, R, Jupyter/ZMQ, remote GPU worker) implement the same wire protocol.
 
+### 3.5 Embedded MCP Workbench Bridge, Interactive Questions & Role Delegation
+- **Role-Gated MCP Workbench Bridge (`mcpServers` in ACP `session/new` / `session/load`):**
+  - Replaces `"mcpServers": []` in `args0-acp` by injecting a per-run, role-scoped `args0` MCP server (stdio `args0 mcp-bridge` or local authenticated HTTP/SSE MCP endpoint, also supported across remote `RunnerNode` dispatches).
+  - Tool visibility and execution are strictly gated by `Role` flags in `.args0/config.toml`:
+    - **COW Python Kernel (`kernel_access`):** `kernel_status`, `kernel_start`, `kernel_fork`, `kernel_exec`, `kernel_inspect`, `kernel_promote`, `kernel_close_fork` (targeting the role's configured `runner_node`).
+    - **Research Ledger & `#ID` Context (`can_search_records`, `can_record`):** `ledger_search` (FTS5 + filters), `ledger_get` (`#ID` content + captured diff), `ledger_record` (`record` / `citation` / `knowledge`).
+    - **Sealed Artifacts CAS:** `artifact_list`, `artifact_verify`, `artifact_link` (read-only zero-copy CAS linking into the agent's worktree).
+    - **Interactive Human Questions:** `ask_user` (structured single/multi-select options + optional custom text).
+    - **Role Delegation (`can_delegate`):** `delegate_to_role`.
+- **Interactive Agent Questions & Option Prompts (Desktop & Mobile PWA):**
+  - **Mid-turn blocking prompts** (via MCP `ask_user` or ACP interactive input/elicitation requests): parked on a `oneshot` channel (mirroring `PendingPermissionEntry`), broadcast over WebSocket as `question_request`, rendered in `RunCard` with clickable options (single/multi-select, recommended highlight, optional custom "Other" response, cancel/dismiss), and returned directly to the live turn.
+  - **Turn-end structured option cards:** fenced `args0-question` JSON blocks in agent responses render as one-tap reply cards in the Stream for ergonomic desktop and mobile-over-Tailscale workflows.
+  - Answered Q&A interactions are persisted in message metadata for provenance.
+- **Role Delegation (`can_delegate`) & Guarded Orchestration Loops:**
+  - Enforces `Role.can_delegate` (e.g., `@Proposer` → `@Runner` → cold `@Referee`) via both MCP `delegate_to_role` (awaitable sub-run or queued child dispatch) and fenced `args0-delegate` handoff blocks.
+  - Configurable `delegation_policy`: `approval-gated` *(default, human approves/edits/rejects proposed handoffs in PWA)* or `auto` bounded by `max_delegation_depth`, cycle detection, and per-chain run/token caps.
+  - **Cold-reviewer invariant:** delegating to a reviewer role (`role_class = reviewer` / `fresh`) always starts an isolated cold session with only explicitly cited `#ID` references—never leaking the delegator's private thread history.
+  - Persists parent/child provenance (`delegated_by_message_id`, `parent_run_id`, `delegation_depth`) across SQLite, the token ledger, and Stream UI badges.
+
 ---
 
 ## 4. First Use Case: `../sri` (*Relational Core*)
@@ -144,3 +163,5 @@ Default `.args0/config.toml` preset for `../sri`:
   Live Python kernel fork/exec/promote panel, `args0 artifact seal/verify/push/pull`, scheduled `VACUUM INTO` backups.
 - **M4 — Token Optimization & Proprietary Plugin Hook:**
   Built-in compaction/windowing metrics dashboard + stdio external optimizer plugin protocol + multi-machine `RunnerNode` support.
+- **M5 — Interactive Agent Q&A, Embedded MCP Workbench Tools & Role Delegation (SRI Pre-Flight):**
+  Interactive mid-turn (`ask_user`) & turn-end (`args0-question`) option prompts in PWA, per-role embedded MCP server (`mcpServers`) exposing COW Python kernel, Research Ledger FTS5, and Sealed Artifacts CAS tools, and policy-gated `@Role` delegation (`can_delegate`) with provenance tracking.

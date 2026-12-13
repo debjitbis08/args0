@@ -1,0 +1,1529 @@
+use crate::api::{broadcast_remote_kernel_status, remote_kernel_op, resolve_remote_node};
+use crate::kernel::{record_cell_to_store, record_promote_to_store, KernelExecRequest};
+use crate::runner::protocol::{RunnerKernelOp, RunnerKernelReply};
+use crate::state::{AppState, HubServices};
+use anyhow::{bail, Context, Result};
+use args0_acp::client::{McpEnvVar, McpHttpHeader, McpServerSpec};
+use args0_core::interaction::{
+    delegation_proposal_from_object, format_question_response_summary, question_prompt_from_object,
+    DelegationProvenance,
+};
+use args0_core::models::{McpTransport, MessageKind, Role};
+use args0_core::parser::parse_tokens;
+use args0_store::artifacts::LinkMode;
+use args0_store::db::SearchFilter;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::post;
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::{watch, Mutex as AsyncMutex, OnceCell};
+use uuid::Uuid;
+
+const MAX_LEDGER_GET_DIFF_CHARS: usize = 16_000;
+
+#[derive(Clone)]
+pub struct McpTurnContext {
+    pub run_id: String,
+    #[allow(dead_code)]
+    pub invocation_id: i64,
+    pub worktree_slug: String,
+    pub worktree_path: PathBuf,
+    pub target_node: String,
+    pub provenance: DelegationProvenance,
+    pub cancel_rx: watch::Receiver<bool>,
+}
+
+pub type RemoteMcpProxy = Arc<
+    dyn Fn(String, Value) -> Pin<Box<dyn Future<Output = Value> + Send>> + Send + Sync,
+>;
+
+pub struct McpBridgeSession {
+    #[allow(dead_code)]
+    pub token: String,
+    pub role: Role,
+    pub conversation_id: String,
+    pub kernel_enabled: bool,
+    pub turn_ctx: Mutex<Option<McpTurnContext>>,
+    pub remote_proxy: Mutex<Option<RemoteMcpProxy>>,
+}
+
+enum McpBridgeMode {
+    Hub(OnceLock<HubServices>),
+    RemoteRunner,
+}
+
+pub struct McpBridgeHub {
+    mode: McpBridgeMode,
+    endpoint_addr: OnceCell<SocketAddr>,
+    sessions: Arc<RwLock<HashMap<String, Arc<McpBridgeSession>>>>,
+}
+
+impl McpBridgeHub {
+    pub fn new_hub() -> Arc<Self> {
+        Arc::new(Self {
+            mode: McpBridgeMode::Hub(OnceLock::new()),
+            endpoint_addr: OnceCell::new(),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+        })
+    }
+
+    pub fn new_remote_runner() -> Arc<Self> {
+        Arc::new(Self {
+            mode: McpBridgeMode::RemoteRunner,
+            endpoint_addr: OnceCell::new(),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+        })
+    }
+
+    pub fn attach_hub_services(&self, services: HubServices) {
+        if let McpBridgeMode::Hub(cell) = &self.mode {
+            let _ = cell.set(services);
+        }
+    }
+
+    pub async fn ensure_started(self: &Arc<Self>) -> Result<SocketAddr> {
+        let hub = Arc::clone(self);
+        let addr = self
+            .endpoint_addr
+            .get_or_try_init(|| async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .context("failed binding loopback MCP bridge listener")?;
+                let local_addr = listener.local_addr()?;
+                let app = Router::new()
+                    .route("/mcp", post(handle_mcp_http))
+                    .with_state(Arc::clone(&hub));
+                tokio::spawn(async move {
+                    if let Err(err) = axum::serve(listener, app).await {
+                        tracing::warn!(error = %err, "MCP bridge HTTP server exited");
+                    }
+                });
+                Ok::<SocketAddr, anyhow::Error>(local_addr)
+            })
+            .await?;
+        Ok(*addr)
+    }
+
+    pub fn register_session(
+        &self,
+        role: Role,
+        conversation_id: String,
+        kernel_enabled: bool,
+    ) -> String {
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let session = Arc::new(McpBridgeSession {
+            token: token.clone(),
+            role,
+            conversation_id,
+            kernel_enabled,
+            turn_ctx: Mutex::new(None),
+            remote_proxy: Mutex::new(None),
+        });
+        self.sessions.write().unwrap().insert(token.clone(), session);
+        token
+    }
+
+    pub fn update_turn_context(&self, token: &str, ctx: McpTurnContext) {
+        if let Some(sess) = self.sessions.read().unwrap().get(token).cloned() {
+            *sess.turn_ctx.lock().unwrap() = Some(ctx);
+        }
+    }
+
+    pub fn attach_remote_proxy(&self, token: &str, proxy: RemoteMcpProxy) {
+        if let Some(sess) = self.sessions.read().unwrap().get(token).cloned() {
+            *sess.remote_proxy.lock().unwrap() = Some(proxy);
+        }
+    }
+
+    pub fn clear_turn_context(&self, token: &str) {
+        if let Some(sess) = self.sessions.read().unwrap().get(token).cloned() {
+            *sess.turn_ctx.lock().unwrap() = None;
+            *sess.remote_proxy.lock().unwrap() = None;
+        }
+    }
+
+    pub fn unregister_session(&self, token: &str) {
+        self.sessions.write().unwrap().remove(token);
+    }
+
+    pub async fn build_mcp_server_spec(
+        self: &Arc<Self>,
+        token: &str,
+        transport: McpTransport,
+        agent_supports_http: bool,
+    ) -> Result<McpServerSpec> {
+        let addr = self.ensure_started().await?;
+        let endpoint = format!("http://{addr}/mcp");
+        if transport == McpTransport::Http && agent_supports_http {
+            return Ok(McpServerSpec::http(
+                "args0",
+                endpoint,
+                vec![McpHttpHeader {
+                    name: "Authorization".into(),
+                    value: format!("Bearer {token}"),
+                }],
+            ));
+        }
+
+        let bin = std::env::var("ARGS0_BRIDGE_BIN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_exe().unwrap_or_else(|_| PathBuf::from("args0"))
+            });
+
+        Ok(McpServerSpec::stdio(
+            "args0",
+            bin.to_string_lossy().into_owned(),
+            vec!["mcp-bridge".into(), "--endpoint".into(), endpoint],
+            vec![McpEnvVar {
+                name: "ARGS0_MCP_TOKEN".into(),
+                value: token.to_string(),
+            }],
+        ))
+    }
+
+    fn upgrade_hub_state(&self) -> Option<AppState> {
+        match &self.mode {
+            McpBridgeMode::Hub(cell) => cell.get().and_then(HubServices::upgrade_app_state),
+            McpBridgeMode::RemoteRunner => None,
+        }
+    }
+}
+
+async fn handle_mcp_http(
+    State(hub): State<Arc<McpBridgeHub>>,
+    headers: HeaderMap,
+    Json(req): Json<Value>,
+) -> impl IntoResponse {
+    let auth_header = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let token = auth_header
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_header.strip_prefix("bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+
+    let session = {
+        let map = hub.sessions.read().unwrap();
+        map.get(token).cloned()
+    };
+    let Some(session) = session else {
+        return (StatusCode::UNAUTHORIZED, "invalid or expired MCP bridge token").into_response();
+    };
+
+    let req_id = req.get("id").cloned().filter(|v| !v.is_null());
+    let Some(method) = req.get("method").and_then(Value::as_str) else {
+        let err = jsonrpc_error(req_id, -32600, "Invalid JSON-RPC request: missing method");
+        return (StatusCode::OK, Json(err)).into_response();
+    };
+    let params = req.get("params").cloned().unwrap_or(Value::Null);
+
+    // JSON-RPC notifications have no id and require no response payload.
+    if req_id.is_none() || method.starts_with("notifications/") {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+
+    let response = match method {
+        "initialize" => jsonrpc_ok(
+            req_id,
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {
+                    "tools": {}
+                },
+                "serverInfo": {
+                    "name": "args0-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        ),
+        "ping" => jsonrpc_ok(req_id, json!({})),
+        "resources/list" => jsonrpc_ok(req_id, json!({ "resources": [] })),
+        "prompts/list" => jsonrpc_ok(req_id, json!({ "prompts": [] })),
+        "tools/list" => {
+            let tools = list_tools_for_role(&session.role, session.kernel_enabled);
+            jsonrpc_ok(req_id, json!({ "tools": tools }))
+        }
+        "tools/call" => {
+            let tool_name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if tool_name.is_empty() {
+                jsonrpc_error(req_id, -32602, "tools/call missing tool `name`")
+            } else {
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let call_result = match &hub.mode {
+                    McpBridgeMode::RemoteRunner => {
+                        if !is_tool_allowed_for_role(
+                            &session.role,
+                            session.kernel_enabled,
+                            tool_name,
+                        ) {
+                            Err(format!(
+                                "Tool `{tool_name}` is not enabled for role @{}",
+                                session.role.name
+                            ))
+                        } else {
+                            let proxy = session.remote_proxy.lock().unwrap().clone();
+                            match proxy {
+                                Some(p) => {
+                                    let val = p(tool_name.to_string(), args).await;
+                                    if let Some(err) = val.get("error").and_then(Value::as_str) {
+                                        Err(err.to_string())
+                                    } else if let Some(ok_val) = val.get("ok") {
+                                        Ok(ok_val.clone())
+                                    } else {
+                                        Ok(val)
+                                    }
+                                }
+                                None => Err("No active turn proxy attached on remote runner".into()),
+                            }
+                        }
+                    }
+                    McpBridgeMode::Hub(_) => {
+                        let Some(app_state) = hub.upgrade_hub_state() else {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "MCP hub services unavailable",
+                            )
+                                .into_response();
+                        };
+                        let turn_opt = session.turn_ctx.lock().unwrap().clone();
+                        match turn_opt {
+                            Some(turn) => {
+                                execute_hub_tool(
+                                    &app_state,
+                                    &session.role,
+                                    &session.conversation_id,
+                                    session.kernel_enabled,
+                                    &turn,
+                                    tool_name,
+                                    args,
+                                )
+                                .await
+                            }
+                            None => Err("No active turn context bound to MCP session".into()),
+                        }
+                    }
+                };
+
+                let mcp_payload = match call_result {
+                    Ok(val) => json!({
+                        "content": [{
+                            "type": "text",
+                            "text": serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                        }],
+                        "isError": false
+                    }),
+                    Err(err_msg) => json!({
+                        "content": [{
+                            "type": "text",
+                            "text": err_msg
+                        }],
+                        "isError": true
+                    }),
+                };
+                jsonrpc_ok(req_id, mcp_payload)
+            }
+        }
+        other => jsonrpc_error(req_id, -32601, &format!("Method `{other}` not found")),
+    };
+
+    (StatusCode::OK, Json(response)).into_response()
+}
+
+fn jsonrpc_ok(id: Option<Value>, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(Value::Null),
+        "result": result
+    })
+}
+
+fn jsonrpc_error(id: Option<Value>, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(Value::Null),
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+}
+
+pub fn is_tool_allowed_for_role(role: &Role, kernel_enabled: bool, tool_name: &str) -> bool {
+    match tool_name {
+        "kernel_status"
+        | "kernel_start"
+        | "kernel_fork"
+        | "kernel_exec"
+        | "kernel_inspect"
+        | "kernel_promote"
+        | "kernel_close_fork" => role.kernel_access && kernel_enabled,
+        "ledger_search" | "ledger_get" => role.can_search_records,
+        "ledger_record" => role.can_record,
+        "artifact_list" | "artifact_verify" | "artifact_link" | "ask_user" => true,
+        "delegate_to_role" => role.can_delegate,
+        _ => false,
+    }
+}
+
+pub fn list_tools_for_role(role: &Role, kernel_enabled: bool) -> Vec<Value> {
+    let mut tools = Vec::new();
+
+    if role.kernel_access && kernel_enabled {
+        tools.push(json!({
+            "name": "kernel_status",
+            "description": "Inspect Python COW kernel status, active bindings, and live forks.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }));
+        tools.push(json!({
+            "name": "kernel_start",
+            "description": "Start or reconfigure the Python COW kernel (pass worktree='current' to run inside this turn's worktree).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "worktree": { "type": "string", "description": "Optional worktree slug, 'current', or 'repo'" },
+                    "python_bin": { "type": "string", "description": "Optional Python executable override" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "kernel_fork",
+            "description": "Create an isolated copy-on-write os.fork() child Python kernel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "label": { "type": "string", "description": "Optional descriptive label for the fork" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "kernel_exec",
+            "description": "Execute Python code on main or an isolated COW fork.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string" },
+                    "fork_id": { "type": "string" },
+                    "timeout_secs": { "type": "integer" },
+                    "record_message": { "type": "boolean" }
+                },
+                "required": ["code"]
+            }
+        }));
+        tools.push(json!({
+            "name": "kernel_inspect",
+            "description": "Inspect a Python variable/binding in main or a fork.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "fork_id": { "type": "string" }
+                },
+                "required": ["name"]
+            }
+        }));
+        tools.push(json!({
+            "name": "kernel_promote",
+            "description": "Promote picklable bindings from an isolated COW fork back to main.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "fork_id": { "type": "string" },
+                    "names": { "type": "array", "items": { "type": "string" } },
+                    "record_message": { "type": "boolean" }
+                },
+                "required": ["fork_id", "names"]
+            }
+        }));
+        tools.push(json!({
+            "name": "kernel_close_fork",
+            "description": "Terminate and close a COW Python kernel fork.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "fork_id": { "type": "string" }
+                },
+                "required": ["fork_id"]
+            }
+        }));
+    }
+
+    if role.can_search_records {
+        tools.push(json!({
+            "name": "ledger_search",
+            "description": "Full-text FTS5 and filtered search across research records, citations, knowledge, verdicts, and diffs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "kind": { "type": "string", "description": "Comma-separated kinds (record,citation,knowledge,result,cell,artifact)" },
+                    "role": { "type": "string" },
+                    "verdict": { "type": "string" },
+                    "tag": { "type": "string" },
+                    "has_diff": { "type": "boolean" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "ledger_get",
+            "description": "Fetch full details (and optionally bounded unified diff) for a specific #ID message.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer" },
+                    "include_diff": { "type": "boolean" },
+                    "max_diff_chars": { "type": "integer" }
+                },
+                "required": ["id"]
+            }
+        }));
+    }
+
+    if role.can_record {
+        tools.push(json!({
+            "name": "ledger_record",
+            "description": "Persist a durable research record, citation, or knowledge entry into the Research Ledger.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["record", "citation", "knowledge"] },
+                    "title": { "type": "string" },
+                    "content": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "refs": { "type": "array", "items": { "type": "integer" } }
+                },
+                "required": ["kind", "content"]
+            }
+        }));
+    }
+
+    tools.push(json!({
+        "name": "artifact_list",
+        "description": "List sealed Tier-2 experiment artifacts and their SHA-256 roots in the CAS.",
+        "inputSchema": { "type": "object", "properties": {} }
+    }));
+    tools.push(json!({
+        "name": "artifact_verify",
+        "description": "Cryptographically verify a sealed artifact in CAS or against a directory inside the current worktree.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name_or_root": { "type": "string" },
+                "dir": { "type": "string", "description": "Optional worktree-relative directory to verify against manifest" },
+                "strict": { "type": "boolean" }
+            },
+            "required": ["name_or_root"]
+        }
+    }));
+    tools.push(json!({
+        "name": "artifact_link",
+        "description": "Link a sealed CAS artifact read-only (zero-copy symlink/hardlink) into a relative destination path inside your worktree.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name_or_root": { "type": "string" },
+                "dest": { "type": "string", "description": "Worktree-relative target path (must not already exist)" },
+                "mode": { "type": "string", "enum": ["symlink", "hardlink"] }
+            },
+            "required": ["name_or_root", "dest"]
+        }
+    }));
+    tools.push(json!({
+        "name": "ask_user",
+        "description": "Ask the human user an interactive blocking question with clickable options and optional custom text.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "question": { "type": "string" },
+                "context": { "type": "string" },
+                "options": {
+                    "type": "array",
+                    "items": {
+                        "oneOf": [
+                            { "type": "string" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "label": { "type": "string" },
+                                    "description": { "type": "string" },
+                                    "recommended": { "type": "boolean" }
+                                },
+                                "required": ["label"]
+                            }
+                        ]
+                    }
+                },
+                "multi_select": { "type": "boolean" },
+                "allow_other": { "type": "boolean" },
+                "other_placeholder": { "type": "string" }
+            },
+            "required": ["question"]
+        }
+    }));
+
+    if role.can_delegate {
+        tools.push(json!({
+            "name": "delegate_to_role",
+            "description": "Delegate a scoped sub-task with explicit #ID references to another @Role (e.g. @Runner or cold @Referee).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_role": { "type": "string" },
+                    "instruction": { "type": "string" },
+                    "refs": { "type": "array", "items": { "type": "integer" } },
+                    "mode": { "type": "string", "enum": ["fresh", "continue"] },
+                    "runner_node": { "type": "string" },
+                    "await_result": { "type": "boolean" },
+                    "reason": { "type": "string" }
+                },
+                "required": ["target_role", "instruction"]
+            }
+        }));
+    }
+
+    tools
+}
+
+pub fn execute_hub_tool<'a>(
+    state: &'a AppState,
+    session_role: &'a Role,
+    conversation_id: &'a str,
+    kernel_enabled: bool,
+    turn: &'a McpTurnContext,
+    tool_name: &'a str,
+    args: Value,
+) -> Pin<Box<dyn Future<Output = std::result::Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+    if !is_tool_allowed_for_role(session_role, kernel_enabled, tool_name) {
+        return Err(format!(
+            "Tool `{tool_name}` is not permitted for role @{}",
+            session_role.name
+        ));
+    }
+
+    let remote_node = resolve_remote_node(Some(&turn.target_node));
+    match tool_name {
+        "kernel_status" => {
+            if let Some(node_id) = remote_node {
+                match remote_kernel_op(state, &node_id, RunnerKernelOp::Status).await {
+                    Ok(RunnerKernelReply::Status(mut st)) => {
+                        st.runner_node = node_id;
+                        serde_json::to_value(st).map_err(|e| e.to_string())
+                    }
+                    Ok(_) => Err("unexpected kernel reply".into()),
+                    Err((_, msg)) => Err(msg),
+                }
+            } else {
+                let st = state.kernel.status(state).await;
+                serde_json::to_value(st).map_err(|e| e.to_string())
+            }
+        }
+        "kernel_start" => {
+            let python_bin = args
+                .get("python_bin")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let worktree = args
+                .get("worktree")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    if s.eq_ignore_ascii_case("current") {
+                        turn.worktree_slug.clone()
+                    } else {
+                        s.to_string()
+                    }
+                });
+            if let Some(node_id) = remote_node {
+                match remote_kernel_op(
+                    state,
+                    &node_id,
+                    RunnerKernelOp::Start {
+                        python_bin,
+                        worktree,
+                    },
+                )
+                .await
+                {
+                    Ok(RunnerKernelReply::Status(mut st)) => {
+                        st.runner_node = node_id;
+                        state.broadcast_json(&json!({
+                            "type": "kernel_status",
+                            "status": st,
+                        }));
+                        serde_json::to_value(st).map_err(|e| e.to_string())
+                    }
+                    Ok(_) => Err("unexpected kernel reply".into()),
+                    Err((_, msg)) => Err(msg),
+                }
+            } else {
+                let st = state
+                    .kernel
+                    .start(state, python_bin, worktree)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(st).map_err(|e| e.to_string())
+            }
+        }
+        "kernel_fork" => {
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(node_id) = remote_node {
+                match remote_kernel_op(state, &node_id, RunnerKernelOp::CreateFork { label }).await
+                {
+                    Ok(RunnerKernelReply::Fork(fork)) => {
+                        broadcast_remote_kernel_status(state, &node_id).await;
+                        serde_json::to_value(fork).map_err(|e| e.to_string())
+                    }
+                    Ok(_) => Err("unexpected kernel reply".into()),
+                    Err((_, msg)) => Err(msg),
+                }
+            } else {
+                let fork = state
+                    .kernel
+                    .create_fork(state, label)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(fork).map_err(|e| e.to_string())
+            }
+        }
+        "kernel_exec" => {
+            let code = args
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let fork_id = args
+                .get("fork_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64);
+            let record_message = args
+                .get("record_message")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(node_id) = remote_node {
+                match remote_kernel_op(
+                    state,
+                    &node_id,
+                    RunnerKernelOp::Exec {
+                        fork_id,
+                        code,
+                        timeout_secs,
+                    },
+                )
+                .await
+                {
+                    Ok(RunnerKernelReply::Exec(mut resp)) => {
+                        resp.status.runner_node = node_id.clone();
+                        if record_message {
+                            if let Ok(msg) = record_cell_to_store(
+                                state,
+                                conversation_id,
+                                &resp.cell,
+                                &node_id,
+                            ) {
+                                resp.cell.message_id = Some(msg.id);
+                                let _ = remote_kernel_op(
+                                    state,
+                                    &node_id,
+                                    RunnerKernelOp::MarkCellRecorded {
+                                        cell_id: resp.cell.id.clone(),
+                                        message_id: msg.id,
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                        state.broadcast_json(&json!({
+                            "type": "kernel_cell",
+                            "cell": resp.cell,
+                        }));
+                        state.broadcast_json(&json!({
+                            "type": "kernel_status",
+                            "status": resp.status,
+                        }));
+                        serde_json::to_value(json!({
+                            "cell_id": resp.cell.id,
+                            "target": resp.cell.target,
+                            "message_id": resp.cell.message_id,
+                            "result": resp.result,
+                        }))
+                        .map_err(|e| e.to_string())
+                    }
+                    Ok(_) => Err("unexpected kernel reply".into()),
+                    Err((_, msg)) => Err(msg),
+                }
+            } else {
+                let resp = state
+                    .kernel
+                    .exec(
+                        state,
+                        KernelExecRequest {
+                            fork_id,
+                            code,
+                            timeout_secs,
+                            record_message,
+                            conversation_id: conversation_id.to_string(),
+                            node: None,
+                        },
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(json!({
+                    "cell_id": resp.cell.id,
+                    "target": resp.cell.target,
+                    "message_id": resp.cell.message_id,
+                    "result": resp.result,
+                }))
+                .map_err(|e| e.to_string())
+            }
+        }
+        "kernel_inspect" => {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let fork_id = args
+                .get("fork_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(node_id) = remote_node {
+                match remote_kernel_op(
+                    state,
+                    &node_id,
+                    RunnerKernelOp::InspectBinding { fork_id, name },
+                )
+                .await
+                {
+                    Ok(RunnerKernelReply::Inspect(detail)) => {
+                        serde_json::to_value(detail).map_err(|e| e.to_string())
+                    }
+                    Ok(_) => Err("unexpected kernel reply".into()),
+                    Err((_, msg)) => Err(msg),
+                }
+            } else {
+                let detail = state
+                    .kernel
+                    .inspect_binding(fork_id.as_deref(), &name)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(detail).map_err(|e| e.to_string())
+            }
+        }
+        "kernel_promote" => {
+            let fork_id = args
+                .get("fork_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "fork_id is required".to_string())?
+                .to_string();
+            let names: Vec<String> = args
+                .get("names")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let record_message = args
+                .get("record_message")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(node_id) = remote_node {
+                match remote_kernel_op(
+                    state,
+                    &node_id,
+                    RunnerKernelOp::PromoteBindings {
+                        fork_id: fork_id.clone(),
+                        names,
+                    },
+                )
+                .await
+                {
+                    Ok(RunnerKernelReply::Promote(res)) => {
+                        if record_message && !res.promoted.is_empty() {
+                            let _ = record_promote_to_store(
+                                state,
+                                conversation_id,
+                                &fork_id,
+                                &res.promoted,
+                                &node_id,
+                            );
+                        }
+                        broadcast_remote_kernel_status(state, &node_id).await;
+                        serde_json::to_value(res).map_err(|e| e.to_string())
+                    }
+                    Ok(_) => Err("unexpected kernel reply".into()),
+                    Err((_, msg)) => Err(msg),
+                }
+            } else {
+                let res = state
+                    .kernel
+                    .promote_bindings(
+                        state,
+                        &fork_id,
+                        names,
+                        record_message,
+                        conversation_id.to_string(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+        }
+        "kernel_close_fork" => {
+            let fork_id = args
+                .get("fork_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "fork_id is required".to_string())?
+                .to_string();
+            if let Some(node_id) = remote_node {
+                match remote_kernel_op(
+                    state,
+                    &node_id,
+                    RunnerKernelOp::CloseFork {
+                        fork_id: fork_id.clone(),
+                    },
+                )
+                .await
+                {
+                    Ok(_) => {
+                        broadcast_remote_kernel_status(state, &node_id).await;
+                        Ok(json!({ "closed": true, "fork_id": fork_id }))
+                    }
+                    Err((_, msg)) => Err(msg),
+                }
+            } else {
+                state
+                    .kernel
+                    .close_fork(state, &fork_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "closed": true, "fork_id": fork_id }))
+            }
+        }
+        "ledger_search" => {
+            let query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let kinds: Vec<String> = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_ascii_lowercase)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let filter = SearchFilter {
+                query,
+                kinds,
+                role: args
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                verdict: args
+                    .get("verdict")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                tag: args
+                    .get("tag")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                conversation_id: None,
+                has_diff: args.get("has_diff").and_then(Value::as_bool),
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| (n as usize).clamp(1, 50))
+                    .unwrap_or(20),
+            };
+            let hits = state
+                .store
+                .search_filtered(&filter)
+                .map_err(|e| e.to_string())?;
+            let compact: Vec<Value> = hits
+                .into_iter()
+                .map(|h| {
+                    let m = h.message;
+                    json!({
+                        "id": m.id,
+                        "kind": m.kind,
+                        "role": m.role,
+                        "title": m.meta.get("title"),
+                        "tags": m.meta.get("tags"),
+                        "refs": m.refs,
+                        "verdict": m.verdict.as_ref().map(|v| &v.verdict),
+                        "has_diff": m.diff_blob.is_some(),
+                        "snippet": h.snippet,
+                        "preview": truncate_utf8(&m.content, 400),
+                        "delegated_by_message_id": m.delegated_by_message_id,
+                        "delegation_depth": m.delegation_depth,
+                        "created_at": m.created_at,
+                    })
+                })
+                .collect();
+            Ok(json!({ "hits": compact }))
+        }
+        "ledger_get" => {
+            let msg_id = args
+                .get("id")
+                .and_then(|v| {
+                    v.as_i64().or_else(|| {
+                        v.as_str()
+                            .and_then(|s| s.trim().trim_start_matches('#').parse::<i64>().ok())
+                    })
+                })
+                .ok_or_else(|| "integer message `id` is required".to_string())?;
+            let include_diff = args
+                .get("include_diff")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let max_diff_chars = args
+                .get("max_diff_chars")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(500, 64_000))
+                .unwrap_or(MAX_LEDGER_GET_DIFF_CHARS);
+
+            let Some(msg) = state.store.get_message(msg_id).map_err(|e| e.to_string())? else {
+                return Err(format!("Message #{msg_id} not found"));
+            };
+            let (diff, diff_truncated) = if include_diff {
+                if let Some(ref hash) = msg.diff_blob {
+                    if let Ok(bytes) = state.blobs.get(hash) {
+                        let full = String::from_utf8_lossy(&bytes).into_owned();
+                        if full.len() > max_diff_chars {
+                            (Some(truncate_utf8(&full, max_diff_chars)), true)
+                        } else {
+                            (Some(full), false)
+                        }
+                    } else {
+                        (None, false)
+                    }
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
+
+            Ok(json!({
+                "id": msg.id,
+                "conversation_id": msg.conversation_id,
+                "kind": msg.kind,
+                "role": msg.role,
+                "title": msg.meta.get("title"),
+                "tags": msg.meta.get("tags"),
+                "content": msg.content,
+                "refs": msg.refs,
+                "verdict": msg.verdict,
+                "has_diff": msg.diff_blob.is_some(),
+                "diff": diff,
+                "diff_truncated": diff_truncated,
+                "parent_run_id": msg.parent_run_id,
+                "delegated_by_message_id": msg.delegated_by_message_id,
+                "delegation_depth": msg.delegation_depth,
+                "created_at": msg.created_at,
+            }))
+        }
+        "ledger_record" => {
+            let kind_str = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let kind = match kind_str.as_str() {
+                "record" => MessageKind::Record,
+                "citation" => MessageKind::Citation,
+                "knowledge" => MessageKind::Knowledge,
+                _ => return Err("kind must be 'record', 'citation', or 'knowledge'".into()),
+            };
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if content.is_empty() {
+                return Err("content cannot be empty".into());
+            }
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let mut tags: Vec<String> = Vec::new();
+            if let Some(arr) = args.get("tags").and_then(Value::as_array) {
+                for t in arr {
+                    if let Some(s) = t.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if !tags.iter().any(|x| x.eq_ignore_ascii_case(s)) {
+                            tags.push(s.to_string());
+                        }
+                    }
+                }
+            }
+            let mut refs: Vec<i64> = Vec::new();
+            if let Some(arr) = args.get("refs").and_then(Value::as_array) {
+                for r in arr {
+                    if let Some(n) = r.as_i64() {
+                        if !refs.contains(&n) {
+                            refs.push(n);
+                        }
+                    } else if let Some(s) = r.as_str() {
+                        if let Ok(n) = s.trim().trim_start_matches('#').parse::<i64>() {
+                            if !refs.contains(&n) {
+                                refs.push(n);
+                            }
+                        }
+                    }
+                }
+            }
+            for r in parse_tokens(&content).refs {
+                if !refs.contains(&r) {
+                    refs.push(r);
+                }
+            }
+
+            let mut meta = HashMap::new();
+            meta.insert("mcp_recorded".into(), Value::Bool(true));
+            meta.insert("source_run_id".into(), Value::String(turn.run_id.clone()));
+            if let Some(ref t) = title {
+                meta.insert("title".into(), Value::String(t.clone()));
+            }
+            if !tags.is_empty() {
+                meta.insert("tags".into(), json!(tags));
+            }
+            let msg = state
+                .store
+                .insert_message(
+                    conversation_id,
+                    kind,
+                    Some(&session_role.name),
+                    &content,
+                    &refs,
+                    None,
+                    None,
+                    None,
+                    &meta,
+                )
+                .map_err(|e| e.to_string())?;
+            state.broadcast_json(&json!({
+                "type": "message",
+                "message": msg,
+            }));
+            Ok(json!({
+                "id": msg.id,
+                "kind": kind_str,
+                "title": title,
+                "refs": msg.refs,
+            }))
+        }
+        "artifact_list" => {
+            let cas = state.artifact_cas().map_err(|e| e.to_string())?;
+            let list = cas.list_manifests().map_err(|e| e.to_string())?;
+            Ok(json!({ "artifacts": list }))
+        }
+        "artifact_verify" => {
+            let name_or_root = args
+                .get("name_or_root")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "name_or_root is required".to_string())?;
+            let strict = args
+                .get("strict")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let dir = args
+                .get("dir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let cas = state.artifact_cas().map_err(|e| e.to_string())?;
+            let rep = if let Some(rel) = dir {
+                let target_dir = resolve_safe_worktree_subpath(&turn.worktree_path, rel, true)
+                    .map_err(|e| e.to_string())?;
+                let manifest = cas
+                    .resolve_manifest(name_or_root)
+                    .map_err(|e| e.to_string())?;
+                cas.verify_dir(&target_dir, &manifest, strict)
+                    .map_err(|e| e.to_string())?
+            } else {
+                cas.verify_cas(name_or_root).map_err(|e| e.to_string())?
+            };
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+        "artifact_link" => {
+            let name_or_root = args
+                .get("name_or_root")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "name_or_root is required".to_string())?;
+            let dest_rel = args
+                .get("dest")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "dest is required".to_string())?;
+            let mode = match args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("symlink")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "symlink" => LinkMode::Symlink,
+                "hardlink" => LinkMode::Hardlink,
+                other => return Err(format!("unsupported link mode `{other}`")),
+            };
+
+            let full_dest = resolve_safe_worktree_subpath(&turn.worktree_path, dest_rel, false)
+                .map_err(|e| e.to_string())?;
+            let cas = state.artifact_cas().map_err(|e| e.to_string())?;
+            let res = cas
+                .link_into(name_or_root, &full_dest, mode)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "ask_user" => {
+            let obj = args
+                .as_object()
+                .ok_or_else(|| "ask_user arguments must be a JSON object".to_string())?;
+            let prompt = question_prompt_from_object(obj, 0)
+                .ok_or_else(|| "ask_user requires a non-empty `question`".to_string())?;
+            let resp = crate::dispatch::resolve_question(
+                state,
+                &turn.run_id,
+                conversation_id,
+                &session_role.name,
+                "mcp_ask_user",
+                prompt.clone(),
+                turn.cancel_rx.clone(),
+            )
+            .await;
+            let summary = format_question_response_summary(&prompt, &resp);
+            let mut val = serde_json::to_value(&resp).map_err(|e| e.to_string())?;
+            if let Some(m) = val.as_object_mut() {
+                m.insert("summary".into(), Value::String(summary));
+            }
+            Ok(val)
+        }
+        "delegate_to_role" => {
+            let obj = args
+                .as_object()
+                .ok_or_else(|| "delegate_to_role arguments must be a JSON object".to_string())?;
+            let proposal = delegation_proposal_from_object(obj, true)
+                .ok_or_else(|| "delegate_to_role requires `target_role` and `instruction`".to_string())?;
+            crate::delegation::request_mcp_delegation(
+                state,
+                conversation_id,
+                session_role,
+                &turn.provenance,
+                &turn.run_id,
+                proposal,
+                turn.cancel_rx.clone(),
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+        other => Err(format!("Unknown MCP tool `{other}`")),
+    }
+    })
+}
+
+fn resolve_safe_worktree_subpath(
+    worktree_path: &Path,
+    raw_rel: &str,
+    must_exist: bool,
+) -> Result<PathBuf> {
+    let trimmed = raw_rel.trim();
+    if trimmed.is_empty() {
+        bail!("path cannot be empty");
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        bail!("path `{trimmed}` must be relative to the worktree");
+    }
+    let mut clean_parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(p) => {
+                let s = p.to_string_lossy();
+                if s == ".git" {
+                    bail!("refusing path touching .git");
+                }
+                clean_parts.push(p);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("path traversal not allowed in `{trimmed}`");
+            }
+        }
+    }
+    if clean_parts.is_empty() {
+        bail!("path cannot refer to the worktree root itself");
+    }
+
+    let wt_canon = worktree_path
+        .canonicalize()
+        .with_context(|| format!("failed resolving worktree {}", worktree_path.display()))?;
+    let mut candidate = wt_canon.clone();
+    for p in clean_parts {
+        candidate.push(p);
+    }
+
+    if must_exist {
+        let canon = candidate
+            .canonicalize()
+            .with_context(|| format!("path `{trimmed}` does not exist in worktree"))?;
+        if !canon.starts_with(&wt_canon) {
+            bail!("resolved path escapes worktree");
+        }
+        return Ok(canon);
+    }
+
+    // Walk up to the nearest existing ancestor and verify it stays inside the worktree.
+    let mut ancestor = candidate.parent();
+    while let Some(a) = ancestor {
+        if a.exists() {
+            let anc_canon = a.canonicalize()?;
+            if !anc_canon.starts_with(&wt_canon) {
+                bail!("target parent escapes worktree");
+            }
+            break;
+        }
+        ancestor = a.parent();
+    }
+    Ok(candidate)
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
+
+/// Stdio-to-HTTP relay for `args0 mcp-bridge --endpoint http://127.0.0.1:<port>/mcp`.
+/// Never writes logs to stdout; stdout is reserved strictly for JSON-RPC 2.0 responses.
+pub async fn run_mcp_bridge_stdio(endpoint: &str, token: &str) -> Result<()> {
+    let (host_port, path) = parse_loopback_http_url(endpoint)?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        bail!("missing MCP bridge bearer token (set --token or ARGS0_MCP_TOKEN)");
+    }
+
+    let stdin = BufReader::new(tokio::io::stdin());
+    let stdout = Arc::new(AsyncMutex::new(tokio::io::stdout()));
+    let mut lines = stdin.lines();
+    let mut inflight = Vec::new();
+
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim().to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: Value = match serde_json::from_str(&trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                let err_resp = jsonrpc_error(None, -32700, &format!("Parse error: {err}"));
+                write_stdout_line(&stdout, &err_resp).await?;
+                continue;
+            }
+        };
+
+        let req_id = parsed.get("id").cloned().filter(|v| !v.is_null());
+        let hp = host_port.clone();
+        let p = path.clone();
+        let tok = token.clone();
+        let out = Arc::clone(&stdout);
+
+        inflight.push(tokio::spawn(async move {
+            match post_loopback_json(&hp, &p, &tok, &trimmed).await {
+                Ok((status, body)) => {
+                    if req_id.is_none() || body.trim().is_empty() {
+                        return;
+                    }
+                    if status >= 400 {
+                        let err_val = jsonrpc_error(
+                            req_id,
+                            -32000,
+                            &format!("MCP bridge HTTP {status}: {}", body.trim()),
+                        );
+                        let _ = write_stdout_line(&out, &err_val).await;
+                    } else if let Ok(val) = serde_json::from_str::<Value>(&body) {
+                        let _ = write_stdout_line(&out, &val).await;
+                    }
+                }
+                Err(err) => {
+                    if req_id.is_some() {
+                        let err_val =
+                            jsonrpc_error(req_id, -32000, &format!("MCP bridge error: {err}"));
+                        let _ = write_stdout_line(&out, &err_val).await;
+                    }
+                }
+            }
+        }));
+    }
+
+    for h in inflight {
+        let _ = h.await;
+    }
+    Ok(())
+}
+
+async fn write_stdout_line(
+    stdout: &Arc<AsyncMutex<tokio::io::Stdout>>,
+    val: &Value,
+) -> Result<()> {
+    let serialized = serde_json::to_string(val)?;
+    let mut out = stdout.lock().await;
+    out.write_all(serialized.as_bytes()).await?;
+    out.write_all(b"\n").await?;
+    out.flush().await?;
+    Ok(())
+}
+
+fn parse_loopback_http_url(raw: &str) -> Result<(String, String)> {
+    let stripped = raw
+        .trim()
+        .strip_prefix("http://")
+        .context("MCP bridge endpoint must start with http://")?;
+    let (host_port, path) = match stripped.find('/') {
+        Some(idx) => (&stripped[..idx], &stripped[idx..]),
+        None => (stripped, "/mcp"),
+    };
+    if host_port.is_empty() {
+        bail!("MCP bridge endpoint missing host:port");
+    }
+    Ok((host_port.to_string(), path.to_string()))
+}
+
+async fn post_loopback_json(
+    host_port: &str,
+    path: &str,
+    token: &str,
+    body: &str,
+) -> Result<(u16, String)> {
+    let mut stream = TcpStream::connect(host_port)
+        .await
+        .with_context(|| format!("failed connecting to MCP bridge `{host_port}`"))?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let split_pos = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .context("malformed HTTP response from MCP bridge")?;
+    let head = String::from_utf8_lossy(&raw[..split_pos]);
+    let raw_body = &raw[split_pos + 4..];
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(500);
+    let is_chunked = head.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let body_bytes = if is_chunked {
+        decode_http_chunked(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    Ok((status, String::from_utf8_lossy(&body_bytes).into_owned()))
+}
+
+fn decode_http_chunked(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(crlf_rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = String::from_utf8_lossy(&raw[pos..pos + crlf_rel]);
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .with_context(|| format!("invalid HTTP chunk length `{hex_part}`"))?;
+        pos += crlf_rel + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let end = pos.checked_add(chunk_len).context("truncated HTTP chunk")?;
+        if end > raw.len() {
+            bail!("truncated HTTP chunk body");
+        }
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end;
+        if raw.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}

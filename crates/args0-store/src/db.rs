@@ -81,6 +81,14 @@ pub struct TokenLedgerEntry {
     pub external_plugin_fallback: bool,
     pub cost_equivalent_usd: f64,
     pub saved_cost_equivalent_usd: f64,
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
+    #[serde(default)]
+    pub delegated_by_message_id: Option<i64>,
+    #[serde(default)]
+    pub delegation_depth: usize,
+    #[serde(default)]
+    pub chain_id: Option<String>,
     pub created_at: i64,
 }
 
@@ -191,7 +199,10 @@ impl Store {
                 diff_blob TEXT,
                 usage_json TEXT,
                 meta_json TEXT NOT NULL DEFAULT '{}',
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                parent_run_id TEXT,
+                delegated_by_message_id INTEGER,
+                delegation_depth INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS agent_sessions (
@@ -228,6 +239,10 @@ impl Store {
                 external_plugin_fallback INTEGER NOT NULL DEFAULT 0,
                 cost_equivalent_usd REAL NOT NULL DEFAULT 0.0,
                 saved_cost_equivalent_usd REAL NOT NULL DEFAULT 0.0,
+                parent_run_id TEXT,
+                delegated_by_message_id INTEGER,
+                delegation_depth INTEGER NOT NULL DEFAULT 0,
+                chain_id TEXT,
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_token_ledger_created ON token_ledger(created_at DESC);
@@ -235,6 +250,7 @@ impl Store {
             ",
         )?;
 
+        Self::ensure_delegation_columns(&conn)?;
         Self::ensure_fts_schema(&conn)?;
         Self::ensure_token_ledger_backfill(&conn)?;
 
@@ -244,6 +260,67 @@ impl Store {
         };
         store.ensure_default_conversation()?;
         Ok(store)
+    }
+
+    fn ensure_delegation_columns(conn: &Connection) -> Result<()> {
+        let mut msg_cols = Vec::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(messages)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in rows {
+                msg_cols.push(col?);
+            }
+        }
+        if !msg_cols.iter().any(|c| c == "parent_run_id") {
+            conn.execute("ALTER TABLE messages ADD COLUMN parent_run_id TEXT", [])?;
+        }
+        if !msg_cols.iter().any(|c| c == "delegated_by_message_id") {
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN delegated_by_message_id INTEGER",
+                [],
+            )?;
+        }
+        if !msg_cols.iter().any(|c| c == "delegation_depth") {
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN delegation_depth INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+
+        let mut tl_cols = Vec::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(token_ledger)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in rows {
+                tl_cols.push(col?);
+            }
+        }
+        if !tl_cols.iter().any(|c| c == "parent_run_id") {
+            conn.execute("ALTER TABLE token_ledger ADD COLUMN parent_run_id TEXT", [])?;
+        }
+        if !tl_cols.iter().any(|c| c == "delegated_by_message_id") {
+            conn.execute(
+                "ALTER TABLE token_ledger ADD COLUMN delegated_by_message_id INTEGER",
+                [],
+            )?;
+        }
+        if !tl_cols.iter().any(|c| c == "delegation_depth") {
+            conn.execute(
+                "ALTER TABLE token_ledger ADD COLUMN delegation_depth INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !tl_cols.iter().any(|c| c == "chain_id") {
+            conn.execute("ALTER TABLE token_ledger ADD COLUMN chain_id TEXT", [])?;
+        }
+
+        conn.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_messages_delegated_by ON messages(delegated_by_message_id);
+            CREATE INDEX IF NOT EXISTS idx_token_ledger_chain ON token_ledger(chain_id);
+            ",
+        )?;
+        Ok(())
     }
 
     fn ensure_fts_schema(conn: &Connection) -> Result<()> {
@@ -394,12 +471,23 @@ impl Store {
         }
 
         let mut stmt = conn.prepare(
-            "SELECT id, conversation_id, role, usage_json, meta_json, created_at
+            "SELECT id, conversation_id, role, usage_json, meta_json, created_at,
+                    parent_run_id, delegated_by_message_id, delegation_depth
              FROM messages
              WHERE usage_json IS NOT NULL
              ORDER BY id ASC",
         )?;
-        let rows: Vec<(i64, String, Option<String>, String, String, i64)> = stmt
+        let rows: Vec<(
+            i64,
+            String,
+            Option<String>,
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<i64>,
+            i64,
+        )> = stmt
             .query_map([], |r| {
                 Ok((
                     r.get(0)?,
@@ -408,6 +496,9 @@ impl Store {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -418,7 +509,18 @@ impl Store {
         }
 
         let default_opt = OptimizerConfig::default();
-        for (msg_id, conv_id, role_opt, usage_raw, meta_raw, created_at) in rows {
+        for (
+            msg_id,
+            conv_id,
+            role_opt,
+            usage_raw,
+            meta_raw,
+            created_at,
+            parent_run_id,
+            delegated_by_message_id,
+            delegation_depth,
+        ) in rows
+        {
             let Ok(usage) = serde_json::from_str::<TokenUsage>(&usage_raw) else {
                 continue;
             };
@@ -444,6 +546,10 @@ impl Store {
                 .and_then(Value::as_str)
                 .unwrap_or("continue")
                 .to_string();
+            let chain_id = meta
+                .get("chain_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
             let opt_report = meta
                 .get("optimization")
                 .and_then(|v| serde_json::from_value::<OptimizationReport>(v.clone()).ok());
@@ -479,8 +585,9 @@ impl Store {
                     saved_tokens_estimate, history_turns_before, history_turns_after,
                     cache_prefix_hash, cache_prefix_reused, stages_json,
                     external_plugin_used, external_plugin_fallback,
-                    cost_equivalent_usd, saved_cost_equivalent_usd, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                    cost_equivalent_usd, saved_cost_equivalent_usd,
+                    parent_run_id, delegated_by_message_id, delegation_depth, chain_id, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
                 params![
                     msg_id,
                     conv_id,
@@ -504,6 +611,10 @@ impl Store {
                     if opt_report.as_ref().is_some_and(|r| r.external_plugin_fallback) { 1i64 } else { 0i64 },
                     cost_usd,
                     saved_usd,
+                    parent_run_id,
+                    delegated_by_message_id,
+                    delegation_depth,
+                    chain_id,
                     created_at,
                 ],
             )?;
@@ -687,10 +798,21 @@ impl Store {
         let verdict_json = verdict.map(serde_json::to_string).transpose()?;
         let usage_json = usage.map(serde_json::to_string).transpose()?;
         let meta_json = serde_json::to_string(meta)?;
+        let parent_run_id = meta
+            .get("parent_run_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let delegated_by_message_id = meta.get("delegated_by_message_id").and_then(Value::as_i64);
+        let delegation_depth = meta
+            .get("delegation_depth")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
 
         conn.execute(
-            "INSERT INTO messages (conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO messages (conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 conversation_id,
                 kind_str,
@@ -701,7 +823,10 @@ impl Store {
                 diff_blob,
                 usage_json,
                 meta_json,
-                now
+                now,
+                parent_run_id,
+                delegated_by_message_id,
+                delegation_depth as i64
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -716,6 +841,9 @@ impl Store {
             diff_blob: diff_blob.map(ToString::to_string),
             usage: usage.cloned(),
             meta: meta.clone(),
+            parent_run_id,
+            delegated_by_message_id,
+            delegation_depth,
             created_at: now,
         })
     }
@@ -723,7 +851,7 @@ impl Store {
     pub fn get_message(&self, id: i64) -> Result<Option<Message>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+            "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
              FROM messages WHERE id = ?1",
         )?;
         match stmt.query_row(params![id], row_to_message) {
@@ -740,7 +868,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let mut out = Vec::with_capacity(ids.len());
         let mut stmt = conn.prepare(
-            "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+            "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
              FROM messages WHERE id = ?1",
         )?;
         for id in ids {
@@ -755,7 +883,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         if let Some(cid) = conversation_id {
             let mut stmt = conn.prepare(
-                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
                  FROM messages WHERE conversation_id = ?1 ORDER BY id DESC LIMIT ?2",
             )?;
             let mut items: Vec<Message> = stmt
@@ -765,7 +893,7 @@ impl Store {
             Ok(items)
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
                  FROM messages ORDER BY id DESC LIMIT ?1",
             )?;
             let mut items: Vec<Message> = stmt
@@ -785,7 +913,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         if let Some(cid) = conversation_id {
             let mut stmt = conn.prepare(
-                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
                  FROM messages
                  WHERE conversation_id = ?1 AND diff_blob IS NOT NULL
                  ORDER BY id DESC LIMIT ?2",
@@ -796,7 +924,7 @@ impl Store {
             Ok(items)
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
                  FROM messages
                  WHERE diff_blob IS NOT NULL
                  ORDER BY id DESC LIMIT ?1",
@@ -957,7 +1085,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let current = {
             let mut stmt = conn.prepare(
-                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
                  FROM messages WHERE id = ?1",
             )?;
             match stmt.query_row(params![id], row_to_message) {
@@ -989,7 +1117,7 @@ impl Store {
         )?;
 
         let mut stmt = conn.prepare(
-            "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+            "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
              FROM messages WHERE id = ?1",
         )?;
         Ok(Some(stmt.query_row(params![id], row_to_message)?))
@@ -1006,7 +1134,7 @@ impl Store {
             return Ok(None);
         }
         let mut stmt = conn.prepare(
-            "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+            "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
              FROM messages WHERE id = ?1",
         )?;
         Ok(Some(stmt.query_row(params![id], row_to_message)?))
@@ -1020,7 +1148,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let mut msg = {
             let mut stmt = conn.prepare(
-                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
                  FROM messages WHERE id = ?1",
             )?;
             match stmt.query_row(params![id], row_to_message) {
@@ -1036,6 +1164,40 @@ impl Store {
         conn.execute(
             "UPDATE messages SET meta_json = ?1 WHERE id = ?2",
             params![meta_json, id],
+        )?;
+        Ok(Some(msg))
+    }
+
+    pub fn update_delegated_by_message(
+        &self,
+        child_message_id: i64,
+        parent_message_id: i64,
+    ) -> Result<Option<Message>> {
+        let conn = self.conn.lock().unwrap();
+        let mut msg = {
+            let mut stmt = conn.prepare(
+                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
+                 FROM messages WHERE id = ?1",
+            )?;
+            match stmt.query_row(params![child_message_id], row_to_message) {
+                Ok(m) => m,
+                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        msg.delegated_by_message_id = Some(parent_message_id);
+        msg.meta.insert(
+            "delegated_by_message_id".into(),
+            Value::from(parent_message_id),
+        );
+        let meta_json = serde_json::to_string(&msg.meta)?;
+        conn.execute(
+            "UPDATE messages SET delegated_by_message_id = ?1, meta_json = ?2 WHERE id = ?3",
+            params![parent_message_id, meta_json, child_message_id],
+        )?;
+        conn.execute(
+            "UPDATE token_ledger SET delegated_by_message_id = ?1 WHERE message_id = ?2",
+            params![parent_message_id, child_message_id],
         )?;
         Ok(Some(msg))
     }
@@ -1056,7 +1218,7 @@ impl Store {
         }
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+            "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
              FROM messages
              WHERE verdict_json IS NOT NULL
              ORDER BY id DESC",
@@ -1083,7 +1245,7 @@ impl Store {
     ) -> Result<Vec<Message>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+            "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
              FROM messages
              WHERE diff_blob IS NOT NULL
              ORDER BY id DESC",
@@ -1110,7 +1272,7 @@ impl Store {
         };
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT m.id, m.conversation_id, m.kind, m.role, m.content, m.refs_json, m.verdict_json, m.diff_blob, m.usage_json, m.meta_json, m.created_at
+            "SELECT m.id, m.conversation_id, m.kind, m.role, m.content, m.refs_json, m.verdict_json, m.diff_blob, m.usage_json, m.meta_json, m.created_at, m.parent_run_id, m.delegated_by_message_id, m.delegation_depth
              FROM messages_fts f
              JOIN messages m ON m.id = f.rowid
              WHERE messages_fts MATCH ?1
@@ -1157,7 +1319,7 @@ impl Store {
 
         if let Some(id) = direct_id {
             let mut stmt = conn.prepare(
-                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
                  FROM messages WHERE id = ?1",
             )?;
             if let Ok(msg) = stmt.query_row(params![id], row_to_message) {
@@ -1172,7 +1334,7 @@ impl Store {
 
         if raw_trimmed.is_empty() {
             let mut sql = String::from(
-                "SELECT m.id, m.conversation_id, m.kind, m.role, m.content, m.refs_json, m.verdict_json, m.diff_blob, m.usage_json, m.meta_json, m.created_at
+                "SELECT m.id, m.conversation_id, m.kind, m.role, m.content, m.refs_json, m.verdict_json, m.diff_blob, m.usage_json, m.meta_json, m.created_at, m.parent_run_id, m.delegated_by_message_id, m.delegation_depth
                  FROM messages m WHERE 1=1",
             );
             let mut sql_params: Vec<SqlValue> = Vec::new();
@@ -1194,7 +1356,7 @@ impl Store {
             }
         } else if let Some(ref fts) = fts_query {
             let mut sql = String::from(
-                "SELECT m.id, m.conversation_id, m.kind, m.role, m.content, m.refs_json, m.verdict_json, m.diff_blob, m.usage_json, m.meta_json, m.created_at,
+                "SELECT m.id, m.conversation_id, m.kind, m.role, m.content, m.refs_json, m.verdict_json, m.diff_blob, m.usage_json, m.meta_json, m.created_at, m.parent_run_id, m.delegated_by_message_id, m.delegation_depth,
                         snippet(messages_fts, 0, '«', '»', '…', 24)
                  FROM messages_fts
                  JOIN messages m ON m.id = messages_fts.rowid
@@ -1212,7 +1374,7 @@ impl Store {
             let rows = stmt
                 .query_map(params_from_iter(sql_params), |r| {
                     let msg = row_to_message(r)?;
-                    let snip: Option<String> = r.get(11)?;
+                    let snip: Option<String> = r.get(14)?;
                     Ok((msg, snip))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1286,8 +1448,9 @@ impl Store {
                 saved_tokens_estimate, history_turns_before, history_turns_after,
                 cache_prefix_hash, cache_prefix_reused, stages_json,
                 external_plugin_used, external_plugin_fallback,
-                cost_equivalent_usd, saved_cost_equivalent_usd, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                cost_equivalent_usd, saved_cost_equivalent_usd,
+                parent_run_id, delegated_by_message_id, delegation_depth, chain_id, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
             params![
                 entry.message_id,
                 entry.conversation_id,
@@ -1311,10 +1474,26 @@ impl Store {
                 if entry.external_plugin_fallback { 1i64 } else { 0i64 },
                 entry.cost_equivalent_usd,
                 entry.saved_cost_equivalent_usd,
+                entry.parent_run_id,
+                entry.delegated_by_message_id,
+                entry.delegation_depth as i64,
+                entry.chain_id,
                 created_at,
             ],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    pub fn chain_usage_totals(&self, chain_id: &str) -> Result<(usize, u64)> {
+        let conn = self.conn.lock().unwrap();
+        let (runs, tokens): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(input_tokens + output_tokens), 0)
+             FROM token_ledger
+             WHERE chain_id = ?1",
+            params![chain_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((runs.max(0) as usize, tokens.max(0) as u64))
     }
 
     pub fn last_cache_prefix_hash(
@@ -1364,7 +1543,9 @@ impl Store {
                     history_turns_before, history_turns_after, cache_prefix_hash,
                     cache_prefix_reused, stages_json, external_plugin_used,
                     external_plugin_fallback, cost_equivalent_usd,
-                    saved_cost_equivalent_usd, created_at
+                    saved_cost_equivalent_usd,
+                    parent_run_id, delegated_by_message_id, delegation_depth, chain_id,
+                    created_at
              FROM token_ledger
              WHERE 1=1",
         );
@@ -1638,7 +1819,11 @@ fn row_to_token_ledger_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<TokenLed
         external_plugin_fallback: r.get::<_, i64>(20)? != 0,
         cost_equivalent_usd: r.get(21)?,
         saved_cost_equivalent_usd: r.get(22)?,
-        created_at: r.get(23)?,
+        parent_run_id: r.get(23)?,
+        delegated_by_message_id: r.get(24)?,
+        delegation_depth: r.get::<_, i64>(25)?.max(0) as usize,
+        chain_id: r.get(26)?,
+        created_at: r.get(27)?,
     })
 }
 
@@ -1663,6 +1848,9 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         usage: usage_json.and_then(|s| serde_json::from_str(&s).ok()),
         meta: serde_json::from_str(&meta_json).unwrap_or_default(),
         created_at: r.get(10)?,
+        parent_run_id: r.get(11)?,
+        delegated_by_message_id: r.get(12)?,
+        delegation_depth: r.get::<_, i64>(13)?.max(0) as usize,
     })
 }
 
@@ -2268,6 +2456,147 @@ mod tests {
             .unwrap();
         assert_eq!(scoped.totals.runs, 1);
         assert_eq!(scoped.totals.budget_status, "ok");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_m5_provenance_tracks_chains_and_patches_delegated_by() {
+        let dir = std::env::temp_dir().join(format!(
+            "args0-store-m5-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+
+        // 1. Seed a legacy M4 DB without M5 provenance columns.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL);
+                INSERT INTO conversations (id, title, created_at) VALUES ('main', 'Main', 1);
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    role TEXT,
+                    content TEXT NOT NULL,
+                    refs_json TEXT NOT NULL DEFAULT '[]',
+                    verdict_json TEXT,
+                    diff_blob TEXT,
+                    usage_json TEXT,
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE token_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_id INTEGER,
+                    conversation_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT,
+                    runner_node TEXT NOT NULL DEFAULT 'local',
+                    session_mode TEXT NOT NULL,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    chars_before INTEGER NOT NULL DEFAULT 0,
+                    chars_after INTEGER NOT NULL DEFAULT 0,
+                    saved_tokens_estimate INTEGER NOT NULL DEFAULT 0,
+                    history_turns_before INTEGER NOT NULL DEFAULT 0,
+                    history_turns_after INTEGER NOT NULL DEFAULT 0,
+                    cache_prefix_hash TEXT,
+                    cache_prefix_reused INTEGER NOT NULL DEFAULT 0,
+                    stages_json TEXT NOT NULL DEFAULT '[]',
+                    external_plugin_used INTEGER NOT NULL DEFAULT 0,
+                    external_plugin_fallback INTEGER NOT NULL DEFAULT 0,
+                    cost_equivalent_usd REAL NOT NULL DEFAULT 0.0,
+                    saved_cost_equivalent_usd REAL NOT NULL DEFAULT 0.0,
+                    created_at INTEGER NOT NULL
+                );
+                ",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+
+        let mut child_meta = HashMap::new();
+        child_meta.insert("parent_run_id".into(), Value::String("run-parent-1".into()));
+        child_meta.insert("delegation_depth".into(), Value::from(2));
+        child_meta.insert("chain_id".into(), Value::String("chain-abc".into()));
+
+        let child_msg = store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Referee"),
+                "Verified composition gate cleanly.",
+                &[],
+                None,
+                None,
+                None,
+                &child_meta,
+            )
+            .unwrap();
+        assert_eq!(child_msg.parent_run_id.as_deref(), Some("run-parent-1"));
+        assert_eq!(child_msg.delegated_by_message_id, None);
+        assert_eq!(child_msg.delegation_depth, 2);
+
+        store
+            .insert_token_ledger(&TokenLedgerEntry {
+                message_id: Some(child_msg.id),
+                conversation_id: "main".into(),
+                role: "Referee".into(),
+                provider: "claude-code".into(),
+                runner_node: "local".into(),
+                session_mode: "fresh".into(),
+                input_tokens: 1200,
+                output_tokens: 300,
+                parent_run_id: Some("run-parent-1".into()),
+                delegated_by_message_id: None,
+                delegation_depth: 2,
+                chain_id: Some("chain-abc".into()),
+                created_at: Utc::now().timestamp(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // FTS5 snippet still resolves cleanly at column index 14.
+        let hits = store
+            .search_filtered(&SearchFilter {
+                query: "composition".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.as_deref().unwrap_or("").contains("composition"));
+        assert_eq!(hits[0].message.delegation_depth, 2);
+
+        // Chain usage aggregates runs + tokens accurately.
+        let (runs, tokens) = store.chain_usage_totals("chain-abc").unwrap();
+        assert_eq!(runs, 1);
+        assert_eq!(tokens, 1500);
+
+        // Patching delegated_by_message_id updates both messages and token_ledger.
+        let patched = store
+            .update_delegated_by_message(child_msg.id, 42)
+            .unwrap()
+            .unwrap();
+        assert_eq!(patched.delegated_by_message_id, Some(42));
+        assert_eq!(
+            patched.meta.get("delegated_by_message_id").and_then(Value::as_i64),
+            Some(42)
+        );
+        let loaded = store.get_message(child_msg.id).unwrap().unwrap();
+        assert_eq!(loaded.delegated_by_message_id, Some(42));
+
+        let dash = store.query_token_metrics(7, None, None, 80).unwrap();
+        assert_eq!(dash.recent_runs[0].delegated_by_message_id, Some(42));
+        assert_eq!(dash.recent_runs[0].chain_id.as_deref(), Some("chain-abc"));
+        assert_eq!(dash.recent_runs[0].delegation_depth, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

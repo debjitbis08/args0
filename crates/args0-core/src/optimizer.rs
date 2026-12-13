@@ -985,7 +985,13 @@ fn is_protected_fence(info: &str) -> bool {
     let lower = info.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "diff" | "args0-verdict" | "args0-record" | "args0-citation" | "args0-knowledge"
+        "diff"
+            | "args0-verdict"
+            | "args0-record"
+            | "args0-citation"
+            | "args0-knowledge"
+            | "args0-question"
+            | "args0-delegate"
     )
 }
 
@@ -1267,6 +1273,21 @@ mod tests {
         assert!(out.user_prompt.contains("args0 compacted block"));
         assert!(out.user_prompt.contains("TAIL_LINE"));
         assert!(out.user_prompt.contains("```args0-verdict"));
+    }
+
+    #[tokio::test]
+    async fn tool_compactor_preserves_question_and_delegate_fences() {
+        let padding = "x".repeat(400);
+        let prompt = format!(
+            "## Referenced Items\n### #1 [Result]\n```text\n{padding}\n```\n\n```args0-question\n{{\"question\":\"Continue?\",\"options\":[\"Yes\",\"No\"]}}\n```\n\n```args0-delegate\n{{\"target_role\":\"Referee\",\"instruction\":\"Verify #1\"}}\n```\n\n## Instruction\nNext"
+        );
+        let pkt = sample_packet(prompt);
+        let stage = ToolOutputCompactor {
+            max_tool_output_chars: 180,
+        };
+        let out = stage.optimize(pkt).await.unwrap();
+        assert!(out.user_prompt.contains("```args0-question"));
+        assert!(out.user_prompt.contains("```args0-delegate"));
     }
 
     #[tokio::test]

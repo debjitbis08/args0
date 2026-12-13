@@ -1,4 +1,7 @@
-use crate::models::{AcpProvider, GitPolicy, Role, RoleClass, SessionMode, TokenUsage};
+use crate::models::{
+    AcpProvider, DelegationPolicy, GitPolicy, McpTransport, Role, RoleClass, SessionMode,
+    TokenUsage,
+};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,6 +31,10 @@ pub struct ProjectConfig {
     pub artifacts: ArtifactConfig,
     #[serde(default)]
     pub backup: BackupConfig,
+    #[serde(default)]
+    pub delegation: DelegationConfig,
+    #[serde(default)]
+    pub mcp: McpBridgeConfig,
     /// Optional per-role override of `AcpConfig::auto_approve_permissions`.
     #[serde(default)]
     pub runners: Vec<RunnerNodeConfig>,
@@ -500,6 +507,57 @@ fn default_keep_snapshots() -> usize {
     14
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DelegationConfig {
+    #[serde(default)]
+    pub policy: DelegationPolicy,
+    #[serde(default = "default_max_delegation_depth")]
+    pub max_depth: usize,
+    #[serde(default = "default_max_chain_runs")]
+    pub max_chain_runs: usize,
+    #[serde(default)]
+    pub max_chain_tokens: Option<u64>,
+    #[serde(default = "default_true")]
+    pub detect_cycles: bool,
+}
+
+impl Default for DelegationConfig {
+    fn default() -> Self {
+        Self {
+            policy: DelegationPolicy::ApprovalGated,
+            max_depth: default_max_delegation_depth(),
+            max_chain_runs: default_max_chain_runs(),
+            max_chain_tokens: None,
+            detect_cycles: true,
+        }
+    }
+}
+
+fn default_max_delegation_depth() -> usize {
+    3
+}
+
+fn default_max_chain_runs() -> usize {
+    8
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpBridgeConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: McpTransport,
+}
+
+impl Default for McpBridgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            transport: McpTransport::Stdio,
+        }
+    }
+}
+
 pub fn default_roles() -> Vec<Role> {
     vec![
         Role {
@@ -580,6 +638,8 @@ impl ProjectConfig {
             optimizer: OptimizerConfig::default(),
             artifacts: ArtifactConfig::default(),
             backup: BackupConfig::default(),
+            delegation: DelegationConfig::default(),
+            mcp: McpBridgeConfig::default(),
             runners: Vec::new(),
             roles: default_roles(),
         }
@@ -820,5 +880,44 @@ project_path = "~/code/sri"
         assert!(validate_runner_id("LOCAL").is_err());
         assert!(validate_runner_id("").is_err());
         assert!(validate_runner_id("bad/id").is_err());
+    }
+
+    #[test]
+    fn delegation_and_mcp_config_defaults_and_roundtrip() {
+        let legacy: ProjectConfig = toml::from_str(r#"project_name = "sri""#).unwrap();
+        assert_eq!(legacy.delegation.policy, DelegationPolicy::ApprovalGated);
+        assert_eq!(legacy.delegation.max_depth, 3);
+        assert_eq!(legacy.delegation.max_chain_runs, 8);
+        assert_eq!(legacy.delegation.max_chain_tokens, None);
+        assert!(legacy.delegation.detect_cycles);
+        assert!(legacy.mcp.enabled);
+        assert_eq!(legacy.mcp.transport, McpTransport::Stdio);
+
+        let raw = r#"
+project_name = "sri"
+
+[delegation]
+policy = "auto"
+max_depth = 5
+max_chain_runs = 12
+max_chain_tokens = 250000
+detect_cycles = false
+
+[mcp]
+enabled = true
+transport = "http"
+"#;
+        let parsed: ProjectConfig = toml::from_str(raw).unwrap();
+        assert_eq!(parsed.delegation.policy, DelegationPolicy::Auto);
+        assert_eq!(parsed.delegation.max_depth, 5);
+        assert_eq!(parsed.delegation.max_chain_runs, 12);
+        assert_eq!(parsed.delegation.max_chain_tokens, Some(250_000));
+        assert!(!parsed.delegation.detect_cycles);
+        assert_eq!(parsed.mcp.transport, McpTransport::Http);
+
+        let roundtrip: ProjectConfig =
+            toml::from_str(&toml::to_string_pretty(&parsed).unwrap()).unwrap();
+        assert_eq!(roundtrip.delegation, parsed.delegation);
+        assert_eq!(roundtrip.mcp, parsed.mcp);
     }
 }

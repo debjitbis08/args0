@@ -760,6 +760,14 @@ export default function OptimizerPanel(props: {
                                         plugin-fallback
                                       </span>
                                     </Show>
+                                    <Show when={(run.delegation_depth ?? 0) > 0}>
+                                      <span class="pill provenance-pill">
+                                        d{run.delegation_depth}
+                                        <Show when={run.delegated_by_message_id}>
+                                          {(pid) => ` ← #${pid()}`}
+                                        </Show>
+                                      </span>
+                                    </Show>
                                   </div>
                                 </td>
                               </tr>

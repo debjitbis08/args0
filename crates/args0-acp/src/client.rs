@@ -1,5 +1,9 @@
 use anyhow::{Context, Result};
 use args0_core::config::{AcpCommandSpec, AcpConfig};
+use args0_core::interaction::{
+    format_question_response_summary, parse_question_option, question_prompt_from_object,
+    QuestionOption, QuestionPrompt, QuestionResponse,
+};
 use args0_core::models::{AcpProvider, Role, TokenUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -494,6 +498,76 @@ pub enum PermissionDecision {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpEnvVar {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpHttpHeader {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum McpServerSpec {
+    Http {
+        #[serde(rename = "type")]
+        kind: String,
+        name: String,
+        url: String,
+        #[serde(default)]
+        headers: Vec<McpHttpHeader>,
+    },
+    Sse {
+        #[serde(rename = "type")]
+        kind: String,
+        name: String,
+        url: String,
+        #[serde(default)]
+        headers: Vec<McpHttpHeader>,
+    },
+    Stdio {
+        name: String,
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: Vec<McpEnvVar>,
+    },
+}
+
+impl McpServerSpec {
+    pub fn stdio(
+        name: impl Into<String>,
+        command: impl Into<String>,
+        args: Vec<String>,
+        env: Vec<McpEnvVar>,
+    ) -> Self {
+        Self::Stdio {
+            name: name.into(),
+            command: command.into(),
+            args,
+            env,
+        }
+    }
+
+    pub fn http(
+        name: impl Into<String>,
+        url: impl Into<String>,
+        headers: Vec<McpHttpHeader>,
+    ) -> Self {
+        Self::Http {
+            kind: "http".to_string(),
+            name: name.into(),
+            url: url.into(),
+            headers,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptOutcome {
     pub full_text: String,
@@ -644,6 +718,18 @@ impl AcpSession {
                 .is_some()
     }
 
+    pub fn supports_http_mcp(&self) -> bool {
+        self.agent_capabilities
+            .pointer("/mcpCapabilities/http")
+            .and_then(Value::as_bool)
+            == Some(true)
+            || self
+                .agent_capabilities
+                .pointer("/mcp_capabilities/http")
+                .and_then(Value::as_bool)
+                == Some(true)
+    }
+
     pub async fn initialize(&mut self) -> Result<Value> {
         // Leave `fs` and `terminal` unadvertised so ACP agents execute tools directly
         // inside our isolated worktree `cwd` instead of issuing client-side fs/terminal RPCs.
@@ -670,12 +756,20 @@ impl AcpSession {
     }
 
     pub async fn new_session_detailed(&mut self, cwd: &Path) -> Result<SessionInitInfo> {
+        self.new_session_with_mcp(cwd, &[]).await
+    }
+
+    pub async fn new_session_with_mcp(
+        &mut self,
+        cwd: &Path,
+        mcp_servers: &[McpServerSpec],
+    ) -> Result<SessionInitInfo> {
         let (res, pending_cfg) = self
             .rpc_call_with_updates(
                 "session/new",
                 serde_json::json!({
                     "cwd": cwd.to_string_lossy(),
-                    "mcpServers": []
+                    "mcpServers": mcp_servers
                 }),
             )
             .await?;
@@ -698,13 +792,22 @@ impl AcpSession {
     }
 
     pub async fn load_session(&mut self, session_id: &str, cwd: &Path) -> Result<bool> {
+        self.load_session_with_mcp(session_id, cwd, &[]).await
+    }
+
+    pub async fn load_session_with_mcp(
+        &mut self,
+        session_id: &str,
+        cwd: &Path,
+        mcp_servers: &[McpServerSpec],
+    ) -> Result<bool> {
         match self
             .rpc_call_with_updates(
                 "session/load",
                 serde_json::json!({
                     "sessionId": session_id,
                     "cwd": cwd.to_string_lossy(),
-                    "mcpServers": []
+                    "mcpServers": mcp_servers
                 }),
             )
             .await
@@ -949,14 +1052,38 @@ impl AcpSession {
     pub async fn prompt<F, P, PFut>(
         &mut self,
         text: &str,
-        mut cancel_rx: watch::Receiver<bool>,
-        mut on_event: F,
-        mut on_permission: P,
+        cancel_rx: watch::Receiver<bool>,
+        on_event: F,
+        on_permission: P,
     ) -> Result<PromptOutcome>
     where
         F: FnMut(AcpEvent),
         P: FnMut(PermissionRequest) -> PFut,
         PFut: Future<Output = PermissionDecision>,
+    {
+        self.prompt_with_callbacks(text, cancel_rx, on_event, on_permission, |_| async {
+            QuestionResponse::Cancelled
+        })
+        .await
+    }
+
+    /// Sends a prompt turn, streams `AcpEvent` updates, handles agent-to-client
+    /// `session/request_permission` and interactive question/elicitation calls,
+    /// and honors `cancel_rx`.
+    pub async fn prompt_with_callbacks<F, P, PFut, Q, QFut>(
+        &mut self,
+        text: &str,
+        mut cancel_rx: watch::Receiver<bool>,
+        mut on_event: F,
+        mut on_permission: P,
+        mut on_question: Q,
+    ) -> Result<PromptOutcome>
+    where
+        F: FnMut(AcpEvent),
+        P: FnMut(PermissionRequest) -> PFut,
+        PFut: Future<Output = PermissionDecision>,
+        Q: FnMut(QuestionPrompt) -> QFut,
+        QFut: Future<Output = QuestionResponse>,
     {
         let sid = self
             .session_id
@@ -1113,6 +1240,30 @@ impl AcpSession {
                             "result": outcome
                         }))
                         .await?;
+                    } else if is_acp_question_method(method) {
+                        let q_prompt = parse_acp_question_request(method, &params);
+                        let q_resp = if *cancel_rx.borrow() {
+                            QuestionResponse::Cancelled
+                        } else {
+                            tokio::select! {
+                                r = on_question(q_prompt.clone()) => r,
+                                changed = cancel_rx.changed() => {
+                                    if changed.is_ok() && *cancel_rx.borrow() && !cancel_sent {
+                                        cancel_sent = true;
+                                        let _ = self.send_cancel(&sid).await;
+                                        cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                                    }
+                                    QuestionResponse::Cancelled
+                                }
+                            }
+                        };
+                        let result_payload = format_acp_question_reply(method, &q_prompt, &q_resp);
+                        self.write_json(&serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": result_payload
+                        }))
+                        .await?;
                     } else {
                         self.write_json(&serde_json::json!({
                             "jsonrpc": "2.0",
@@ -1213,6 +1364,27 @@ impl AcpSession {
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": { "outcome": { "outcome": "cancelled" } }
+                    }))
+                    .await?;
+                } else if is_acp_question_method(req_method) {
+                    let fallback = QuestionPrompt {
+                        id: "q1".into(),
+                        question: "Input".into(),
+                        context: None,
+                        options: Vec::new(),
+                        multi_select: false,
+                        allow_other: true,
+                        other_placeholder: None,
+                    };
+                    let result_payload = format_acp_question_reply(
+                        req_method,
+                        &fallback,
+                        &QuestionResponse::Cancelled,
+                    );
+                    self.write_json(&serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": result_payload
                     }))
                     .await?;
                 } else {
@@ -1818,6 +1990,180 @@ fn parse_permission_request(params: &Value) -> PermissionRequest {
         })
         .unwrap_or_default();
     PermissionRequest { tool_call, options }
+}
+
+fn is_acp_question_method(method: &str) -> bool {
+    matches!(
+        method,
+        "session/ask_user"
+            | "session/request_input"
+            | "session/elicit"
+            | "elicitation/create"
+            | "client/ask_user"
+    )
+}
+
+fn parse_acp_question_request(_method: &str, params: &Value) -> QuestionPrompt {
+    if let Some(obj) = params.as_object() {
+        if let Some(mut prompt) = question_prompt_from_object(obj, 0) {
+            if prompt.options.is_empty() {
+                if let Some(schema) = obj.get("requestedSchema").or_else(|| obj.get("schema")) {
+                    let (opts, multi) = extract_options_from_json_schema(schema);
+                    if !opts.is_empty() {
+                        prompt.options = opts;
+                        prompt.multi_select = prompt.multi_select || multi;
+                    }
+                }
+            }
+            return prompt;
+        }
+    }
+
+    let question = params
+        .get("message")
+        .or_else(|| params.get("question"))
+        .or_else(|| params.get("prompt"))
+        .or_else(|| params.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Agent requests input")
+        .to_string();
+
+    let (options, multi_select) = params
+        .get("requestedSchema")
+        .or_else(|| params.get("schema"))
+        .map(extract_options_from_json_schema)
+        .unwrap_or_default();
+
+    QuestionPrompt {
+        id: "q1".into(),
+        question,
+        context: None,
+        options,
+        multi_select,
+        allow_other: true,
+        other_placeholder: None,
+    }
+}
+
+fn extract_options_from_json_schema(schema: &Value) -> (Vec<QuestionOption>, bool) {
+    let mut options = Vec::new();
+    let mut multi_select = false;
+
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return (options, multi_select);
+    };
+
+    for prop in props.values() {
+        if let Some(enum_arr) = prop.get("enum").and_then(Value::as_array) {
+            for (idx, val) in enum_arr.iter().enumerate() {
+                if let Some(opt) = parse_question_option(val, idx) {
+                    options.push(opt);
+                }
+            }
+            if !options.is_empty() {
+                break;
+            }
+        }
+        if prop.get("type").and_then(Value::as_str) == Some("array") {
+            if let Some(enum_arr) = prop.pointer("/items/enum").and_then(Value::as_array) {
+                multi_select = true;
+                for (idx, val) in enum_arr.iter().enumerate() {
+                    if let Some(opt) = parse_question_option(val, idx) {
+                        options.push(opt);
+                    }
+                }
+                if !options.is_empty() {
+                    break;
+                }
+            }
+        }
+        if let Some(one_of) = prop
+            .get("oneOf")
+            .or_else(|| prop.get("anyOf"))
+            .and_then(Value::as_array)
+        {
+            for (idx, item) in one_of.iter().enumerate() {
+                let const_val = item.get("const").or_else(|| item.get("title"));
+                let title_val = item.get("title").or_else(|| item.get("description"));
+                if let Some(cv) = const_val.and_then(Value::as_str) {
+                    let label = title_val
+                        .and_then(Value::as_str)
+                        .unwrap_or(cv)
+                        .to_string();
+                    options.push(QuestionOption {
+                        id: cv.to_string(),
+                        label,
+                        description: item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        recommended: false,
+                    });
+                } else if let Some(opt) = parse_question_option(item, idx) {
+                    options.push(opt);
+                }
+            }
+            if !options.is_empty() {
+                break;
+            }
+        }
+    }
+
+    (options, multi_select)
+}
+
+fn format_acp_question_reply(
+    method: &str,
+    prompt: &QuestionPrompt,
+    resp: &QuestionResponse,
+) -> Value {
+    if method == "elicitation/create" {
+        return match resp {
+            QuestionResponse::Cancelled => serde_json::json!({ "action": "cancel" }),
+            QuestionResponse::Answered {
+                selected_ids,
+                selected_labels,
+                other_text,
+            } => {
+                let summary = format_question_response_summary(prompt, resp);
+                serde_json::json!({
+                    "action": "accept",
+                    "content": {
+                        "answer": summary,
+                        "selectedIds": selected_ids,
+                        "selectedLabels": selected_labels,
+                        "otherText": other_text,
+                    }
+                })
+            }
+        };
+    }
+
+    match resp {
+        QuestionResponse::Cancelled => serde_json::json!({
+            "outcome": {
+                "outcome": "cancelled"
+            }
+        }),
+        QuestionResponse::Answered {
+            selected_ids,
+            selected_labels,
+            other_text,
+        } => {
+            let summary = format_question_response_summary(prompt, resp);
+            serde_json::json!({
+                "outcome": {
+                    "outcome": "answered",
+                    "selectedIds": selected_ids,
+                    "selectedLabels": selected_labels,
+                    "otherText": other_text,
+                    "answer": summary,
+                }
+            })
+        }
+    }
 }
 
 fn parse_usage_from_result(result: &Value) -> Option<TokenUsage> {
@@ -2449,5 +2795,228 @@ for raw in sys.stdin:
             .any(|e| e.label == "permissions.defaultMode" && e.value == "plan"));
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn injects_mcp_servers_and_handles_interactive_questions_and_elicitation() {
+        let dir = std::env::temp_dir().join(format!("args0-acp-mcp-qa-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("mock_mcp_qa_acp.py");
+        std::fs::write(
+            &script_path,
+            r#"import json, sys
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "mcpCapabilities": {"http": True}
+                }
+            }
+        }) + "\n")
+        sys.stdout.flush()
+    elif method in ("session/new", "session/load"):
+        mcps = msg["params"].get("mcpServers", [])
+        assert len(mcps) == 1
+        assert mcps[0]["name"] == "args0"
+        assert mcps[0]["command"] == "/usr/local/bin/args0"
+        assert mcps[0]["env"] == [{"name": "ARGS0_MCP_TOKEN", "value": "tok-123"}]
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": "mcp-sess-1"}
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0]["text"]
+        if prompt_text == "CANCEL_Q":
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0",
+                "id": 70,
+                "method": "session/ask_user",
+                "params": {"question": "Hang until cancelled?", "options": ["Wait"]}
+            }) + "\n")
+            sys.stdout.flush()
+            q_resp = json.loads(sys.stdin.readline())
+            assert q_resp["result"]["outcome"]["outcome"] == "cancelled"
+            # Wait for session/cancel
+            for c_raw in sys.stdin:
+                cmsg = json.loads(c_raw.strip())
+                if cmsg.get("method") == "session/cancel":
+                    sys.stdout.write(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"stopReason": "cancelled"}
+                    }) + "\n")
+                    sys.stdout.flush()
+                    break
+            continue
+
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "session/ask_user",
+            "params": {
+                "question": "Pick gate seed",
+                "options": [
+                    {"id": "s42", "label": "Seed 42", "recommended": True},
+                    {"id": "s7", "label": "Seed 7"}
+                ]
+            }
+        }) + "\n")
+        sys.stdout.flush()
+        ans1 = json.loads(sys.stdin.readline())
+        assert ans1["id"] == 51
+        assert ans1["result"]["outcome"]["outcome"] == "answered"
+        assert ans1["result"]["outcome"]["selectedIds"] == ["s42"]
+
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 52,
+            "method": "elicitation/create",
+            "params": {
+                "message": "Choose metric",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "metric": {"type": "string", "enum": ["F1", "AUROC"]}
+                    }
+                }
+            }
+        }) + "\n")
+        sys.stdout.flush()
+        ans2 = json.loads(sys.stdin.readline())
+        assert ans2["id"] == 52
+        assert ans2["result"]["action"] == "accept"
+        assert ans2["result"]["content"]["answer"] == "AUROC"
+
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "mcp-sess-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"text": "Selected " + ans1["result"]["outcome"]["answer"] + " & " + ans2["result"]["content"]["answer"]}
+                }
+            }
+        }) + "\n")
+        sys.stdout.flush()
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"stopReason": "end_turn"}
+        }) + "\n")
+        sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let mcp_stdio = McpServerSpec::stdio(
+            "args0",
+            "/usr/local/bin/args0",
+            vec!["mcp-bridge".into(), "--endpoint".into(), "http://127.0.0.1:9000/mcp".into()],
+            vec![McpEnvVar {
+                name: "ARGS0_MCP_TOKEN".into(),
+                value: "tok-123".into(),
+            }],
+        );
+        let serialized = serde_json::to_value(&mcp_stdio).unwrap();
+        assert!(serialized.get("type").is_none());
+        assert_eq!(serialized["env"][0]["name"], "ARGS0_MCP_TOKEN");
+
+        let mcp_http = McpServerSpec::http(
+            "args0",
+            "http://127.0.0.1:9000/mcp",
+            vec![McpHttpHeader {
+                name: "Authorization".into(),
+                value: "Bearer tok-123".into(),
+            }],
+        );
+        assert_eq!(serde_json::to_value(&mcp_http).unwrap()["type"], "http");
+
+        let spec = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![script_path.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        let mut session = AcpSession::spawn(&spec, &dir).await.unwrap();
+        session.initialize().await.unwrap();
+        assert!(session.supports_http_mcp());
+
+        let init = session
+            .new_session_with_mcp(&dir, std::slice::from_ref(&mcp_stdio))
+            .await
+            .unwrap();
+        assert_eq!(init.session_id, "mcp-sess-1");
+        assert!(session
+            .load_session_with_mcp("mcp-sess-1", &dir, std::slice::from_ref(&mcp_stdio))
+            .await
+            .unwrap());
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let outcome = session
+            .prompt_with_callbacks(
+                "Run with Q&A",
+                cancel_rx,
+                |_| {},
+                |_| async { PermissionDecision::Cancelled },
+                |q| async move {
+                    if q.question.contains("Pick gate seed") {
+                        assert_eq!(q.options.len(), 2);
+                        assert!(q.options[0].recommended);
+                        QuestionResponse::Answered {
+                            selected_ids: vec!["s42".into()],
+                            selected_labels: vec!["Seed 42".into()],
+                            other_text: None,
+                        }
+                    } else {
+                        assert_eq!(q.options.len(), 2);
+                        QuestionResponse::Answered {
+                            selected_ids: vec!["opt_2".into()],
+                            selected_labels: vec!["AUROC".into()],
+                            other_text: None,
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.full_text, "Selected Seed 42 & AUROC");
+
+        // Cancel while blocked on a mid-turn question.
+        let (cancel_tx2, cancel_rx2) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = cancel_tx2.send(true);
+        });
+        let cancelled = session
+            .prompt_with_callbacks(
+                "CANCEL_Q",
+                cancel_rx2,
+                |_| {},
+                |_| async { PermissionDecision::Cancelled },
+                |_q| async move {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    QuestionResponse::Cancelled
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancelled.stop_reason, "cancelled");
+
+        session.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

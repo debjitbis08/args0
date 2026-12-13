@@ -3,7 +3,9 @@ use crate::runner::protocol::{
     RunnerDispatchRequest, RunnerKernelOp, RunnerKernelReply, RunnerNodeStatus, RunnerRequest,
     RunnerResponse, RunnerStreamEvent, RunnerStreamFrame, RUNNER_PROTOCOL_VERSION,
 };
-use crate::runner::{BoxFuture, PermissionCallback, RunnerNode};
+use crate::runner::{
+    BoxFuture, McpToolCallback, PermissionCallback, QuestionCallback, RunnerNode,
+};
 use anyhow::{bail, Context, Result};
 use args0_acp::worktree::{WorktreeInfo, WorktreeStatusDetail};
 use args0_core::config::{RunnerNodeConfig, RunnerTransport};
@@ -221,6 +223,8 @@ impl RemoteRunnerNode {
         mut cancel_rx: watch::Receiver<bool>,
         event_tx: mpsc::UnboundedSender<RunnerStreamEvent>,
         perm_handler: PermissionCallback,
+        question_handler: QuestionCallback,
+        mcp_handler: McpToolCallback,
     ) -> Result<RunnerDispatchOutcome>
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -280,6 +284,40 @@ impl RemoteRunnerNode {
                                         request_id,
                                         decision,
                                     },
+                                )
+                                .await;
+                            });
+                        }
+                        Some(Ok(Some(RunnerStreamFrame::QuestionRequest { request_id, prompt }))) => {
+                            let w_arc = Arc::clone(&writer_arc);
+                            let handler = Arc::clone(&question_handler);
+                            tokio::spawn(async move {
+                                let response = handler(prompt).await;
+                                let mut w = w_arc.lock().await;
+                                let _ = write_frame(
+                                    &mut *w,
+                                    &HubStreamFrame::QuestionResponse {
+                                        request_id,
+                                        response,
+                                    },
+                                )
+                                .await;
+                            });
+                        }
+                        Some(Ok(Some(RunnerStreamFrame::McpToolCall {
+                            call_id,
+                            tool_name,
+                            arguments,
+                            worktree_path,
+                        }))) => {
+                            let w_arc = Arc::clone(&writer_arc);
+                            let handler = Arc::clone(&mcp_handler);
+                            tokio::spawn(async move {
+                                let result = handler(tool_name, arguments, worktree_path).await;
+                                let mut w = w_arc.lock().await;
+                                let _ = write_frame(
+                                    &mut *w,
+                                    &HubStreamFrame::McpToolResult { call_id, result },
                                 )
                                 .await;
                             });
@@ -353,6 +391,8 @@ impl RunnerNode for RemoteRunnerNode {
         cancel_rx: watch::Receiver<bool>,
         event_tx: mpsc::UnboundedSender<RunnerStreamEvent>,
         perm_handler: PermissionCallback,
+        question_handler: QuestionCallback,
+        mcp_handler: McpToolCallback,
     ) -> BoxFuture<'_, Result<RunnerDispatchOutcome>> {
         Box::pin(async move {
             if !self.config.enabled {
@@ -369,6 +409,8 @@ impl RunnerNode for RemoteRunnerNode {
                         cancel_rx,
                         event_tx,
                         perm_handler,
+                        question_handler,
+                        mcp_handler,
                     )
                     .await
                 }
@@ -381,6 +423,8 @@ impl RunnerNode for RemoteRunnerNode {
                         cancel_rx,
                         event_tx,
                         perm_handler,
+                        question_handler,
+                        mcp_handler,
                     )
                     .await
                 }

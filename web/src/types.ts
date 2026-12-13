@@ -189,6 +189,9 @@ export interface Message {
   diff_blob?: string | null;
   usage?: TokenUsage | null;
   meta?: Record<string, unknown>;
+  parent_run_id?: string | null;
+  delegated_by_message_id?: number | null;
+  delegation_depth?: number;
   created_at: number;
 }
 
@@ -209,6 +212,12 @@ export interface ActiveRunView {
   thinking: string;
   tool_calls: ToolCallState[];
   usage: TokenUsage | null;
+  parent_run_id?: string | null;
+  delegated_by_message_id?: number | null;
+  delegated_by_role?: string | null;
+  delegation_depth?: number;
+  chain_id?: string | null;
+  cold_reviewer_enforced?: boolean;
   started_at: number;
 }
 
@@ -745,6 +754,10 @@ export interface TokenLedgerEntry {
   external_plugin_fallback: boolean;
   cost_equivalent_usd: number;
   saved_cost_equivalent_usd: number;
+  parent_run_id?: string | null;
+  delegated_by_message_id?: number | null;
+  delegation_depth?: number;
+  chain_id?: string | null;
   created_at: number;
 }
 
@@ -860,4 +873,102 @@ export interface RunnerNodeView {
   tags: string[];
   timeout_secs: number;
   status?: RunnerNodeStatus | null;
+}
+
+// M5: Interactive Agent Q&A, Embedded MCP Bridge & Role Delegation
+export interface QuestionOption {
+  id: string;
+  label: string;
+  description?: string | null;
+  recommended: boolean;
+}
+
+export interface QuestionPrompt {
+  id: string;
+  question: string;
+  context?: string | null;
+  options: QuestionOption[];
+  multi_select: boolean;
+  allow_other: boolean;
+  other_placeholder?: string | null;
+}
+
+export type QuestionResponse =
+  | {
+      status: "answered";
+      selected_ids: string[];
+      selected_labels: string[];
+      other_text?: string | null;
+    }
+  | {
+      status: "cancelled";
+    };
+
+export interface QaInteractionRecord {
+  request_id: string;
+  source: string;
+  prompt: QuestionPrompt;
+  response: QuestionResponse;
+  answered_at: number;
+}
+
+export interface PendingQuestionView {
+  request_id: string;
+  run_id: string;
+  conversation_id: string;
+  role: string;
+  source: string;
+  prompt: QuestionPrompt;
+  created_at: number;
+}
+
+export type DelegationPolicy = "approval-gated" | "auto";
+export type McpTransport = "stdio" | "http";
+
+export interface DelegationConfig {
+  policy: DelegationPolicy;
+  max_depth: number;
+  max_chain_runs: number;
+  max_chain_tokens?: number | null;
+  detect_cycles: boolean;
+}
+
+export interface McpBridgeConfig {
+  enabled: boolean;
+  transport: McpTransport;
+}
+
+export interface DelegationProposal {
+  target_role: string;
+  instruction: string;
+  refs: number[];
+  mode?: SessionMode | null;
+  runner_node?: string | null;
+  await_result: boolean;
+  reason?: string | null;
+}
+
+export interface DelegationProposalPatch {
+  target_role?: string;
+  instruction?: string;
+  refs?: number[];
+  mode?: SessionMode;
+  runner_node?: string;
+  await_result?: boolean;
+  reason?: string;
+}
+
+export interface PendingDelegationView {
+  request_id: string;
+  conversation_id: string;
+  source: string;
+  parent_run_id?: string | null;
+  delegated_by_message_id?: number | null;
+  from_role: string;
+  proposal: DelegationProposal;
+  effective_mode: SessionMode;
+  cold_reviewer_enforced: boolean;
+  delegation_depth: number;
+  chain_id: string;
+  created_at: number;
 }

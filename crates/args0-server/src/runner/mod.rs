@@ -12,8 +12,10 @@ use anyhow::Result;
 use args0_acp::client::{PermissionDecision, PermissionRequest};
 use args0_acp::worktree::{WorktreeInfo, WorktreeStatusDetail};
 use args0_core::config::{RunnerNodeConfig, RunnerTransport};
+use args0_core::interaction::{QuestionPrompt, QuestionResponse};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -26,6 +28,16 @@ pub type PermissionCallback = Arc<
     dyn Fn(PermissionRequest) -> Pin<Box<dyn Future<Output = PermissionDecision> + Send>>
         + Send
         + Sync,
+>;
+
+pub type QuestionCallback = Arc<
+    dyn Fn(QuestionPrompt) -> Pin<Box<dyn Future<Output = QuestionResponse> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub type McpToolCallback = Arc<
+    dyn Fn(String, Value, String) -> Pin<Box<dyn Future<Output = Value> + Send>> + Send + Sync,
 >;
 
 /// Pluggable execution target (`local` hub or remote machine daemon over TCP/SSH/stdio).
@@ -43,6 +55,8 @@ pub trait RunnerNode: Send + Sync {
         cancel_rx: watch::Receiver<bool>,
         event_tx: mpsc::UnboundedSender<RunnerStreamEvent>,
         perm_handler: PermissionCallback,
+        question_handler: QuestionCallback,
+        mcp_handler: McpToolCallback,
     ) -> BoxFuture<'_, Result<RunnerDispatchOutcome>>;
 
     fn reset_session<'a>(

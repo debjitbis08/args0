@@ -8,10 +8,12 @@ import {
   Show,
 } from "solid-js";
 import AgentsPanel from "./components/AgentsPanel";
+import DelegationCard from "./components/DelegationCard";
 import DiffViewer from "./components/DiffViewer";
 import KernelPanel from "./components/KernelPanel";
 import LedgerPanel, { type LedgerPromoteDraft } from "./components/LedgerPanel";
 import OptimizerPanel from "./components/OptimizerPanel";
+import QuestionCard, { formatQaSummary } from "./components/QuestionCard";
 import ReviewConsole, { type ReviewSubTab } from "./components/ReviewConsole";
 import RoleStudio from "./components/RoleStudio";
 import RunCard from "./components/RunCard";
@@ -24,13 +26,20 @@ import {
   type ActiveRunView,
   type BackupStatusView,
   type Conversation,
+  type DelegationConfig,
+  type DelegationProposalPatch,
   type DiffFileStat,
   type DiffSummaryItem,
   type KernelStatusResponse,
+  type McpBridgeConfig,
   type Message,
   type MessageDiffResponse,
+  type PendingDelegationView,
   type PendingPermissionView,
+  type PendingQuestionView,
   type ProviderCatalog,
+  type QaInteractionRecord,
+  type QuestionPrompt,
   type Role,
   type RunnerNodeView,
   type SessionMode,
@@ -76,6 +85,21 @@ export default function App() {
   const [pendingPermissions, setPendingPermissions] = createSignal<
     PendingPermissionView[]
   >([]);
+  const [pendingQuestions, setPendingQuestions] = createSignal<
+    PendingQuestionView[]
+  >([]);
+  const [pendingDelegations, setPendingDelegations] = createSignal<
+    PendingDelegationView[]
+  >([]);
+  const [delegationConfig, setDelegationConfig] =
+    createSignal<DelegationConfig | null>(null);
+  const [mcpConfig, setMcpConfig] = createSignal<McpBridgeConfig | null>(null);
+  const [answeringQuestionKey, setAnsweringQuestionKey] = createSignal<
+    string | null
+  >(null);
+  const [turnEndAnswers, setTurnEndAnswers] = createSignal<
+    Record<string, QaInteractionRecord>
+  >({});
   const [draft, setDraft] = createSignal("");
   const [modeOverride, setModeOverride] = createSignal<"auto" | SessionMode>(
     "auto"
@@ -288,6 +312,17 @@ export default function App() {
           }
           setActiveRuns(data.active_runs ?? []);
           setPendingPermissions(data.pending_permissions ?? []);
+          setPendingQuestions(data.pending_questions ?? []);
+          setPendingDelegations(data.pending_delegations ?? []);
+          if (data.delegation_config) {
+            setDelegationConfig(data.delegation_config);
+          }
+          if (data.mcp_config) {
+            setMcpConfig(data.mcp_config);
+          }
+          if (!data.delegation_config || !data.mcp_config) {
+            void refreshDelegationConfig();
+          }
           setKernelRunning(Boolean(data.kernel_running));
           setKernelForksCount(Number(data.kernel_forks_count ?? 0));
           if (Array.isArray(data.runners)) {
@@ -503,12 +538,56 @@ export default function App() {
             prev.filter((p) => p.request_id !== data.request_id)
           );
           break;
+        case "question_request": {
+          const item = (data.question ?? data) as PendingQuestionView;
+          if (!item?.request_id) break;
+          setPendingQuestions((prev) => [
+            ...prev.filter((q) => q.request_id !== item.request_id),
+            item,
+          ]);
+          break;
+        }
+        case "question_resolved":
+          setPendingQuestions((prev) =>
+            prev.filter((q) => q.request_id !== data.request_id)
+          );
+          break;
+        case "delegation_request": {
+          const item = (data.delegation ?? data) as PendingDelegationView;
+          if (!item?.request_id) break;
+          setPendingDelegations((prev) => [
+            ...prev.filter((d) => d.request_id !== item.request_id),
+            item,
+          ]);
+          break;
+        }
+        case "delegation_resolved":
+          setPendingDelegations((prev) =>
+            prev.filter((d) => d.request_id !== data.request_id)
+          );
+          break;
+        case "delegation_config_updated":
+          if (data.delegation) setDelegationConfig(data.delegation);
+          if (data.mcp) setMcpConfig(data.mcp);
+          break;
         case "run_finished":
           setActiveRuns((prev) =>
             prev.filter((r) => r.run_id !== data.run_id)
           );
           setPendingPermissions((prev) =>
             prev.filter((p) => p.run_id !== data.run_id)
+          );
+          setPendingQuestions((prev) =>
+            prev.filter((q) => q.run_id !== data.run_id)
+          );
+          setPendingDelegations((prev) =>
+            prev.filter(
+              (d) =>
+                !(
+                  d.parent_run_id === data.run_id &&
+                  d.source === "mcp_delegate"
+                )
+            )
           );
           break;
         case "session_reset":
@@ -567,6 +646,122 @@ export default function App() {
       option_id: optionId,
       cancel,
     });
+  };
+
+  const refreshDelegationConfig = async () => {
+    try {
+      const res = await fetch("/api/delegation/config");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.delegation) setDelegationConfig(data.delegation);
+      if (data?.mcp) setMcpConfig(data.mcp);
+    } catch {
+      // ignore initial config probe failures
+    }
+  };
+
+  const respondQuestion = (
+    requestId: string,
+    selectedIds: string[],
+    selectedLabels: string[],
+    otherText: string | null,
+    cancel: boolean
+  ) => {
+    sendWs({
+      type: "respond_question",
+      request_id: requestId,
+      selected_ids: selectedIds,
+      selected_labels: selectedLabels,
+      other_text: otherText,
+      cancel,
+    });
+  };
+
+  const respondDelegation = (
+    requestId: string,
+    approve: boolean,
+    patch?: DelegationProposalPatch,
+    reason?: string
+  ) => {
+    sendWs({
+      type: "respond_delegation",
+      request_id: requestId,
+      approve,
+      patch: patch ?? null,
+      reason: reason ?? null,
+    });
+  };
+
+  const answerTurnEndQuestion = async (
+    msg: Message,
+    prompt: QuestionPrompt,
+    selectedIds: string[],
+    selectedLabels: string[],
+    otherText: string | null
+  ) => {
+    const key = `${msg.id}:${prompt.id}`;
+    setAnsweringQuestionKey(key);
+    try {
+      const res = await fetch(
+        `/api/messages/${encodeURIComponent(msg.id)}/answer-question`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            question_id: prompt.id,
+            selected_ids: selectedIds,
+            selected_labels: selectedLabels,
+            other_text: otherText,
+            dispatch_reply: true,
+          }),
+        }
+      );
+      if (!res.ok) {
+        const err = await res.text();
+        showNotice(err || `Failed to submit answer (${res.status})`);
+        return;
+      }
+      setTurnEndAnswers((prev) => ({
+        ...prev,
+        [key]: {
+          request_id: key,
+          source: "turn_end_block",
+          prompt,
+          response: {
+            status: "answered",
+            selected_ids: selectedIds,
+            selected_labels: selectedLabels,
+            other_text: otherText,
+          },
+          answered_at: Math.floor(Date.now() / 1000),
+        },
+      }));
+      showNotice(`Submitted answer to @${msg.role ?? "agent"}`);
+    } catch (e) {
+      showNotice(`Failed to send answer: ${String(e)}`);
+    } finally {
+      setAnsweringQuestionKey((cur) => (cur === key ? null : cur));
+    }
+  };
+
+  const saveDelegationConfig = async (
+    delegation: DelegationConfig,
+    mcp: McpBridgeConfig
+  ) => {
+    const res = await fetch("/api/delegation/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ delegation, mcp }),
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      showNotice(text || `Failed to save delegation policy (${res.status})`);
+      throw new Error(text || "Failed to save delegation policy");
+    }
+    const updated = await res.json();
+    setDelegationConfig(updated?.delegation ?? delegation);
+    setMcpConfig(updated?.mcp ?? mcp);
+    showNotice("Saved workbench MCP & delegation policy");
   };
 
   const resetRoleSession = (roleName: string) => {
@@ -737,6 +932,40 @@ export default function App() {
           <span class="pill muted">{gitPolicy()}</span>
           <Show when={activeRuns().length > 0}>
             <span class="pill running">{activeRuns().length} live</span>
+          </Show>
+          <Show when={pendingQuestions().length > 0}>
+            <button
+              type="button"
+              class="pill warning pill-btn"
+              onClick={() => {
+                const first = pendingQuestions()[0];
+                if (first && first.conversation_id !== activeConversationId()) {
+                  void switchConversation(first.conversation_id);
+                }
+                setTab("stream");
+              }}
+              title="Jump to pending agent question(s)"
+            >
+              {pendingQuestions().length} question
+              {pendingQuestions().length === 1 ? "" : "s"}
+            </button>
+          </Show>
+          <Show when={pendingDelegations().length > 0}>
+            <button
+              type="button"
+              class="pill accent pill-btn"
+              onClick={() => {
+                const first = pendingDelegations()[0];
+                if (first && first.conversation_id !== activeConversationId()) {
+                  void switchConversation(first.conversation_id);
+                }
+                setTab("stream");
+              }}
+              title="Jump to pending role delegation(s)"
+            >
+              {pendingDelegations().length} handoff
+              {pendingDelegations().length === 1 ? "" : "s"}
+            </button>
           </Show>
           <Show when={notice()}>
             <span class="pill">{notice()}</span>
@@ -1090,7 +1319,13 @@ export default function App() {
 
             <section class="stream" ref={streamEl}>
               <Show
-                when={messages().length > 0 || streamActiveRuns().length > 0}
+                when={
+                  messages().length > 0 ||
+                  streamActiveRuns().length > 0 ||
+                  pendingDelegations().some(
+                    (d) => d.conversation_id === activeConversationId()
+                  )
+                }
                 fallback={
                   <div class="empty">
                     <h3>No dispatches yet</h3>
@@ -1274,7 +1509,131 @@ export default function App() {
                           )}
                         </Show>
 
+                        <Show
+                          when={
+                            m.parent_run_id ||
+                            m.delegated_by_message_id ||
+                            (m.delegation_depth ?? 0) > 0 ||
+                            Boolean(m.meta?.cold_reviewer_enforced)
+                          }
+                        >
+                          <div class="provenance-row">
+                            <span class="pill provenance-pill">
+                              ↳{" "}
+                              {m.meta?.delegated_by_role
+                                ? `from @${String(m.meta.delegated_by_role)} `
+                                : "delegated "}
+                              {m.delegated_by_message_id
+                                ? `(#${m.delegated_by_message_id})`
+                                : m.parent_run_id
+                                  ? `(run ${m.parent_run_id.slice(0, 8)})`
+                                  : ""}
+                              {` · d${m.delegation_depth ?? 0}`}
+                            </span>
+                            <Show when={Boolean(m.meta?.cold_reviewer_enforced)}>
+                              <span class="pill warning">cold-review</span>
+                            </Show>
+                          </div>
+                        </Show>
+
                         <pre class="card-body">{m.content}</pre>
+
+                        <Show
+                          when={
+                            Array.isArray(m.meta?.qa_interactions) &&
+                            (m.meta?.qa_interactions as QaInteractionRecord[])
+                              .length > 0
+                          }
+                        >
+                          <div class="qa-provenance">
+                            <div class="qa-provenance-head">Answered Q&amp;A</div>
+                            <For
+                              each={
+                                m.meta?.qa_interactions as QaInteractionRecord[]
+                              }
+                            >
+                              {(qa) => (
+                                <div class="qa-provenance-item">
+                                  <span class="qa-provenance-q">
+                                    {qa.prompt.question}
+                                  </span>
+                                  <span class="qa-provenance-a">
+                                    → {formatQaSummary(qa)}
+                                  </span>
+                                </div>
+                              )}
+                            </For>
+                          </div>
+                        </Show>
+
+                        <Show
+                          when={
+                            Array.isArray(m.meta?.questions) &&
+                            (m.meta?.questions as QuestionPrompt[]).length > 0
+                          }
+                        >
+                          <div class="turn-end-questions">
+                            <For each={m.meta?.questions as QuestionPrompt[]}>
+                              {(q) => {
+                                const qKey = `${m.id}:${q.id}`;
+                                const qaList = () =>
+                                  Array.isArray(m.meta?.qa_interactions)
+                                    ? (m.meta
+                                        ?.qa_interactions as QaInteractionRecord[])
+                                    : [];
+                                const answeredRec = () =>
+                                  qaList().find(
+                                    (qa) => qa.prompt.id === q.id
+                                  ) ??
+                                  turnEndAnswers()[qKey] ??
+                                  null;
+                                return (
+                                  <QuestionCard
+                                    mode="turn-end"
+                                    prompt={q}
+                                    role={m.role ?? null}
+                                    source="turn_end"
+                                    answered={answeredRec()}
+                                    disabled={answeringQuestionKey() === qKey}
+                                    onSubmit={(
+                                      selectedIds,
+                                      selectedLabels,
+                                      otherText
+                                    ) =>
+                                      void answerTurnEndQuestion(
+                                        m,
+                                        q,
+                                        selectedIds,
+                                        selectedLabels,
+                                        otherText
+                                      )
+                                    }
+                                    onEditInComposer={(prefill) =>
+                                      setDraft((cur) =>
+                                        cur.trim() ? `${cur}\n${prefill}` : prefill
+                                      )
+                                    }
+                                  />
+                                );
+                              }}
+                            </For>
+                          </div>
+                        </Show>
+
+                        <For
+                          each={pendingDelegations().filter(
+                            (d) => d.delegated_by_message_id === m.id
+                          )}
+                        >
+                          {(delegation) => (
+                            <DelegationCard
+                              delegation={delegation}
+                              roles={roles()}
+                              runners={runners()}
+                              onRespond={respondDelegation}
+                            />
+                          )}
+                        </For>
 
                         <div class="card-actions-bar">
                           <button
@@ -1347,8 +1706,48 @@ export default function App() {
                       permissions={pendingPermissions().filter(
                         (p) => p.run_id === run.run_id
                       )}
+                      questions={pendingQuestions().filter(
+                        (q) => q.run_id === run.run_id
+                      )}
+                      delegations={pendingDelegations().filter(
+                        (d) =>
+                          d.parent_run_id === run.run_id &&
+                          d.source === "mcp_delegate"
+                      )}
+                      roles={roles()}
+                      runners={runners()}
                       onCancel={cancelRun}
                       onRespondPermission={respondPermission}
+                      onRespondQuestion={respondQuestion}
+                      onRespondDelegation={respondDelegation}
+                    />
+                  )}
+                </For>
+
+                <For
+                  each={pendingDelegations().filter(
+                    (d) =>
+                      d.conversation_id === activeConversationId() &&
+                      !(
+                        d.source === "mcp_delegate" &&
+                        streamActiveRuns().some(
+                          (r) => r.run_id === d.parent_run_id
+                        )
+                      ) &&
+                      !(
+                        d.delegated_by_message_id &&
+                        messages().some(
+                          (m) => m.id === d.delegated_by_message_id
+                        )
+                      )
+                  )}
+                >
+                  {(delegation) => (
+                    <DelegationCard
+                      delegation={delegation}
+                      roles={roles()}
+                      runners={runners()}
+                      onRespond={respondDelegation}
                     />
                   )}
                 </For>
@@ -1543,7 +1942,10 @@ export default function App() {
               configPath={configPath()}
               catalogs={catalogs()}
               runners={runners()}
+              delegationConfig={delegationConfig()}
+              mcpConfig={mcpConfig()}
               onSaveRoles={saveRoles}
+              onSaveDelegationConfig={saveDelegationConfig}
               onProbeAll={probeAllCatalogs}
               onProbeProvider={probeProviderCatalog}
               onResetSession={resetRoleSession}

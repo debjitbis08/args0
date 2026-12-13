@@ -3,7 +3,8 @@ use anyhow::{bail, Context, Result};
 use args0_acp::client::{AcpAvailability, AcpEvent, PermissionDecision, PermissionRequest};
 use args0_acp::worktree::{TurnDiff, WorktreeInfo, WorktreeStatusDetail};
 use args0_core::config::AcpCommandSpec;
-use args0_core::models::{Role, SessionMode, TokenUsage};
+use args0_core::interaction::{QuestionPrompt, QuestionResponse};
+use args0_core::models::{McpTransport, Role, SessionMode, TokenUsage};
 use args0_core::packet::ContextPacket;
 use args0_kernel::{BindingDetail, ForkInfo, PromoteBindingsResult};
 use serde::de::DeserializeOwned;
@@ -164,6 +165,12 @@ pub struct RunnerDispatchRequest {
     #[serde(default)]
     pub command_fallback: Option<AcpCommandSpec>,
     pub auto_approve: bool,
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    #[serde(default)]
+    pub mcp_transport: McpTransport,
+    #[serde(default)]
+    pub kernel_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -375,6 +382,16 @@ pub enum RunnerStreamFrame {
         request_id: String,
         request: PermissionRequest,
     },
+    QuestionRequest {
+        request_id: String,
+        prompt: QuestionPrompt,
+    },
+    McpToolCall {
+        call_id: String,
+        tool_name: String,
+        arguments: Value,
+        worktree_path: String,
+    },
     Finished(RunnerDispatchOutcome),
     Error {
         message: String,
@@ -387,6 +404,14 @@ pub enum HubStreamFrame {
     PermissionResponse {
         request_id: String,
         decision: PermissionDecision,
+    },
+    QuestionResponse {
+        request_id: String,
+        response: QuestionResponse,
+    },
+    McpToolResult {
+        call_id: String,
+        result: Value,
     },
     Cancel,
 }

@@ -130,12 +130,12 @@ pub fn extract_ledger_entries(text: &str) -> Vec<ExtractedLedgerEntry> {
 }
 
 #[derive(Debug, Clone)]
-struct FencedBlock {
-    tag: String,
-    body: String,
+pub(crate) struct FencedBlock {
+    pub(crate) tag: String,
+    pub(crate) body: String,
 }
 
-fn extract_fenced_blocks(text: &str) -> Vec<FencedBlock> {
+pub(crate) fn extract_fenced_blocks(text: &str) -> Vec<FencedBlock> {
     let mut blocks = Vec::new();
     let mut active_tag: Option<String> = None;
     let mut active_fence_len = 0usize;
@@ -175,7 +175,7 @@ fn extract_fenced_blocks(text: &str) -> Vec<FencedBlock> {
     blocks
 }
 
-fn parse_lenient_json(raw: &str) -> Option<Value> {
+pub(crate) fn parse_lenient_json(raw: &str) -> Option<Value> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -201,7 +201,7 @@ fn parse_lenient_json(raw: &str) -> Option<Value> {
     None
 }
 
-fn json_value_to_text(val: &Value) -> String {
+pub(crate) fn json_value_to_text(val: &Value) -> String {
     match val {
         Value::Null => String::new(),
         Value::String(s) => s.trim().to_string(),

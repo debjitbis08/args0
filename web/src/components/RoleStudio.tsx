@@ -4,7 +4,11 @@ import {
   toAcpProviderValue,
   type AgentConfigOption,
   type AgentModelInfo,
+  type DelegationConfig,
+  type DelegationPolicy,
   type ExternalDefaultEntry,
+  type McpBridgeConfig,
+  type McpTransport,
   type ProviderCatalog,
   type Role,
   type RunnerNodeView,
@@ -179,7 +183,13 @@ export default function RoleStudio(props: {
   configPath: string;
   catalogs: ProviderCatalog[];
   runners: RunnerNodeView[];
+  delegationConfig: DelegationConfig | null;
+  mcpConfig: McpBridgeConfig | null;
   onSaveRoles: (roles: Role[], defaultRole: string) => Promise<void>;
+  onSaveDelegationConfig: (
+    delegation: DelegationConfig,
+    mcp: McpBridgeConfig
+  ) => Promise<void>;
   onProbeAll: () => Promise<void>;
   onProbeProvider: (
     provider: string,
@@ -199,6 +209,21 @@ export default function RoleStudio(props: {
   const [overrideCatalogs, setOverrideCatalogs] = createSignal<
     Record<string, ProviderCatalog>
   >({});
+  const [draftDelegation, setDraftDelegation] = createSignal<DelegationConfig>({
+    policy: "approval-gated",
+    max_depth: 3,
+    max_chain_runs: 8,
+    max_chain_tokens: null,
+    detect_cycles: true,
+  });
+  const [draftMcp, setDraftMcp] = createSignal<McpBridgeConfig>({
+    enabled: true,
+    transport: "stdio",
+  });
+  const [policyDirty, setPolicyDirty] = createSignal(false);
+  const [policySaving, setPolicySaving] = createSignal(false);
+  const [policyErr, setPolicyErr] = createSignal<string | null>(null);
+  const [policyOk, setPolicyOk] = createSignal<string | null>(null);
 
   createEffect(() => {
     const incoming = props.roles;
@@ -208,6 +233,32 @@ export default function RoleStudio(props: {
       setDraftDefaultRole(def);
     }
   });
+
+  createEffect(() => {
+    if (!policyDirty()) {
+      if (props.delegationConfig) {
+        setDraftDelegation({ ...props.delegationConfig });
+      }
+      if (props.mcpConfig) {
+        setDraftMcp({ ...props.mcpConfig });
+      }
+    }
+  });
+
+  const handleSavePolicy = async () => {
+    setPolicySaving(true);
+    setPolicyErr(null);
+    setPolicyOk(null);
+    try {
+      await props.onSaveDelegationConfig(draftDelegation(), draftMcp());
+      setPolicyDirty(false);
+      setPolicyOk("Saved MCP & Delegation policy to config.toml");
+    } catch (err) {
+      setPolicyErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPolicySaving(false);
+    }
+  };
 
   const catalogByProvider = createMemo(() => {
     const map = new Map<string, ProviderCatalog>();
@@ -1028,6 +1079,21 @@ export default function RoleStudio(props: {
                     </Show>
 
                     <label class="field">
+                      <span>Role Class</span>
+                      <select
+                        value={role.role_class}
+                        onChange={(e) =>
+                          updateRole(idx(), {
+                            role_class: e.currentTarget.value,
+                          })
+                        }
+                      >
+                        <option value="worker">worker</option>
+                        <option value="reviewer">reviewer (cold-isolated)</option>
+                      </select>
+                    </label>
+
+                    <label class="field">
                       <span>Thread Session</span>
                       <select
                         value={role.default_mode}
@@ -1307,6 +1373,82 @@ export default function RoleStudio(props: {
                     )}
                   </Show>
 
+                  <div class="role-caps-box">
+                    <div class="role-caps-hdr">
+                      <strong>Workbench &amp; MCP Capabilities</strong>
+                      <span class="muted">
+                        Strictly gates tools exposed to @{role.name}
+                      </span>
+                    </div>
+                    <div class="role-caps-grid">
+                      <label class="checkbox-inline">
+                        <input
+                          type="checkbox"
+                          checked={role.kernel_access}
+                          onChange={(e) =>
+                            updateRole(idx(), {
+                              kernel_access: e.currentTarget.checked,
+                            })
+                          }
+                        />
+                        <span>Python COW Kernel</span>
+                      </label>
+                      <label class="checkbox-inline">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(role.can_search_records)}
+                          onChange={(e) =>
+                            updateRole(idx(), {
+                              can_search_records: e.currentTarget.checked,
+                            })
+                          }
+                        />
+                        <span>Ledger Search (FTS5)</span>
+                      </label>
+                      <label class="checkbox-inline">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(role.can_record)}
+                          onChange={(e) =>
+                            updateRole(idx(), {
+                              can_record: e.currentTarget.checked,
+                            })
+                          }
+                        />
+                        <span>Ledger Write / Auto-Record</span>
+                      </label>
+                      <label class="checkbox-inline">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(role.can_delegate)}
+                          onChange={(e) =>
+                            updateRole(idx(), {
+                              can_delegate: e.currentTarget.checked,
+                            })
+                          }
+                        />
+                        <span>Role Delegation (@Role)</span>
+                      </label>
+                    </div>
+                    <div class="mcp-tool-pills">
+                      <span class="muted">MCP tools:</span>
+                      <Show when={role.kernel_access}>
+                        <span class="pill ok-pill">kernel_*</span>
+                      </Show>
+                      <Show when={role.can_search_records}>
+                        <span class="pill ok-pill">ledger_search/get</span>
+                      </Show>
+                      <Show when={role.can_record}>
+                        <span class="pill ok-pill">ledger_record</span>
+                      </Show>
+                      <span class="pill">artifact_list/verify/link</span>
+                      <span class="pill">ask_user</span>
+                      <Show when={role.can_delegate}>
+                        <span class="pill model-pill">delegate_to_role</span>
+                      </Show>
+                    </div>
+                  </div>
+
                   <label class="field full-width">
                     <span>Standing Discipline</span>
                     <textarea
@@ -1324,6 +1466,178 @@ export default function RoleStudio(props: {
             }}
           </For>
         </div>
+      </div>
+
+      <div class="studio-section">
+        <div class="review-topbar studio-roles-hdr">
+          <div>
+            <h3>Workbench MCP &amp; Delegation Policy</h3>
+            <p class="muted studio-sub">
+              Controls per-role MCP tool injection and loop guardrails for
+              delegated handoffs.
+            </p>
+          </div>
+          <div class="studio-actions">
+            <button
+              type="button"
+              class="primary"
+              disabled={!policyDirty() || policySaving()}
+              onClick={() => void handleSavePolicy()}
+            >
+              {policySaving()
+                ? "Saving..."
+                : policyDirty()
+                  ? "Save Policy"
+                  : "Saved"}
+            </button>
+          </div>
+        </div>
+
+        <Show when={policyErr()}>
+          {(err) => <div class="banner-err">{err()}</div>}
+        </Show>
+        <Show when={policyOk()}>
+          {(ok) => <div class="banner-ok">{ok()}</div>}
+        </Show>
+
+        <article class="card policy-card">
+          <div class="field-grid">
+            <label class="field checkbox-field">
+              <span>Embedded MCP Bridge</span>
+              <div class="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={draftMcp().enabled}
+                  onChange={(e) => {
+                    setPolicyDirty(true);
+                    setPolicyOk(null);
+                    setDraftMcp((m) => ({
+                      ...m,
+                      enabled: e.currentTarget.checked,
+                    }));
+                  }}
+                />
+                <span class="muted">
+                  Inject role-scoped MCP server into ACP sessions
+                </span>
+              </div>
+            </label>
+
+            <label class="field">
+              <span>MCP Transport</span>
+              <select
+                value={draftMcp().transport}
+                onChange={(e) => {
+                  setPolicyDirty(true);
+                  setPolicyOk(null);
+                  setDraftMcp((m) => ({
+                    ...m,
+                    transport: e.currentTarget.value as McpTransport,
+                  }));
+                }}
+              >
+                <option value="stdio">stdio (args0 mcp-bridge)</option>
+                <option value="http">http (with stdio fallback)</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Delegation Policy</span>
+              <select
+                value={draftDelegation().policy}
+                onChange={(e) => {
+                  setPolicyDirty(true);
+                  setPolicyOk(null);
+                  setDraftDelegation((d) => ({
+                    ...d,
+                    policy: e.currentTarget.value as DelegationPolicy,
+                  }));
+                }}
+              >
+                <option value="approval-gated">
+                  approval-gated (confirm handoffs in UI)
+                </option>
+                <option value="auto">
+                  auto (bounded autonomous handoffs)
+                </option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Max Delegation Depth</span>
+              <input
+                type="number"
+                min="1"
+                max="16"
+                value={draftDelegation().max_depth}
+                onInput={(e) => {
+                  const val = Math.max(
+                    1,
+                    Math.min(16, Number(e.currentTarget.value) || 3)
+                  );
+                  setPolicyDirty(true);
+                  setPolicyOk(null);
+                  setDraftDelegation((d) => ({ ...d, max_depth: val }));
+                }}
+              />
+            </label>
+
+            <label class="field">
+              <span>Max Runs Per Chain</span>
+              <input
+                type="number"
+                min="1"
+                max="100"
+                value={draftDelegation().max_chain_runs}
+                onInput={(e) => {
+                  const val = Math.max(1, Number(e.currentTarget.value) || 8);
+                  setPolicyDirty(true);
+                  setPolicyOk(null);
+                  setDraftDelegation((d) => ({ ...d, max_chain_runs: val }));
+                }}
+              />
+            </label>
+
+            <label class="field">
+              <span>Max Chain Tokens (optional)</span>
+              <input
+                type="number"
+                min="0"
+                placeholder="Unlimited"
+                value={draftDelegation().max_chain_tokens ?? ""}
+                onInput={(e) => {
+                  const raw = e.currentTarget.value.trim();
+                  const val = raw ? Math.max(1, Number(raw) || 0) : null;
+                  setPolicyDirty(true);
+                  setPolicyOk(null);
+                  setDraftDelegation((d) => ({
+                    ...d,
+                    max_chain_tokens: val,
+                  }));
+                }}
+              />
+            </label>
+
+            <label class="field checkbox-field">
+              <span>Cycle Detection</span>
+              <div class="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={draftDelegation().detect_cycles}
+                  onChange={(e) => {
+                    setPolicyDirty(true);
+                    setPolicyOk(null);
+                    setDraftDelegation((d) => ({
+                      ...d,
+                      detect_cycles: e.currentTarget.checked,
+                    }));
+                  }}
+                />
+                <span class="muted">Block cyclic role handoffs</span>
+              </div>
+            </label>
+          </div>
+        </article>
       </div>
     </section>
   );

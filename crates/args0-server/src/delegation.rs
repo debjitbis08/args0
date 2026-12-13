@@ -1,0 +1,856 @@
+use crate::state::{
+    AppState, DelegationDecision, PendingDelegationAction, PendingDelegationEntry,
+    PendingDelegationView,
+};
+use anyhow::{bail, Result};
+use args0_core::config::ProjectConfig;
+use args0_core::interaction::{DelegationProposal, DelegationProvenance};
+use args0_core::models::{DelegationPolicy, Message, MessageKind, Role, RoleClass, SessionMode};
+use args0_core::parser::parse_tokens;
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use tokio::sync::{oneshot, watch};
+use uuid::Uuid;
+
+const MAX_AWAIT_RESULT_CHARS: usize = 12_000;
+
+struct PendingDelegationCleanup {
+    state: AppState,
+    request_id: String,
+    parent_run_id: Option<String>,
+}
+
+impl Drop for PendingDelegationCleanup {
+    fn drop(&mut self) {
+        let removed = self
+            .state
+            .pending_delegations
+            .lock()
+            .unwrap()
+            .remove(&self.request_id)
+            .is_some();
+        if removed {
+            self.state.broadcast_json(&json!({
+                "type": "delegation_resolved",
+                "request_id": self.request_id,
+                "parent_run_id": self.parent_run_id,
+                "status": "cancelled",
+            }));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DelegationProposalPatch {
+    #[serde(default)]
+    pub target_role: Option<String>,
+    #[serde(default)]
+    pub instruction: Option<String>,
+    #[serde(default)]
+    pub refs: Option<Vec<i64>>,
+    #[serde(default)]
+    pub mode: Option<SessionMode>,
+    #[serde(default)]
+    pub runner_node: Option<String>,
+    #[serde(default)]
+    pub await_result: Option<bool>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl DelegationProposalPatch {
+    pub fn apply_to(&self, orig: &DelegationProposal) -> DelegationProposal {
+        DelegationProposal {
+            target_role: self
+                .target_role
+                .as_deref()
+                .map(|s| s.trim().trim_start_matches('@').trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| orig.target_role.clone()),
+            instruction: self
+                .instruction
+                .as_deref()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| orig.instruction.clone()),
+            refs: self.refs.clone().unwrap_or_else(|| orig.refs.clone()),
+            mode: self.mode.clone().or_else(|| orig.mode.clone()),
+            runner_node: match &self.runner_node {
+                Some(rn) => {
+                    let trimmed = rn.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                None => orig.runner_node.clone(),
+            },
+            await_result: self.await_result.unwrap_or(orig.await_result),
+            reason: self.reason.clone().or_else(|| orig.reason.clone()),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ValidatedDelegation {
+    pub target_role: Role,
+    pub effective_mode: SessionMode,
+    pub cold_reviewer_enforced: bool,
+    pub refs: Vec<i64>,
+    pub runner_override: Option<String>,
+    pub child_provenance: DelegationProvenance,
+    pub proposal: DelegationProposal,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn validate_delegation(
+    state: &AppState,
+    cfg: &ProjectConfig,
+    from_role: &Role,
+    parent_provenance: &DelegationProvenance,
+    parent_run_id: &str,
+    delegated_by_message_id: Option<i64>,
+    raw_proposal: &DelegationProposal,
+    is_awaiting: bool,
+) -> Result<ValidatedDelegation> {
+    if !from_role.can_delegate {
+        bail!("Role @{} does not have `can_delegate` enabled", from_role.name);
+    }
+
+    let clean_target_name = raw_proposal
+        .target_role
+        .trim()
+        .trim_start_matches('@')
+        .trim();
+    if clean_target_name.is_empty() {
+        bail!("target_role cannot be empty");
+    }
+
+    let target_role = cfg
+        .roles
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case(clean_target_name))
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Unknown target role `@{clean_target_name}`"))?;
+
+    let instruction = raw_proposal.instruction.trim().to_string();
+    if instruction.is_empty() {
+        bail!("delegation instruction cannot be empty");
+    }
+
+    let chain_id = parent_provenance
+        .chain_id
+        .clone()
+        .unwrap_or_else(|| parent_run_id.to_string());
+    let next_depth = parent_provenance.delegation_depth + 1;
+    if next_depth > cfg.delegation.max_depth {
+        bail!(
+            "Delegation max depth ({}) exceeded at depth {next_depth}",
+            cfg.delegation.max_depth
+        );
+    }
+
+    let mut ancestors = parent_provenance.ancestor_roles.clone();
+    if !ancestors
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(&from_role.name))
+    {
+        ancestors.push(from_role.name.clone());
+    }
+    if cfg.delegation.detect_cycles
+        && ancestors
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&target_role.name))
+    {
+        let chain_disp = ancestors
+            .iter()
+            .map(|r| format!("@{r}"))
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        bail!(
+            "Delegation cycle detected: {chain_disp} -> @{}",
+            target_role.name
+        );
+    }
+
+    // Cold-reviewer invariant: delegating to a reviewer role or fresh role
+    // always starts an isolated cold session with only explicitly cited #ID refs.
+    let cold_reviewer_enforced = target_role.role_class == RoleClass::Reviewer
+        || target_role.default_mode == SessionMode::Fresh;
+    let effective_mode = if cold_reviewer_enforced {
+        SessionMode::Fresh
+    } else {
+        raw_proposal
+            .mode
+            .clone()
+            .unwrap_or_else(|| target_role.default_mode.clone())
+    };
+
+    if is_awaiting
+        && effective_mode == SessionMode::Continue
+        && ancestors
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&target_role.name))
+    {
+        bail!(
+            "Cannot await delegation to ancestor @{} in `continue` mode (would deadlock session)",
+            target_role.name
+        );
+    }
+
+    let (completed_runs, completed_tokens) = state.store.chain_usage_totals(&chain_id)?;
+    let in_flight = state.in_flight_chain_runs(&chain_id);
+    if cfg.delegation.max_chain_runs > 0
+        && completed_runs + in_flight >= cfg.delegation.max_chain_runs
+    {
+        bail!(
+            "Delegation chain run cap ({}) reached (completed={completed_runs}, in_flight={in_flight})",
+            cfg.delegation.max_chain_runs
+        );
+    }
+    if let Some(max_tok) = cfg.delegation.max_chain_tokens {
+        if max_tok > 0 && completed_tokens >= max_tok {
+            bail!(
+                "Delegation chain token cap ({max_tok}) reached (used={completed_tokens})"
+            );
+        }
+    }
+
+    let mut refs = raw_proposal.refs.clone();
+    for r in parse_tokens(&instruction).refs {
+        if !refs.contains(&r) {
+            refs.push(r);
+        }
+    }
+
+    let runner_override = raw_proposal
+        .runner_node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let mut child_ancestors = ancestors;
+    child_ancestors.push(target_role.name.clone());
+
+    let mut proposal = raw_proposal.clone();
+    proposal.target_role = target_role.name.clone();
+    proposal.instruction = instruction;
+    proposal.refs = refs.clone();
+    proposal.mode = Some(effective_mode.clone());
+    proposal.runner_node = runner_override.clone();
+
+    Ok(ValidatedDelegation {
+        target_role,
+        effective_mode,
+        cold_reviewer_enforced,
+        refs,
+        runner_override,
+        child_provenance: DelegationProvenance {
+            chain_id: Some(chain_id),
+            parent_run_id: Some(parent_run_id.to_string()),
+            delegated_by_message_id,
+            delegated_by_role: Some(from_role.name.clone()),
+            delegation_depth: next_depth,
+            ancestor_roles: child_ancestors,
+        },
+        proposal,
+    })
+}
+
+pub async fn request_mcp_delegation(
+    state: &AppState,
+    conversation_id: &str,
+    from_role: &Role,
+    parent_provenance: &DelegationProvenance,
+    parent_run_id: &str,
+    proposal: DelegationProposal,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<Value> {
+    let cfg = state.config_snapshot();
+    let mut validated = validate_delegation(
+        state,
+        &cfg,
+        from_role,
+        parent_provenance,
+        parent_run_id,
+        None,
+        &proposal,
+        proposal.await_result,
+    )?;
+
+    if cfg.delegation.policy == DelegationPolicy::ApprovalGated {
+        let request_id = Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        let view = PendingDelegationView {
+            request_id: request_id.clone(),
+            conversation_id: conversation_id.to_string(),
+            source: "mcp_delegate".into(),
+            parent_run_id: Some(parent_run_id.to_string()),
+            delegated_by_message_id: None,
+            from_role: from_role.name.clone(),
+            proposal: validated.proposal.clone(),
+            effective_mode: validated.effective_mode.clone(),
+            cold_reviewer_enforced: validated.cold_reviewer_enforced,
+            delegation_depth: validated.child_provenance.delegation_depth,
+            chain_id: validated
+                .child_provenance
+                .chain_id
+                .clone()
+                .unwrap_or_else(|| parent_run_id.to_string()),
+            created_at: Utc::now().timestamp(),
+        };
+
+        state.pending_delegations.lock().unwrap().insert(
+            request_id.clone(),
+            PendingDelegationEntry {
+                view: view.clone(),
+                action: PendingDelegationAction::McpAwait(tx),
+            },
+        );
+        let _cleanup = PendingDelegationCleanup {
+            state: state.clone(),
+            request_id: request_id.clone(),
+            parent_run_id: Some(parent_run_id.to_string()),
+        };
+
+        state.broadcast_json(&json!({
+            "type": "delegation_request",
+            "delegation": view,
+        }));
+
+        let decision = if *cancel_rx.borrow() {
+            DelegationDecision::Rejected {
+                reason: Some("Parent run cancelled".into()),
+            }
+        } else {
+            tokio::select! {
+                res = rx => res.unwrap_or(DelegationDecision::Rejected {
+                    reason: Some("Delegation cancelled".into()),
+                }),
+                changed = cancel_rx.changed() => {
+                    if changed.is_ok() && *cancel_rx.borrow() {
+                        DelegationDecision::Rejected {
+                            reason: Some("Parent run cancelled".into()),
+                        }
+                    } else {
+                        DelegationDecision::Rejected {
+                            reason: Some("Delegation cancelled".into()),
+                        }
+                    }
+                }
+            }
+        };
+
+        match decision {
+            DelegationDecision::Rejected { reason } => {
+                return Ok(json!({
+                    "status": "rejected",
+                    "target_role": validated.target_role.name,
+                    "reason": reason.unwrap_or_else(|| "Rejected by user".into()),
+                }));
+            }
+            DelegationDecision::Approved { proposal: edited } => {
+                let latest_cfg = state.config_snapshot();
+                validated = validate_delegation(
+                    state,
+                    &latest_cfg,
+                    from_role,
+                    parent_provenance,
+                    parent_run_id,
+                    None,
+                    &edited,
+                    edited.await_result,
+                )?;
+            }
+        }
+    }
+
+    execute_validated_delegation(
+        state,
+        conversation_id,
+        validated,
+        "mcp_delegate",
+        Some(cancel_rx),
+    )
+    .await
+}
+
+pub async fn execute_validated_delegation(
+    state: &AppState,
+    conversation_id: &str,
+    validated: ValidatedDelegation,
+    source: &str,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<Value> {
+    let mut inv_meta = HashMap::new();
+    if let Some(ref pid) = validated.child_provenance.parent_run_id {
+        inv_meta.insert("parent_run_id".into(), Value::String(pid.clone()));
+    }
+    if let Some(mid) = validated.child_provenance.delegated_by_message_id {
+        inv_meta.insert("delegated_by_message_id".into(), Value::from(mid));
+    }
+    if let Some(ref by_role) = validated.child_provenance.delegated_by_role {
+        inv_meta.insert("delegated_by_role".into(), Value::String(by_role.clone()));
+    }
+    inv_meta.insert(
+        "delegation_depth".into(),
+        Value::from(validated.child_provenance.delegation_depth as u64),
+    );
+    if let Some(ref cid) = validated.child_provenance.chain_id {
+        inv_meta.insert("chain_id".into(), Value::String(cid.clone()));
+    }
+    inv_meta.insert(
+        "cold_reviewer_enforced".into(),
+        Value::Bool(validated.cold_reviewer_enforced),
+    );
+    inv_meta.insert("delegation_source".into(), Value::String(source.to_string()));
+    if let Some(ref reason) = validated.proposal.reason {
+        inv_meta.insert("delegation_reason".into(), Value::String(reason.clone()));
+    }
+
+    let child_inv = state.store.insert_message(
+        conversation_id,
+        MessageKind::Invocation,
+        Some(&validated.target_role.name),
+        &validated.proposal.instruction,
+        &validated.refs,
+        None,
+        None,
+        None,
+        &inv_meta,
+    )?;
+    state.broadcast_json(&json!({
+        "type": "message",
+        "message": child_inv,
+    }));
+
+    if let Some(ref parent_run_id) = validated.child_provenance.parent_run_id {
+        if validated.child_provenance.delegated_by_message_id.is_none() {
+            if let Some(run) = state.active_runs.lock().unwrap().get_mut(parent_run_id) {
+                run.child_message_ids.push(child_inv.id);
+            }
+        }
+    }
+
+    let child_run_id = Uuid::new_v4().to_string();
+
+    if validated.proposal.await_result {
+        let mut child_fut = crate::dispatch::run_role_dispatch_with_provenance(
+            state.clone(),
+            conversation_id.to_string(),
+            child_inv.id,
+            validated.target_role.clone(),
+            validated.proposal.instruction.clone(),
+            validated.refs.clone(),
+            Some(validated.effective_mode.clone()),
+            validated.runner_override.clone(),
+            validated.child_provenance.clone(),
+            Some(child_run_id.clone()),
+        );
+
+        let child_msg = if let Some(mut parent_cancel) = cancel_rx {
+            let mut cancel_forwarded = false;
+            loop {
+                tokio::select! {
+                    msg = &mut child_fut => break msg,
+                    changed = parent_cancel.changed(), if !cancel_forwarded => {
+                        if changed.is_err() || *parent_cancel.borrow() {
+                            cancel_forwarded = true;
+                            state.cancel_active_run(&child_run_id);
+                        }
+                    }
+                }
+            }
+        } else {
+            child_fut.await
+        };
+
+        let Some(msg) = child_msg else {
+            bail!(
+                "Delegated run for @{} produced no result message",
+                validated.target_role.name
+            );
+        };
+
+        if let Some(ref parent_run_id) = validated.child_provenance.parent_run_id {
+            if validated.child_provenance.delegated_by_message_id.is_none() {
+                let mut runs = state.active_runs.lock().unwrap();
+                if let Some(run) = runs.get_mut(parent_run_id) {
+                    run.child_message_ids.push(msg.id);
+                    run.delegations.push(json!({
+                        "target_role": validated.target_role.name,
+                        "invocation_id": child_inv.id,
+                        "child_message_id": msg.id,
+                        "status": "completed",
+                        "delegation_depth": validated.child_provenance.delegation_depth,
+                        "cold_reviewer_enforced": validated.cold_reviewer_enforced,
+                    }));
+                }
+            }
+        }
+
+        let content_bounded = truncate_utf8(&msg.content, MAX_AWAIT_RESULT_CHARS);
+        return Ok(json!({
+            "status": "completed",
+            "target_role": validated.target_role.name,
+            "invocation_id": child_inv.id,
+            "child_message_id": msg.id,
+            "content": content_bounded,
+            "verdict": msg.verdict,
+            "diff_summary": msg.diff_blob.as_ref().map(|_| json!({
+                "files": msg.meta.get("diff_files"),
+                "additions": msg.meta.get("diff_additions"),
+                "deletions": msg.meta.get("diff_deletions"),
+            })),
+            "delegation_depth": validated.child_provenance.delegation_depth,
+            "cold_reviewer_enforced": validated.cold_reviewer_enforced,
+        }));
+    }
+
+    if let Some(ref parent_run_id) = validated.child_provenance.parent_run_id {
+        if validated.child_provenance.delegated_by_message_id.is_none() {
+            let mut runs = state.active_runs.lock().unwrap();
+            if let Some(run) = runs.get_mut(parent_run_id) {
+                run.delegations.push(json!({
+                    "target_role": validated.target_role.name,
+                    "invocation_id": child_inv.id,
+                    "status": "queued",
+                    "delegation_depth": validated.child_provenance.delegation_depth,
+                    "cold_reviewer_enforced": validated.cold_reviewer_enforced,
+                }));
+            }
+        }
+    }
+
+    let st = state.clone();
+    let conv = conversation_id.to_string();
+    let role = validated.target_role.clone();
+    let instr = validated.proposal.instruction.clone();
+    let refs = validated.refs.clone();
+    let eff_mode = validated.effective_mode.clone();
+    let runner_ov = validated.runner_override.clone();
+    let child_prov = validated.child_provenance.clone();
+    let inv_id = child_inv.id;
+    let parent_run_for_patch = validated.child_provenance.parent_run_id.clone();
+
+    tokio::spawn(async move {
+        let child_res = crate::dispatch::run_role_dispatch_with_provenance(
+            st.clone(),
+            conv,
+            inv_id,
+            role,
+            instr,
+            refs,
+            Some(eff_mode),
+            runner_ov,
+            child_prov,
+            Some(child_run_id),
+        )
+        .await;
+
+        if let (Some(child_msg), Some(parent_rid)) = (child_res, parent_run_for_patch) {
+            // If the parent finished before this background child finished, read the parent's
+            // persisted message ID via invocation or active_runs.
+            let already_linked = child_msg.delegated_by_message_id.is_some();
+            if !already_linked {
+                let parent_still_active = {
+                    let mut runs = st.active_runs.lock().unwrap();
+                    if let Some(run) = runs.get_mut(&parent_rid) {
+                        run.child_message_ids.push(child_msg.id);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !parent_still_active {
+                    if let Ok(Some(inv_loaded)) = st.store.get_message(inv_id) {
+                        if let Some(parent_mid) = inv_loaded.delegated_by_message_id {
+                            if let Ok(Some(patched)) =
+                                st.store.update_delegated_by_message(child_msg.id, parent_mid)
+                            {
+                                st.broadcast_json(&json!({
+                                    "type": "message_updated",
+                                    "message": patched,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(json!({
+        "status": "queued",
+        "target_role": validated.target_role.name,
+        "invocation_id": child_inv.id,
+        "delegation_depth": validated.child_provenance.delegation_depth,
+        "cold_reviewer_enforced": validated.cold_reviewer_enforced,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn handle_turn_end_delegations(
+    state: &AppState,
+    cfg: &ProjectConfig,
+    conversation_id: &str,
+    parent_msg: &Message,
+    from_role: &Role,
+    parent_run_id: &str,
+    parent_provenance: &DelegationProvenance,
+    proposals: Vec<DelegationProposal>,
+) {
+    if proposals.is_empty() {
+        return;
+    }
+
+    let mut errors: Vec<Value> = Vec::new();
+    let mut auto_to_spawn: Vec<ValidatedDelegation> = Vec::new();
+
+    for raw in proposals {
+        match validate_delegation(
+            state,
+            cfg,
+            from_role,
+            parent_provenance,
+            parent_run_id,
+            Some(parent_msg.id),
+            &raw,
+            false,
+        ) {
+            Ok(mut validated) => {
+                validated.proposal.await_result = false;
+                if cfg.delegation.policy == DelegationPolicy::Auto {
+                    auto_to_spawn.push(validated);
+                } else {
+                    let request_id = Uuid::new_v4().to_string();
+                    let view = PendingDelegationView {
+                        request_id: request_id.clone(),
+                        conversation_id: conversation_id.to_string(),
+                        source: "turn_end_block".into(),
+                        parent_run_id: Some(parent_run_id.to_string()),
+                        delegated_by_message_id: Some(parent_msg.id),
+                        from_role: from_role.name.clone(),
+                        proposal: validated.proposal.clone(),
+                        effective_mode: validated.effective_mode.clone(),
+                        cold_reviewer_enforced: validated.cold_reviewer_enforced,
+                        delegation_depth: validated.child_provenance.delegation_depth,
+                        chain_id: validated
+                            .child_provenance
+                            .chain_id
+                            .clone()
+                            .unwrap_or_else(|| parent_run_id.to_string()),
+                        created_at: Utc::now().timestamp(),
+                    };
+                    state.pending_delegations.lock().unwrap().insert(
+                        request_id.clone(),
+                        PendingDelegationEntry {
+                            view: view.clone(),
+                            action: PendingDelegationAction::TurnEndSpawn {
+                                from_role: from_role.clone(),
+                                provenance: parent_provenance.clone(),
+                            },
+                        },
+                    );
+                    state.broadcast_json(&json!({
+                        "type": "delegation_request",
+                        "delegation": view,
+                    }));
+                }
+            }
+            Err(err) => {
+                errors.push(json!({
+                    "target_role": raw.target_role,
+                    "error": err.to_string(),
+                }));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        let mut patch = HashMap::new();
+        patch.insert("delegation_errors".into(), Value::Array(errors));
+        if let Ok(Some(updated)) = state.store.merge_message_meta(parent_msg.id, &patch) {
+            state.broadcast_json(&json!({
+                "type": "message_updated",
+                "message": updated,
+            }));
+        }
+    }
+
+    for validated in auto_to_spawn {
+        let st = state.clone();
+        let conv = conversation_id.to_string();
+        let parent_id = parent_msg.id;
+        tokio::spawn(async move {
+            if let Err(err) =
+                execute_validated_delegation(&st, &conv, validated, "turn_end_block", None).await
+            {
+                tracing::warn!(parent_message_id = parent_id, error = %err, "Auto turn-end delegation failed");
+            }
+        });
+    }
+}
+
+pub async fn resolve_pending_delegation(
+    state: &AppState,
+    request_id: &str,
+    approve: bool,
+    patch: Option<DelegationProposalPatch>,
+    reason: Option<String>,
+) -> Result<Value> {
+    let entry = state
+        .pending_delegations
+        .lock()
+        .unwrap()
+        .remove(request_id)
+        .ok_or_else(|| anyhow::anyhow!("Pending delegation `{request_id}` not found"))?;
+
+    let view = entry.view;
+    match entry.action {
+        PendingDelegationAction::McpAwait(tx) => {
+            let decision = if approve {
+                let merged = match patch {
+                    Some(ref p) => p.apply_to(&view.proposal),
+                    None => view.proposal.clone(),
+                };
+                DelegationDecision::Approved { proposal: merged }
+            } else {
+                DelegationDecision::Rejected {
+                    reason: reason.clone(),
+                }
+            };
+            let status_str = if approve { "approved" } else { "rejected" };
+            let _ = tx.send(decision);
+            state.broadcast_json(&json!({
+                "type": "delegation_resolved",
+                "request_id": request_id,
+                "parent_run_id": view.parent_run_id,
+                "delegated_by_message_id": view.delegated_by_message_id,
+                "status": status_str,
+            }));
+            Ok(json!({
+                "request_id": request_id,
+                "status": status_str,
+            }))
+        }
+        PendingDelegationAction::TurnEndSpawn {
+            from_role,
+            provenance,
+        } => {
+            if !approve {
+                if let Some(parent_mid) = view.delegated_by_message_id {
+                    append_parent_delegation_record(
+                        state,
+                        parent_mid,
+                        json!({
+                            "request_id": request_id,
+                            "target_role": view.proposal.target_role,
+                            "status": "rejected",
+                            "reason": reason,
+                        }),
+                    );
+                }
+                state.broadcast_json(&json!({
+                    "type": "delegation_resolved",
+                    "request_id": request_id,
+                    "parent_run_id": view.parent_run_id,
+                    "delegated_by_message_id": view.delegated_by_message_id,
+                    "status": "rejected",
+                }));
+                return Ok(json!({
+                    "request_id": request_id,
+                    "status": "rejected",
+                }));
+            }
+
+            let merged = match patch {
+                Some(ref p) => p.apply_to(&view.proposal),
+                None => view.proposal.clone(),
+            };
+            let cfg = state.config_snapshot();
+            let parent_run_id = view
+                .parent_run_id
+                .clone()
+                .unwrap_or_else(|| request_id.to_string());
+            let mut validated = validate_delegation(
+                state,
+                &cfg,
+                &from_role,
+                &provenance,
+                &parent_run_id,
+                view.delegated_by_message_id,
+                &merged,
+                false,
+            )?;
+            validated.proposal.await_result = false;
+
+            let exec_res = execute_validated_delegation(
+                state,
+                &view.conversation_id,
+                validated,
+                "turn_end_block",
+                None,
+            )
+            .await?;
+
+            if let Some(parent_mid) = view.delegated_by_message_id {
+                let mut rec = exec_res.clone();
+                if let Some(obj) = rec.as_object_mut() {
+                    obj.insert("request_id".into(), Value::String(request_id.to_string()));
+                    obj.insert("status".into(), Value::String("approved".into()));
+                }
+                append_parent_delegation_record(state, parent_mid, rec);
+            }
+
+            state.broadcast_json(&json!({
+                "type": "delegation_resolved",
+                "request_id": request_id,
+                "parent_run_id": view.parent_run_id,
+                "delegated_by_message_id": view.delegated_by_message_id,
+                "status": "approved",
+            }));
+            Ok(exec_res)
+        }
+    }
+}
+
+fn append_parent_delegation_record(state: &AppState, parent_message_id: i64, record: Value) {
+    let Ok(Some(msg)) = state.store.get_message(parent_message_id) else {
+        return;
+    };
+    let mut list = msg
+        .meta
+        .get("delegations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    list.push(record);
+    let mut patch = HashMap::new();
+    patch.insert("delegations".into(), Value::Array(list));
+    if let Ok(Some(updated)) = state.store.merge_message_meta(parent_message_id, &patch) {
+        state.broadcast_json(&json!({
+            "type": "message_updated",
+            "message": updated,
+        }));
+    }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n... [truncated; {} bytes total]",
+        &s[..end],
+        s.len()
+    )
+}

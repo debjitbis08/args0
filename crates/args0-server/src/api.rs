@@ -1,4 +1,5 @@
 use crate::backup::BackupStatusView;
+use crate::delegation::{resolve_pending_delegation, DelegationProposalPatch};
 use crate::dispatch::spawn_dispatch;
 use crate::kernel::{
     record_cell_to_store, record_promote_to_store, CreateForkRequest, KernelExecRequest,
@@ -6,7 +7,7 @@ use crate::kernel::{
 };
 use crate::runner::protocol::{RunnerKernelOp, RunnerKernelReply, RunnerNodeStatus};
 use crate::runner::{RunnerNode, RunnerNodeView};
-use crate::state::AppState;
+use crate::state::{AppState, PendingDelegationView, PendingQuestionView};
 use args0_acp::client::{
     binary_exists, detect_native_cli, probe_provider_catalog, resolve_effective_command,
     AcpAvailability, PermissionDecision, ProviderCatalog,
@@ -23,8 +24,11 @@ use args0_acp::worktree::{
     CommitResult, DiffFileStat, PromoteMode, PromoteResult, WorktreeInfo, WorktreeStatusDetail,
 };
 use args0_core::config::{
-    external_data_dir, validate_runner_id, AcpCommandSpec, AcpConfig, OptimizerConfig,
-    RunnerNodeConfig, RunnerTransport,
+    external_data_dir, validate_runner_id, AcpCommandSpec, AcpConfig, DelegationConfig,
+    McpBridgeConfig, OptimizerConfig, RunnerNodeConfig, RunnerTransport,
+};
+use args0_core::interaction::{
+    format_question_response_summary, QaInteractionRecord, QuestionPrompt, QuestionResponse,
 };
 use args0_core::models::{
     AcpProvider, ArtifactManifest, Conversation, Message, MessageKind, Role, SessionMode, Turn,
@@ -374,6 +378,25 @@ enum ClientEvent {
         #[serde(default)]
         cancel: bool,
     },
+    RespondQuestion {
+        request_id: String,
+        #[serde(default)]
+        selected_ids: Vec<String>,
+        #[serde(default)]
+        selected_labels: Vec<String>,
+        #[serde(default)]
+        other_text: Option<String>,
+        #[serde(default)]
+        cancel: bool,
+    },
+    RespondDelegation {
+        request_id: String,
+        approve: bool,
+        #[serde(default)]
+        patch: Option<DelegationProposalPatch>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     ResetSession {
         conversation_id: String,
         role: String,
@@ -469,6 +492,24 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/runners/{id}/reset-session",
             post(runner_reset_session_api),
+        )
+        .route("/api/questions", get(list_questions_api))
+        .route(
+            "/api/questions/{request_id}/respond",
+            post(respond_question_api),
+        )
+        .route(
+            "/api/messages/{id}/answer-question",
+            post(answer_message_question_api),
+        )
+        .route("/api/delegations", get(list_delegations_api))
+        .route(
+            "/api/delegations/{request_id}/respond",
+            post(respond_delegation_api),
+        )
+        .route(
+            "/api/delegation/config",
+            get(get_delegation_config_api).put(update_delegation_config_api),
         )
         .route("/ws", get(ws_handler))
         .layer(CorsLayer::permissive())
@@ -1895,6 +1936,10 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         "messages": state.store.list_messages(Some("main"), 200).unwrap_or_default(),
         "active_runs": state.snapshot_active_runs(),
         "pending_permissions": state.snapshot_pending_permissions(),
+        "pending_questions": state.snapshot_pending_questions(),
+        "pending_delegations": state.snapshot_pending_delegations(),
+        "delegation_config": cfg.delegation,
+        "mcp_config": cfg.mcp,
         "kernel_running": kernel_running,
         "kernel_forks_count": kernel_forks_count,
         "runners": runners,
@@ -2008,6 +2053,37 @@ async fn handle_client_event(evt: ClientEvent, state: &AppState) {
                 }));
             }
         }
+        ClientEvent::RespondQuestion {
+            request_id,
+            selected_ids,
+            selected_labels,
+            other_text,
+            cancel,
+        } => {
+            let _ = resolve_pending_question(
+                state,
+                &request_id,
+                selected_ids,
+                selected_labels,
+                other_text,
+                cancel,
+            );
+        }
+        ClientEvent::RespondDelegation {
+            request_id,
+            approve,
+            patch,
+            reason,
+        } => {
+            let st = state.clone();
+            tokio::spawn(async move {
+                if let Err(err) =
+                    resolve_pending_delegation(&st, &request_id, approve, patch, reason).await
+                {
+                    tracing::warn!(request_id = %request_id, error = %err, "Failed resolving delegation via WS");
+                }
+            });
+        }
         ClientEvent::ResetSession {
             conversation_id,
             role,
@@ -2060,13 +2136,13 @@ struct KernelInspectQuery {
     node: Option<String>,
 }
 
-fn resolve_remote_node(node: Option<&str>) -> Option<String> {
+pub(crate) fn resolve_remote_node(node: Option<&str>) -> Option<String> {
     node.map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
         .map(ToString::to_string)
 }
 
-async fn remote_kernel_op(
+pub(crate) async fn remote_kernel_op(
     state: &AppState,
     node_id: &str,
     op: RunnerKernelOp,
@@ -2083,7 +2159,7 @@ async fn remote_kernel_op(
         .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))
 }
 
-async fn broadcast_remote_kernel_status(state: &AppState, node_id: &str) {
+pub(crate) async fn broadcast_remote_kernel_status(state: &AppState, node_id: &str) {
     if let Ok(RunnerKernelReply::Status(mut st)) =
         remote_kernel_op(state, node_id, RunnerKernelOp::Status).await
     {
@@ -3777,4 +3853,327 @@ async fn runner_reset_session_api(
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// M5: Interactive Questions, Turn-End Prompts & Guarded Role Delegation API
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct RespondQuestionRequest {
+    #[serde(default)]
+    selected_ids: Vec<String>,
+    #[serde(default)]
+    selected_labels: Vec<String>,
+    #[serde(default)]
+    other_text: Option<String>,
+    #[serde(default)]
+    cancel: bool,
+}
+
+#[derive(Deserialize)]
+struct AnswerMessageQuestionRequest {
+    #[serde(default)]
+    question_id: Option<String>,
+    #[serde(default)]
+    selected_ids: Vec<String>,
+    #[serde(default)]
+    selected_labels: Vec<String>,
+    #[serde(default)]
+    other_text: Option<String>,
+    #[serde(default = "default_true")]
+    dispatch_reply: bool,
+    #[serde(default)]
+    target_role: Option<String>,
+    #[serde(default)]
+    conversation_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RespondDelegationRequest {
+    approve: bool,
+    #[serde(default)]
+    patch: Option<DelegationProposalPatch>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DelegationConfigPayload {
+    delegation: DelegationConfig,
+    #[serde(default)]
+    mcp: Option<McpBridgeConfig>,
+}
+
+fn resolve_pending_question(
+    state: &AppState,
+    request_id: &str,
+    selected_ids: Vec<String>,
+    selected_labels: Vec<String>,
+    other_text: Option<String>,
+    cancel: bool,
+) -> Result<Value, (StatusCode, String)> {
+    let entry = state
+        .pending_questions
+        .lock()
+        .unwrap()
+        .remove(request_id)
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("pending question `{request_id}` not found"),
+            )
+        })?;
+
+    let run_id = entry.view.run_id.clone();
+    let prompt = entry.view.prompt.clone();
+    let response = if cancel {
+        QuestionResponse::Cancelled
+    } else {
+        let mut resolved_labels = selected_labels;
+        if resolved_labels.is_empty() && !selected_ids.is_empty() {
+            for id in &selected_ids {
+                if let Some(opt) = prompt.options.iter().find(|o| o.id == *id) {
+                    resolved_labels.push(opt.label.clone());
+                } else {
+                    resolved_labels.push(id.clone());
+                }
+            }
+        }
+        let clean_other = normalize_opt_str(other_text);
+        QuestionResponse::Answered {
+            selected_ids,
+            selected_labels: resolved_labels,
+            other_text: clean_other,
+        }
+    };
+
+    let summary = format_question_response_summary(&prompt, &response);
+    let _ = entry.tx.send(response.clone());
+    state.broadcast_json(&serde_json::json!({
+        "type": "question_resolved",
+        "request_id": request_id,
+        "run_id": run_id,
+    }));
+
+    Ok(serde_json::json!({
+        "request_id": request_id,
+        "status": if cancel { "cancelled" } else { "answered" },
+        "summary": summary,
+    }))
+}
+
+async fn list_questions_api(State(state): State<AppState>) -> Json<Vec<PendingQuestionView>> {
+    Json(state.snapshot_pending_questions())
+}
+
+async fn respond_question_api(
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+    Json(req): Json<RespondQuestionRequest>,
+) -> impl IntoResponse {
+    match resolve_pending_question(
+        &state,
+        &request_id,
+        req.selected_ids,
+        req.selected_labels,
+        req.other_text,
+        req.cancel,
+    ) {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn answer_message_question_api(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<AnswerMessageQuestionRequest>,
+) -> impl IntoResponse {
+    let Ok(Some(msg)) = state.store.get_message(id) else {
+        return (StatusCode::NOT_FOUND, format!("message #{id} not found")).into_response();
+    };
+
+    let prompts: Vec<QuestionPrompt> = msg
+        .meta
+        .get("questions")
+        .and_then(|v| serde_json::from_value::<Vec<QuestionPrompt>>(v.clone()).ok())
+        .unwrap_or_default();
+
+    let prompt = req
+        .question_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|qid| prompts.iter().find(|p| p.id == qid).cloned())
+        .or_else(|| prompts.first().cloned())
+        .unwrap_or_else(|| QuestionPrompt {
+            id: req
+                .question_id
+                .clone()
+                .unwrap_or_else(|| "q1".to_string()),
+            question: format!("Follow-up choice on #{id}"),
+            context: None,
+            options: Vec::new(),
+            multi_select: false,
+            allow_other: true,
+            other_placeholder: None,
+        });
+
+    let mut resolved_labels = req.selected_labels;
+    if resolved_labels.is_empty() && !req.selected_ids.is_empty() {
+        for sid in &req.selected_ids {
+            if let Some(opt) = prompt.options.iter().find(|o| o.id == *sid) {
+                resolved_labels.push(opt.label.clone());
+            } else {
+                resolved_labels.push(sid.clone());
+            }
+        }
+    }
+    let clean_other = normalize_opt_str(req.other_text);
+    if req.selected_ids.is_empty() && resolved_labels.is_empty() && clean_other.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "select at least one option or enter custom response text",
+        )
+            .into_response();
+    }
+
+    let response = QuestionResponse::Answered {
+        selected_ids: req.selected_ids,
+        selected_labels: resolved_labels,
+        other_text: clean_other,
+    };
+    let summary = format_question_response_summary(&prompt, &response);
+    let record = QaInteractionRecord {
+        request_id: format!("turn-end-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+        source: "turn_end_block".into(),
+        prompt: prompt.clone(),
+        response,
+        answered_at: Utc::now().timestamp(),
+    };
+
+    let mut existing_qa: Vec<QaInteractionRecord> = msg
+        .meta
+        .get("qa_interactions")
+        .and_then(|v| serde_json::from_value::<Vec<QaInteractionRecord>>(v.clone()).ok())
+        .unwrap_or_default();
+    existing_qa.push(record);
+
+    let mut patch = HashMap::new();
+    if let Ok(val) = serde_json::to_value(&existing_qa) {
+        patch.insert("qa_interactions".into(), val);
+    }
+
+    let updated = match state.store.merge_message_meta(id, &patch) {
+        Ok(Some(u)) => {
+            state.broadcast_json(&serde_json::json!({
+                "type": "message_updated",
+                "message": u,
+            }));
+            u
+        }
+        Ok(None) => return (StatusCode::NOT_FOUND, format!("message #{id} not found")).into_response(),
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+
+    if req.dispatch_reply {
+        let cfg = state.config_snapshot();
+        let target_role = normalize_opt_str(req.target_role)
+            .or_else(|| msg.role.clone())
+            .unwrap_or(cfg.default_role);
+        let conv_id = normalize_opt_str(req.conversation_id).unwrap_or(msg.conversation_id.clone());
+        let reply_prompt = format!(
+            "@{target_role} Regarding #{id} (\"{}\"): {summary}",
+            prompt.question
+        );
+        spawn_dispatch(state.clone(), conv_id, reply_prompt, None, None);
+    }
+
+    Json(serde_json::json!({
+        "message": updated,
+        "summary": summary,
+        "dispatched": req.dispatch_reply,
+    }))
+    .into_response()
+}
+
+async fn list_delegations_api(State(state): State<AppState>) -> Json<Vec<PendingDelegationView>> {
+    Json(state.snapshot_pending_delegations())
+}
+
+async fn respond_delegation_api(
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+    Json(req): Json<RespondDelegationRequest>,
+) -> impl IntoResponse {
+    match resolve_pending_delegation(&state, &request_id, req.approve, req.patch, req.reason).await {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, msg).into_response()
+        }
+    }
+}
+
+async fn get_delegation_config_api(State(state): State<AppState>) -> Json<DelegationConfigPayload> {
+    let cfg = state.config_snapshot();
+    Json(DelegationConfigPayload {
+        delegation: cfg.delegation,
+        mcp: Some(cfg.mcp),
+    })
+}
+
+async fn update_delegation_config_api(
+    State(state): State<AppState>,
+    Json(req): Json<DelegationConfigPayload>,
+) -> impl IntoResponse {
+    if req.delegation.max_depth == 0 || req.delegation.max_depth > 16 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "delegation max_depth must be between 1 and 16",
+        )
+            .into_response();
+    }
+    if req.delegation.max_chain_runs == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "delegation max_chain_runs must be >= 1",
+        )
+            .into_response();
+    }
+
+    let cfg_to_save = {
+        let mut cfg = state.config.write().unwrap();
+        cfg.delegation = req.delegation;
+        if let Some(mcp) = req.mcp {
+            cfg.mcp = mcp;
+        }
+        cfg.clone()
+    };
+
+    if let Err(err) = cfg_to_save.save(&state.project_root) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed saving config.toml: {err}"),
+        )
+            .into_response();
+    }
+
+    state.broadcast_json(&serde_json::json!({
+        "type": "delegation_config_updated",
+        "delegation": cfg_to_save.delegation,
+        "mcp": cfg_to_save.mcp,
+    }));
+
+    Json(DelegationConfigPayload {
+        delegation: cfg_to_save.delegation,
+        mcp: Some(cfg_to_save.mcp),
+    })
+    .into_response()
 }
