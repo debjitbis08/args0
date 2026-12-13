@@ -1,11 +1,17 @@
+use crate::backup::BackupStatusView;
 use crate::dispatch::spawn_dispatch;
+use crate::kernel::{
+    CreateForkRequest, KernelExecRequest, KernelStartRequest, PromoteBindingsRequest,
+    RecordCellRequest,
+};
 use crate::state::AppState;
 use args0_acp::client::{
     binary_exists, detect_native_cli, probe_provider_catalog, resolve_effective_command,
     AcpAvailability, PermissionDecision, ProviderCatalog,
 };
 use args0_acp::files::{
-    list_files, read_file_preview, read_file_raw, FileContentResponse, FileListResponse,
+    list_files, read_file_preview, read_file_raw, resolve_safe_path, FileContentResponse,
+    FileListResponse,
 };
 use args0_acp::registry::{
     agent_supported_on_platform, fetch_registry, has_cached_install, install_registry_agent,
@@ -16,10 +22,16 @@ use args0_acp::worktree::{
 };
 use args0_core::config::{external_data_dir, AcpCommandSpec, AcpConfig};
 use args0_core::models::{
-    AcpProvider, Conversation, Message, MessageKind, Role, SessionMode, Verdict, VerdictKind,
+    AcpProvider, ArtifactManifest, Conversation, Message, MessageKind, Role, SessionMode, Verdict,
+    VerdictKind,
 };
 use args0_core::parser::parse_tokens;
+use args0_store::artifacts::{ArtifactSummary, LinkMode};
+use args0_store::backup::{
+    delete_backup_file, list_backups, validate_backup_filename, verify_backup_file, BackupSnapshot,
+};
 use args0_store::db::{LedgerCounts, SearchFilter, SearchHit};
+use args0_store::remote::RemoteTarget;
 use axum::body::Body;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
@@ -395,6 +407,36 @@ pub fn router(state: AppState) -> Router {
         .route("/api/acp/test", post(test_agent))
         .route("/api/acp/registry", get(get_registry))
         .route("/api/acp/registry/install", post(install_registry))
+        .route("/api/kernel/status", get(kernel_status_api))
+        .route("/api/kernel/start", post(kernel_start_api))
+        .route("/api/kernel/restart", post(kernel_restart_api))
+        .route("/api/kernel/stop", post(kernel_stop_api))
+        .route("/api/kernel/exec", post(kernel_exec_api))
+        .route("/api/kernel/forks", post(kernel_create_fork_api))
+        .route("/api/kernel/forks/{fork_id}", delete(kernel_close_fork_api))
+        .route(
+            "/api/kernel/forks/{fork_id}/promote",
+            post(kernel_promote_api),
+        )
+        .route("/api/kernel/inspect", get(kernel_inspect_api))
+        .route(
+            "/api/kernel/cells/{cell_id}/record",
+            post(kernel_record_cell_api),
+        )
+        .route("/api/artifacts", get(list_artifacts_api))
+        .route("/api/artifacts/config", put(update_artifacts_config_api))
+        .route("/api/artifacts/seal", post(seal_artifact_api))
+        .route("/api/artifacts/pull", post(pull_artifact_api))
+        .route("/api/artifacts/gc", post(gc_artifacts_api))
+        .route("/api/artifacts/{id}", get(get_artifact_api))
+        .route("/api/artifacts/{id}/verify", post(verify_artifact_api))
+        .route("/api/artifacts/{id}/link", post(link_artifact_api))
+        .route("/api/artifacts/{id}/push", post(push_artifact_api))
+        .route("/api/backups", get(list_backups_api))
+        .route("/api/backups/run", post(run_backup_api))
+        .route("/api/backups/verify", post(verify_backup_api))
+        .route("/api/backups/config", put(update_backup_config_api))
+        .route("/api/backups/{filename}", delete(delete_backup_api))
         .route("/ws", get(ws_handler))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -1797,6 +1839,7 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl
 
 async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let cfg = state.config_snapshot();
+    let (kernel_running, kernel_forks_count) = state.kernel.summary_snapshot();
     let snapshot = serde_json::json!({
         "type": "snapshot",
         "project": cfg.project_name,
@@ -1810,6 +1853,8 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         "messages": state.store.list_messages(Some("main"), 200).unwrap_or_default(),
         "active_runs": state.snapshot_active_runs(),
         "pending_permissions": state.snapshot_pending_permissions(),
+        "kernel_running": kernel_running,
+        "kernel_forks_count": kernel_forks_count,
     });
     if socket
         .send(WsMessage::Text(snapshot.to_string().into()))
@@ -1928,4 +1973,819 @@ async fn handle_client_event(evt: ClientEvent, state: &AppState) {
             }));
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// M3: Python COW Kernel API
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct KernelInspectQuery {
+    name: String,
+    #[serde(default)]
+    fork_id: Option<String>,
+}
+
+async fn kernel_status_api(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.kernel.status(&state).await)
+}
+
+async fn kernel_start_api(
+    State(state): State<AppState>,
+    body: Option<Json<KernelStartRequest>>,
+) -> impl IntoResponse {
+    let req = body.map(|b| b.0).unwrap_or(KernelStartRequest {
+        python_bin: None,
+        worktree: None,
+    });
+    match state.kernel.start(&state, req.python_bin, req.worktree).await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn kernel_restart_api(
+    State(state): State<AppState>,
+    body: Option<Json<KernelStartRequest>>,
+) -> impl IntoResponse {
+    let req = body.map(|b| b.0).unwrap_or(KernelStartRequest {
+        python_bin: None,
+        worktree: None,
+    });
+    match state
+        .kernel
+        .restart(&state, req.python_bin, req.worktree)
+        .await
+    {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn kernel_stop_api(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.kernel.stop(&state).await)
+}
+
+async fn kernel_exec_api(
+    State(state): State<AppState>,
+    Json(req): Json<KernelExecRequest>,
+) -> impl IntoResponse {
+    match state.kernel.exec(&state, req).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn kernel_create_fork_api(
+    State(state): State<AppState>,
+    body: Option<Json<CreateForkRequest>>,
+) -> impl IntoResponse {
+    let label = body.and_then(|b| b.0.label);
+    match state.kernel.create_fork(&state, label).await {
+        Ok(fork) => (StatusCode::CREATED, Json(fork)).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn kernel_close_fork_api(
+    State(state): State<AppState>,
+    Path(fork_id): Path<String>,
+) -> impl IntoResponse {
+    match state.kernel.close_fork(&state, &fork_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn kernel_promote_api(
+    State(state): State<AppState>,
+    Path(fork_id): Path<String>,
+    Json(req): Json<PromoteBindingsRequest>,
+) -> impl IntoResponse {
+    match state
+        .kernel
+        .promote_bindings(
+            &state,
+            &fork_id,
+            req.names,
+            req.record_message,
+            req.conversation_id,
+        )
+        .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn kernel_inspect_api(
+    State(state): State<AppState>,
+    Query(query): Query<KernelInspectQuery>,
+) -> impl IntoResponse {
+    match state
+        .kernel
+        .inspect_binding(query.fork_id.as_deref(), &query.name)
+        .await
+    {
+        Ok(detail) => Json(detail).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn kernel_record_cell_api(
+    State(state): State<AppState>,
+    Path(cell_id): Path<String>,
+    body: Option<Json<RecordCellRequest>>,
+) -> impl IntoResponse {
+    let conv_id = body
+        .map(|b| b.0.conversation_id)
+        .unwrap_or_else(default_conv_id);
+    match state
+        .kernel
+        .record_history_cell(&state, &cell_id, &conv_id)
+        .await
+    {
+        Ok(msg) => Json(msg).into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, msg).into_response()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M3: Sealed Artifacts CAS API
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct ArtifactsOverviewResponse {
+    cas_dir: String,
+    remote: Option<String>,
+    object_count: usize,
+    object_bytes: u64,
+    artifacts: Vec<ArtifactSummary>,
+}
+
+#[derive(Deserialize)]
+struct SealArtifactRequest {
+    name: String,
+    dir: String,
+    #[serde(default)]
+    worktree: Option<String>,
+    #[serde(default)]
+    manifest_out: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    record_message: bool,
+    #[serde(default = "default_conv_id")]
+    conversation_id: String,
+}
+
+#[derive(Deserialize, Default)]
+struct VerifyArtifactRequest {
+    #[serde(default)]
+    dir: Option<String>,
+    #[serde(default)]
+    worktree: Option<String>,
+    #[serde(default)]
+    strict: bool,
+}
+
+#[derive(Deserialize)]
+struct LinkArtifactRequest {
+    dest: String,
+    #[serde(default)]
+    worktree: Option<String>,
+    #[serde(default)]
+    mode: Option<LinkMode>,
+}
+
+#[derive(Deserialize, Default)]
+struct PushArtifactRequest {
+    #[serde(default)]
+    remote: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct PullArtifactRequest {
+    #[serde(default)]
+    name_or_root: Option<String>,
+    #[serde(default)]
+    manifest_path: Option<String>,
+    #[serde(default)]
+    worktree: Option<String>,
+    #[serde(default)]
+    remote: Option<String>,
+    #[serde(default)]
+    record_message: bool,
+    #[serde(default = "default_conv_id")]
+    conversation_id: String,
+}
+
+#[derive(Deserialize)]
+struct UpdateArtifactsConfigRequest {
+    #[serde(default)]
+    cas_dir: Option<String>,
+    #[serde(default)]
+    remote: Option<String>,
+}
+
+fn resolve_new_safe_path(root: &std::path::Path, rel_path: &str) -> anyhow::Result<PathBuf> {
+    use std::path::Component;
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        anyhow::bail!("destination path cannot be empty");
+    }
+    let rel = std::path::Path::new(trimmed);
+    if rel.is_absolute() {
+        anyhow::bail!("absolute paths are not allowed");
+    }
+    let mut clean_parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s == ".git" {
+                    anyhow::bail!("access to .git is not allowed");
+                }
+                clean_parts.push(seg.to_os_string());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!("path traversal is not allowed");
+            }
+        }
+    }
+    if clean_parts.is_empty() {
+        anyhow::bail!("destination path cannot be empty");
+    }
+
+    let root_canon = root.canonicalize()?;
+    let mut cur = root_canon.clone();
+    for part in &clean_parts {
+        cur.push(part);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = cur.canonicalize() {
+                    if !target.starts_with(&root_canon) {
+                        anyhow::bail!("path escapes project boundary via symlink");
+                    }
+                } else {
+                    anyhow::bail!("unsafe symlink in destination path");
+                }
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn detect_git_head(dir: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() {
+        None
+    } else {
+        Some(sha)
+    }
+}
+
+fn build_artifacts_overview(state: &AppState) -> anyhow::Result<ArtifactsOverviewResponse> {
+    let cfg = state.config_snapshot();
+    let cas = state.artifact_cas()?;
+    let artifacts = cas.list_manifests()?;
+    let (object_count, object_bytes) = cas.cas_stats()?;
+    Ok(ArtifactsOverviewResponse {
+        cas_dir: cas.root().to_string_lossy().into_owned(),
+        remote: cfg.artifacts.remote,
+        object_count,
+        object_bytes,
+        artifacts,
+    })
+}
+
+fn record_artifact_message(
+    state: &AppState,
+    conv_id: &str,
+    action: &str,
+    manifest: &ArtifactManifest,
+) {
+    let mut meta = HashMap::new();
+    meta.insert("artifact_name".into(), Value::String(manifest.name.clone()));
+    meta.insert(
+        "sha256_root".into(),
+        Value::String(manifest.sha256_root.clone()),
+    );
+    meta.insert("file_count".into(), Value::from(manifest.files.len()));
+    meta.insert("total_bytes".into(), Value::from(manifest.total_bytes));
+    if let Some(ref gc) = manifest.git_commit {
+        meta.insert("git_commit".into(), Value::String(gc.clone()));
+    }
+    meta.insert(
+        "title".into(),
+        Value::String(format!("{action}: {}", manifest.name)),
+    );
+    meta.insert("tags".into(), serde_json::json!(["artifact", "sealed"]));
+
+    let short_root = &manifest.sha256_root[..manifest.sha256_root.len().min(12)];
+    let content = format!(
+        "{action} `{}`\n- sha256_root: `{}` ({})\n- files: {} ({} bytes){}",
+        manifest.name,
+        manifest.sha256_root,
+        short_root,
+        manifest.files.len(),
+        manifest.total_bytes,
+        manifest
+            .command
+            .as_deref()
+            .map(|c| format!("\n- command: `{c}`"))
+            .unwrap_or_default()
+    );
+    if let Ok(msg) = state.store.insert_message(
+        conv_id,
+        MessageKind::Artifact,
+        None,
+        &content,
+        &[],
+        None,
+        None,
+        None,
+        &meta,
+    ) {
+        state.broadcast_json(&serde_json::json!({
+            "type": "message",
+            "message": msg,
+        }));
+    }
+}
+
+async fn list_artifacts_api(State(state): State<AppState>) -> impl IntoResponse {
+    let st = state.clone();
+    match tokio::task::spawn_blocking(move || build_artifacts_overview(&st)).await {
+        Ok(Ok(overview)) => Json(overview).into_response(),
+        Ok(Err(err)) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn get_artifact_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let Ok(cas) = state.artifact_cas() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "failed opening CAS").into_response();
+    };
+    match cas.resolve_manifest(&id) {
+        Ok(m) => Json::<ArtifactManifest>(m).into_response(),
+        Err(err) => (StatusCode::NOT_FOUND, err.to_string()).into_response(),
+    }
+}
+
+async fn seal_artifact_api(
+    State(state): State<AppState>,
+    Json(req): Json<SealArtifactRequest>,
+) -> impl IntoResponse {
+    let (root, _) = match resolve_files_root(&state, req.worktree.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    let clean_dir = req.dir.trim();
+    let src_dir = if clean_dir == "." {
+        match root.canonicalize() {
+            Ok(p) => p,
+            Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        }
+    } else {
+        match resolve_safe_path(&root, clean_dir) {
+            Ok(p) => p,
+            Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        }
+    };
+    if !src_dir.is_dir() {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("not a directory: {}", req.dir),
+        )
+            .into_response();
+    }
+
+    let manifest_out_abs = match normalize_opt_str(req.manifest_out) {
+        Some(rel_out) => match resolve_new_safe_path(&root, &rel_out) {
+            Ok(p) => Some(p),
+            Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        },
+        None => None,
+    };
+
+    let cas = match state.artifact_cas() {
+        Ok(c) => c,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+
+    let name = req.name;
+    let cmd = normalize_opt_str(req.command);
+    let root_for_git = root.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let git_commit = detect_git_head(&root_for_git);
+        cas.seal(
+            &name,
+            &src_dir,
+            git_commit,
+            None,
+            cmd,
+            manifest_out_abs.as_deref(),
+        )
+    })
+    .await;
+
+    match res {
+        Ok(Ok(manifest)) => {
+            if req.record_message {
+                let conv = normalize_opt_str(Some(req.conversation_id))
+                    .unwrap_or_else(default_conv_id);
+                record_artifact_message(&state, &conv, "Sealed artifact", &manifest);
+            }
+            state.broadcast_json(&serde_json::json!({
+                "type": "artifacts_updated",
+                "name": manifest.name,
+                "sha256_root": manifest.sha256_root,
+            }));
+            (StatusCode::CREATED, Json(manifest)).into_response()
+        }
+        Ok(Err(err)) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn verify_artifact_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<VerifyArtifactRequest>>,
+) -> impl IntoResponse {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let cas = match state.artifact_cas() {
+        Ok(c) => c,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+
+    let dir_target = match normalize_opt_str(req.dir) {
+        Some(rel_dir) => {
+            let (root, _) = match resolve_files_root(&state, req.worktree.as_deref()) {
+                Ok(r) => r,
+                Err(e) => return e.into_response(),
+            };
+            let resolved = if rel_dir == "." {
+                match root.canonicalize() {
+                    Ok(p) => p,
+                    Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+                }
+            } else {
+                match resolve_safe_path(&root, &rel_dir) {
+                    Ok(p) => p,
+                    Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+                }
+            };
+            Some(resolved)
+        }
+        None => None,
+    };
+
+    let strict = req.strict;
+    let res = tokio::task::spawn_blocking(move || match dir_target {
+        Some(dir) => {
+            let manifest = cas.resolve_manifest(&id)?;
+            cas.verify_dir(&dir, &manifest, strict)
+        }
+        None => cas.verify_cas(&id),
+    })
+    .await;
+
+    match res {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(err)) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, msg).into_response()
+        }
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn link_artifact_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<LinkArtifactRequest>,
+) -> impl IntoResponse {
+    let (root, _) = match resolve_files_root(&state, req.worktree.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    let dest = match resolve_new_safe_path(&root, &req.dest) {
+        Ok(p) => p,
+        Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    };
+    let cas = match state.artifact_cas() {
+        Ok(c) => c,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    let mode = req.mode.unwrap_or_default();
+    let res = tokio::task::spawn_blocking(move || cas.link_into(&id, &dest, mode)).await;
+    match res {
+        Ok(Ok(link_res)) => Json(link_res).into_response(),
+        Ok(Err(err)) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn push_artifact_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<PushArtifactRequest>>,
+) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let remote = body
+        .and_then(|b| normalize_opt_str(b.0.remote))
+        .or(cfg.artifacts.remote);
+    let Some(remote_uri) = remote else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "no remote specified (pass `remote` or set `[artifacts].remote` in config)",
+        )
+            .into_response();
+    };
+    let cas = match state.artifact_cas() {
+        Ok(c) => c,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    let res = tokio::task::spawn_blocking(move || cas.push(&id, &remote_uri)).await;
+    match res {
+        Ok(Ok(rep)) => Json(rep).into_response(),
+        Ok(Err(err)) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn pull_artifact_api(
+    State(state): State<AppState>,
+    Json(req): Json<PullArtifactRequest>,
+) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let remote = normalize_opt_str(req.remote).or(cfg.artifacts.remote);
+    let Some(remote_uri) = remote else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "no remote specified (pass `remote` or set `[artifacts].remote` in config)",
+        )
+            .into_response();
+    };
+    let manifest_abs = match normalize_opt_str(req.manifest_path) {
+        Some(rel) => {
+            let (root, _) = match resolve_files_root(&state, req.worktree.as_deref()) {
+                Ok(r) => r,
+                Err(e) => return e.into_response(),
+            };
+            match resolve_safe_path(&root, &rel) {
+                Ok(p) => Some(p),
+                Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+            }
+        }
+        None => None,
+    };
+    let name_or_root = normalize_opt_str(req.name_or_root);
+    if name_or_root.is_none() && manifest_abs.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "specify `name_or_root` or `manifest_path` to pull",
+        )
+            .into_response();
+    }
+
+    let cas = match state.artifact_cas() {
+        Ok(c) => c,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    let cas_lookup = cas.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        cas.pull(name_or_root.as_deref(), &remote_uri, manifest_abs.as_deref())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(rep)) => {
+            if req.record_message {
+                if let Ok(manifest) = cas_lookup.resolve_manifest(&rep.sha256_root) {
+                    let conv = normalize_opt_str(Some(req.conversation_id))
+                        .unwrap_or_else(default_conv_id);
+                    record_artifact_message(&state, &conv, "Pulled sealed artifact", &manifest);
+                }
+            }
+            state.broadcast_json(&serde_json::json!({
+                "type": "artifacts_updated",
+                "name": rep.name,
+                "sha256_root": rep.sha256_root,
+            }));
+            Json(rep).into_response()
+        }
+        Ok(Err(err)) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn update_artifacts_config_api(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateArtifactsConfigRequest>,
+) -> impl IntoResponse {
+    let remote = normalize_opt_str(req.remote);
+    if let Some(ref r) = remote {
+        if let Err(err) = RemoteTarget::parse(r) {
+            return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+        }
+    }
+    let cas_dir = normalize_opt_str(req.cas_dir).map(PathBuf::from);
+    let cfg_to_save = {
+        let mut cfg = state.config.write().unwrap();
+        cfg.artifacts.cas_dir = cas_dir;
+        cfg.artifacts.remote = remote;
+        cfg.clone()
+    };
+    if let Err(err) = cfg_to_save.save(&state.project_root) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed saving config.toml: {err}"),
+        )
+            .into_response();
+    }
+    state.broadcast_json(&serde_json::json!({
+        "type": "artifacts_updated",
+    }));
+    match build_artifacts_overview(&state) {
+        Ok(overview) => Json(overview).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn gc_artifacts_api(State(state): State<AppState>) -> impl IntoResponse {
+    let cas = match state.artifact_cas() {
+        Ok(c) => c,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    match tokio::task::spawn_blocking(move || cas.gc()).await {
+        Ok(Ok(rep)) => {
+            state.broadcast_json(&serde_json::json!({
+                "type": "artifacts_updated",
+            }));
+            Json(rep).into_response()
+        }
+        Ok(Err(err)) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M3: Scheduled Hot Backups API
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct BackupsOverviewResponse {
+    status: BackupStatusView,
+    snapshots: Vec<BackupSnapshot>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct RunBackupRequest {
+    #[serde(default = "default_true")]
+    push_remote: bool,
+}
+
+#[derive(Deserialize)]
+struct VerifyBackupRequest {
+    filename: String,
+}
+
+#[derive(Deserialize)]
+struct UpdateBackupConfigRequest {
+    #[serde(default)]
+    target_dir: Option<String>,
+    interval_hours: u64,
+    keep_snapshots: usize,
+    #[serde(default)]
+    remote: Option<String>,
+}
+
+async fn list_backups_api(State(state): State<AppState>) -> impl IntoResponse {
+    let status = state.backups.status(&state);
+    let target_dir = state.backup_target_dir();
+    let snapshots = tokio::task::spawn_blocking(move || list_backups(&target_dir))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    Json(BackupsOverviewResponse { status, snapshots })
+}
+
+async fn run_backup_api(
+    State(state): State<AppState>,
+    body: Option<Json<RunBackupRequest>>,
+) -> impl IntoResponse {
+    let push_remote = body.map(|b| b.0.push_remote).unwrap_or(true);
+    match state.backups.trigger_now(&state, push_remote).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn verify_backup_api(
+    State(state): State<AppState>,
+    Json(req): Json<VerifyBackupRequest>,
+) -> impl IntoResponse {
+    if let Err(err) = validate_backup_filename(&req.filename) {
+        return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+    }
+    let path = state.backup_target_dir().join(req.filename.trim());
+    if !path.is_file() {
+        return (StatusCode::NOT_FOUND, "backup snapshot not found").into_response();
+    }
+    match tokio::task::spawn_blocking(move || verify_backup_file(&path)).await {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(err)) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn delete_backup_api(
+    State(state): State<AppState>,
+    Path(filename): Path<String>,
+) -> impl IntoResponse {
+    if let Err(err) = validate_backup_filename(&filename) {
+        return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+    }
+    let target_dir = state.backup_target_dir();
+    match delete_backup_file(&target_dir, &filename) {
+        Ok(true) => {
+            state.broadcast_json(&serde_json::json!({
+                "type": "backup_updated",
+                "status": state.backups.status(&state),
+            }));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => (StatusCode::NOT_FOUND, "backup snapshot not found").into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn update_backup_config_api(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateBackupConfigRequest>,
+) -> impl IntoResponse {
+    let remote = normalize_opt_str(req.remote);
+    if let Some(ref r) = remote {
+        if let Err(err) = RemoteTarget::parse(r) {
+            return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+        }
+    }
+    let target_dir = normalize_opt_str(req.target_dir).map(PathBuf::from);
+    let cfg_to_save = {
+        let mut cfg = state.config.write().unwrap();
+        cfg.backup.target_dir = target_dir;
+        cfg.backup.interval_hours = req.interval_hours;
+        cfg.backup.keep_snapshots = req.keep_snapshots;
+        cfg.backup.remote = remote;
+        cfg.clone()
+    };
+    if let Err(err) = cfg_to_save.save(&state.project_root) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed saving config.toml: {err}"),
+        )
+            .into_response();
+    }
+    state.backups.notify_config_changed();
+    let status = state.backups.status(&state);
+    state.broadcast_json(&serde_json::json!({
+        "type": "backup_updated",
+        "status": status,
+    }));
+    Json(status).into_response()
 }

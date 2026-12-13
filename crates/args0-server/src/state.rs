@@ -1,11 +1,14 @@
+use crate::backup::BackupManager;
+use crate::kernel::KernelManager;
 use args0_acp::client::{
     binary_exists, probe_availability, resolve_effective_command, AcpAvailability, AcpSession,
     PermissionDecision, PermissionOption, ProviderCatalog,
 };
 use args0_acp::registry::{RegistryIndex, DEFAULT_REGISTRY_URL};
 use args0_acp::worktree::WorktreeManager;
-use args0_core::config::{global_agents_dir, ProjectConfig};
+use args0_core::config::{expand_tilde, external_data_dir, global_agents_dir, ProjectConfig};
 use args0_core::models::{AcpProvider, SessionMode, TokenUsage};
+use args0_store::artifacts::ArtifactCas;
 use args0_store::blobs::BlobStore;
 use args0_store::db::Store;
 use serde::{Deserialize, Serialize};
@@ -145,6 +148,7 @@ impl SessionPool {
 #[derive(Clone)]
 pub struct AppState {
     pub project_root: PathBuf,
+    pub data_dir: PathBuf,
     pub config: Arc<RwLock<ProjectConfig>>,
     pub store: Store,
     pub blobs: BlobStore,
@@ -157,6 +161,8 @@ pub struct AppState {
     pub sessions: Arc<SessionPool>,
     pub active_runs: Arc<Mutex<HashMap<String, ActiveRunState>>>,
     pub pending_permissions: Arc<Mutex<HashMap<String, PendingPermissionEntry>>>,
+    pub kernel: Arc<KernelManager>,
+    pub backups: Arc<BackupManager>,
 }
 
 impl AppState {
@@ -167,6 +173,11 @@ impl AppState {
         blobs: BlobStore,
         worktrees: WorktreeManager,
     ) -> Self {
+        let data_dir = store
+            .db_path()
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| external_data_dir(&project_root));
         let acp_status = probe_availability(&config.acp);
         let claude_prog = resolve_effective_command(&config.acp, &AcpProvider::ClaudeCode)
             .map(|s| s.program)
@@ -195,6 +206,7 @@ impl AppState {
         let (tx, _) = broadcast::channel::<String>(1024);
         Self {
             project_root,
+            data_dir,
             config: Arc::new(RwLock::new(config)),
             store,
             blobs,
@@ -207,7 +219,31 @@ impl AppState {
             sessions: Arc::new(SessionPool::new()),
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
+            kernel: Arc::new(KernelManager::new()),
+            backups: Arc::new(BackupManager::new()),
         }
+    }
+
+    pub fn artifact_cas_dir(&self) -> PathBuf {
+        let cfg = self.config_snapshot();
+        cfg.artifacts
+            .cas_dir
+            .as_deref()
+            .map(expand_tilde)
+            .unwrap_or_else(|| self.data_dir.join("artifacts"))
+    }
+
+    pub fn artifact_cas(&self) -> anyhow::Result<ArtifactCas> {
+        ArtifactCas::open(self.artifact_cas_dir())
+    }
+
+    pub fn backup_target_dir(&self) -> PathBuf {
+        let cfg = self.config_snapshot();
+        cfg.backup
+            .target_dir
+            .as_deref()
+            .map(expand_tilde)
+            .unwrap_or_else(|| self.data_dir.join("backups"))
     }
 
     pub fn config_snapshot(&self) -> ProjectConfig {

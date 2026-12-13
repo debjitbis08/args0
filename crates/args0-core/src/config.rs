@@ -217,6 +217,8 @@ pub struct BackupConfig {
     pub interval_hours: u64,
     #[serde(default = "default_keep_snapshots")]
     pub keep_snapshots: usize,
+    #[serde(default)]
+    pub remote: Option<String>,
 }
 
 impl Default for BackupConfig {
@@ -225,6 +227,7 @@ impl Default for BackupConfig {
             target_dir: None,
             interval_hours: default_backup_interval_hours(),
             keep_snapshots: default_keep_snapshots(),
+            remote: None,
         }
     }
 }
@@ -375,6 +378,21 @@ pub fn global_agents_dir() -> PathBuf {
     args0_data_base().join("agents")
 }
 
+/// Expands leading `~` or `~/` using `HOME` env var, leaving other paths unchanged.
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,5 +434,45 @@ model = "gemini-2.5-pro"
         assert_eq!(parsed.roles[0].thinking_level, None);
         assert_eq!(parsed.roles[0].agent_mode, None);
         assert!(parsed.roles[0].acp_config.is_empty());
+    }
+
+    #[test]
+    fn backup_config_and_expand_tilde() {
+        let minimal: ProjectConfig = toml::from_str(r#"project_name = "demo""#).unwrap();
+        assert_eq!(minimal.backup.remote, None);
+        assert_eq!(minimal.backup.interval_hours, 24);
+        assert_eq!(minimal.backup.keep_snapshots, 14);
+
+        let with_remote: ProjectConfig = toml::from_str(
+            r#"
+project_name = "demo"
+[backup]
+target_dir = "~/backups"
+interval_hours = 6
+keep_snapshots = 7
+remote = "s3://my-bucket/args0"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_remote.backup.remote.as_deref(),
+            Some("s3://my-bucket/args0")
+        );
+        assert_eq!(with_remote.backup.interval_hours, 6);
+        assert_eq!(with_remote.backup.keep_snapshots, 7);
+
+        let home = std::env::var_os("HOME");
+        if let Some(h) = home {
+            assert_eq!(expand_tilde(Path::new("~/foo/bar")), PathBuf::from(&h).join("foo/bar"));
+            assert_eq!(expand_tilde(Path::new("~")), PathBuf::from(&h));
+        }
+        assert_eq!(
+            expand_tilde(Path::new("/abs/path")),
+            PathBuf::from("/abs/path")
+        );
+        assert_eq!(
+            expand_tilde(Path::new("rel/path")),
+            PathBuf::from("rel/path")
+        );
     }
 }

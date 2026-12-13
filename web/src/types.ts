@@ -400,3 +400,222 @@ export function toAcpProviderValue(key: string): AcpProvider {
   }
   return { custom: key };
 }
+
+// M3: Python COW Kernel
+export interface BindingInfo {
+  name: string;
+  kind: string;
+  summary: string;
+  size_hint?: string | null;
+}
+
+export interface ExecResult {
+  stdout: string;
+  stderr: string;
+  value?: string | null;
+  error?: string | null;
+  duration_ms: number;
+  bindings: BindingInfo[];
+  fork_terminated: boolean;
+}
+
+export interface ForkInfo {
+  fork_id: string;
+  pid: number;
+  label?: string | null;
+  created_at: number;
+  exec_count: number;
+  bindings: BindingInfo[];
+}
+
+export interface KernelCellEntry {
+  id: string;
+  target: string;
+  fork_id?: string | null;
+  code: string;
+  stdout: string;
+  stderr: string;
+  value?: string | null;
+  error?: string | null;
+  duration_ms: number;
+  fork_terminated: boolean;
+  created_at: number;
+  message_id?: number | null;
+}
+
+export interface KernelStatusResponse {
+  enabled: boolean;
+  status: string;
+  pid?: number | null;
+  python_bin: string;
+  python_version?: string | null;
+  cwd: string;
+  cwd_label: string;
+  timeout_secs: number;
+  started_at?: number | null;
+  last_error?: string | null;
+  main_bindings: BindingInfo[];
+  forks: ForkInfo[];
+  cells: KernelCellEntry[];
+}
+
+export interface KernelExecResponse {
+  cell: KernelCellEntry;
+  result: ExecResult;
+  status: KernelStatusResponse;
+}
+
+export interface PromoteFailure {
+  name: string;
+  error: string;
+}
+
+export interface PromoteBindingsResult {
+  fork_id: string;
+  promoted: string[];
+  failed: PromoteFailure[];
+  main_bindings: BindingInfo[];
+  fork_bindings: BindingInfo[];
+}
+
+export interface BindingDetail {
+  found: boolean;
+  name: string;
+  kind: string;
+  module?: string | null;
+  summary: string;
+  repr: string;
+  size_hint?: string | null;
+  length?: number | null;
+  shape?: number[] | null;
+  dtype?: string | null;
+  doc?: string | null;
+  attributes: string[];
+}
+
+// M3: Sealed Artifacts CAS
+export type LinkMode = "symlink" | "hardlink";
+
+export interface ArtifactFileEntry {
+  rel_path: string;
+  sha256: string;
+  bytes: number;
+}
+
+export interface ArtifactManifest {
+  name: string;
+  sha256_root: string;
+  git_commit?: string | null;
+  source_message_id?: number | null;
+  command?: string | null;
+  total_bytes: number;
+  files: ArtifactFileEntry[];
+  created_at: number;
+}
+
+export interface ArtifactSummary {
+  name: string;
+  sha256_root: string;
+  git_commit?: string | null;
+  source_message_id?: number | null;
+  command?: string | null;
+  total_bytes: number;
+  file_count: number;
+  present_objects: number;
+  created_at: number;
+  refs: string[];
+}
+
+export interface ArtifactsOverviewResponse {
+  cas_dir: string;
+  remote?: string | null;
+  object_count: number;
+  object_bytes: number;
+  artifacts: ArtifactSummary[];
+}
+
+export interface VerifyReport {
+  ok: boolean;
+  name: string;
+  sha256_root: string;
+  checked_files: number;
+  total_bytes: number;
+  missing: string[];
+  modified: string[];
+  extra: string[];
+  root_hash_mismatch: boolean;
+  verified_at: number;
+}
+
+export interface LinkResult {
+  name: string;
+  sha256_root: string;
+  dest: string;
+  mode: LinkMode;
+  file_count: number;
+  total_bytes: number;
+}
+
+export interface TransferReport {
+  direction: string;
+  name: string;
+  sha256_root: string;
+  remote: string;
+  transferred_objects: number;
+  skipped_objects: number;
+  transferred_bytes: number;
+  total_files: number;
+}
+
+export interface GcReport {
+  removed_objects: number;
+  reclaimed_bytes: number;
+  remaining_objects: number;
+}
+
+// M3: Scheduled Hot Backups
+export interface BackupSnapshot {
+  filename: string;
+  path: string;
+  bytes: number;
+  sha256: string;
+  created_at: number;
+}
+
+export interface BackupRunResult {
+  snapshot: BackupSnapshot;
+  pruned: string[];
+  remote_pushed: boolean;
+  remote_uri?: string | null;
+  remote_error?: string | null;
+}
+
+export interface BackupStatusView {
+  enabled: boolean;
+  target_dir: string;
+  interval_hours: number;
+  keep_snapshots: number;
+  remote?: string | null;
+  running: boolean;
+  last_run_at?: number | null;
+  next_run_at?: number | null;
+  last_error?: string | null;
+  last_result?: BackupRunResult | null;
+}
+
+export interface BackupsOverviewResponse {
+  status: BackupStatusView;
+  snapshots: BackupSnapshot[];
+}
+
+export interface BackupVerifyReport {
+  ok: boolean;
+  filename: string;
+  bytes: number;
+  uncompressed_bytes: number;
+  sha256: string;
+  integrity_check: string;
+  conversation_count: number;
+  message_count: number;
+  error?: string | null;
+}

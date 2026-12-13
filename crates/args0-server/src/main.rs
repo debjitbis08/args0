@@ -1,13 +1,19 @@
 mod api;
+mod backup;
 mod dispatch;
+mod kernel;
 mod state;
 mod web_assets;
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use args0_acp::client::{binary_exists, probe_availability, probe_provider_catalog, ProviderCatalog};
 use args0_acp::worktree::WorktreeManager;
-use args0_core::config::{external_data_dir, ProjectConfig};
-use args0_store::artifacts::{seal_directory, verify_directory};
+use args0_core::config::{expand_tilde, external_data_dir, ProjectConfig};
+use args0_core::models::{ArtifactManifest, MessageKind};
+use args0_store::artifacts::{ArtifactCas, LinkMode};
+use args0_store::backup::{
+    list_backups, restore_backup_file, run_backup, verify_backup_file,
+};
 use args0_store::blobs::BlobStore;
 use args0_store::db::Store;
 use clap::{Parser, Subcommand};
@@ -46,14 +52,24 @@ enum Commands {
         #[arg(long)]
         web_dist: Option<PathBuf>,
     },
-    /// Create a hot, zstd-compressed SQLite backup snapshot.
+    /// Create, list, verify, or restore hot, zstd-compressed SQLite backup snapshots.
     Backup {
         #[arg(long, default_value = ".")]
         project: PathBuf,
         #[arg(long)]
-        out: PathBuf,
+        out: Option<PathBuf>,
+        #[arg(long)]
+        keep: Option<usize>,
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long)]
+        list: bool,
+        #[arg(long)]
+        verify_file: Option<PathBuf>,
+        #[arg(long)]
+        restore: Option<PathBuf>,
     },
-    /// Seal or verify large Tier-2 experiment artifact directories.
+    /// Seal, verify, link, push, pull, or GC Tier-2 experiment artifacts.
     Artifact {
         #[command(subcommand)]
         action: ArtifactCommands,
@@ -62,21 +78,80 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ArtifactCommands {
-    /// Seal an artifact directory and write a SHA-256 manifest JSON.
+    /// Seal an artifact directory into the CAS and optionally write a Tier-1 manifest JSON.
     Seal {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
         #[arg(long)]
         name: String,
         #[arg(long)]
         dir: PathBuf,
         #[arg(long)]
-        manifest_out: PathBuf,
+        manifest_out: Option<PathBuf>,
+        #[arg(long)]
+        command: Option<String>,
+        #[arg(long)]
+        record: bool,
     },
-    /// Verify an artifact directory against a sealed SHA-256 manifest JSON.
+    /// Verify a CAS artifact or directory against a sealed SHA-256 manifest.
     Verify {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
         #[arg(long)]
-        dir: PathBuf,
+        name: Option<String>,
         #[arg(long)]
-        manifest: PathBuf,
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        #[arg(long)]
+        strict: bool,
+    },
+    /// List sealed artifacts in the project CAS.
+    List {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Link a sealed artifact read-only into a worktree or destination directory.
+    Link {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        dest: PathBuf,
+        #[arg(long, default_value = "symlink")]
+        mode: String,
+    },
+    /// Push a sealed artifact and its objects to a remote store.
+    Push {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        remote: Option<String>,
+    },
+    /// Pull a sealed artifact from a remote store with SHA-256 verification.
+    Pull {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long)]
+        dest: Option<PathBuf>,
+        #[arg(long, default_value = "symlink")]
+        mode: String,
+    },
+    /// Garbage-collect unreferenced objects in the artifact CAS.
+    Gc {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
     },
 }
 
@@ -96,43 +171,20 @@ async fn main() -> Result<()> {
             let path = cfg.save(&project)?;
             println!("Initialized {}", path.display());
         }
-        Commands::Backup { project, out } => {
-            let data_dir = external_data_dir(&project);
-            let store = Store::open(data_dir.join("state.db"))?;
-            let snap = store.backup_compressed(&out)?;
-            println!("Created backup snapshot: {}", snap.display());
+        Commands::Backup {
+            project,
+            out,
+            keep,
+            remote,
+            list,
+            verify_file,
+            restore,
+        } => {
+            handle_backup_cli(project, out, keep, remote, list, verify_file, restore)?;
         }
-        Commands::Artifact { action } => match action {
-            ArtifactCommands::Seal {
-                name,
-                dir,
-                manifest_out,
-            } => {
-                let manifest = seal_directory(&name, &dir, None, None, None)?;
-                let json = serde_json::to_string_pretty(&manifest)?;
-                std::fs::write(&manifest_out, json)?;
-                println!(
-                    "Sealed {} ({} files, {} bytes, root={})",
-                    manifest.name,
-                    manifest.files.len(),
-                    manifest.total_bytes,
-                    manifest.sha256_root
-                );
-            }
-            ArtifactCommands::Verify { dir, manifest } => {
-                let raw = std::fs::read_to_string(&manifest)?;
-                let parsed = serde_json::from_str(&raw)?;
-                let mismatches = verify_directory(&dir, &parsed)?;
-                if mismatches.is_empty() {
-                    println!("OK: all files verified against manifest.");
-                } else {
-                    for m in &mismatches {
-                        eprintln!("MISMATCH: {m}");
-                    }
-                    std::process::exit(1);
-                }
-            }
-        },
+        Commands::Artifact { action } => {
+            handle_artifact_cli(action)?;
+        }
         Commands::Serve {
             project,
             bind,
@@ -164,12 +216,354 @@ async fn run_server(project_root: PathBuf, bind: SocketAddr, web_dist: Option<Pa
     );
 
     let state = AppState::new(project_root, config, store, blobs, worktrees);
+    let _backup_scheduler = state.backups.spawn_scheduler(state.clone(), None);
     spawn_startup_catalog_probe(state.clone());
     let app = attach_web_ui(api::router(state), web_dist)?;
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
     info!("Listening on http://{bind}");
     axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn resolve_cli_cas(project: &PathBuf) -> Result<(ProjectConfig, PathBuf, ArtifactCas)> {
+    let project_root = project.canonicalize().unwrap_or_else(|_| project.clone());
+    let cfg = ProjectConfig::load_or_default(&project_root)?;
+    let data_dir = external_data_dir(&project_root);
+    let cas_dir = cfg
+        .artifacts
+        .cas_dir
+        .as_deref()
+        .map(expand_tilde)
+        .unwrap_or_else(|| data_dir.join("artifacts"));
+    let cas = ArtifactCas::open(&cas_dir)?;
+    Ok((cfg, project_root, cas))
+}
+
+fn parse_link_mode(raw: &str) -> Result<LinkMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "symlink" => Ok(LinkMode::Symlink),
+        "hardlink" => Ok(LinkMode::Hardlink),
+        other => bail!("unsupported link mode `{other}` (expected symlink or hardlink)"),
+    }
+}
+
+fn cli_git_head(project_root: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(project_root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() {
+        None
+    } else {
+        Some(sha)
+    }
+}
+
+fn handle_backup_cli(
+    project: PathBuf,
+    out: Option<PathBuf>,
+    keep: Option<usize>,
+    remote: Option<String>,
+    list: bool,
+    verify_file: Option<PathBuf>,
+    restore: Option<PathBuf>,
+) -> Result<()> {
+    let project_root = project.canonicalize().unwrap_or(project);
+    let cfg = ProjectConfig::load_or_default(&project_root)?;
+    let data_dir = external_data_dir(&project_root);
+
+    if let Some(vf) = verify_file {
+        let rep = verify_backup_file(&vf)?;
+        println!(
+            "{}: {} (bytes={}, uncompressed={}, sha256={}, integrity={}, conversations={}, messages={})",
+            if rep.ok { "OK" } else { "FAILED" },
+            rep.filename,
+            rep.bytes,
+            rep.uncompressed_bytes,
+            rep.sha256,
+            rep.integrity_check,
+            rep.conversation_count,
+            rep.message_count
+        );
+        if !rep.ok {
+            if let Some(err) = rep.error {
+                eprintln!("ERROR: {err}");
+            }
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if let Some(snap_path) = restore {
+        let db_path = data_dir.join("state.db");
+        let rep = restore_backup_file(&snap_path, &db_path)?;
+        println!(
+            "Restored {} -> {} (conversations={}, messages={}, integrity={})",
+            snap_path.display(),
+            db_path.display(),
+            rep.conversation_count,
+            rep.message_count,
+            rep.integrity_check
+        );
+        return Ok(());
+    }
+
+    let target_dir = out
+        .as_deref()
+        .map(expand_tilde)
+        .or_else(|| cfg.backup.target_dir.as_deref().map(expand_tilde))
+        .unwrap_or_else(|| data_dir.join("backups"));
+
+    if list {
+        let snaps = list_backups(&target_dir)?;
+        if snaps.is_empty() {
+            println!("No backup snapshots in {}", target_dir.display());
+        } else {
+            for s in snaps {
+                println!("{}  {} B  sha256={}", s.filename, s.bytes, &s.sha256[..12]);
+            }
+        }
+        return Ok(());
+    }
+
+    let store = Store::open(data_dir.join("state.db"))?;
+    let keep_n = keep.unwrap_or(cfg.backup.keep_snapshots);
+    let remote_uri = remote.or(cfg.backup.remote);
+    let res = run_backup(&store, &target_dir, keep_n, remote_uri.as_deref())?;
+    println!(
+        "Created backup snapshot: {} ({} bytes, sha256={})",
+        res.snapshot.path, res.snapshot.bytes, res.snapshot.sha256
+    );
+    if !res.pruned.is_empty() {
+        println!("Pruned {} old snapshot(s): {}", res.pruned.len(), res.pruned.join(", "));
+    }
+    if res.remote_pushed {
+        println!(
+            "Uploaded snapshot to remote: {}",
+            res.remote_uri.as_deref().unwrap_or("")
+        );
+    } else if let Some(err) = res.remote_error {
+        eprintln!("Remote upload failed: {err}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn handle_artifact_cli(action: ArtifactCommands) -> Result<()> {
+    match action {
+        ArtifactCommands::Seal {
+            project,
+            name,
+            dir,
+            manifest_out,
+            command,
+            record,
+        } => {
+            let (_cfg, project_root, cas) = resolve_cli_cas(&project)?;
+            let git_commit = cli_git_head(&project_root);
+            let manifest = cas.seal(
+                &name,
+                &dir,
+                git_commit,
+                None,
+                command,
+                manifest_out.as_deref(),
+            )?;
+            println!(
+                "Sealed {} ({} files, {} bytes, root={}) in {}",
+                manifest.name,
+                manifest.files.len(),
+                manifest.total_bytes,
+                manifest.sha256_root,
+                cas.root().display()
+            );
+            if let Some(out) = manifest_out {
+                println!("Wrote manifest: {}", out.display());
+            }
+            if record {
+                let data_dir = external_data_dir(&project_root);
+                let store = Store::open(data_dir.join("state.db"))?;
+                let mut meta = HashMap::new();
+                meta.insert("artifact_name".into(), serde_json::json!(manifest.name));
+                meta.insert("sha256_root".into(), serde_json::json!(manifest.sha256_root));
+                meta.insert("file_count".into(), serde_json::json!(manifest.files.len()));
+                meta.insert("total_bytes".into(), serde_json::json!(manifest.total_bytes));
+                meta.insert(
+                    "title".into(),
+                    serde_json::json!(format!("Sealed artifact: {}", manifest.name)),
+                );
+                let content = format!(
+                    "Sealed artifact `{}`\n- sha256_root: `{}`\n- files: {} ({} bytes)",
+                    manifest.name,
+                    manifest.sha256_root,
+                    manifest.files.len(),
+                    manifest.total_bytes
+                );
+                let msg = store.insert_message(
+                    "main",
+                    MessageKind::Artifact,
+                    None,
+                    &content,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    &meta,
+                )?;
+                println!("Recorded stream message #{}", msg.id);
+            }
+        }
+        ArtifactCommands::Verify {
+            project,
+            name,
+            dir,
+            manifest,
+            strict,
+        } => {
+            let (_cfg, _root, cas) = resolve_cli_cas(&project)?;
+            let report = match (dir, manifest, name) {
+                (Some(d), Some(mpath), _) => {
+                    let raw = std::fs::read_to_string(&mpath)?;
+                    let parsed: ArtifactManifest = serde_json::from_str(&raw)?;
+                    cas.verify_dir(&d, &parsed, strict)?
+                }
+                (Some(d), None, Some(n)) => {
+                    let m = cas.resolve_manifest(&n)?;
+                    cas.verify_dir(&d, &m, strict)?
+                }
+                (None, None, Some(n)) => cas.verify_cas(&n)?,
+                (None, Some(mpath), None) | (None, Some(mpath), Some(_)) => {
+                    let raw = std::fs::read_to_string(&mpath)?;
+                    let parsed: ArtifactManifest = serde_json::from_str(&raw)?;
+                    cas.verify_cas(&parsed.sha256_root)?
+                }
+                (Some(_), None, None) => {
+                    bail!("specify --name or --manifest along with --dir")
+                }
+                (None, None, None) => {
+                    bail!("specify --name or --manifest to verify")
+                }
+            };
+
+            if report.ok {
+                println!(
+                    "OK: {} verified ({} files, {} bytes, root={})",
+                    report.name, report.checked_files, report.total_bytes, report.sha256_root
+                );
+            } else {
+                if report.root_hash_mismatch {
+                    eprintln!("MISMATCH: root sha256 verification failed");
+                }
+                for m in &report.missing {
+                    eprintln!("MISSING: {m}");
+                }
+                for m in &report.modified {
+                    eprintln!("MODIFIED: {m}");
+                }
+                for e in &report.extra {
+                    eprintln!("EXTRA: {e}");
+                }
+                std::process::exit(1);
+            }
+        }
+        ArtifactCommands::List { project, json } => {
+            let (_cfg, _root, cas) = resolve_cli_cas(&project)?;
+            let items = cas.list_manifests()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else if items.is_empty() {
+                println!("No sealed artifacts in {}", cas.root().display());
+            } else {
+                for a in items {
+                    println!(
+                        "{}  root={}  files={}  bytes={}  objects={}",
+                        a.name,
+                        &a.sha256_root[..12],
+                        a.file_count,
+                        a.total_bytes,
+                        a.present_objects
+                    );
+                }
+            }
+        }
+        ArtifactCommands::Link {
+            project,
+            name,
+            dest,
+            mode,
+        } => {
+            let (_cfg, _root, cas) = resolve_cli_cas(&project)?;
+            let link_mode = parse_link_mode(&mode)?;
+            let res = cas.link_into(&name, &dest, link_mode)?;
+            println!(
+                "Linked {} ({} files, {} bytes) -> {}",
+                res.name, res.file_count, res.total_bytes, res.dest
+            );
+        }
+        ArtifactCommands::Push {
+            project,
+            name,
+            remote,
+        } => {
+            let (cfg, _root, cas) = resolve_cli_cas(&project)?;
+            let remote_uri = remote
+                .or(cfg.artifacts.remote)
+                .context("specify --remote or set [artifacts].remote in .args0/config.toml")?;
+            let rep = cas.push(&name, &remote_uri)?;
+            println!(
+                "Pushed {} (root={}) to {}: {} uploaded ({} B), {} skipped",
+                rep.name,
+                &rep.sha256_root[..12],
+                rep.remote,
+                rep.transferred_objects,
+                rep.transferred_bytes,
+                rep.skipped_objects
+            );
+        }
+        ArtifactCommands::Pull {
+            project,
+            name,
+            manifest,
+            remote,
+            dest,
+            mode,
+        } => {
+            let (cfg, _root, cas) = resolve_cli_cas(&project)?;
+            let remote_uri = remote
+                .or(cfg.artifacts.remote)
+                .context("specify --remote or set [artifacts].remote in .args0/config.toml")?;
+            let rep = cas.pull(name.as_deref(), &remote_uri, manifest.as_deref())?;
+            println!(
+                "Pulled {} (root={}) from {}: {} downloaded ({} B), {} cached",
+                rep.name,
+                &rep.sha256_root[..12],
+                rep.remote,
+                rep.transferred_objects,
+                rep.transferred_bytes,
+                rep.skipped_objects
+            );
+            if let Some(d) = dest {
+                let link_mode = parse_link_mode(&mode)?;
+                let lres = cas.link_into(&rep.sha256_root, &d, link_mode)?;
+                println!("Linked {} -> {}", lres.name, lres.dest);
+            }
+        }
+        ArtifactCommands::Gc { project } => {
+            let (_cfg, _root, cas) = resolve_cli_cas(&project)?;
+            let rep = cas.gc()?;
+            println!(
+                "GC complete: removed {} object(s), reclaimed {} bytes ({} remaining)",
+                rep.removed_objects, rep.reclaimed_bytes, rep.remaining_objects
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1432,6 +1826,371 @@ for raw in sys.stdin:
 
         server_task.abort();
         state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn m3_python_cow_kernel_fork_promote_inspect_and_record_over_http() {
+        let root = std::env::temp_dir().join(format!("args0-m3-kernel-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("helper.py"), "BASE = 21\n").unwrap();
+
+        let cfg = ProjectConfig::default_for_project(&repo);
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Start kernel and execute main cell importing local module.
+        let (code, start_body) = http_request(addr, "POST", "/api/kernel/start", Some("{}")).await;
+        assert_eq!(code, 200);
+        let start_json: Value = serde_json::from_str(&start_body).unwrap();
+        assert_eq!(start_json["status"], "running");
+
+        let (code, exec_body) = http_request(
+            addr,
+            "POST",
+            "/api/kernel/exec",
+            Some(r#"{"code":"import helper\nx = helper.BASE * 2\nx","record_message":false}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let exec_json: Value = serde_json::from_str(&exec_body).unwrap();
+        assert_eq!(exec_json["result"]["value"], "42");
+        let main_cell_id = exec_json["cell"]["id"].as_str().unwrap().to_string();
+
+        // 2. Create COW fork, mutate x in fork, verify main x stays 42.
+        let (code, fork_body) = http_request(
+            addr,
+            "POST",
+            "/api/kernel/forks",
+            Some(r#"{"label":"null-check"}"#),
+        )
+        .await;
+        assert_eq!(code, 201);
+        let fork_json: Value = serde_json::from_str(&fork_body).unwrap();
+        let fork_id = fork_json["fork_id"].as_str().unwrap().to_string();
+
+        let (code, fork_exec_body) = http_request(
+            addr,
+            "POST",
+            "/api/kernel/exec",
+            Some(
+                &serde_json::json!({
+                    "fork_id": fork_id,
+                    "code": "x = 999\nreport = {'gain': 0.42}\nbad = lambda z: z",
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let fork_exec_json: Value = serde_json::from_str(&fork_exec_body).unwrap();
+        assert_eq!(fork_exec_json["result"]["error"], Value::Null);
+
+        let (code, inspect_main) =
+            http_get(addr, "/api/kernel/inspect?name=x").await;
+        assert_eq!(code, 200);
+        let inspect_json: Value = serde_json::from_str(&inspect_main).unwrap();
+        assert_eq!(inspect_json["repr"], "42");
+
+        // 3. Promote picklable + unpicklable bindings from fork to main.
+        let (code, prom_body) = http_request(
+            addr,
+            "POST",
+            &format!("/api/kernel/forks/{fork_id}/promote"),
+            Some(r#"{"names":["report","bad"],"record_message":true}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let prom_json: Value = serde_json::from_str(&prom_body).unwrap();
+        assert_eq!(prom_json["promoted"], serde_json::json!(["report"]));
+        assert_eq!(prom_json["failed"].as_array().unwrap().len(), 1);
+
+        // Verify promoted report is available in main and cell can be recorded as #ID.
+        let (code, check_body) = http_request(
+            addr,
+            "POST",
+            "/api/kernel/exec",
+            Some(r#"{"code":"report['gain']","record_message":true}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let check_json: Value = serde_json::from_str(&check_body).unwrap();
+        assert_eq!(check_json["result"]["value"], "0.42");
+        assert!(check_json["cell"]["message_id"].is_i64());
+
+        let (code, rec_body) = http_request(
+            addr,
+            "POST",
+            &format!("/api/kernel/cells/{main_cell_id}/record"),
+            Some(r#"{"conversation_id":"main"}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let rec_msg: Value = serde_json::from_str(&rec_body).unwrap();
+        assert_eq!(rec_msg["kind"], "cell");
+
+        // 4. Close fork, restart, and stop kernel cleanly.
+        let (code, _) = http_request(
+            addr,
+            "DELETE",
+            &format!("/api/kernel/forks/{fork_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(code, 204);
+
+        let (code, restart_body) =
+            http_request(addr, "POST", "/api/kernel/restart", Some("{}")).await;
+        assert_eq!(code, 200);
+        let restart_json: Value = serde_json::from_str(&restart_body).unwrap();
+        assert!(restart_json["main_bindings"].as_array().unwrap().is_empty());
+
+        let (code, stop_body) = http_request(addr, "POST", "/api/kernel/stop", None).await;
+        assert_eq!(code, 200);
+        let stop_json: Value = serde_json::from_str(&stop_body).unwrap();
+        assert_eq!(stop_json["status"], "stopped");
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn m3_sealed_artifacts_cas_backups_and_scheduler_over_http() {
+        let root = std::env::temp_dir().join(format!("args0-m3-vault-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        let remote_dir = root.join("remote");
+        let repo2 = root.join("repo2");
+        let data2 = root.join("data2");
+        std::fs::create_dir_all(repo.join("outputs/run1")).unwrap();
+        std::fs::create_dir_all(&repo2).unwrap();
+
+        run_git(&repo, &["init"]);
+        std::fs::write(repo.join("outputs/run1/weights.bin"), b"tensor-bytes").unwrap();
+        std::fs::write(repo.join("outputs/run1/summary.json"), r#"{"loss":0.01}"#).unwrap();
+        run_git(&repo, &["add", "outputs"]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let cfg = ProjectConfig::default_for_project(&repo);
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Path traversal in seal is rejected with 400.
+        let (code, _) = http_request(
+            addr,
+            "POST",
+            "/api/artifacts/seal",
+            Some(r#"{"name":"bad","dir":"../remote"}"#),
+        )
+        .await;
+        assert_eq!(code, 400);
+
+        // 2. Seal outputs/run1 and write Tier-1 manifest inside repo.
+        let (code, seal_body) = http_request(
+            addr,
+            "POST",
+            "/api/artifacts/seal",
+            Some(r#"{"name":"study-r1","dir":"outputs/run1","manifest_out":"outputs/run1.manifest.json","command":"python eval.py","record_message":true}"#),
+        )
+        .await;
+        assert_eq!(code, 201);
+        let seal_json: Value = serde_json::from_str(&seal_body).unwrap();
+        assert_eq!(seal_json["file_count"].as_u64(), None);
+        assert_eq!(seal_json["files"].as_array().unwrap().len(), 2);
+        assert!(repo.join("outputs/run1.manifest.json").is_file());
+
+        // 3. List + Verify CAS + Verify Dir + Tamper detection.
+        let (code, list_body) = http_get(addr, "/api/artifacts").await;
+        assert_eq!(code, 200);
+        let list_json: Value = serde_json::from_str(&list_body).unwrap();
+        assert_eq!(list_json["artifacts"].as_array().unwrap().len(), 1);
+
+        let (code, ver_body) =
+            http_request(addr, "POST", "/api/artifacts/study-r1/verify", Some("{}")).await;
+        assert_eq!(code, 200);
+        assert!(serde_json::from_str::<Value>(&ver_body).unwrap()["ok"]
+            .as_bool()
+            .unwrap());
+
+        std::fs::write(repo.join("outputs/run1/summary.json"), r#"{"loss":9.99}"#).unwrap();
+        let (code, ver_dir_body) = http_request(
+            addr,
+            "POST",
+            "/api/artifacts/study-r1/verify",
+            Some(r#"{"dir":"outputs/run1","strict":true}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(!serde_json::from_str::<Value>(&ver_dir_body).unwrap()["ok"]
+            .as_bool()
+            .unwrap());
+
+        // 4. Zero-copy link inside repo + traversal rejection on link dest.
+        let (code, _) = http_request(
+            addr,
+            "POST",
+            "/api/artifacts/study-r1/link",
+            Some(r#"{"dest":"../escape","mode":"symlink"}"#),
+        )
+        .await;
+        assert_eq!(code, 400);
+
+        let (code, link_body) = http_request(
+            addr,
+            "POST",
+            "/api/artifacts/study-r1/link",
+            Some(r#"{"dest":"linked/study-r1","mode":"symlink"}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&link_body).unwrap()["file_count"],
+            2
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("linked/study-r1/summary.json")).unwrap(),
+            r#"{"loss":0.01}"#
+        );
+
+        // 5. Push to file:// remote and pull into a second fresh server CAS.
+        let remote_uri = format!("file://{}", remote_dir.display());
+        let (code, push_body) = http_request(
+            addr,
+            "POST",
+            "/api/artifacts/study-r1/push",
+            Some(&serde_json::json!({ "remote": remote_uri }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&push_body).unwrap()["transferred_objects"],
+            2
+        );
+
+        let cfg2 = ProjectConfig::default_for_project(&repo2);
+        let store2 = Store::open(data2.join("state.db")).unwrap();
+        let blobs2 = BlobStore::open(data2.join("blobs")).unwrap();
+        let wt2 = WorktreeManager::new(&repo2, data2.join("worktrees"));
+        let state2 = AppState::new(repo2.clone(), cfg2, store2, blobs2, wt2);
+        let app2 = api::router(state2);
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server_task2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, app2).await;
+        });
+
+        let (code, pull_body) = http_request(
+            addr2,
+            "POST",
+            "/api/artifacts/pull",
+            Some(&serde_json::json!({ "name_or_root": "study-r1", "remote": remote_uri, "record_message": true }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&pull_body).unwrap()["transferred_objects"],
+            2
+        );
+        server_task2.abort();
+
+        // 6. GC on server 1 keeps referenced objects.
+        let (code, gc_body) = http_request(addr, "POST", "/api/artifacts/gc", None).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&gc_body).unwrap()["remaining_objects"],
+            2
+        );
+
+        // 7. Backups: config update, manual backup, verify integrity, delete + traversal guard, and scheduler run.
+        let (code, _) = http_request(
+            addr,
+            "PUT",
+            "/api/backups/config",
+            Some(
+                &serde_json::json!({
+                    "interval_hours": 12,
+                    "keep_snapshots": 2,
+                    "remote": remote_uri,
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        let (code, run_bkp_body) = http_request(addr, "POST", "/api/backups/run", Some("{}")).await;
+        assert_eq!(code, 200);
+        let run_bkp_json: Value = serde_json::from_str(&run_bkp_body).unwrap();
+        assert!(run_bkp_json["remote_pushed"].as_bool().unwrap());
+        let fname = run_bkp_json["snapshot"]["filename"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (code, ver_bkp_body) = http_request(
+            addr,
+            "POST",
+            "/api/backups/verify",
+            Some(&serde_json::json!({ "filename": fname }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let ver_bkp_json: Value = serde_json::from_str(&ver_bkp_body).unwrap();
+        assert!(ver_bkp_json["ok"].as_bool().unwrap());
+        assert_eq!(ver_bkp_json["integrity_check"], "ok");
+
+        // Traversal guard on backup delete.
+        let (code, _) = http_request(addr, "DELETE", "/api/backups/..%2Fstate.db", None).await;
+        assert_eq!(code, 400);
+
+        let (code, _) =
+            http_request(addr, "DELETE", &format!("/api/backups/{fname}"), None).await;
+        assert_eq!(code, 204);
+
+        // Scheduler fires automatically with short override interval.
+        let sched_handle = state
+            .backups
+            .spawn_scheduler(state.clone(), Some(Duration::from_millis(80)));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        sched_handle.abort();
+
+        let (code, list_bkp_body) = http_get(addr, "/api/backups").await;
+        assert_eq!(code, 200);
+        let list_bkp_json: Value = serde_json::from_str(&list_bkp_body).unwrap();
+        assert!(!list_bkp_json["snapshots"].as_array().unwrap().is_empty());
+
+        server_task.abort();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -9,18 +9,22 @@ import {
 } from "solid-js";
 import AgentsPanel from "./components/AgentsPanel";
 import DiffViewer from "./components/DiffViewer";
+import KernelPanel from "./components/KernelPanel";
 import LedgerPanel, { type LedgerPromoteDraft } from "./components/LedgerPanel";
 import ReviewConsole, { type ReviewSubTab } from "./components/ReviewConsole";
 import RoleStudio from "./components/RoleStudio";
 import RunCard from "./components/RunCard";
+import VaultPanel from "./components/VaultPanel";
 import VerdictCard from "./components/VerdictCard";
 import {
   formatProvider,
   type AcpAvailability,
   type ActiveRunView,
+  type BackupStatusView,
   type Conversation,
   type DiffFileStat,
   type DiffSummaryItem,
+  type KernelStatusResponse,
   type Message,
   type MessageDiffResponse,
   type PendingPermissionView,
@@ -31,7 +35,7 @@ import {
   type WorktreeInfo,
 } from "./types";
 
-type Tab = "stream" | "review" | "ledger" | "agents" | "roles";
+type Tab = "stream" | "review" | "ledger" | "kernel" | "vault" | "agents" | "roles";
 
 export default function App() {
   const [connected, setConnected] = createSignal(false);
@@ -85,6 +89,14 @@ export default function App() {
     null
   );
   const [notice, setNotice] = createSignal<string | null>(null);
+  const [kernelRunning, setKernelRunning] = createSignal(false);
+  const [kernelForksCount, setKernelForksCount] = createSignal(0);
+  const [kernelStatusEvent, setKernelStatusEvent] =
+    createSignal<KernelStatusResponse | null>(null);
+  const [artifactsTick, setArtifactsTick] = createSignal(0);
+  const [backupsTick, setBackupsTick] = createSignal(0);
+  const [backupStatusEvent, setBackupStatusEvent] =
+    createSignal<BackupStatusView | null>(null);
 
   let ws: WebSocket | undefined;
   let streamEl: HTMLElement | undefined;
@@ -244,7 +256,32 @@ export default function App() {
           }
           setActiveRuns(data.active_runs ?? []);
           setPendingPermissions(data.pending_permissions ?? []);
+          setKernelRunning(Boolean(data.kernel_running));
+          setKernelForksCount(Number(data.kernel_forks_count ?? 0));
           void refreshReviewData(true);
+          break;
+        case "kernel_status":
+          if (data.status) {
+            const st: KernelStatusResponse = data.status;
+            setKernelStatusEvent(st);
+            setKernelRunning(st.status === "running");
+            setKernelForksCount((st.forks ?? []).length);
+          }
+          break;
+        case "artifacts_updated":
+          setArtifactsTick((n) => n + 1);
+          break;
+        case "backup_completed":
+          setBackupsTick((n) => n + 1);
+          if (data.status) {
+            setBackupStatusEvent(data.status);
+          }
+          break;
+        case "backup_updated":
+          setBackupsTick((n) => n + 1);
+          if (data.status) {
+            setBackupStatusEvent(data.status);
+          }
           break;
         case "conversations_updated":
           if (Array.isArray(data.conversations)) {
@@ -727,6 +764,25 @@ export default function App() {
             </button>
             <button
               type="button"
+              class={tab() === "kernel" ? "active" : ""}
+              onClick={() => setTab("kernel")}
+            >
+              <span>Kernel</span>
+              <Show when={kernelRunning()}>
+                <span class="pill ok-pill">
+                  {kernelForksCount() > 0 ? `${kernelForksCount()}f` : "on"}
+                </span>
+              </Show>
+            </button>
+            <button
+              type="button"
+              class={tab() === "vault" ? "active" : ""}
+              onClick={() => setTab("vault")}
+            >
+              <span>Artifacts & Backups</span>
+            </button>
+            <button
+              type="button"
               class={tab() === "agents" ? "active" : ""}
               onClick={() => setTab("agents")}
             >
@@ -991,6 +1047,9 @@ export default function App() {
                       m,
                       "promoted_commit"
                     );
+                    const sha256Root = messageMetaStr(m, "sha256_root");
+                    const kernelTarget = messageMetaStr(m, "kernel_target");
+                    const kernelDuration = messageMetaNum(m, "duration_ms");
                     const verdictMissing = Boolean(m.meta?.verdict_missing);
                     const hasError =
                       Boolean(m.meta?.error) || stopReason === "error";
@@ -1046,6 +1105,23 @@ export default function App() {
                             {(sha) => (
                               <span class="pill ok-pill">
                                 promoted {sha().slice(0, 7)}
+                              </span>
+                            )}
+                          </Show>
+                          <Show when={sha256Root}>
+                            {(root) => (
+                              <span class="pill model-pill">
+                                seal:{root().slice(0, 12)}
+                              </span>
+                            )}
+                          </Show>
+                          <Show when={kernelTarget}>
+                            {(kt) => (
+                              <span class="pill model-pill">
+                                {kt()}
+                                <Show when={kernelDuration > 0}>
+                                  {` · ${kernelDuration}ms`}
+                                </Show>
                               </span>
                             )}
                           </Show>
@@ -1118,7 +1194,14 @@ export default function App() {
                           >
                             Cite #{m.id}
                           </button>
-                          <Show when={m.kind === "result" || m.diff_blob}>
+                          <Show
+                            when={
+                              m.kind === "result" ||
+                              m.kind === "artifact" ||
+                              m.kind === "cell" ||
+                              m.diff_blob
+                            }
+                          >
                             <button
                               type="button"
                               class="link-btn"
@@ -1134,6 +1217,24 @@ export default function App() {
                           >
                             Save to Ledger
                           </button>
+                          <Show when={m.kind === "artifact"}>
+                            <button
+                              type="button"
+                              class="link-btn"
+                              onClick={() => setTab("vault")}
+                            >
+                              Open Vault
+                            </button>
+                          </Show>
+                          <Show when={m.kind === "cell"}>
+                            <button
+                              type="button"
+                              class="link-btn"
+                              onClick={() => setTab("kernel")}
+                            >
+                              Open Kernel
+                            </button>
+                          </Show>
                           <Show when={m.diff_blob}>
                             <button
                               type="button"
@@ -1268,6 +1369,34 @@ export default function App() {
             />
           </Show>
 
+          <Show when={tab() === "kernel"}>
+            <KernelPanel
+              activeConversationId={activeConversationId()}
+              worktrees={worktrees()}
+              statusEvent={kernelStatusEvent()}
+              onCiteId={(id) => {
+                setTab("stream");
+                insertToken(`#${id}`);
+              }}
+              onAskReferee={askReferee}
+              onSummaryChange={(running, forks) => {
+                setKernelRunning(running);
+                setKernelForksCount(forks);
+              }}
+            />
+          </Show>
+
+          <Show when={tab() === "vault"}>
+            <VaultPanel
+              activeConversationId={activeConversationId()}
+              worktrees={worktrees()}
+              artifactsTick={artifactsTick()}
+              backupsTick={backupsTick()}
+              backupStatusEvent={backupStatusEvent()}
+              onAskReferee={askReferee}
+            />
+          </Show>
+
           <Show when={tab() === "agents"}>
             <AgentsPanel
               catalogs={catalogs()}
@@ -1360,6 +1489,24 @@ export default function App() {
           Review
         </button>
         <button
+          class={tab() === "kernel" ? "active" : ""}
+          onClick={() => setTab("kernel")}
+        >
+          Kernel
+        </button>
+        <button
+          class={tab() === "vault" ? "active" : ""}
+          onClick={() => setTab("vault")}
+        >
+          Vault
+        </button>
+        <button
+          class={tab() === "ledger" ? "active" : ""}
+          onClick={() => setTab("ledger")}
+        >
+          Ledger
+        </button>
+        <button
           class={tab() === "agents" ? "active" : ""}
           onClick={() => setTab("agents")}
         >
@@ -1370,12 +1517,6 @@ export default function App() {
           onClick={() => setTab("roles")}
         >
           Roles
-        </button>
-        <button
-          class={tab() === "ledger" ? "active" : ""}
-          onClick={() => setTab("ledger")}
-        >
-          Ledger
         </button>
       </nav>
     </div>

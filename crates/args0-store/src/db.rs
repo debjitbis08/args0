@@ -1019,20 +1019,49 @@ impl Store {
     /// Hot, WAL-safe snapshot backup using SQLite `VACUUM INTO` + zstd compression.
     pub fn backup_compressed(&self, target_dir: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(target_dir)?;
-        let ts = Utc::now().format("%Y%m%d-%H%M%S");
-        let tmp_sqlite = target_dir.join(format!("args0-state-{ts}.sqlite.tmp"));
-        let final_zst = target_dir.join(format!("args0-state-{ts}.sqlite.zst"));
+        let ts = Utc::now().format("%Y%m%d-%H%M%S-%3f");
+        let mut idx = 0usize;
+        let (stem, final_zst) = loop {
+            let candidate_stem = if idx == 0 {
+                format!("args0-state-{ts}")
+            } else {
+                format!("args0-state-{ts}-{idx}")
+            };
+            let candidate_zst = target_dir.join(format!("{candidate_stem}.sqlite.zst"));
+            if !candidate_zst.exists() {
+                break (candidate_stem, candidate_zst);
+            }
+            idx += 1;
+        };
 
-        {
+        let tmp_sqlite = target_dir.join(format!("{stem}.{}.sqlite.tmp", std::process::id()));
+        let tmp_zst = target_dir.join(format!("{stem}.{}.sqlite.zst.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&tmp_sqlite);
+        let _ = std::fs::remove_file(&tmp_zst);
+
+        let vacuum_res = {
             let conn = self.conn.lock().unwrap();
             let escaped = tmp_sqlite.to_string_lossy().replace('\'', "''");
-            conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
+            conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))
+        };
+        if let Err(err) = vacuum_res {
+            let _ = std::fs::remove_file(&tmp_sqlite);
+            return Err(err.into());
         }
 
-        let raw = std::fs::read(&tmp_sqlite)?;
-        let compressed = zstd::encode_all(raw.as_slice(), 3)?;
-        std::fs::write(&final_zst, compressed)?;
+        let compress_res = (|| -> Result<()> {
+            let raw = std::fs::read(&tmp_sqlite)?;
+            let compressed = zstd::encode_all(raw.as_slice(), 3)?;
+            std::fs::write(&tmp_zst, compressed)?;
+            std::fs::rename(&tmp_zst, &final_zst)?;
+            Ok(())
+        })();
         let _ = std::fs::remove_file(&tmp_sqlite);
+        if let Err(err) = compress_res {
+            let _ = std::fs::remove_file(&tmp_zst);
+            return Err(err);
+        }
+
         Ok(final_zst)
     }
 }
