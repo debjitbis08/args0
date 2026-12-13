@@ -175,6 +175,7 @@ export interface Verdict {
 export interface Conversation {
   id: string;
   title: string;
+  group_name?: string | null;
   created_at: number;
 }
 
@@ -309,6 +310,29 @@ export interface FileContentResponse {
   line_count: number;
   total_bytes: number;
   truncated: boolean;
+  etag?: string | null;
+  modified_at?: number;
+  editable?: boolean;
+}
+
+export interface FileSaveResponse {
+  path: string;
+  etag: string;
+  modified_at: number;
+  total_bytes: number;
+  line_count: number;
+  kind: FileKind;
+  language: string | null;
+}
+
+export interface FileConflictError {
+  error: string;
+  current_etag?: string | null;
+}
+
+export interface GitFileStatusResponse {
+  is_git: boolean;
+  files: Record<string, string>;
 }
 
 export type PathPolicyStatus = "allowed" | "outside-allowed" | "ignored";

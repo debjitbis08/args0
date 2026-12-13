@@ -4427,4 +4427,188 @@ for raw in sys.stdin:
         hub_task.abort();
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn serves_workspace_file_mutations_git_status_and_thread_groups() {
+        let root = std::env::temp_dir().join(format!("args0-files-groups-e2e-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        run_git(&repo, &["init"]);
+        std::fs::write(repo.join("README.md"), "# initial\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let cfg = ProjectConfig::default_for_project(&repo);
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Thread grouping REST API: create with group, update title preserving group, clear group, rename group.
+        let (code, body) = http_request(
+            addr,
+            "POST",
+            "/api/conversations",
+            Some(r#"{"title":"Gate Run 1","group_name":"Ablations"}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "body={body}");
+        let conv1: Value = serde_json::from_str(&body).unwrap();
+        let conv1_id = conv1["id"].as_str().unwrap().to_string();
+        assert_eq!(conv1["group_name"].as_str(), Some("Ablations"));
+
+        let (code, body) = http_request(
+            addr,
+            "POST",
+            "/api/conversations",
+            Some(r#"{"title":"Gate Run 2","group_name":"Ablations"}"#),
+        )
+        .await;
+        assert_eq!(code, 201);
+        let conv2: Value = serde_json::from_str(&body).unwrap();
+        let conv2_id = conv2["id"].as_str().unwrap().to_string();
+
+        // Rename title without sending group_name preserves existing group_name.
+        let (code, body) = http_request(
+            addr,
+            "PATCH",
+            &format!("/api/conversations/{conv1_id}"),
+            Some(r#"{"title":"Gate Run 1 Renamed"}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let updated: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(updated["title"].as_str(), Some("Gate Run 1 Renamed"));
+        assert_eq!(updated["group_name"].as_str(), Some("Ablations"));
+
+        // Explicit group_name: null clears the group.
+        let (code, body) = http_request(
+            addr,
+            "PATCH",
+            &format!("/api/conversations/{conv2_id}"),
+            Some(r#"{"group_name":null}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let cleared: Value = serde_json::from_str(&body).unwrap();
+        assert!(cleared["group_name"].is_null());
+
+        // Rename group via /api/conversations/groups/{name}.
+        let (code, body) = http_request(
+            addr,
+            "PATCH",
+            "/api/conversations/groups/Ablations",
+            Some(r#"{"new_name":"Experiments"}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let grp_resp: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(grp_resp["updated"].as_u64(), Some(1));
+
+        // 2. Workspace Files CRUD + ETag conflict + Git Status.
+        let (code, body) = http_get(addr, "/api/files/content?path=README.md").await;
+        assert_eq!(code, 200);
+        let file_json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(file_json["editable"].as_bool(), Some(true));
+        let etag1 = file_json["etag"].as_str().unwrap().to_string();
+
+        let (code, body) = http_request(
+            addr,
+            "PUT",
+            "/api/files/content",
+            Some(&format!(
+                r#"{{"path":"README.md","content":"{}","expected_etag":"{}"}}"#,
+                "# edited via API\\n", etag1
+            )),
+        )
+        .await;
+        assert_eq!(code, 200, "body={body}");
+        let save_json: Value = serde_json::from_str(&body).unwrap();
+        let etag2 = save_json["etag"].as_str().unwrap().to_string();
+        assert_ne!(etag2, etag1);
+
+        // Stale etag returns 409 Conflict with current_etag.
+        let (code, body) = http_request(
+            addr,
+            "PUT",
+            "/api/files/content",
+            Some(&format!(
+                r#"{{"path":"README.md","content":"stale","expected_etag":"{etag1}"}}"#
+            )),
+        )
+        .await;
+        assert_eq!(code, 409, "body={body}");
+        let conflict: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(conflict["current_etag"].as_str(), Some(etag2.as_str()));
+
+        // Force overwrite succeeds.
+        let (code, _) = http_request(
+            addr,
+            "PUT",
+            "/api/files/content",
+            Some(r#"{"path":"README.md","content":"forced\n","force":true}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        // Create file & dir, rename, verify git status, and delete.
+        let (code, body) = http_request(
+            addr,
+            "POST",
+            "/api/files/entry",
+            Some(r#"{"path":"notes/todo.md","is_dir":false,"content":"- item\n"}"#),
+        )
+        .await;
+        assert_eq!(code, 201, "body={body}");
+
+        let (code, body) = http_request(
+            addr,
+            "POST",
+            "/api/files/rename",
+            Some(r#"{"from":"notes/todo.md","to":"notes/done.md"}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "body={body}");
+        let ren_json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(ren_json["path"].as_str(), Some("notes/done.md"));
+
+        let (code, body) = http_get(addr, "/api/files/status").await;
+        assert_eq!(code, 200);
+        let st_json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(st_json["is_git"].as_bool(), Some(true));
+        assert_eq!(st_json["files"]["README.md"].as_str(), Some("M"));
+        assert_eq!(st_json["files"]["notes/done.md"].as_str(), Some("??"));
+
+        let (code, _) = http_request(
+            addr,
+            "DELETE",
+            "/api/files/entry?path=notes&recursive=true",
+            None,
+        )
+        .await;
+        assert_eq!(code, 204);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

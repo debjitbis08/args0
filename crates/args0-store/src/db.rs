@@ -185,6 +185,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS conversations (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
+                group_name TEXT,
                 created_at INTEGER NOT NULL
             );
 
@@ -250,6 +251,7 @@ impl Store {
             ",
         )?;
 
+        Self::ensure_conversation_columns(&conn)?;
         Self::ensure_delegation_columns(&conn)?;
         Self::ensure_fts_schema(&conn)?;
         Self::ensure_token_ledger_backfill(&conn)?;
@@ -260,6 +262,21 @@ impl Store {
         };
         store.ensure_default_conversation()?;
         Ok(store)
+    }
+
+    fn ensure_conversation_columns(conn: &Connection) -> Result<()> {
+        let mut conv_cols = Vec::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(conversations)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in rows {
+                conv_cols.push(col?);
+            }
+        }
+        if !conv_cols.iter().any(|c| c == "group_name") {
+            conn.execute("ALTER TABLE conversations ADD COLUMN group_name TEXT", [])?;
+        }
+        Ok(())
     }
 
     fn ensure_delegation_columns(conn: &Connection) -> Result<()> {
@@ -643,13 +660,14 @@ impl Store {
     pub fn list_conversations(&self) -> Result<Vec<Conversation>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, title, created_at FROM conversations ORDER BY created_at ASC",
+            "SELECT id, title, group_name, created_at FROM conversations ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(Conversation {
                 id: r.get(0)?,
                 title: r.get(1)?,
-                created_at: r.get(2)?,
+                group_name: r.get(2)?,
+                created_at: r.get(3)?,
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
@@ -658,13 +676,14 @@ impl Store {
     pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, title, created_at FROM conversations WHERE id = ?1",
+            "SELECT id, title, group_name, created_at FROM conversations WHERE id = ?1",
         )?;
         match stmt.query_row(params![id], |r| {
             Ok(Conversation {
                 id: r.get(0)?,
                 title: r.get(1)?,
-                created_at: r.get(2)?,
+                group_name: r.get(2)?,
+                created_at: r.get(3)?,
             })
         }) {
             Ok(c) => Ok(Some(c)),
@@ -674,10 +693,20 @@ impl Store {
     }
 
     pub fn create_conversation(&self, id: Option<&str>, title: &str) -> Result<Conversation> {
+        self.create_conversation_in_group(id, title, None)
+    }
+
+    pub fn create_conversation_in_group(
+        &self,
+        id: Option<&str>,
+        title: &str,
+        group_name: Option<&str>,
+    ) -> Result<Conversation> {
         let clean_title = title.trim();
         if clean_title.is_empty() {
             bail!("conversation title cannot be empty");
         }
+        let clean_group = validate_group_name(group_name)?;
         let conn = self.conn.lock().unwrap();
         let conv_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(explicit) => {
@@ -721,40 +750,90 @@ impl Store {
 
         let created_at = Utc::now().timestamp();
         conn.execute(
-            "INSERT INTO conversations (id, title, created_at) VALUES (?1, ?2, ?3)",
-            params![conv_id, clean_title, created_at],
+            "INSERT INTO conversations (id, title, group_name, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![conv_id, clean_title, clean_group, created_at],
         )?;
         Ok(Conversation {
             id: conv_id,
             title: clean_title.to_string(),
+            group_name: clean_group,
             created_at,
         })
     }
 
     pub fn rename_conversation(&self, id: &str, title: &str) -> Result<Option<Conversation>> {
-        let clean_title = title.trim();
-        if clean_title.is_empty() {
-            bail!("conversation title cannot be empty");
-        }
+        self.update_conversation(id, Some(title), None)
+    }
+
+    pub fn update_conversation(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        group_name: Option<Option<&str>>,
+    ) -> Result<Option<Conversation>> {
+        let next_title = match title {
+            Some(raw) => {
+                let clean = raw.trim();
+                if clean.is_empty() {
+                    bail!("conversation title cannot be empty");
+                }
+                Some(clean.to_string())
+            }
+            None => None,
+        };
+        let next_group = match group_name {
+            Some(raw) => Some(validate_group_name(raw)?),
+            None => None,
+        };
+
         let conn = self.conn.lock().unwrap();
-        let changed = conn.execute(
-            "UPDATE conversations SET title = ?1 WHERE id = ?2",
-            params![clean_title, id],
+        let existing = match conn.query_row(
+            "SELECT id, title, group_name, created_at FROM conversations WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(Conversation {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    group_name: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            },
+        ) {
+            Ok(c) => c,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+
+        let final_title = next_title.unwrap_or(existing.title);
+        let final_group = next_group.unwrap_or(existing.group_name);
+        conn.execute(
+            "UPDATE conversations SET title = ?1, group_name = ?2 WHERE id = ?3",
+            params![final_title, final_group, id],
         )?;
-        if changed == 0 {
-            return Ok(None);
+        Ok(Some(Conversation {
+            id: existing.id,
+            title: final_title,
+            group_name: final_group,
+            created_at: existing.created_at,
+        }))
+    }
+
+    pub fn rename_conversation_group(
+        &self,
+        old_name: &str,
+        new_name: Option<&str>,
+    ) -> Result<usize> {
+        let clean_old = old_name.trim();
+        if clean_old.is_empty() {
+            bail!("group name cannot be empty");
         }
-        let mut stmt = conn.prepare(
-            "SELECT id, title, created_at FROM conversations WHERE id = ?1",
+        let next_group = validate_group_name(new_name)?;
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE conversations SET group_name = ?1 WHERE group_name = ?2",
+            params![next_group, clean_old],
         )?;
-        let conv = stmt.query_row(params![id], |r| {
-            Ok(Conversation {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                created_at: r.get(2)?,
-            })
-        })?;
-        Ok(Some(conv))
+        Ok(updated)
     }
 
     pub fn delete_conversation(&self, id: &str) -> Result<bool> {
@@ -2007,6 +2086,16 @@ fn message_matches_filter(msg: &Message, filter: &SearchFilter) -> bool {
     true
 }
 
+fn validate_group_name(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().count() > 64 {
+        bail!("group name must be 64 characters or fewer");
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 fn sanitize_conv_id(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let mut out = String::new();
@@ -2597,6 +2686,91 @@ mod tests {
         assert_eq!(dash.recent_runs[0].delegated_by_message_id, Some(42));
         assert_eq!(dash.recent_runs[0].chain_id.as_deref(), Some("chain-abc"));
         assert_eq!(dash.recent_runs[0].delegation_depth, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_and_organizes_conversation_groups() {
+        let dir = std::env::temp_dir().join(format!(
+            "args0-store-groups-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+
+        // 1. Seed a legacy conversations table without `group_name`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL);
+                INSERT INTO conversations (id, title, created_at) VALUES ('main', 'Main Research Stream', 1);
+                ",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let list = store.list_conversations().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].group_name, None);
+
+        // 2. Create threads with and without groups (validating length limit & trimming).
+        let c1 = store
+            .create_conversation_in_group(None, "Seed Sweep", Some("  Ablations  "))
+            .unwrap();
+        let c2 = store
+            .create_conversation_in_group(None, "Null Shuffle", Some("Ablations"))
+            .unwrap();
+        assert_eq!(c1.group_name.as_deref(), Some("Ablations"));
+        assert_eq!(c2.group_name.as_deref(), Some("Ablations"));
+
+        let too_long = "x".repeat(65);
+        assert!(store
+            .create_conversation_in_group(None, "Invalid", Some(&too_long))
+            .is_err());
+
+        // 3. Rename preserves group_name; setting group_name: Some(None) clears it.
+        let renamed = store
+            .update_conversation(&c1.id, Some("Seed Sweep v2"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(renamed.title, "Seed Sweep v2");
+        assert_eq!(renamed.group_name.as_deref(), Some("Ablations"));
+
+        let cleared = store
+            .update_conversation(&c1.id, None, Some(None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared.title, "Seed Sweep v2");
+        assert_eq!(cleared.group_name, None);
+
+        let moved = store
+            .update_conversation(&c1.id, None, Some(Some("Ablations")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.group_name.as_deref(), Some("Ablations"));
+
+        // 4. Rename group across all member threads, then ungroup them.
+        let count = store
+            .rename_conversation_group("Ablations", Some("Phase 2"))
+            .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            store.get_conversation(&c1.id).unwrap().unwrap().group_name.as_deref(),
+            Some("Phase 2")
+        );
+        assert_eq!(
+            store.get_conversation(&c2.id).unwrap().unwrap().group_name.as_deref(),
+            Some("Phase 2")
+        );
+
+        let ungrouped = store.rename_conversation_group("Phase 2", None).unwrap();
+        assert_eq!(ungrouped, 2);
+        assert_eq!(store.get_conversation(&c1.id).unwrap().unwrap().group_name, None);
+        assert_eq!(store.get_conversation(&c2.id).unwrap().unwrap().group_name, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

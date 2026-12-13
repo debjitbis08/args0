@@ -16,8 +16,28 @@ export default defineConfig({
         display: "standalone",
         start_url: "/",
       },
+      workbox: {
+        globIgnores: ["**/codemirror-*.js"],
+      },
     }),
   ],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (
+            id.includes("node_modules/@codemirror/") ||
+            id.includes("node_modules/@lezer/") ||
+            id.includes("node_modules/style-mod") ||
+            id.includes("node_modules/w3c-keyname") ||
+            id.includes("node_modules/crelt")
+          ) {
+            return "codemirror";
+          }
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     proxy: {

@@ -13,8 +13,9 @@ use args0_acp::client::{
     AcpAvailability, PermissionDecision, ProviderCatalog,
 };
 use args0_acp::files::{
-    list_files, read_file_preview, read_file_raw, resolve_safe_path, FileContentResponse,
-    FileListResponse,
+    create_entry, delete_entry, git_status_map, list_files_with_options, read_file_preview,
+    read_file_raw, rename_entry, resolve_safe_path, write_file_content, FileContentResponse,
+    FileEntry, FileListResponse, FileMutationError, FileSaveResponse, GitFileStatusResponse,
 };
 use args0_acp::registry::{
     agent_supported_on_platform, fetch_registry, has_cached_install, install_registry_agent,
@@ -189,16 +190,34 @@ struct MessagesQuery {
     limit: Option<usize>,
 }
 
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
 #[derive(Deserialize)]
 struct CreateConversationRequest {
     #[serde(default)]
     id: Option<String>,
     title: String,
+    #[serde(default)]
+    group_name: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct RenameConversationRequest {
-    title: String,
+struct UpdateConversationRequest {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    group_name: Option<Option<String>>,
+}
+
+#[derive(Deserialize)]
+struct UpdateConversationGroupRequest {
+    #[serde(default)]
+    new_name: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -285,11 +304,61 @@ struct FilesListQuery {
     q: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    include_ignored: bool,
 }
 
 #[derive(Deserialize)]
 struct FilePathQuery {
     path: String,
+    #[serde(default)]
+    worktree: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PutFileContentRequest {
+    path: String,
+    #[serde(default)]
+    worktree: Option<String>,
+    content: String,
+    #[serde(default)]
+    expected_etag: Option<String>,
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    create_parents: bool,
+}
+
+#[derive(Deserialize)]
+struct CreateFileEntryRequest {
+    path: String,
+    #[serde(default)]
+    worktree: Option<String>,
+    #[serde(default)]
+    is_dir: bool,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RenameFileEntryRequest {
+    from: String,
+    to: String,
+    #[serde(default)]
+    worktree: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DeleteFileEntryQuery {
+    path: String,
+    #[serde(default)]
+    worktree: Option<String>,
+    #[serde(default)]
+    recursive: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct FilesStatusQuery {
     #[serde(default)]
     worktree: Option<String>,
 }
@@ -412,8 +481,12 @@ pub fn router(state: AppState) -> Router {
             get(list_conversations_api).post(create_conversation_api),
         )
         .route(
+            "/api/conversations/groups/{name}",
+            patch(update_conversation_group_api),
+        )
+        .route(
             "/api/conversations/{id}",
-            patch(rename_conversation_api).delete(delete_conversation_api),
+            patch(update_conversation_api).delete(delete_conversation_api),
         )
         .route("/api/messages", get(list_messages_api))
         .route("/api/messages/{id}/diff", get(get_message_diff))
@@ -424,8 +497,17 @@ pub fn router(state: AppState) -> Router {
             put(update_ledger_entry).delete(delete_ledger_entry),
         )
         .route("/api/files", get(get_files))
-        .route("/api/files/content", get(get_file_content))
+        .route(
+            "/api/files/content",
+            get(get_file_content).put(put_file_content),
+        )
         .route("/api/files/raw", get(get_file_raw))
+        .route(
+            "/api/files/entry",
+            post(create_file_entry_api).delete(delete_file_entry_api),
+        )
+        .route("/api/files/rename", post(rename_file_entry_api))
+        .route("/api/files/status", get(get_files_git_status))
         .route("/api/blobs/{hash}", get(get_blob))
         .route("/api/diffs", get(list_diffs))
         .route("/api/worktrees", get(list_worktrees))
@@ -1199,10 +1281,11 @@ async fn create_conversation_api(
     State(state): State<AppState>,
     Json(req): Json<CreateConversationRequest>,
 ) -> impl IntoResponse {
-    match state
-        .store
-        .create_conversation(req.id.as_deref(), &req.title)
-    {
+    match state.store.create_conversation_in_group(
+        req.id.as_deref(),
+        &req.title,
+        req.group_name.as_deref(),
+    ) {
         Ok(conv) => {
             let conversations = state.store.list_conversations().unwrap_or_default();
             state.broadcast_json(&serde_json::json!({
@@ -1215,12 +1298,16 @@ async fn create_conversation_api(
     }
 }
 
-async fn rename_conversation_api(
+async fn update_conversation_api(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(req): Json<RenameConversationRequest>,
+    Json(req): Json<UpdateConversationRequest>,
 ) -> impl IntoResponse {
-    match state.store.rename_conversation(&id, &req.title) {
+    match state.store.update_conversation(
+        &id,
+        req.title.as_deref(),
+        req.group_name.as_ref().map(|g| g.as_deref()),
+    ) {
         Ok(Some(conv)) => {
             let conversations = state.store.list_conversations().unwrap_or_default();
             state.broadcast_json(&serde_json::json!({
@@ -1230,6 +1317,31 @@ async fn rename_conversation_api(
             Json(conv).into_response()
         }
         Ok(None) => (StatusCode::NOT_FOUND, "conversation not found").into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn update_conversation_group_api(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<UpdateConversationGroupRequest>,
+) -> impl IntoResponse {
+    match state
+        .store
+        .rename_conversation_group(&name, req.new_name.as_deref())
+    {
+        Ok(updated) => {
+            let conversations = state.store.list_conversations().unwrap_or_default();
+            state.broadcast_json(&serde_json::json!({
+                "type": "conversations_updated",
+                "conversations": conversations,
+            }));
+            Json(serde_json::json!({
+                "updated": updated,
+                "conversations": conversations,
+            }))
+            .into_response()
+        }
         Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
     }
 }
@@ -1531,6 +1643,27 @@ fn resolve_files_root(
     }
 }
 
+fn file_mutation_error_response(err: FileMutationError) -> Response {
+    match err {
+        FileMutationError::Conflict {
+            message,
+            current_etag,
+        } => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": message,
+                "current_etag": current_etag,
+            })),
+        )
+            .into_response(),
+        FileMutationError::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+        FileMutationError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        FileMutationError::Io(err) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
+        }
+    }
+}
+
 async fn get_files(
     State(state): State<AppState>,
     Query(query): Query<FilesListQuery>,
@@ -1540,12 +1673,13 @@ async fn get_files(
         Err(e) => return e.into_response(),
     };
     let res = tokio::task::spawn_blocking(move || {
-        list_files(
+        list_files_with_options(
             &root,
             &label,
             query.dir.as_deref(),
             query.q.as_deref(),
             query.limit.unwrap_or(0),
+            query.include_ignored,
         )
     })
     .await;
@@ -1578,6 +1712,116 @@ async fn get_file_content(
             };
             (status, msg).into_response()
         }
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn put_file_content(
+    State(state): State<AppState>,
+    Json(req): Json<PutFileContentRequest>,
+) -> impl IntoResponse {
+    let (root, _) = match resolve_files_root(&state, req.worktree.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        write_file_content(
+            &root,
+            &req.path,
+            &req.content,
+            req.expected_etag.as_deref(),
+            req.force,
+            req.create_parents,
+        )
+    })
+    .await;
+
+    match res {
+        Ok(Ok(saved)) => {
+            state.broadcast_json(&serde_json::json!({ "type": "worktrees_updated" }));
+            Json::<FileSaveResponse>(saved).into_response()
+        }
+        Ok(Err(err)) => file_mutation_error_response(err),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn create_file_entry_api(
+    State(state): State<AppState>,
+    Json(req): Json<CreateFileEntryRequest>,
+) -> impl IntoResponse {
+    let (root, _) = match resolve_files_root(&state, req.worktree.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        create_entry(&root, &req.path, req.is_dir, req.content.as_deref())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(entry)) => {
+            state.broadcast_json(&serde_json::json!({ "type": "worktrees_updated" }));
+            (StatusCode::CREATED, Json::<FileEntry>(entry)).into_response()
+        }
+        Ok(Err(err)) => file_mutation_error_response(err),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn rename_file_entry_api(
+    State(state): State<AppState>,
+    Json(req): Json<RenameFileEntryRequest>,
+) -> impl IntoResponse {
+    let (root, _) = match resolve_files_root(&state, req.worktree.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    let res = tokio::task::spawn_blocking(move || rename_entry(&root, &req.from, &req.to)).await;
+
+    match res {
+        Ok(Ok(entry)) => {
+            state.broadcast_json(&serde_json::json!({ "type": "worktrees_updated" }));
+            Json::<FileEntry>(entry).into_response()
+        }
+        Ok(Err(err)) => file_mutation_error_response(err),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn delete_file_entry_api(
+    State(state): State<AppState>,
+    Query(query): Query<DeleteFileEntryQuery>,
+) -> impl IntoResponse {
+    let (root, _) = match resolve_files_root(&state, query.worktree.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        delete_entry(&root, &query.path, query.recursive)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => {
+            state.broadcast_json(&serde_json::json!({ "type": "worktrees_updated" }));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(Err(err)) => file_mutation_error_response(err),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn get_files_git_status(
+    State(state): State<AppState>,
+    Query(query): Query<FilesStatusQuery>,
+) -> impl IntoResponse {
+    let (root, _) = match resolve_files_root(&state, query.worktree.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    match tokio::task::spawn_blocking(move || git_status_map(&root)).await {
+        Ok(status) => Json::<GitFileStatusResponse>(status).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }

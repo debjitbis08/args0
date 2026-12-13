@@ -195,10 +195,12 @@ pub struct TokenUsage {
     pub saved_tokens_estimate: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Conversation {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub group_name: Option<String>,
     pub created_at: i64,
 }
 

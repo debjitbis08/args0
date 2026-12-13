@@ -30,6 +30,7 @@ export default function ReviewConsole(props: {
   onRefresh: () => void;
   onAskReferee: (prompt: string) => void;
   onCiteId: (id: number) => void;
+  onOpenInEditor?: (path: string, worktree?: string | null) => void;
 }) {
   const [subTab, setSubTab] = createSignal<ReviewSubTab>(
     props.initialSubTab ?? "diffs"
@@ -1000,7 +1001,27 @@ export default function ReviewConsole(props: {
                 </p>
               }
             >
-              {(f) => <ReportViewer file={f()} worktree={fileSource()} />}
+              {(f) => (
+                <>
+                  <Show when={props.onOpenInEditor}>
+                    <div class="review-file-bar">
+                      <span class="muted mono-small">
+                        {fileSource() ? `Worktree: ${fileSource()}` : "Target Repo"}
+                      </span>
+                      <button
+                        type="button"
+                        class="secondary compact-btn"
+                        onClick={() =>
+                          props.onOpenInEditor?.(f().path, fileSource() || null)
+                        }
+                      >
+                        Open in Files Editor
+                      </button>
+                    </div>
+                  </Show>
+                  <ReportViewer file={f()} worktree={fileSource()} />
+                </>
+              )}
             </Show>
           </div>
         </div>

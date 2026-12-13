@@ -10,6 +10,7 @@ import {
 import AgentsPanel from "./components/AgentsPanel";
 import DelegationCard from "./components/DelegationCard";
 import DiffViewer from "./components/DiffViewer";
+import FilesWorkspace from "./components/FilesWorkspace";
 import KernelPanel from "./components/KernelPanel";
 import LedgerPanel, { type LedgerPromoteDraft } from "./components/LedgerPanel";
 import OptimizerPanel from "./components/OptimizerPanel";
@@ -49,6 +50,7 @@ import {
 
 type Tab =
   | "stream"
+  | "files"
   | "review"
   | "ledger"
   | "kernel"
@@ -57,6 +59,19 @@ type Tab =
   | "runners"
   | "agents"
   | "roles";
+
+const COLLAPSED_GROUPS_KEY = "args0.collapsed_thread_groups";
+
+function loadCollapsedGroups(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_GROUPS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 export default function App() {
   const [connected, setConnected] = createSignal(false);
@@ -78,8 +93,18 @@ export default function App() {
   const [activeConversationId, setActiveConversationId] = createSignal("main");
   const [newConvOpen, setNewConvOpen] = createSignal(false);
   const [newConvTitle, setNewConvTitle] = createSignal("");
+  const [newConvGroup, setNewConvGroup] = createSignal("");
   const [editingConvId, setEditingConvId] = createSignal<string | null>(null);
   const [editingConvTitle, setEditingConvTitle] = createSignal("");
+  const [editingConvGroup, setEditingConvGroup] = createSignal("");
+  const [mobileEditConvOpen, setMobileEditConvOpen] = createSignal(false);
+  const [collapsedGroups, setCollapsedGroups] = createSignal<
+    Record<string, boolean>
+  >(loadCollapsedGroups());
+  const [editingGroupName, setEditingGroupName] = createSignal<string | null>(
+    null
+  );
+  const [editingGroupDraft, setEditingGroupDraft] = createSignal("");
 
   const [activeRuns, setActiveRuns] = createSignal<ActiveRunView[]>([]);
   const [pendingPermissions, setPendingPermissions] = createSignal<
@@ -128,6 +153,12 @@ export default function App() {
     null
   );
   const [reviewNavToken, setReviewNavToken] = createSignal(0);
+  const [filesTarget, setFilesTarget] = createSignal<{
+    path: string;
+    worktree?: string | null;
+  } | null>(null);
+  const [filesNavToken, setFilesNavToken] = createSignal(0);
+  const [worktreesTick, setWorktreesTick] = createSignal(0);
   const [promoteDraft, setPromoteDraft] = createSignal<LedgerPromoteDraft | null>(
     null
   );
@@ -200,9 +231,52 @@ export default function App() {
     }
   };
 
+  const existingThreadGroups = createMemo(() => {
+    const seen = new Set<string>();
+    for (const c of conversations()) {
+      const g = c.group_name?.trim();
+      if (g) seen.add(g);
+    }
+    return Array.from(seen).sort((a, b) =>
+      a.localeCompare(b, undefined, { sensitivity: "base" })
+    );
+  });
+
+  const groupedThreads = createMemo(() => {
+    const list = conversations();
+    const groupNames = existingThreadGroups();
+    const ungrouped = list.filter((c) => !(c.group_name ?? "").trim());
+    const groups = groupNames.map((name) => ({
+      name,
+      items: list.filter((c) => (c.group_name ?? "").trim() === name),
+    }));
+    return {
+      hasGroups: groupNames.length > 0,
+      ungrouped,
+      groups,
+    };
+  });
+
+  const activeConversation = createMemo(
+    () => conversations().find((c) => c.id === activeConversationId()) ?? null
+  );
+
+  const toggleGroupCollapsed = (name: string) => {
+    setCollapsedGroups((prev) => {
+      const next = { ...prev, [name]: !prev[name] };
+      try {
+        localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
   const switchConversation = async (cid: string) => {
     setActiveConversationId(cid);
     setSelectedDiffId(null);
+    setMobileEditConvOpen(false);
     await fetchConversationMessages(cid);
     await refreshReviewData(true);
   };
@@ -211,15 +285,20 @@ export default function App() {
     e.preventDefault();
     const title = newConvTitle().trim();
     if (!title) return;
+    const group_name = newConvGroup().trim() || null;
     const res = await fetch("/api/conversations", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title }),
+      body: JSON.stringify({ title, group_name }),
     });
     if (res.ok) {
       const created: Conversation = await res.json();
       setNewConvTitle("");
+      setNewConvGroup("");
       setNewConvOpen(false);
+      if (created.group_name && collapsedGroups()[created.group_name]) {
+        toggleGroupCollapsed(created.group_name);
+      }
       setConversations((prev) =>
         prev.some((c) => c.id === created.id) ? prev : [...prev, created]
       );
@@ -230,13 +309,14 @@ export default function App() {
     }
   };
 
-  const submitRenameConversation = async (id: string) => {
+  const submitUpdateConversation = async (id: string) => {
     const title = editingConvTitle().trim();
     if (!title) return;
+    const group_name = editingConvGroup().trim() || null;
     const res = await fetch(`/api/conversations/${encodeURIComponent(id)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title }),
+      body: JSON.stringify({ title, group_name }),
     });
     if (res.ok) {
       const updated: Conversation = await res.json();
@@ -244,6 +324,47 @@ export default function App() {
         prev.map((c) => (c.id === updated.id ? updated : c))
       );
       setEditingConvId(null);
+      setMobileEditConvOpen(false);
+    } else {
+      showNotice((await res.text()) || "Failed updating thread");
+    }
+  };
+
+  const submitRenameGroup = async (
+    oldName: string,
+    nextNameRaw: string | null
+  ) => {
+    const new_name = nextNameRaw?.trim() || null;
+    const res = await fetch(
+      `/api/conversations/groups/${encodeURIComponent(oldName)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ new_name }),
+      }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data.conversations)) {
+        setConversations(data.conversations);
+      }
+      if (new_name && oldName !== new_name) {
+        setCollapsedGroups((prev) => {
+          if (!(oldName in prev)) return prev;
+          const next = { ...prev, [new_name]: prev[oldName] };
+          delete next[oldName];
+          try {
+            localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify(next));
+          } catch {
+            // ignore
+          }
+          return next;
+        });
+      }
+      setEditingGroupName(null);
+      setEditingGroupDraft("");
+    } else {
+      showNotice((await res.text()) || "Failed updating group");
     }
   };
 
@@ -373,6 +494,7 @@ export default function App() {
           }
           break;
         case "worktrees_updated":
+          setWorktreesTick((n) => n + 1);
           void refreshReviewData(false);
           break;
         case "provider_catalog":
@@ -843,12 +965,10 @@ export default function App() {
     void refreshReviewData(false).then(() => openDiff(messageId));
   };
 
-  const openFileInReview = (path: string, worktree?: string | null) => {
-    setReviewSubTab("files");
-    setReviewWorktreeSlug(null);
-    setReviewFileTarget({ path, worktree: worktree ?? null });
-    setReviewNavToken((n) => n + 1);
-    setTab("review");
+  const openFileInWorkspace = (path: string, worktree?: string | null) => {
+    setFilesTarget({ path, worktree: worktree ?? null });
+    setFilesNavToken((n) => n + 1);
+    setTab("files");
   };
 
   const openWorktreeInReview = (slug: string) => {
@@ -921,6 +1041,89 @@ export default function App() {
   };
 
   const showRightInspector = () => tab() === "stream" && inspectorOpen();
+
+  const renderThreadItem = (c: Conversation) => (
+    <div
+      class={`side-thread-item ${
+        activeConversationId() === c.id ? "active" : ""
+      }`}
+    >
+      <Show
+        when={editingConvId() !== c.id}
+        fallback={
+          <form
+            class="thread-edit-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitUpdateConversation(c.id);
+            }}
+          >
+            <input
+              type="text"
+              placeholder="Thread title..."
+              value={editingConvTitle()}
+              onInput={(e) => setEditingConvTitle(e.currentTarget.value)}
+            />
+            <div class="thread-edit-row">
+              <input
+                type="text"
+                list="thread-group-options"
+                placeholder="Group (optional)..."
+                value={editingConvGroup()}
+                onInput={(e) => setEditingConvGroup(e.currentTarget.value)}
+              />
+              <button type="submit" class="primary compact-btn">
+                OK
+              </button>
+              <button
+                type="button"
+                class="compact-btn"
+                onClick={() => setEditingConvId(null)}
+              >
+                ×
+              </button>
+            </div>
+          </form>
+        }
+      >
+        <button
+          type="button"
+          class="thread-select-btn"
+          onClick={() => {
+            void switchConversation(c.id);
+            setTab("stream");
+          }}
+        >
+          <span class="thread-title">{c.title}</span>
+          <span class="muted mono-small">#{c.id}</span>
+        </button>
+        <div class="thread-item-btns">
+          <button
+            type="button"
+            class="link-btn"
+            title="Edit thread title or group"
+            onClick={() => {
+              setEditingConvId(c.id);
+              setEditingConvTitle(c.title);
+              setEditingConvGroup(c.group_name ?? "");
+            }}
+          >
+            Edit
+          </button>
+          <Show when={c.id !== "main"}>
+            <button
+              type="button"
+              class="link-btn danger-link"
+              title="Delete thread"
+              onClick={() => void deleteConversation(c.id)}
+            >
+              Del
+            </button>
+          </Show>
+        </div>
+      </Show>
+    </div>
+  );
 
   return (
     <div class="shell">
@@ -1025,6 +1228,13 @@ export default function App() {
             </button>
             <button
               type="button"
+              class={tab() === "files" ? "active" : ""}
+              onClick={() => setTab("files")}
+            >
+              <span>Files</span>
+            </button>
+            <button
+              type="button"
               class={tab() === "review" ? "active" : ""}
               onClick={() => setTab("review")}
             >
@@ -1094,6 +1304,12 @@ export default function App() {
             </button>
           </nav>
 
+          <datalist id="thread-group-options">
+            <For each={existingThreadGroups()}>
+              {(g) => <option value={g} />}
+            </For>
+          </datalist>
+
           <div class="side-section">
             <div class="side-section-hdr">
               <span>Threads</span>
@@ -1106,87 +1322,131 @@ export default function App() {
               </button>
             </div>
             <Show when={newConvOpen()}>
-              <form class="thread-new-form" onSubmit={createConversation}>
+              <form class="thread-edit-form" onSubmit={createConversation}>
                 <input
                   type="text"
                   placeholder="Thread title..."
                   value={newConvTitle()}
                   onInput={(e) => setNewConvTitle(e.currentTarget.value)}
                 />
-                <button type="submit" class="primary compact-btn">
-                  Add
-                </button>
+                <div class="thread-edit-row">
+                  <input
+                    type="text"
+                    list="thread-group-options"
+                    placeholder="Group (optional)..."
+                    value={newConvGroup()}
+                    onInput={(e) => setNewConvGroup(e.currentTarget.value)}
+                  />
+                  <button type="submit" class="primary compact-btn">
+                    Add
+                  </button>
+                </div>
               </form>
             </Show>
             <div class="side-role-list">
-              <For each={conversations()}>
-                {(c) => (
-                  <div
-                    class={`side-thread-item ${
-                      activeConversationId() === c.id ? "active" : ""
-                    }`}
-                  >
-                    <Show
-                      when={editingConvId() !== c.id}
-                      fallback={
-                        <form
-                          class="thread-new-form"
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            void submitRenameConversation(c.id);
-                          }}
-                        >
-                          <input
-                            type="text"
-                            value={editingConvTitle()}
-                            onInput={(e) =>
-                              setEditingConvTitle(e.currentTarget.value)
-                            }
-                          />
-                          <button type="submit" class="primary compact-btn">
-                            OK
-                          </button>
-                        </form>
-                      }
-                    >
-                      <button
-                        type="button"
-                        class="thread-select-btn"
-                        onClick={() => {
-                          void switchConversation(c.id);
-                          setTab("stream");
-                        }}
+              <Show
+                when={groupedThreads().hasGroups}
+                fallback={<For each={conversations()}>{renderThreadItem}</For>}
+              >
+                <For each={groupedThreads().ungrouped}>
+                  {renderThreadItem}
+                </For>
+                <For each={groupedThreads().groups}>
+                  {(grp) => (
+                    <div class="thread-group">
+                      <Show
+                        when={editingGroupName() !== grp.name}
+                        fallback={
+                          <form
+                            class="thread-edit-form thread-group-edit"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void submitRenameGroup(
+                                grp.name,
+                                editingGroupDraft()
+                              );
+                            }}
+                          >
+                            <input
+                              type="text"
+                              placeholder="Group name..."
+                              value={editingGroupDraft()}
+                              onInput={(e) =>
+                                setEditingGroupDraft(e.currentTarget.value)
+                              }
+                            />
+                            <div class="thread-edit-row">
+                              <button type="submit" class="primary compact-btn">
+                                OK
+                              </button>
+                              <button
+                                type="button"
+                                class="compact-btn"
+                                title="Move threads out of this group"
+                                onClick={() =>
+                                  void submitRenameGroup(grp.name, null)
+                                }
+                              >
+                                Ungroup
+                              </button>
+                              <button
+                                type="button"
+                                class="compact-btn"
+                                onClick={() => setEditingGroupName(null)}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          </form>
+                        }
                       >
-                        <span class="thread-title">{c.title}</span>
-                        <span class="muted mono-small">#{c.id}</span>
-                      </button>
-                      <div class="thread-item-btns">
-                        <button
-                          type="button"
-                          class="link-btn"
-                          title="Rename thread"
-                          onClick={() => {
-                            setEditingConvId(c.id);
-                            setEditingConvTitle(c.title);
-                          }}
-                        >
-                          Edit
-                        </button>
-                        <Show when={c.id !== "main"}>
+                        <div class="thread-group-hdr">
                           <button
                             type="button"
-                            class="link-btn danger-link"
-                            title="Delete thread"
-                            onClick={() => void deleteConversation(c.id)}
+                            class="thread-group-toggle"
+                            onClick={() => toggleGroupCollapsed(grp.name)}
                           >
-                            Del
+                            <span>
+                              {collapsedGroups()[grp.name] ? "▸" : "▾"}
+                            </span>
+                            <span class="thread-group-name">{grp.name}</span>
+                            <span class="pill muted">{grp.items.length}</span>
                           </button>
-                        </Show>
-                      </div>
-                    </Show>
-                  </div>
-                )}
-              </For>
+                          <div class="thread-group-actions">
+                            <button
+                              type="button"
+                              class="link-btn"
+                              title={`New thread in ${grp.name}`}
+                              onClick={() => {
+                                setNewConvGroup(grp.name);
+                                setNewConvOpen(true);
+                              }}
+                            >
+                              +
+                            </button>
+                            <button
+                              type="button"
+                              class="link-btn"
+                              title={`Rename or ungroup ${grp.name}`}
+                              onClick={() => {
+                                setEditingGroupName(grp.name);
+                                setEditingGroupDraft(grp.name);
+                              }}
+                            >
+                              Edit
+                            </button>
+                          </div>
+                        </div>
+                      </Show>
+                      <Show when={!collapsedGroups()[grp.name]}>
+                        <div class="thread-group-items">
+                          <For each={grp.items}>{renderThreadItem}</For>
+                        </div>
+                      </Show>
+                    </div>
+                  )}
+                </For>
+              </Show>
             </div>
           </div>
 
@@ -1286,22 +1546,68 @@ export default function App() {
                   value={activeConversationId()}
                   onChange={(e) => void switchConversation(e.currentTarget.value)}
                 >
-                  <For each={conversations()}>
-                    {(c) => (
-                      <option value={c.id}>
-                        {c.title} (#{c.id})
-                      </option>
-                    )}
-                  </For>
+                  <Show
+                    when={groupedThreads().hasGroups}
+                    fallback={
+                      <For each={conversations()}>
+                        {(c) => (
+                          <option value={c.id}>
+                            {c.title} (#{c.id})
+                          </option>
+                        )}
+                      </For>
+                    }
+                  >
+                    <For each={groupedThreads().ungrouped}>
+                      {(c) => (
+                        <option value={c.id}>
+                          {c.title} (#{c.id})
+                        </option>
+                      )}
+                    </For>
+                    <For each={groupedThreads().groups}>
+                      {(grp) => (
+                        <optgroup label={grp.name}>
+                          <For each={grp.items}>
+                            {(c) => (
+                              <option value={c.id}>
+                                {c.title} (#{c.id})
+                              </option>
+                            )}
+                          </For>
+                        </optgroup>
+                      )}
+                    </For>
+                  </Show>
                 </select>
               </div>
-              <button
-                type="button"
-                class="compact-btn"
-                onClick={() => setNewConvOpen((v) => !v)}
-              >
-                {newConvOpen() ? "Close" : "+ Thread"}
-              </button>
+              <div class="thread-bar-right">
+                <button
+                  type="button"
+                  class="compact-btn"
+                  onClick={() => {
+                    const cur = activeConversation();
+                    if (cur && !mobileEditConvOpen()) {
+                      setEditingConvTitle(cur.title);
+                      setEditingConvGroup(cur.group_name ?? "");
+                    }
+                    setNewConvOpen(false);
+                    setMobileEditConvOpen((v) => !v);
+                  }}
+                >
+                  {mobileEditConvOpen() ? "Close" : "Edit"}
+                </button>
+                <button
+                  type="button"
+                  class="compact-btn"
+                  onClick={() => {
+                    setMobileEditConvOpen(false);
+                    setNewConvOpen((v) => !v);
+                  }}
+                >
+                  {newConvOpen() ? "Close" : "+ Thread"}
+                </button>
+              </div>
             </div>
             <Show when={newConvOpen()}>
               <form class="thread-bar-new" onSubmit={createConversation}>
@@ -1311,10 +1617,57 @@ export default function App() {
                   value={newConvTitle()}
                   onInput={(e) => setNewConvTitle(e.currentTarget.value)}
                 />
+                <input
+                  type="text"
+                  list="thread-group-options"
+                  placeholder="Group (optional)..."
+                  value={newConvGroup()}
+                  onInput={(e) => setNewConvGroup(e.currentTarget.value)}
+                />
                 <button type="submit" class="primary compact-btn">
                   Create
                 </button>
               </form>
+            </Show>
+            <Show when={mobileEditConvOpen() && activeConversation()}>
+              {(cur) => (
+                <form
+                  class="thread-bar-new"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void submitUpdateConversation(cur().id);
+                  }}
+                >
+                  <input
+                    type="text"
+                    placeholder="Thread title..."
+                    value={editingConvTitle()}
+                    onInput={(e) => setEditingConvTitle(e.currentTarget.value)}
+                  />
+                  <input
+                    type="text"
+                    list="thread-group-options"
+                    placeholder="Group (optional)..."
+                    value={editingConvGroup()}
+                    onInput={(e) => setEditingConvGroup(e.currentTarget.value)}
+                  />
+                  <button type="submit" class="primary compact-btn">
+                    Save
+                  </button>
+                  <Show when={cur().id !== "main"}>
+                    <button
+                      type="button"
+                      class="danger-btn compact-btn"
+                      onClick={() => {
+                        setMobileEditConvOpen(false);
+                        void deleteConversation(cur().id);
+                      }}
+                    >
+                      Del
+                    </button>
+                  </Show>
+                </form>
+              )}
             </Show>
 
             <section class="stream" ref={streamEl}>
@@ -1842,6 +2195,27 @@ export default function App() {
             </form>
           </Show>
 
+          <Show when={tab() === "files"}>
+            <FilesWorkspace
+              worktrees={worktrees()}
+              initialTarget={filesTarget()}
+              navToken={filesNavToken()}
+              worktreesTick={worktreesTick()}
+              defaultRole={defaultRole()}
+              onCitePath={(path) => {
+                setTab("stream");
+                insertToken(`\`${path}\``);
+              }}
+              onAskRole={(promptText, mode) => {
+                setDraft(promptText);
+                if (mode === "fresh") setModeOverride("fresh");
+                setTab("stream");
+              }}
+              onOpenWorktreeInReview={openWorktreeInReview}
+              onNotice={showNotice}
+            />
+          </Show>
+
           <Show when={tab() === "review"}>
             <ReviewConsole
               diffList={diffList()}
@@ -1860,6 +2234,7 @@ export default function App() {
                 setTab("stream");
                 insertToken(`#${id}`);
               }}
+              onOpenInEditor={(path, wt) => openFileInWorkspace(path, wt)}
             />
           </Show>
 
@@ -2000,7 +2375,7 @@ export default function App() {
                     <DiffViewer
                       unifiedDiff={d().unified_diff}
                       files={d().files}
-                      onOpenFile={(path) => openFileInReview(path, d().worktree)}
+                      onOpenFile={(path) => openFileInWorkspace(path, d().worktree)}
                     />
                   )}
                 </Show>
@@ -2016,6 +2391,12 @@ export default function App() {
           onClick={() => setTab("stream")}
         >
           Stream
+        </button>
+        <button
+          class={tab() === "files" ? "active" : ""}
+          onClick={() => setTab("files")}
+        >
+          Files
         </button>
         <button
           class={tab() === "review" ? "active" : ""}
