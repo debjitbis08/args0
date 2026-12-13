@@ -1,0 +1,49 @@
+# args[0]
+
+**args[0]** is an open-source, single-binary Rust + SolidJS multi-agent research and engineering workbench powered by the **Agent Client Protocol (ACP)**. It lets you orchestrate coding agents such as Antigravity (`agy`), Claude Code, and Codex against a local repository using your existing CLI logins and subscriptions.
+
+Right now, **args[0]** is best suited for iterative research, ML/scientific experimentation, and verification-heavy engineering workflows that benefit from isolated worktrees, structured records, Python kernel inspection, and cold independent review. Longer term, it may evolve into a general-purpose coding harness.
+
+## Features
+
+- **`@Role` Dispatch & `#ID` Context Packets**: Route targeted tasks to configured roles (`@Proposer`, `@Runner`, cold `@Referee`, etc.) with curated `#ID` message references and approval-gated delegation.
+- **Isolated Worktrees & Diff Review**: Run agents in managed Git worktrees with per-turn diff capture and a built-in review console.
+- **Research Ledger & Sealed Artifacts**: Store structured verdicts, records, citations, knowledge entries, and SHA-256 verified artifact manifests in SQLite.
+- **Python COW Kernel & MCP Bridge**: Inspect variables via copy-on-write Python kernel forks and expose role-scoped MCP tools to agents.
+- **Integrated Workspace UI**: Browse/edit repository files (Read/Quick mode or CodeMirror 6), render CommonMark + KaTeX math, and switch between coding themes.
+
+## Prerequisites
+
+- Rust toolchain (`cargo`)
+- Node.js and `pnpm` (to build the embedded web UI)
+- Git
+- One or more ACP-compatible agent CLIs (`agy`, `claude-agent-acp`, or `codex-acp`)
+
+## Quick Start
+
+1. Build the frontend assets (embedded into the Rust server binary at compile time):
+
+   ```bash
+   pnpm --dir web install
+   pnpm --dir web build
+   ```
+
+2. Initialize and start the workbench server for a target repository:
+
+   ```bash
+   cargo run --release -p args0-server -- init --project /path/to/repo
+   cargo run --release -p args0-server -- serve --project /path/to/repo
+   ```
+
+3. Open `http://127.0.0.1:7420` in your browser.
+
+## Project Layout
+
+- `crates/` — Rust workspace crates (`args0-core`, `args0-store`, `args0-acp`, `args0-kernel`, `args0-server`)
+- `web/` — SolidJS + TypeScript + Vite web interface
+- `kernels/` — Python kernel runtime helpers
+- `DESIGN.md` — Architecture and design notes
+
+## License
+
+Licensed under the [BSD-3-Clause](LICENSE) license.
