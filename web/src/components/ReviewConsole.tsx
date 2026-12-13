@@ -1,0 +1,1010 @@
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import DiffViewer from "./DiffViewer";
+import ReportViewer from "./ReportViewer";
+import VerdictCard, { VerdictBadge } from "./VerdictCard";
+import type {
+  CommitResult,
+  DiffSummaryItem,
+  FileContentResponse,
+  FileEntry,
+  FileListResponse,
+  MessageDiffResponse,
+  PromoteResult,
+  WorktreeInfo,
+  WorktreeStatusResponse,
+} from "../types";
+
+export type ReviewSubTab = "diffs" | "worktrees" | "files";
+
+export default function ReviewConsole(props: {
+  diffList: DiffSummaryItem[];
+  worktrees: WorktreeInfo[];
+  selectedDiffId: number | null;
+  selectedDiff: MessageDiffResponse | undefined;
+  activeConversationId: string;
+  initialSubTab?: ReviewSubTab;
+  initialFileTarget?: { path: string; worktree?: string | null } | null;
+  initialWorktreeSlug?: string | null;
+  navToken?: number;
+  onSelectDiff: (messageId: number) => void;
+  onRefresh: () => void;
+  onAskReferee: (prompt: string) => void;
+  onCiteId: (id: number) => void;
+}) {
+  const [subTab, setSubTab] = createSignal<ReviewSubTab>(
+    props.initialSubTab ?? "diffs"
+  );
+
+  // Worktrees & Promote state
+  const [selectedSlug, setSelectedSlug] = createSignal<string>("");
+  const [wtStatus, setWtStatus] = createSignal<WorktreeStatusResponse | null>(
+    null
+  );
+  const [wtLoading, setWtLoading] = createSignal(false);
+  const [wtDiffKind, setWtDiffKind] = createSignal<"uncommitted" | "committed">(
+    "uncommitted"
+  );
+  const [checkedFiles, setCheckedFiles] = createSignal<string[]>([]);
+  const [commitMsg, setCommitMsg] = createSignal("");
+  const [branchInput, setBranchInput] = createSignal("");
+  const [allowOutside, setAllowOutside] = createSignal(false);
+  const [confirmDiscard, setConfirmDiscard] = createSignal(false);
+  const [actionBusy, setActionBusy] = createSignal(false);
+  const [actionError, setActionError] = createSignal<string | null>(null);
+  const [actionOk, setActionOk] = createSignal<string | null>(null);
+
+  // Files & Reports state
+  const [fileSource, setFileSource] = createSignal<string>("");
+  const [fileDir, setFileDir] = createSignal<string>("");
+  const [fileSearch, setFileSearch] = createSignal<string>("");
+  const [fileKindFilter, setFileKindFilter] = createSignal<
+    "all" | "markdown" | "data" | "image"
+  >("all");
+  const [fileList, setFileList] = createSignal<FileListResponse | null>(null);
+  const [filesLoading, setFilesLoading] = createSignal(false);
+  const [openedFile, setOpenedFile] = createSignal<FileContentResponse | null>(
+    null
+  );
+  const [fileError, setFileError] = createSignal<string | null>(null);
+
+  const loadWorktreeStatus = async (slug: string) => {
+    if (!slug) {
+      setWtStatus(null);
+      return;
+    }
+    setWtLoading(true);
+    setActionError(null);
+    setConfirmDiscard(false);
+    try {
+      const res = await fetch(
+        `/api/worktrees/${encodeURIComponent(slug)}/status`
+      );
+      if (!res.ok) {
+        setActionError((await res.text()) || `HTTP ${res.status}`);
+        setWtStatus(null);
+        return;
+      }
+      const data: WorktreeStatusResponse = await res.json();
+      setWtStatus(data);
+      const allowedDefaults = data.files
+        .filter((f) => f.policy === "allowed")
+        .map((f) => f.path);
+      setCheckedFiles(allowedDefaults);
+      setAllowOutside(false);
+      if (!commitMsg().trim()) {
+        setCommitMsg(`args0: apply changes from ${slug}`);
+      }
+      if (!branchInput().trim()) {
+        setBranchInput(
+          data.branch && !data.is_detached ? data.branch : `args0/${slug}`
+        );
+      }
+      if (data.dirty_files === 0 && data.ahead_of_repo_head > 0) {
+        setWtDiffKind("committed");
+      } else {
+        setWtDiffKind("uncommitted");
+      }
+    } finally {
+      setWtLoading(false);
+    }
+  };
+
+  const loadFiles = async (
+    source = fileSource(),
+    dir = fileDir(),
+    q = fileSearch()
+  ) => {
+    setFilesLoading(true);
+    setFileError(null);
+    try {
+      const params = new URLSearchParams();
+      if (source) params.set("worktree", source);
+      if (dir) params.set("dir", dir);
+      if (q.trim()) params.set("q", q.trim());
+      const res = await fetch(`/api/files?${params.toString()}`);
+      if (!res.ok) {
+        setFileError((await res.text()) || `HTTP ${res.status}`);
+        return;
+      }
+      setFileList(await res.json());
+    } finally {
+      setFilesLoading(false);
+    }
+  };
+
+  const openFilePreview = async (path: string, source = fileSource()) => {
+    setFileError(null);
+    const params = new URLSearchParams({ path });
+    if (source) params.set("worktree", source);
+    const res = await fetch(`/api/files/content?${params.toString()}`);
+    if (!res.ok) {
+      setFileError((await res.text()) || `HTTP ${res.status}`);
+      return;
+    }
+    setOpenedFile(await res.json());
+  };
+
+  const jumpToFile = (path: string, worktree?: string | null) => {
+    const src = worktree ?? "";
+    setFileSource(src);
+    const slash = path.lastIndexOf("/");
+    const parent = slash > 0 ? path.slice(0, slash) : "";
+    setFileDir(parent);
+    setFileSearch("");
+    setSubTab("files");
+    void loadFiles(src, parent, "");
+    void openFilePreview(path, src);
+  };
+
+  // React to external navigation requests (from Stream / Inspector / DiffViewer)
+  createEffect(() => {
+    const _token = props.navToken;
+    if (!_token) return;
+    if (props.initialSubTab) {
+      setSubTab(props.initialSubTab);
+    }
+    if (props.initialWorktreeSlug) {
+      setSelectedSlug(props.initialWorktreeSlug);
+      setBranchInput("");
+      setCommitMsg("");
+      void loadWorktreeStatus(props.initialWorktreeSlug);
+    }
+    if (props.initialFileTarget) {
+      jumpToFile(
+        props.initialFileTarget.path,
+        props.initialFileTarget.worktree ?? null
+      );
+    }
+  });
+
+  // Auto-select first worktree when switching to worktrees sub-tab
+  createEffect(() => {
+    if (subTab() === "worktrees") {
+      const wts = props.worktrees;
+      if (wts.length > 0 && !wts.some((w) => w.slug === selectedSlug())) {
+        const first = wts[0].slug;
+        setSelectedSlug(first);
+        setBranchInput("");
+        setCommitMsg("");
+        void loadWorktreeStatus(first);
+      }
+    } else if (subTab() === "files" && !fileList()) {
+      void loadFiles(fileSource(), fileDir(), fileSearch());
+    }
+  });
+
+  const selectedHasOutsideAllowed = createMemo(() => {
+    const st = wtStatus();
+    if (!st) return false;
+    const set = new Set(checkedFiles());
+    return st.files.some(
+      (f) => set.has(f.path) && f.policy === "outside-allowed"
+    );
+  });
+
+  const toggleFileChecked = (path: string) => {
+    setCheckedFiles((prev) =>
+      prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]
+    );
+  };
+
+  const selectAllAllowed = () => {
+    const st = wtStatus();
+    if (!st) return;
+    setCheckedFiles(
+      st.files.filter((f) => f.policy === "allowed").map((f) => f.path)
+    );
+  };
+
+  const handleCommit = async () => {
+    const st = wtStatus();
+    if (!st) return;
+    setActionBusy(true);
+    setActionError(null);
+    setActionOk(null);
+    try {
+      const res = await fetch(
+        `/api/worktrees/${encodeURIComponent(st.slug)}/commit`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message: commitMsg().trim(),
+            files: checkedFiles(),
+            branch: branchInput().trim() || null,
+            allow_outside_allowed: allowOutside(),
+            source_message_ids: st.diff_message_ids,
+          }),
+        }
+      );
+      if (!res.ok) {
+        setActionError((await res.text()) || `HTTP ${res.status}`);
+        return;
+      }
+      const data: CommitResult = await res.json();
+      setActionOk(
+        `Committed ${data.files.length} file(s) to ${data.branch} (${data.commit_short})`
+      );
+      props.onRefresh();
+      await loadWorktreeStatus(st.slug);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handlePromote = async (mode: "branch" | "head") => {
+    const st = wtStatus();
+    if (!st) return;
+    setActionBusy(true);
+    setActionError(null);
+    setActionOk(null);
+    try {
+      const res = await fetch(
+        `/api/worktrees/${encodeURIComponent(st.slug)}/promote`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode,
+            target_branch:
+              mode === "branch" ? branchInput().trim() || null : null,
+            message: commitMsg().trim(),
+            files: checkedFiles(),
+            allow_outside_allowed: allowOutside(),
+            conversation_id: props.activeConversationId,
+            source_message_ids: st.diff_message_ids,
+          }),
+        }
+      );
+      if (!res.ok) {
+        setActionError((await res.text()) || `HTTP ${res.status}`);
+        return;
+      }
+      const data: PromoteResult = await res.json();
+      setActionOk(
+        `Promoted (${data.mode}) to ${data.target_branch} at ${data.commit_short}`
+      );
+      props.onRefresh();
+      await loadWorktreeStatus(st.slug);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleDiscard = async () => {
+    const st = wtStatus();
+    if (!st) return;
+    setActionBusy(true);
+    setActionError(null);
+    setActionOk(null);
+    try {
+      const res = await fetch(
+        `/api/worktrees/${encodeURIComponent(st.slug)}/discard`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reset_to_repo_head: false }),
+        }
+      );
+      if (!res.ok) {
+        setActionError((await res.text()) || `HTTP ${res.status}`);
+        return;
+      }
+      setConfirmDiscard(false);
+      setActionOk(`Discarded uncommitted changes in ${st.slug}`);
+      props.onRefresh();
+      await loadWorktreeStatus(st.slug);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const visibleEntries = createMemo(() => {
+    const list = fileList()?.entries ?? [];
+    const kf = fileKindFilter();
+    if (kf === "all") return list;
+    return list.filter((e: FileEntry) => {
+      if (e.is_dir) return true;
+      if (kf === "markdown") return e.kind === "markdown";
+      if (kf === "data") {
+        return (
+          e.kind === "csv" ||
+          e.kind === "tsv" ||
+          e.kind === "json" ||
+          e.kind === "jsonl"
+        );
+      }
+      if (kf === "image") return e.kind === "image";
+      return true;
+    });
+  });
+
+  const breadcrumbs = createMemo(() => {
+    const dir = fileDir();
+    if (!dir) return [];
+    const parts = dir.split("/").filter(Boolean);
+    return parts.map((name, idx) => ({
+      name,
+      path: parts.slice(0, idx + 1).join("/"),
+    }));
+  });
+
+  const canCommitOrPromoteDirty = () =>
+    checkedFiles().length > 0 &&
+    (!selectedHasOutsideAllowed() || allowOutside());
+
+  const canPromoteHead = () => {
+    const st = wtStatus();
+    if (!st || st.slug === "workspace-repo") return false;
+    if (!st.repo_status.is_git || !st.repo_status.is_clean || st.repo_status.is_detached) {
+      return false;
+    }
+    return canCommitOrPromoteDirty() || (checkedFiles().length === 0 && st.ahead_of_repo_head > 0);
+  };
+
+  return (
+    <section class="panel review-console">
+      <div class="review-topbar">
+        <div class="review-subtabs">
+          <button
+            type="button"
+            class={`compact-btn ${subTab() === "diffs" ? "primary" : ""}`}
+            onClick={() => setSubTab("diffs")}
+          >
+            Turn Diffs ({props.diffList.length})
+          </button>
+          <button
+            type="button"
+            class={`compact-btn ${subTab() === "worktrees" ? "primary" : ""}`}
+            onClick={() => setSubTab("worktrees")}
+          >
+            Worktrees & Promote ({props.worktrees.length})
+          </button>
+          <button
+            type="button"
+            class={`compact-btn ${subTab() === "files" ? "primary" : ""}`}
+            onClick={() => setSubTab("files")}
+          >
+            Files & Reports
+          </button>
+        </div>
+
+        <button
+          type="button"
+          class="secondary compact-btn"
+          onClick={() => {
+            props.onRefresh();
+            if (subTab() === "worktrees" && selectedSlug()) {
+              void loadWorktreeStatus(selectedSlug());
+            } else if (subTab() === "files") {
+              void loadFiles(fileSource(), fileDir(), fileSearch());
+            }
+          }}
+        >
+          Refresh
+        </button>
+      </div>
+
+      {/* 1. TURN DIFFS */}
+      <Show when={subTab() === "diffs"}>
+        <Show
+          when={props.diffList.length > 0}
+          fallback={
+            <p class="muted">
+              No per-turn diffs captured yet. Dispatch an agent that edits files
+              in its isolated worktree to inspect diffs here.
+            </p>
+          }
+        >
+          <div class="review-layout">
+            <div class="diff-list">
+              <For each={props.diffList}>
+                {(item) => (
+                  <div
+                    class={`diff-item-card ${
+                      props.selectedDiffId === item.id ? "selected" : ""
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      class="diff-item-select"
+                      onClick={() => props.onSelectDiff(item.id)}
+                    >
+                      <div class="card-meta">
+                        <span class="id">#{item.id}</span>
+                        <Show when={item.role}>
+                          <span class="role">@{item.role}</span>
+                        </Show>
+                        <span class="stat-add">+{item.additions}</span>
+                        <span class="stat-del">-{item.deletions}</span>
+                        <Show when={item.verdict_summary}>
+                          {(vk) => <VerdictBadge kind={vk()} />}
+                        </Show>
+                        <Show when={item.promoted_commit}>
+                          {(sha) => (
+                            <span class="pill ok-pill">
+                              promoted {sha().slice(0, 7)}
+                            </span>
+                          )}
+                        </Show>
+                      </div>
+                      <div class="diff-item-sub">
+                        <span>{item.files.length} files</span>
+                        <Show when={item.worktree}>
+                          <span>{item.worktree}</span>
+                        </Show>
+                      </div>
+                    </button>
+                    <div class="diff-item-actions">
+                      <button
+                        type="button"
+                        class="link-btn"
+                        onClick={() =>
+                          props.onAskReferee(
+                            `@Referee verify #${item.id} (${item.worktree ?? "worktree"})`
+                          )
+                        }
+                      >
+                        Send to @Referee
+                      </button>
+                      <Show when={item.worktree}>
+                        {(wt) => (
+                          <button
+                            type="button"
+                            class="link-btn"
+                            onClick={() => {
+                              setSelectedSlug(wt());
+                              setSubTab("worktrees");
+                              void loadWorktreeStatus(wt());
+                            }}
+                          >
+                            Promote...
+                          </button>
+                        )}
+                      </Show>
+                    </div>
+                  </div>
+                )}
+              </For>
+            </div>
+
+            <div class="diff-detail">
+              <Show
+                when={props.selectedDiff}
+                fallback={<p class="muted">Select a turn diff to inspect.</p>}
+              >
+                {(d) => (
+                  <DiffViewer
+                    unifiedDiff={d().unified_diff}
+                    files={d().files}
+                    onOpenFile={(path) => jumpToFile(path, d().worktree)}
+                  />
+                )}
+              </Show>
+            </div>
+          </div>
+        </Show>
+      </Show>
+
+      {/* 2. WORKTREES & PROMOTE */}
+      <Show when={subTab() === "worktrees"}>
+        <Show
+          when={props.worktrees.length > 0}
+          fallback={
+            <p class="muted">
+              No isolated worktrees created yet. Dispatch a worker role to
+              create one.
+            </p>
+          }
+        >
+          <div class="worktree-strip">
+            <For each={props.worktrees}>
+              {(wt) => (
+                <button
+                  type="button"
+                  class={`chip-btn ${
+                    selectedSlug() === wt.slug ? "active-chip" : ""
+                  }`}
+                  onClick={() => {
+                    setSelectedSlug(wt.slug);
+                    setBranchInput("");
+                    setCommitMsg("");
+                    void loadWorktreeStatus(wt.slug);
+                  }}
+                >
+                  <span>{wt.slug}</span>
+                  <span class="muted">
+                    ({wt.head ?? "?"} · {wt.dirty_files} dirty)
+                  </span>
+                </button>
+              )}
+            </For>
+          </div>
+
+          <Show when={wtLoading()}>
+            <p class="muted">Inspecting worktree status...</p>
+          </Show>
+          <Show when={actionError()}>
+            {(err) => <div class="banner-err">{err()}</div>}
+          </Show>
+          <Show when={actionOk()}>
+            {(ok) => <div class="banner-ok">{ok()}</div>}
+          </Show>
+
+          <Show when={wtStatus()}>
+            {(st) => (
+              <div class="wt-console">
+                <div class="wt-status-bar">
+                  <span class="pill">
+                    worktree: {st().slug} ({st().branch ?? "detached"}{" "}
+                    {st().head_short ?? "?"})
+                  </span>
+                  <Show when={st().ahead_of_repo_head > 0}>
+                    <span class="pill running">
+                      {st().ahead_of_repo_head} commit(s) ahead
+                    </span>
+                  </Show>
+                  <span
+                    class={`pill ${
+                      st().repo_status.is_clean ? "ok-pill" : "verdict"
+                    }`}
+                  >
+                    repo {st().repo_status.branch ?? "?"}:{" "}
+                    {st().repo_status.is_clean
+                      ? "clean"
+                      : `${st().repo_status.dirty_files} dirty`}
+                  </span>
+                  <Show when={st().total_additions > 0 || st().total_deletions > 0}>
+                    <span class="pill muted">
+                      <span class="stat-add">+{st().total_additions}</span>{" "}
+                      <span class="stat-del">-{st().total_deletions}</span>
+                    </span>
+                  </Show>
+                </div>
+
+                {/* Linked Referee Verdicts / Soft Warning */}
+                <Show
+                  when={st().has_confirmed_verdict}
+                  fallback={
+                    <div class="warn-banner">
+                      <span>
+                        No <strong>Confirmed</strong> @Referee verdict linked
+                        to this worktree yet. You can still commit or promote, or
+                        request a cold review first.
+                      </span>
+                      <button
+                        type="button"
+                        class="compact-btn"
+                        onClick={() => {
+                          const refs = st()
+                            .diff_message_ids.slice(0, 3)
+                            .map((id) => `#${id}`)
+                            .join(" ");
+                          props.onAskReferee(
+                            `@Referee verify ${refs || st().slug}`.trim()
+                          );
+                        }}
+                      >
+                        Ask @Referee
+                      </button>
+                    </div>
+                  }
+                >
+                  <div class="wt-verdicts">
+                    <For each={st().verdicts}>
+                      {(vm) => (
+                        <Show when={vm.verdict}>
+                          {(v) => (
+                            <VerdictCard
+                              verdict={v()}
+                              messageId={vm.id}
+                              role={vm.role}
+                              refs={vm.refs}
+                              compact
+                              onCiteId={props.onCiteId}
+                            />
+                          )}
+                        </Show>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+
+                {/* Dirty files & policy checklist */}
+                <Show when={st().files.length > 0}>
+                  <div class="card wt-files-card">
+                    <div class="wt-files-hdr">
+                      <strong>Changed Files ({st().files.length})</strong>
+                      <div class="role-top-btns">
+                        <button
+                          type="button"
+                          class="link-btn"
+                          onClick={selectAllAllowed}
+                        >
+                          Select Allowed
+                        </button>
+                        <button
+                          type="button"
+                          class="link-btn"
+                          onClick={() => setCheckedFiles([])}
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    </div>
+
+                    <div class="wt-file-list">
+                      <For each={st().files}>
+                        {(f) => {
+                          const isIgnored = f.policy === "ignored";
+                          const isChecked = () => checkedFiles().includes(f.path);
+                          return (
+                            <div class="wt-file-row">
+                              <label class="wt-file-label">
+                                <input
+                                  type="checkbox"
+                                  disabled={isIgnored}
+                                  checked={isChecked()}
+                                  onChange={() => toggleFileChecked(f.path)}
+                                />
+                                <span class="wt-file-status">{f.status}</span>
+                                <span class="mono-small">{f.path}</span>
+                              </label>
+                              <div class="wt-file-right">
+                                <span class="mono-small">
+                                  <span class="stat-add">+{f.additions}</span>{" "}
+                                  <span class="stat-del">-{f.deletions}</span>
+                                </span>
+                                <span class={`policy-pill policy-${f.policy}`}>
+                                  {f.policy}
+                                </span>
+                                <button
+                                  type="button"
+                                  class="link-btn"
+                                  onClick={() => jumpToFile(f.path, st().slug)}
+                                >
+                                  View
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        }}
+                      </For>
+                    </div>
+
+                    <Show when={selectedHasOutsideAllowed()}>
+                      <label class="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={allowOutside()}
+                          onChange={(e) =>
+                            setAllowOutside(e.currentTarget.checked)
+                          }
+                        />
+                        <span class="warn-text">
+                          Allow files outside <code>allowed_paths</code>
+                        </span>
+                      </label>
+                    </Show>
+                  </div>
+                </Show>
+
+                {/* Commit & Promote controls */}
+                <div class="card wt-actions-card">
+                  <div class="field-grid">
+                    <label class="field">
+                      <span>Commit / Promote Message</span>
+                      <input
+                        type="text"
+                        value={commitMsg()}
+                        onInput={(e) => setCommitMsg(e.currentTarget.value)}
+                        placeholder={`args0: apply changes from ${st().slug}`}
+                      />
+                    </label>
+                    <label class="field">
+                      <span>Target Branch (Branch mode)</span>
+                      <input
+                        type="text"
+                        value={branchInput()}
+                        onInput={(e) => setBranchInput(e.currentTarget.value)}
+                        placeholder={`args0/${st().slug}`}
+                      />
+                    </label>
+                  </div>
+
+                  <div class="wt-action-bar">
+                    <button
+                      type="button"
+                      class="secondary"
+                      disabled={
+                        actionBusy() ||
+                        !canCommitOrPromoteDirty() ||
+                        !commitMsg().trim()
+                      }
+                      onClick={handleCommit}
+                    >
+                      Commit to Branch
+                    </button>
+
+                    <button
+                      type="button"
+                      class="primary"
+                      disabled={actionBusy() || !canPromoteHead()}
+                      title={
+                        st().slug === "workspace-repo"
+                          ? "workspace-repo cannot be promoted to repo HEAD"
+                          : !st().repo_status.is_clean
+                          ? "Target repository has uncommitted changes"
+                          : st().repo_status.is_detached
+                          ? "Target repository is on detached HEAD"
+                          : "Apply selected changes onto target repo branch"
+                      }
+                      onClick={() => handlePromote("head")}
+                    >
+                      Promote to {st().repo_status.branch ?? "HEAD"}
+                    </button>
+
+                    <Show
+                      when={st().dirty_files > 0}
+                      fallback={null}
+                    >
+                      <Show
+                        when={confirmDiscard()}
+                        fallback={
+                          <button
+                            type="button"
+                            class="danger-btn"
+                            disabled={actionBusy()}
+                            onClick={() => setConfirmDiscard(true)}
+                          >
+                            Discard
+                          </button>
+                        }
+                      >
+                        <button
+                          type="button"
+                          class="danger-btn"
+                          disabled={actionBusy()}
+                          onClick={handleDiscard}
+                        >
+                          Confirm Discard
+                        </button>
+                        <button
+                          type="button"
+                          class="compact-btn"
+                          onClick={() => setConfirmDiscard(false)}
+                        >
+                          Keep
+                        </button>
+                      </Show>
+                    </Show>
+                  </div>
+                </div>
+
+                {/* Cumulative Diff Viewer */}
+                <Show
+                  when={
+                    st().unified_diff.trim() || st().committed_diff.trim()
+                  }
+                >
+                  <div class="wt-diff-box">
+                    <Show
+                      when={
+                        st().unified_diff.trim() && st().committed_diff.trim()
+                      }
+                    >
+                      <div class="diff-mode-toggle">
+                        <button
+                          type="button"
+                          class={`compact-btn ${
+                            wtDiffKind() === "uncommitted" ? "primary" : ""
+                          }`}
+                          onClick={() => setWtDiffKind("uncommitted")}
+                        >
+                          Uncommitted Diff
+                        </button>
+                        <button
+                          type="button"
+                          class={`compact-btn ${
+                            wtDiffKind() === "committed" ? "primary" : ""
+                          }`}
+                          onClick={() => setWtDiffKind("committed")}
+                        >
+                          Committed Ahead ({st().ahead_of_repo_head})
+                        </button>
+                      </div>
+                    </Show>
+
+                    <DiffViewer
+                      unifiedDiff={
+                        wtDiffKind() === "committed" && st().committed_diff.trim()
+                          ? st().committed_diff
+                          : st().unified_diff || st().committed_diff
+                      }
+                      onOpenFile={(path) => jumpToFile(path, st().slug)}
+                    />
+                  </div>
+                </Show>
+              </div>
+            )}
+          </Show>
+        </Show>
+      </Show>
+
+      {/* 3. FILES & REPORTS */}
+      <Show when={subTab() === "files"}>
+        <div class="files-toolbar">
+          <select
+            class="inspector-select"
+            value={fileSource()}
+            onChange={(e) => {
+              const next = e.currentTarget.value;
+              setFileSource(next);
+              setFileDir("");
+              setOpenedFile(null);
+              void loadFiles(next, "", fileSearch());
+            }}
+          >
+            <option value="">Target Repo</option>
+            <For each={props.worktrees}>
+              {(wt) => <option value={wt.slug}>Worktree: {wt.slug}</option>}
+            </For>
+          </select>
+
+          <form
+            class="files-search-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void loadFiles(fileSource(), fileDir(), fileSearch());
+            }}
+          >
+            <input
+              type="search"
+              placeholder="Quick open by path..."
+              value={fileSearch()}
+              onInput={(e) => setFileSearch(e.currentTarget.value)}
+            />
+            <button type="submit" class="secondary compact-btn">
+              Find
+            </button>
+          </form>
+
+          <div class="role-chips">
+            <For
+              each={
+                [
+                  ["all", "All"],
+                  ["markdown", "Markdown"],
+                  ["data", "CSV / JSON"],
+                  ["image", "Images"],
+                ] as const
+              }
+            >
+              {([val, label]) => (
+                <button
+                  type="button"
+                  class={`chip-btn ${
+                    fileKindFilter() === val ? "active-chip" : ""
+                  }`}
+                  onClick={() => setFileKindFilter(val)}
+                >
+                  {label}
+                </button>
+              )}
+            </For>
+          </div>
+        </div>
+
+        <div class="files-breadcrumbs">
+          <button
+            type="button"
+            class="link-btn"
+            onClick={() => {
+              setFileDir("");
+              setFileSearch("");
+              void loadFiles(fileSource(), "", "");
+            }}
+          >
+            {fileSource() || "repo"}
+          </button>
+          <For each={breadcrumbs()}>
+            {(bc) => (
+              <>
+                <span class="muted">/</span>
+                <button
+                  type="button"
+                  class="link-btn"
+                  onClick={() => {
+                    setFileDir(bc.path);
+                    setFileSearch("");
+                    void loadFiles(fileSource(), bc.path, "");
+                  }}
+                >
+                  {bc.name}
+                </button>
+              </>
+            )}
+          </For>
+        </div>
+
+        <Show when={fileError()}>
+          {(err) => <div class="banner-err">{err()}</div>}
+        </Show>
+
+        <div class="review-layout">
+          <div class="diff-list">
+            <Show when={filesLoading()}>
+              <p class="muted">Loading files...</p>
+            </Show>
+            <Show when={fileList()?.truncated}>
+              <span class="pill muted">List truncated to 500 entries</span>
+            </Show>
+            <For each={visibleEntries()}>
+              {(entry) => (
+                <button
+                  type="button"
+                  class={`diff-item-btn ${
+                    openedFile()?.path === entry.path ? "selected" : ""
+                  }`}
+                  onClick={() => {
+                    if (entry.is_dir) {
+                      setFileDir(entry.path);
+                      setFileSearch("");
+                      void loadFiles(fileSource(), entry.path, "");
+                    } else {
+                      void openFilePreview(entry.path, fileSource());
+                    }
+                  }}
+                >
+                  <div class="file-entry-row">
+                    <span class="mono-small">
+                      {entry.is_dir ? "📁 " : ""}
+                      {fileSearch().trim() ? entry.path : entry.name}
+                    </span>
+                    <Show when={entry.kind}>
+                      {(k) => <span class="pill muted">{k()}</span>}
+                    </Show>
+                  </div>
+                </button>
+              )}
+            </For>
+          </div>
+
+          <div class="diff-detail">
+            <Show
+              when={openedFile()}
+              fallback={
+                <p class="muted">
+                  Select a file or report on the left to inspect Markdown,
+                  CSV/TSV tables, JSON, plots, or source code.
+                </p>
+              }
+            >
+              {(f) => <ReportViewer file={f()} worktree={fileSource()} />}
+            </Show>
+          </div>
+        </div>
+      </Show>
+    </section>
+  );
+}

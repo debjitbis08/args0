@@ -9,12 +9,16 @@ import {
 } from "solid-js";
 import AgentsPanel from "./components/AgentsPanel";
 import DiffViewer from "./components/DiffViewer";
+import LedgerPanel, { type LedgerPromoteDraft } from "./components/LedgerPanel";
+import ReviewConsole, { type ReviewSubTab } from "./components/ReviewConsole";
 import RoleStudio from "./components/RoleStudio";
 import RunCard from "./components/RunCard";
+import VerdictCard from "./components/VerdictCard";
 import {
   formatProvider,
   type AcpAvailability,
   type ActiveRunView,
+  type Conversation,
   type DiffFileStat,
   type DiffSummaryItem,
   type Message,
@@ -43,6 +47,15 @@ export default function App() {
   });
   const [catalogs, setCatalogs] = createSignal<ProviderCatalog[]>([]);
   const [messages, setMessages] = createSignal<Message[]>([]);
+  const [conversations, setConversations] = createSignal<Conversation[]>([
+    { id: "main", title: "Main Research Stream", created_at: 0 },
+  ]);
+  const [activeConversationId, setActiveConversationId] = createSignal("main");
+  const [newConvOpen, setNewConvOpen] = createSignal(false);
+  const [newConvTitle, setNewConvTitle] = createSignal("");
+  const [editingConvId, setEditingConvId] = createSignal<string | null>(null);
+  const [editingConvTitle, setEditingConvTitle] = createSignal("");
+
   const [activeRuns, setActiveRuns] = createSignal<ActiveRunView[]>([]);
   const [pendingPermissions, setPendingPermissions] = createSignal<
     PendingPermissionView[]
@@ -53,14 +66,24 @@ export default function App() {
   );
   const [tab, setTab] = createSignal<Tab>("stream");
   const [inspectorOpen, setInspectorOpen] = createSignal(true);
-  const [searchQuery, setSearchQuery] = createSignal("");
-  const [searchHits, setSearchHits] = createSignal<Message[]>([]);
   const [diffList, setDiffList] = createSignal<DiffSummaryItem[]>([]);
   const [worktrees, setWorktrees] = createSignal<WorktreeInfo[]>([]);
   const [selectedDiffId, setSelectedDiffId] = createSignal<number | null>(null);
   const [diffCache, setDiffCache] = createSignal<
     Record<number, MessageDiffResponse>
   >({});
+  const [reviewSubTab, setReviewSubTab] = createSignal<ReviewSubTab>("diffs");
+  const [reviewFileTarget, setReviewFileTarget] = createSignal<{
+    path: string;
+    worktree?: string | null;
+  } | null>(null);
+  const [reviewWorktreeSlug, setReviewWorktreeSlug] = createSignal<string | null>(
+    null
+  );
+  const [reviewNavToken, setReviewNavToken] = createSignal(0);
+  const [promoteDraft, setPromoteDraft] = createSignal<LedgerPromoteDraft | null>(
+    null
+  );
   const [notice, setNotice] = createSignal<string | null>(null);
 
   let ws: WebSocket | undefined;
@@ -82,8 +105,9 @@ export default function App() {
   };
 
   const refreshReviewData = async (autoSelectFirst = false) => {
+    const cid = activeConversationId();
     const [diffsRes, wtRes] = await Promise.all([
-      fetch("/api/diffs"),
+      fetch(`/api/diffs?conversation_id=${encodeURIComponent(cid)}`),
       fetch("/api/worktrees"),
     ]);
     if (diffsRes.ok) {
@@ -95,6 +119,76 @@ export default function App() {
     }
     if (wtRes.ok) {
       setWorktrees(await wtRes.json());
+    }
+  };
+
+  const fetchConversationMessages = async (cid: string) => {
+    const res = await fetch(
+      `/api/messages?conversation_id=${encodeURIComponent(cid)}&limit=200`
+    );
+    if (res.ok) {
+      setMessages(await res.json());
+      scrollStreamToBottom();
+    }
+  };
+
+  const switchConversation = async (cid: string) => {
+    setActiveConversationId(cid);
+    setSelectedDiffId(null);
+    await fetchConversationMessages(cid);
+    await refreshReviewData(true);
+  };
+
+  const createConversation = async (e: Event) => {
+    e.preventDefault();
+    const title = newConvTitle().trim();
+    if (!title) return;
+    const res = await fetch("/api/conversations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title }),
+    });
+    if (res.ok) {
+      const created: Conversation = await res.json();
+      setNewConvTitle("");
+      setNewConvOpen(false);
+      setConversations((prev) =>
+        prev.some((c) => c.id === created.id) ? prev : [...prev, created]
+      );
+      await switchConversation(created.id);
+      setTab("stream");
+    } else {
+      showNotice((await res.text()) || "Failed creating thread");
+    }
+  };
+
+  const submitRenameConversation = async (id: string) => {
+    const title = editingConvTitle().trim();
+    if (!title) return;
+    const res = await fetch(`/api/conversations/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title }),
+    });
+    if (res.ok) {
+      const updated: Conversation = await res.json();
+      setConversations((prev) =>
+        prev.map((c) => (c.id === updated.id ? updated : c))
+      );
+      setEditingConvId(null);
+    }
+  };
+
+  const deleteConversation = async (id: string) => {
+    if (id === "main") return;
+    const res = await fetch(`/api/conversations/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    if (res.ok) {
+      setConversations((prev) => prev.filter((c) => c.id !== id));
+      if (activeConversationId() === id) {
+        await switchConversation("main");
+      }
     }
   };
 
@@ -139,11 +233,29 @@ export default function App() {
           if (Array.isArray(data.provider_catalogs)) {
             setCatalogs(data.provider_catalogs);
           }
-          setMessages(data.messages ?? []);
+          if (Array.isArray(data.conversations) && data.conversations.length > 0) {
+            setConversations(data.conversations);
+          }
+          if (activeConversationId() === "main") {
+            setMessages(data.messages ?? []);
+            scrollStreamToBottom();
+          } else {
+            void fetchConversationMessages(activeConversationId());
+          }
           setActiveRuns(data.active_runs ?? []);
           setPendingPermissions(data.pending_permissions ?? []);
-          scrollStreamToBottom();
           void refreshReviewData(true);
+          break;
+        case "conversations_updated":
+          if (Array.isArray(data.conversations)) {
+            setConversations(data.conversations);
+          }
+          if (data.deleted_id && data.deleted_id === activeConversationId()) {
+            void switchConversation("main");
+          }
+          break;
+        case "worktrees_updated":
+          void refreshReviewData(false);
           break;
         case "provider_catalog":
           if (data.catalog) {
@@ -175,10 +287,12 @@ export default function App() {
         case "message":
           if (data.message) {
             const msg: Message = data.message;
-            setMessages((prev) =>
-              prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
-            );
-            scrollStreamToBottom();
+            if (msg.conversation_id === activeConversationId()) {
+              setMessages((prev) =>
+                prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
+              );
+              scrollStreamToBottom();
+            }
             if (msg.diff_blob) {
               void refreshReviewData(false).then(() => {
                 if (selectedDiffId() === null) {
@@ -186,6 +300,23 @@ export default function App() {
                 }
               });
             }
+          }
+          break;
+        case "message_updated":
+          if (data.message) {
+            const updated: Message = data.message;
+            setMessages((prev) =>
+              prev.map((m) => (m.id === updated.id ? updated : m))
+            );
+            if (updated.diff_blob || updated.verdict) {
+              void refreshReviewData(false);
+            }
+          }
+          break;
+        case "message_deleted":
+          if (typeof data.id === "number") {
+            setMessages((prev) => prev.filter((m) => m.id !== data.id));
+            void refreshReviewData(false);
           }
           break;
         case "run_started":
@@ -324,7 +455,7 @@ export default function App() {
     if (!content) return;
     const payload: Record<string, unknown> = {
       type,
-      conversation_id: "main",
+      conversation_id: activeConversationId(),
       content,
     };
     if (type === "dispatch" && modeOverride() !== "auto") {
@@ -355,7 +486,7 @@ export default function App() {
   const resetRoleSession = (roleName: string) => {
     sendWs({
       type: "reset_session",
-      conversation_id: "main",
+      conversation_id: activeConversationId(),
       role: roleName,
     });
   };
@@ -423,19 +554,55 @@ export default function App() {
       void refreshReviewData(false).then(() => openDiff(messageId));
       return;
     }
+    setReviewSubTab("diffs");
+    setReviewFileTarget(null);
+    setReviewWorktreeSlug(null);
+    setReviewNavToken((n) => n + 1);
     setTab("review");
     void refreshReviewData(false).then(() => openDiff(messageId));
   };
 
-  const runSearch = async (e: Event) => {
-    e.preventDefault();
-    const q = searchQuery().trim();
-    if (!q) return;
-    const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
-    if (res.ok) {
-      setSearchHits(await res.json());
-    }
+  const openFileInReview = (path: string, worktree?: string | null) => {
+    setReviewSubTab("files");
+    setReviewWorktreeSlug(null);
+    setReviewFileTarget({ path, worktree: worktree ?? null });
+    setReviewNavToken((n) => n + 1);
+    setTab("review");
   };
+
+  const openWorktreeInReview = (slug: string) => {
+    setReviewSubTab("worktrees");
+    setReviewFileTarget(null);
+    setReviewWorktreeSlug(slug);
+    setReviewNavToken((n) => n + 1);
+    setTab("review");
+  };
+
+  const askReferee = (promptText: string) => {
+    setDraft(promptText);
+    setModeOverride("fresh");
+    setTab("stream");
+  };
+
+  const promoteMessageToLedger = (m: Message) => {
+    const title =
+      typeof m.meta?.title === "string"
+        ? m.meta.title
+        : m.role
+        ? `@${m.role} #${m.id}`
+        : `Note #${m.id}`;
+    setPromoteDraft({
+      refs: [m.id],
+      title,
+      content: m.content.slice(0, 800),
+      token: Date.now(),
+    });
+    setTab("ledger");
+  };
+
+  const streamActiveRuns = createMemo(() =>
+    activeRuns().filter((r) => r.conversation_id === activeConversationId())
+  );
 
   const selectedDiff = createMemo(() => {
     const id = selectedDiffId();
@@ -576,6 +743,102 @@ export default function App() {
 
           <div class="side-section">
             <div class="side-section-hdr">
+              <span>Threads</span>
+              <button
+                type="button"
+                class="link-btn"
+                onClick={() => setNewConvOpen((v) => !v)}
+              >
+                {newConvOpen() ? "Close" : "+ New"}
+              </button>
+            </div>
+            <Show when={newConvOpen()}>
+              <form class="thread-new-form" onSubmit={createConversation}>
+                <input
+                  type="text"
+                  placeholder="Thread title..."
+                  value={newConvTitle()}
+                  onInput={(e) => setNewConvTitle(e.currentTarget.value)}
+                />
+                <button type="submit" class="primary compact-btn">
+                  Add
+                </button>
+              </form>
+            </Show>
+            <div class="side-role-list">
+              <For each={conversations()}>
+                {(c) => (
+                  <div
+                    class={`side-thread-item ${
+                      activeConversationId() === c.id ? "active" : ""
+                    }`}
+                  >
+                    <Show
+                      when={editingConvId() !== c.id}
+                      fallback={
+                        <form
+                          class="thread-new-form"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void submitRenameConversation(c.id);
+                          }}
+                        >
+                          <input
+                            type="text"
+                            value={editingConvTitle()}
+                            onInput={(e) =>
+                              setEditingConvTitle(e.currentTarget.value)
+                            }
+                          />
+                          <button type="submit" class="primary compact-btn">
+                            OK
+                          </button>
+                        </form>
+                      }
+                    >
+                      <button
+                        type="button"
+                        class="thread-select-btn"
+                        onClick={() => {
+                          void switchConversation(c.id);
+                          setTab("stream");
+                        }}
+                      >
+                        <span class="thread-title">{c.title}</span>
+                        <span class="muted mono-small">#{c.id}</span>
+                      </button>
+                      <div class="thread-item-btns">
+                        <button
+                          type="button"
+                          class="link-btn"
+                          title="Rename thread"
+                          onClick={() => {
+                            setEditingConvId(c.id);
+                            setEditingConvTitle(c.title);
+                          }}
+                        >
+                          Edit
+                        </button>
+                        <Show when={c.id !== "main"}>
+                          <button
+                            type="button"
+                            class="link-btn danger-link"
+                            title="Delete thread"
+                            onClick={() => void deleteConversation(c.id)}
+                          >
+                            Del
+                          </button>
+                        </Show>
+                      </div>
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </div>
+          </div>
+
+          <div class="side-section">
+            <div class="side-section-hdr">
               <span>Roles</span>
               <button
                 type="button"
@@ -643,12 +906,16 @@ export default function App() {
               <div class="side-wt-list">
                 <For each={worktrees()}>
                   {(wt) => (
-                    <div class="side-wt-item">
+                    <button
+                      type="button"
+                      class="side-wt-item side-wt-btn"
+                      onClick={() => openWorktreeInReview(wt.slug)}
+                    >
                       <span class="wt-slug">{wt.slug}</span>
                       <span class="muted">
                         {wt.head ?? "?"} · {wt.dirty_files} dirty
                       </span>
-                    </div>
+                    </button>
                   )}
                 </For>
               </div>
@@ -658,9 +925,48 @@ export default function App() {
 
         <main class="main">
           <Show when={tab() === "stream"}>
+            <div class="thread-bar">
+              <div class="thread-bar-left">
+                <span class="muted">Thread</span>
+                <select
+                  class="inspector-select"
+                  value={activeConversationId()}
+                  onChange={(e) => void switchConversation(e.currentTarget.value)}
+                >
+                  <For each={conversations()}>
+                    {(c) => (
+                      <option value={c.id}>
+                        {c.title} (#{c.id})
+                      </option>
+                    )}
+                  </For>
+                </select>
+              </div>
+              <button
+                type="button"
+                class="compact-btn"
+                onClick={() => setNewConvOpen((v) => !v)}
+              >
+                {newConvOpen() ? "Close" : "+ Thread"}
+              </button>
+            </div>
+            <Show when={newConvOpen()}>
+              <form class="thread-bar-new" onSubmit={createConversation}>
+                <input
+                  type="text"
+                  placeholder="New thread title..."
+                  value={newConvTitle()}
+                  onInput={(e) => setNewConvTitle(e.currentTarget.value)}
+                />
+                <button type="submit" class="primary compact-btn">
+                  Create
+                </button>
+              </form>
+            </Show>
+
             <section class="stream" ref={streamEl}>
               <Show
-                when={messages().length > 0 || activeRuns().length > 0}
+                when={messages().length > 0 || streamActiveRuns().length > 0}
                 fallback={
                   <div class="empty">
                     <h3>No dispatches yet</h3>
@@ -680,6 +986,12 @@ export default function App() {
                     const agentMode = messageMetaStr(m, "agent_mode");
                     const mode = messageMetaStr(m, "session_mode");
                     const stopReason = messageMetaStr(m, "stop_reason");
+                    const title = messageMetaStr(m, "title");
+                    const promotedCommit = messageMetaStr(
+                      m,
+                      "promoted_commit"
+                    );
+                    const verdictMissing = Boolean(m.meta?.verdict_missing);
                     const hasError =
                       Boolean(m.meta?.error) || stopReason === "error";
                     const toolCalls = messageToolCalls(m);
@@ -704,6 +1016,9 @@ export default function App() {
                           <Show when={m.role}>
                             <span class="role">@{m.role}</span>
                           </Show>
+                          <Show when={title}>
+                            <strong class="ledger-title">{title}</strong>
+                          </Show>
                           <Show when={provider}>
                             <span class="pill muted">{provider}</span>
                           </Show>
@@ -723,6 +1038,16 @@ export default function App() {
                           </Show>
                           <Show when={stopReason && stopReason !== "end_turn"}>
                             <span class="pill verdict">{stopReason}</span>
+                          </Show>
+                          <Show when={verdictMissing}>
+                            <span class="pill verdict">verdict missing</span>
+                          </Show>
+                          <Show when={promotedCommit}>
+                            {(sha) => (
+                              <span class="pill ok-pill">
+                                promoted {sha().slice(0, 7)}
+                              </span>
+                            )}
                           </Show>
                           <Show when={m.refs.length > 0}>
                             <span class="refs">
@@ -773,13 +1098,58 @@ export default function App() {
                           </details>
                         </Show>
 
+                        <Show when={m.verdict}>
+                          {(v) => (
+                            <VerdictCard
+                              verdict={v()}
+                              refs={m.refs}
+                              onCiteId={(id) => insertToken(`#${id}`)}
+                            />
+                          )}
+                        </Show>
+
                         <pre class="card-body">{m.content}</pre>
+
+                        <div class="card-actions-bar">
+                          <button
+                            type="button"
+                            class="link-btn"
+                            onClick={() => insertToken(`#${m.id}`)}
+                          >
+                            Cite #{m.id}
+                          </button>
+                          <Show when={m.kind === "result" || m.diff_blob}>
+                            <button
+                              type="button"
+                              class="link-btn"
+                              onClick={() => askReferee(`@Referee verify #${m.id}`)}
+                            >
+                              Verify (@Referee)
+                            </button>
+                          </Show>
+                          <button
+                            type="button"
+                            class="link-btn"
+                            onClick={() => promoteMessageToLedger(m)}
+                          >
+                            Save to Ledger
+                          </button>
+                          <Show when={m.diff_blob}>
+                            <button
+                              type="button"
+                              class="link-btn"
+                              onClick={() => inspectMessageDiff(m.id)}
+                            >
+                              Inspect Diff
+                            </button>
+                          </Show>
+                        </div>
                       </article>
                     );
                   }}
                 </For>
 
-                <For each={activeRuns()}>
+                <For each={streamActiveRuns()}>
                   {(run) => (
                     <RunCard
                       run={run}
@@ -864,119 +1234,38 @@ export default function App() {
           </Show>
 
           <Show when={tab() === "review"}>
-            <section class="panel">
-              <div class="review-topbar">
-                <h3>Review Console</h3>
-                <button
-                  type="button"
-                  class="secondary"
-                  onClick={() => void refreshReviewData()}
-                >
-                  Refresh
-                </button>
-              </div>
-
-              <Show when={worktrees().length > 0}>
-                <div class="worktree-strip">
-                  <For each={worktrees()}>
-                    {(wt) => (
-                      <span class="pill">
-                        {wt.slug} ({wt.branch ?? "detached"}{" "}
-                        {wt.head ?? "?"} · {wt.dirty_files} dirty)
-                      </span>
-                    )}
-                  </For>
-                </div>
-              </Show>
-
-              <Show
-                when={diffList().length > 0}
-                fallback={
-                  <p class="muted">
-                    No per-turn diffs captured yet. Dispatch an agent that edits
-                    files in its isolated worktree to inspect diffs here.
-                  </p>
-                }
-              >
-                <div class="review-layout">
-                  <div class="diff-list">
-                    <For each={diffList()}>
-                      {(item) => (
-                        <button
-                          type="button"
-                          class={`diff-item-btn ${
-                            selectedDiffId() === item.id ? "selected" : ""
-                          }`}
-                          onClick={() => void openDiff(item.id)}
-                        >
-                          <div class="card-meta">
-                            <span class="id">#{item.id}</span>
-                            <Show when={item.role}>
-                              <span class="role">@{item.role}</span>
-                            </Show>
-                            <span class="stat-add">+{item.additions}</span>
-                            <span class="stat-del">-{item.deletions}</span>
-                          </div>
-                          <div class="diff-item-sub">
-                            <span>{item.files.length} files</span>
-                            <Show when={item.worktree}>
-                              <span>{item.worktree}</span>
-                            </Show>
-                          </div>
-                        </button>
-                      )}
-                    </For>
-                  </div>
-
-                  <div class="diff-detail">
-                    <Show
-                      when={selectedDiff()}
-                      fallback={
-                        <p class="muted">Select a turn diff to inspect.</p>
-                      }
-                    >
-                      {(d) => (
-                        <DiffViewer
-                          unifiedDiff={d().unified_diff}
-                          files={d().files}
-                        />
-                      )}
-                    </Show>
-                  </div>
-                </div>
-              </Show>
-            </section>
+            <ReviewConsole
+              diffList={diffList()}
+              worktrees={worktrees()}
+              selectedDiffId={selectedDiffId()}
+              selectedDiff={selectedDiff()}
+              activeConversationId={activeConversationId()}
+              initialSubTab={reviewSubTab()}
+              initialFileTarget={reviewFileTarget()}
+              initialWorktreeSlug={reviewWorktreeSlug()}
+              navToken={reviewNavToken()}
+              onSelectDiff={(id) => void openDiff(id)}
+              onRefresh={() => void refreshReviewData(false)}
+              onAskReferee={askReferee}
+              onCiteId={(id) => {
+                setTab("stream");
+                insertToken(`#${id}`);
+              }}
+            />
           </Show>
 
           <Show when={tab() === "ledger"}>
-            <section class="panel">
-              <h3>Research Ledger (FTS5)</h3>
-              <form class="search-row" onSubmit={runSearch}>
-                <input
-                  type="search"
-                  placeholder="Search records, verdicts, citations..."
-                  value={searchQuery()}
-                  onInput={(e) => setSearchQuery(e.currentTarget.value)}
-                />
-                <button type="submit" class="primary">
-                  Search
-                </button>
-              </form>
-              <For each={searchHits()}>
-                {(m) => (
-                  <article class="card">
-                    <div class="card-meta">
-                      <span class="id">#{m.id}</span>
-                      <span class="kind">{m.kind}</span>
-                      <Show when={m.role}>
-                        <span class="role">@{m.role}</span>
-                      </Show>
-                    </div>
-                    <pre class="card-body">{m.content}</pre>
-                  </article>
-                )}
-              </For>
-            </section>
+            <LedgerPanel
+              activeConversationId={activeConversationId()}
+              conversations={conversations()}
+              promoteDraft={promoteDraft()}
+              onClearPromoteDraft={() => setPromoteDraft(null)}
+              onCiteId={(id) => {
+                setTab("stream");
+                insertToken(`#${id}`);
+              }}
+              onInspectDiff={(id) => inspectMessageDiff(id)}
+            />
           </Show>
 
           <Show when={tab() === "agents"}>
@@ -1047,6 +1336,7 @@ export default function App() {
                     <DiffViewer
                       unifiedDiff={d().unified_diff}
                       files={d().files}
+                      onOpenFile={(path) => openFileInReview(path, d().worktree)}
                     />
                   )}
                 </Show>

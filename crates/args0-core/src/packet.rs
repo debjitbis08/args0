@@ -12,9 +12,9 @@ pub struct ContextPacket {
     pub estimated_input_chars: usize,
 }
 
-const VERDICT_INSTRUCTION: &str = "\n\nOutput discipline: resolve to a structured verdict \
-(confirmed | artifact | needs-this-null | inconclusive) with concrete null test, null result, \
-evidence, and reasoning.";
+const VERDICT_INSTRUCTION: &str = "\n\nOutput discipline: end your response with a structured verdict in a fenced `args0-verdict` JSON block:\n```args0-verdict\n{\"verdict\": \"confirmed | artifact | needs-this-null | inconclusive\", \"null_test\": \"...\", \"null_result\": \"...\", \"evidence\": \"...\", \"reasoning\": \"...\"}\n```\nKeep your human-readable analysis above the block.";
+
+const RECORD_INSTRUCTION: &str = "\n\nOptional research ledger recording: to persist durable findings, emit fenced `args0-record`, `args0-citation`, or `args0-knowledge` JSON blocks with `{\"title\": \"...\", \"content\": \"...\", \"tags\": [...], \"refs\": [...]}`.";
 
 impl ContextPacket {
     /// Renders the final prompt text sent to an ACP `session/prompt` turn.
@@ -85,6 +85,9 @@ pub fn assemble_packet_with_diffs(
     if role.want_verdict {
         sys.push_str(VERDICT_INSTRUCTION);
     }
+    if role.can_record {
+        sys.push_str(RECORD_INSTRUCTION);
+    }
 
     let mut body = String::new();
     let mut ref_ids = Vec::with_capacity(referenced_messages.len());
@@ -92,16 +95,36 @@ pub fn assemble_packet_with_diffs(
         body.push_str("## Referenced Items\n");
         for m in referenced_messages {
             ref_ids.push(m.id);
+            let title_suffix = m
+                .meta
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|t| format!(" — {t}"))
+                .unwrap_or_default();
             body.push_str(&format!(
-                "### #{} [{:?}{}]\n{}\n\n",
+                "### #{} [{:?}{}]{}\n{}\n\n",
                 m.id,
                 m.kind,
                 m.role
                     .as_deref()
                     .map(|r| format!(" / @{r}"))
                     .unwrap_or_default(),
+                title_suffix,
                 m.content.trim()
             ));
+            if let Some(ref v) = m.verdict {
+                body.push_str(&format!(
+                    "#### Verdict for #{}\n- Verdict: {:?}\n- Null test: {}\n- Null result: {}\n- Evidence: {}\n- Reasoning: {}\n\n",
+                    m.id,
+                    v.verdict,
+                    v.null_test.trim(),
+                    v.null_result.trim(),
+                    v.evidence.trim(),
+                    v.reasoning.trim()
+                ));
+            }
             if let Some(diff) = ref_diffs.get(&m.id) {
                 let trimmed = diff.trim();
                 if !trimmed.is_empty() {
@@ -200,6 +223,32 @@ mod tests {
         assert!(pkt.user_prompt.contains("```diff"));
         assert!(pkt.user_prompt.contains("diff truncated:"));
         assert!(pkt.user_prompt.contains("## Instruction\nCheck #7"));
+    }
+
+    #[test]
+    fn includes_title_verdict_and_record_instruction() {
+        use crate::models::{Verdict, VerdictKind};
+
+        let mut role = test_role();
+        role.want_verdict = false;
+        role.can_record = true;
+
+        let mut msg = test_message(9, "Verified null test.");
+        msg.role = Some("Referee".into());
+        msg.meta.insert("title".into(), serde_json::json!("Gate Check"));
+        msg.verdict = Some(Verdict {
+            verdict: VerdictKind::Confirmed,
+            null_test: "label shuffle".into(),
+            null_result: "chance accuracy".into(),
+            evidence: "3 seeds".into(),
+            reasoning: "passes cleanly".into(),
+        });
+
+        let pkt = assemble_packet(&role, None, "Summarize #9", &[msg]);
+        assert!(pkt.system_prompt.contains("args0-record"));
+        assert!(pkt.user_prompt.contains("### #9 [Result / @Referee] — Gate Check"));
+        assert!(pkt.user_prompt.contains("#### Verdict for #9"));
+        assert!(pkt.user_prompt.contains("label shuffle"));
     }
 
     #[test]

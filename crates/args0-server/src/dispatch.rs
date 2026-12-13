@@ -14,6 +14,7 @@ use args0_core::models::{
 use args0_core::optimizer::OptimizationPipeline;
 use args0_core::packet::assemble_packet_with_diffs;
 use args0_core::parser::parse_tokens;
+use args0_core::verdict::{extract_explicit_verdict, extract_ledger_entries, extract_verdict};
 use args0_store::db::SavedAgentSession;
 use chrono::Utc;
 use serde_json::Value;
@@ -540,6 +541,21 @@ pub async fn run_role_dispatch(
             }
         }
     }
+    let is_clean_completion = error_str.is_none() && stop_reason != "cancelled";
+    let verdict = if is_clean_completion {
+        if role.want_verdict {
+            let parsed = extract_verdict(&final_text);
+            if parsed.is_none() {
+                meta.insert("verdict_missing".into(), Value::Bool(true));
+            }
+            parsed
+        } else {
+            extract_explicit_verdict(&final_text)
+        }
+    } else {
+        None
+    };
+
     if let Some(err) = error_str {
         meta.insert("error".into(), Value::String(err));
     }
@@ -555,7 +571,7 @@ pub async fn run_role_dispatch(
             Some(&role.name),
             &final_text,
             &refs,
-            None,
+            verdict.as_ref(),
             diff_blob.as_deref(),
             usage.as_ref(),
             &meta,
@@ -566,6 +582,50 @@ pub async fn run_role_dispatch(
         state.broadcast_json(&serde_json::json!({
             "type": "message",
             "message": msg,
+        }));
+
+        if role.can_record && is_clean_completion {
+            for entry in extract_ledger_entries(&final_text) {
+                let mut entry_refs = vec![msg.id];
+                for r in entry.refs {
+                    if !entry_refs.contains(&r) {
+                        entry_refs.push(r);
+                    }
+                }
+                let mut entry_meta = entry.meta;
+                entry_meta.insert("auto_recorded".into(), Value::Bool(true));
+                entry_meta.insert("source_message_id".into(), Value::from(msg.id));
+                if let Some(ref title) = entry.title {
+                    entry_meta.insert("title".into(), Value::String(title.clone()));
+                }
+                if !entry.tags.is_empty() {
+                    if let Ok(tags_val) = serde_json::to_value(&entry.tags) {
+                        entry_meta.insert("tags".into(), tags_val);
+                    }
+                }
+                if let Ok(ledger_msg) = state.store.insert_message(
+                    &conversation_id,
+                    entry.kind,
+                    Some(&role.name),
+                    &entry.content,
+                    &entry_refs,
+                    None,
+                    None,
+                    None,
+                    &entry_meta,
+                ) {
+                    state.broadcast_json(&serde_json::json!({
+                        "type": "message",
+                        "message": ledger_msg,
+                    }));
+                }
+            }
+        }
+    }
+
+    if diff_blob.is_some() {
+        state.broadcast_json(&serde_json::json!({
+            "type": "worktrees_updated",
         }));
     }
 

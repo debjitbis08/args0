@@ -4,23 +4,34 @@ use args0_acp::client::{
     binary_exists, detect_native_cli, probe_provider_catalog, resolve_effective_command,
     AcpAvailability, PermissionDecision, ProviderCatalog,
 };
+use args0_acp::files::{
+    list_files, read_file_preview, read_file_raw, FileContentResponse, FileListResponse,
+};
 use args0_acp::registry::{
     agent_supported_on_platform, fetch_registry, has_cached_install, install_registry_agent,
     registry_id_to_provider_key, RegistryAgent, RegistryAgentView, RegistryIndex,
 };
-use args0_acp::worktree::{DiffFileStat, WorktreeInfo};
+use args0_acp::worktree::{
+    CommitResult, DiffFileStat, PromoteMode, PromoteResult, WorktreeInfo, WorktreeStatusDetail,
+};
 use args0_core::config::{external_data_dir, AcpCommandSpec, AcpConfig};
-use args0_core::models::{AcpProvider, Message, MessageKind, Role, SessionMode};
+use args0_core::models::{
+    AcpProvider, Conversation, Message, MessageKind, Role, SessionMode, Verdict, VerdictKind,
+};
 use args0_core::parser::parse_tokens;
+use args0_store::db::{LedgerCounts, SearchFilter, SearchHit};
+use axum::body::Body;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
-use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
@@ -142,6 +153,165 @@ pub struct DiffSummaryItem {
     pub files: Vec<DiffFileStat>,
     pub additions: u64,
     pub deletions: u64,
+    pub committed_sha: Option<String>,
+    pub promoted_commit: Option<String>,
+    pub verdict_summary: Option<VerdictKind>,
+}
+
+#[derive(Deserialize)]
+struct MessagesQuery {
+    conversation_id: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct CreateConversationRequest {
+    #[serde(default)]
+    id: Option<String>,
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct RenameConversationRequest {
+    title: String,
+}
+
+#[derive(Deserialize, Default)]
+struct LedgerQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    verdict: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    has_diff: Option<bool>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct LedgerResponse {
+    hits: Vec<SearchHit>,
+    counts: LedgerCounts,
+}
+
+fn default_conv_id() -> String {
+    "main".to_string()
+}
+
+#[derive(Deserialize)]
+struct CreateLedgerRequest {
+    #[serde(default = "default_conv_id")]
+    conversation_id: String,
+    kind: MessageKind,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    content: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    refs: Vec<i64>,
+    #[serde(default)]
+    verdict: Option<Verdict>,
+    #[serde(default)]
+    meta: HashMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct UpdateLedgerRequest {
+    #[serde(default)]
+    kind: Option<MessageKind>,
+    #[serde(default)]
+    title: Option<String>,
+    content: String,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    refs: Option<Vec<i64>>,
+    #[serde(default)]
+    verdict: Option<Verdict>,
+    #[serde(default)]
+    clear_verdict: bool,
+    #[serde(default)]
+    meta: Option<HashMap<String, Value>>,
+}
+
+#[derive(Deserialize)]
+struct UpdateVerdictRequest {
+    verdict: Option<Verdict>,
+}
+
+#[derive(Deserialize, Default)]
+struct FilesListQuery {
+    #[serde(default)]
+    worktree: Option<String>,
+    #[serde(default)]
+    dir: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct FilePathQuery {
+    path: String,
+    #[serde(default)]
+    worktree: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WorktreeStatusResponse {
+    #[serde(flatten)]
+    detail: WorktreeStatusDetail,
+    diff_message_ids: Vec<i64>,
+    verdicts: Vec<Message>,
+    has_confirmed_verdict: bool,
+}
+
+#[derive(Deserialize)]
+struct CommitWorktreeRequest {
+    message: String,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    allow_outside_allowed: bool,
+    #[serde(default)]
+    source_message_ids: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+struct PromoteWorktreeRequest {
+    mode: PromoteMode,
+    #[serde(default)]
+    target_branch: Option<String>,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    allow_outside_allowed: bool,
+    #[serde(default = "default_conv_id")]
+    conversation_id: String,
+    #[serde(default)]
+    source_message_ids: Vec<i64>,
+}
+
+#[derive(Deserialize, Default)]
+struct DiscardWorktreeRequest {
+    #[serde(default)]
+    reset_to_repo_head: bool,
 }
 
 #[derive(Serialize)]
@@ -191,10 +361,32 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/search", get(search))
+        .route(
+            "/api/conversations",
+            get(list_conversations_api).post(create_conversation_api),
+        )
+        .route(
+            "/api/conversations/{id}",
+            patch(rename_conversation_api).delete(delete_conversation_api),
+        )
+        .route("/api/messages", get(list_messages_api))
+        .route("/api/messages/{id}/diff", get(get_message_diff))
+        .route("/api/messages/{id}/verdict", put(update_message_verdict))
+        .route("/api/ledger", get(query_ledger).post(create_ledger_entry))
+        .route(
+            "/api/ledger/{id}",
+            put(update_ledger_entry).delete(delete_ledger_entry),
+        )
+        .route("/api/files", get(get_files))
+        .route("/api/files/content", get(get_file_content))
+        .route("/api/files/raw", get(get_file_raw))
         .route("/api/blobs/{hash}", get(get_blob))
         .route("/api/diffs", get(list_diffs))
-        .route("/api/messages/{id}/diff", get(get_message_diff))
         .route("/api/worktrees", get(list_worktrees))
+        .route("/api/worktrees/{slug}/status", get(get_worktree_status))
+        .route("/api/worktrees/{slug}/commit", post(commit_worktree_api))
+        .route("/api/worktrees/{slug}/promote", post(promote_worktree_api))
+        .route("/api/worktrees/{slug}/discard", post(discard_worktree_api))
         .route("/api/roles", get(get_roles).put(update_roles))
         .route("/api/acp/catalogs", get(list_catalogs))
         .route("/api/acp/probe", post(probe_catalogs))
@@ -806,6 +998,22 @@ async fn list_diffs(
         .filter_map(|m| {
             let diff_blob = m.diff_blob.clone()?;
             let (worktree, base_commit, files, additions, deletions) = extract_diff_meta(&m);
+            let committed_sha = m
+                .meta
+                .get("committed_sha")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let promoted_commit = m
+                .meta
+                .get("promoted_commit")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let verdict_summary = state
+                .store
+                .find_verdicts_referencing(&[m.id], 1)
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .and_then(|vm| vm.verdict.map(|v| v.verdict));
             Some(DiffSummaryItem {
                 id: m.id,
                 conversation_id: m.conversation_id,
@@ -817,6 +1025,9 @@ async fn list_diffs(
                 files,
                 additions,
                 deletions,
+                committed_sha,
+                promoted_commit,
+                verdict_summary,
             })
         })
         .collect();
@@ -854,6 +1065,693 @@ async fn get_message_diff(State(state): State<AppState>, Path(id): Path<i64>) ->
 async fn list_worktrees(State(state): State<AppState>) -> Json<Vec<WorktreeInfo>> {
     let wts = state.worktrees.list_worktrees().await.unwrap_or_default();
     Json(wts)
+}
+
+async fn list_conversations_api(State(state): State<AppState>) -> Json<Vec<Conversation>> {
+    Json(state.store.list_conversations().unwrap_or_default())
+}
+
+async fn create_conversation_api(
+    State(state): State<AppState>,
+    Json(req): Json<CreateConversationRequest>,
+) -> impl IntoResponse {
+    match state
+        .store
+        .create_conversation(req.id.as_deref(), &req.title)
+    {
+        Ok(conv) => {
+            let conversations = state.store.list_conversations().unwrap_or_default();
+            state.broadcast_json(&serde_json::json!({
+                "type": "conversations_updated",
+                "conversations": conversations,
+            }));
+            (StatusCode::CREATED, Json(conv)).into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn rename_conversation_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RenameConversationRequest>,
+) -> impl IntoResponse {
+    match state.store.rename_conversation(&id, &req.title) {
+        Ok(Some(conv)) => {
+            let conversations = state.store.list_conversations().unwrap_or_default();
+            state.broadcast_json(&serde_json::json!({
+                "type": "conversations_updated",
+                "conversations": conversations,
+            }));
+            Json(conv).into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, "conversation not found").into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn delete_conversation_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.store.delete_conversation(&id) {
+        Ok(true) => {
+            let roles = state.config_snapshot().roles;
+            for r in roles {
+                state.sessions.reset_session(&id, &r.name).await;
+            }
+            let conversations = state.store.list_conversations().unwrap_or_default();
+            state.broadcast_json(&serde_json::json!({
+                "type": "conversations_updated",
+                "conversations": conversations,
+                "deleted_id": id,
+            }));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => (StatusCode::NOT_FOUND, "conversation not found").into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn list_messages_api(
+    State(state): State<AppState>,
+    Query(query): Query<MessagesQuery>,
+) -> Json<Vec<Message>> {
+    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+    let msgs = state
+        .store
+        .list_messages(query.conversation_id.as_deref(), limit)
+        .unwrap_or_default();
+    Json(msgs)
+}
+
+async fn query_ledger(
+    State(state): State<AppState>,
+    Query(query): Query<LedgerQuery>,
+) -> impl IntoResponse {
+    let kinds: Vec<String> = query
+        .kind
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let filter = SearchFilter {
+        query: query.q.unwrap_or_default(),
+        kinds,
+        role: normalize_opt_str(query.role),
+        verdict: normalize_opt_str(query.verdict),
+        tag: normalize_opt_str(query.tag),
+        conversation_id: normalize_opt_str(query.conversation_id),
+        has_diff: query.has_diff,
+        limit: query.limit.unwrap_or(100),
+    };
+
+    let conv_scope = filter.conversation_id.clone();
+    let hits = match state.store.search_filtered(&filter) {
+        Ok(h) => h,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("ledger query failed: {err}"),
+            )
+                .into_response();
+        }
+    };
+    let counts = state
+        .store
+        .ledger_counts(conv_scope.as_deref())
+        .unwrap_or_default();
+
+    Json(LedgerResponse { hits, counts }).into_response()
+}
+
+async fn create_ledger_entry(
+    State(state): State<AppState>,
+    Json(req): Json<CreateLedgerRequest>,
+) -> impl IntoResponse {
+    if !matches!(
+        req.kind,
+        MessageKind::Record | MessageKind::Citation | MessageKind::Knowledge
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "ledger entry kind must be record, citation, or knowledge",
+        )
+            .into_response();
+    }
+    let content = req.content.trim().to_string();
+    if content.is_empty() {
+        return (StatusCode::BAD_REQUEST, "content cannot be empty").into_response();
+    }
+
+    let mut refs = req.refs;
+    for r in parse_tokens(&content).refs {
+        if !refs.contains(&r) {
+            refs.push(r);
+        }
+    }
+
+    let mut meta = req.meta;
+    if let Some(title) = normalize_opt_str(req.title) {
+        meta.insert("title".into(), Value::String(title));
+    }
+    let tags = normalize_tags(&req.tags);
+    if !tags.is_empty() {
+        if let Ok(val) = serde_json::to_value(&tags) {
+            meta.insert("tags".into(), val);
+        }
+    }
+
+    let conv = normalize_opt_str(Some(req.conversation_id)).unwrap_or_else(default_conv_id);
+    let role_opt = normalize_opt_str(req.role);
+
+    match state.store.insert_message(
+        &conv,
+        req.kind,
+        role_opt.as_deref(),
+        &content,
+        &refs,
+        req.verdict.as_ref(),
+        None,
+        None,
+        &meta,
+    ) {
+        Ok(msg) => {
+            state.broadcast_json(&serde_json::json!({
+                "type": "message",
+                "message": msg,
+            }));
+            (StatusCode::CREATED, Json(msg)).into_response()
+        }
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn update_ledger_entry(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<UpdateLedgerRequest>,
+) -> impl IntoResponse {
+    let Ok(Some(existing)) = state.store.get_message(id) else {
+        return (StatusCode::NOT_FOUND, "ledger entry not found").into_response();
+    };
+
+    if let Some(ref k) = req.kind {
+        if !matches!(
+            k,
+            MessageKind::Record | MessageKind::Citation | MessageKind::Knowledge
+        ) {
+            return (
+                StatusCode::BAD_REQUEST,
+                "ledger entry kind must be record, citation, or knowledge",
+            )
+                .into_response();
+        }
+    }
+    let content = req.content.trim().to_string();
+    if content.is_empty() {
+        return (StatusCode::BAD_REQUEST, "content cannot be empty").into_response();
+    }
+
+    let mut meta = req.meta.unwrap_or(existing.meta);
+    if let Some(raw_title) = req.title {
+        let trimmed = raw_title.trim();
+        if trimmed.is_empty() {
+            meta.remove("title");
+        } else {
+            meta.insert("title".into(), Value::String(trimmed.to_string()));
+        }
+    }
+    if let Some(raw_tags) = req.tags {
+        let tags = normalize_tags(&raw_tags);
+        if tags.is_empty() {
+            meta.remove("tags");
+        } else if let Ok(val) = serde_json::to_value(&tags) {
+            meta.insert("tags".into(), val);
+        }
+    }
+
+    let mut refs = req.refs.unwrap_or(existing.refs);
+    for r in parse_tokens(&content).refs {
+        if !refs.contains(&r) {
+            refs.push(r);
+        }
+    }
+
+    let update_verdict = req.clear_verdict || req.verdict.is_some();
+    let next_verdict = if req.clear_verdict {
+        None
+    } else {
+        req.verdict
+    };
+
+    match state.store.update_message(
+        id,
+        req.kind,
+        &content,
+        &refs,
+        next_verdict.as_ref(),
+        update_verdict,
+        &meta,
+    ) {
+        Ok(Some(updated)) => {
+            state.broadcast_json(&serde_json::json!({
+                "type": "message_updated",
+                "message": updated,
+            }));
+            Json(updated).into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, "ledger entry not found").into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn delete_ledger_entry(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match state.store.delete_message(id) {
+        Ok(true) => {
+            state.broadcast_json(&serde_json::json!({
+                "type": "message_deleted",
+                "id": id,
+            }));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => (StatusCode::NOT_FOUND, "ledger entry not found").into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn update_message_verdict(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<UpdateVerdictRequest>,
+) -> impl IntoResponse {
+    let Ok(Some(existing)) = state.store.get_message(id) else {
+        return (StatusCode::NOT_FOUND, "message not found").into_response();
+    };
+    let mut meta = existing.meta;
+    if req.verdict.is_some() {
+        meta.remove("verdict_missing");
+    }
+
+    match state.store.update_message(
+        id,
+        None,
+        &existing.content,
+        &existing.refs,
+        req.verdict.as_ref(),
+        true,
+        &meta,
+    ) {
+        Ok(Some(updated)) => {
+            state.broadcast_json(&serde_json::json!({
+                "type": "message_updated",
+                "message": updated,
+            }));
+            Json(updated).into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, "message not found").into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+fn normalize_tags(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in raw {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn resolve_files_root(
+    state: &AppState,
+    worktree: Option<&str>,
+) -> Result<(PathBuf, String), (StatusCode, String)> {
+    match worktree.map(str::trim).filter(|s| !s.is_empty() && *s != "repo") {
+        None => Ok((state.project_root.clone(), "repo".to_string())),
+        Some(slug) => match state.worktrees.resolve_worktree_path(slug) {
+            Ok(path) => Ok((path, slug.to_string())),
+            Err(err) => Err((StatusCode::NOT_FOUND, err.to_string())),
+        },
+    }
+}
+
+async fn get_files(
+    State(state): State<AppState>,
+    Query(query): Query<FilesListQuery>,
+) -> impl IntoResponse {
+    let (root, label) = match resolve_files_root(&state, query.worktree.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        list_files(
+            &root,
+            &label,
+            query.dir.as_deref(),
+            query.q.as_deref(),
+            query.limit.unwrap_or(0),
+        )
+    })
+    .await;
+
+    match res {
+        Ok(Ok(list)) => Json::<FileListResponse>(list).into_response(),
+        Ok(Err(err)) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn get_file_content(
+    State(state): State<AppState>,
+    Query(query): Query<FilePathQuery>,
+) -> impl IntoResponse {
+    let (root, _) = match resolve_files_root(&state, query.worktree.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    let rel = query.path;
+    let res = tokio::task::spawn_blocking(move || read_file_preview(&root, &rel, 0)).await;
+    match res {
+        Ok(Ok(content)) => Json::<FileContentResponse>(content).into_response(),
+        Ok(Err(err)) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, msg).into_response()
+        }
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn get_file_raw(
+    State(state): State<AppState>,
+    Query(query): Query<FilePathQuery>,
+) -> impl IntoResponse {
+    let (root, _) = match resolve_files_root(&state, query.worktree.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    let rel = query.path;
+    let res = tokio::task::spawn_blocking(move || read_file_raw(&root, &rel, 0)).await;
+    match res {
+        Ok(Ok((bytes, mime))) => {
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime)
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+            if mime.contains("svg") || mime.contains("html") {
+                builder = builder.header(header::CONTENT_SECURITY_POLICY, "sandbox");
+            }
+            builder
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Ok(Err(err)) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, msg).into_response()
+        }
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn get_worktree_status(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let detail = match state
+        .worktrees
+        .worktree_status(&slug, &cfg.allowed_paths, &cfg.ignore_paths)
+        .await
+    {
+        Ok(d) => d,
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return (status, msg).into_response();
+        }
+    };
+
+    let diff_msgs = state
+        .store
+        .list_diff_messages_for_worktree(&slug, 100)
+        .unwrap_or_default();
+    let diff_message_ids: Vec<i64> = diff_msgs.iter().map(|m| m.id).collect();
+    let verdicts = state
+        .store
+        .find_verdicts_referencing(&diff_message_ids, 20)
+        .unwrap_or_default();
+    let has_confirmed_verdict = verdicts.iter().any(|m| {
+        m.verdict
+            .as_ref()
+            .is_some_and(|v| v.verdict == VerdictKind::Confirmed)
+    });
+
+    Json(WorktreeStatusResponse {
+        detail,
+        diff_message_ids,
+        verdicts,
+        has_confirmed_verdict,
+    })
+    .into_response()
+}
+
+async fn commit_worktree_api(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Json(req): Json<CommitWorktreeRequest>,
+) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let res = state
+        .worktrees
+        .commit_worktree(
+            &slug,
+            &req.message,
+            &req.files,
+            req.branch.as_deref(),
+            &cfg.allowed_paths,
+            &cfg.ignore_paths,
+            req.allow_outside_allowed,
+        )
+        .await;
+
+    let committed = match res {
+        Ok(c) => c,
+        Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    };
+
+    let source_ids = if req.source_message_ids.is_empty() {
+        state
+            .store
+            .list_diff_messages_for_worktree(&slug, 50)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.id)
+            .collect()
+    } else {
+        req.source_message_ids
+    };
+
+    let mut patch = HashMap::new();
+    patch.insert(
+        "committed_sha".into(),
+        Value::String(committed.commit_sha.clone()),
+    );
+    patch.insert(
+        "committed_short".into(),
+        Value::String(committed.commit_short.clone()),
+    );
+    patch.insert(
+        "committed_branch".into(),
+        Value::String(committed.branch.clone()),
+    );
+    for id in source_ids {
+        if let Ok(Some(updated)) = state.store.merge_message_meta(id, &patch) {
+            state.broadcast_json(&serde_json::json!({
+                "type": "message_updated",
+                "message": updated,
+            }));
+        }
+    }
+
+    state.broadcast_json(&serde_json::json!({
+        "type": "worktrees_updated",
+    }));
+
+    Json::<CommitResult>(committed).into_response()
+}
+
+async fn promote_worktree_api(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Json(req): Json<PromoteWorktreeRequest>,
+) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let res = state
+        .worktrees
+        .promote_worktree(
+            &slug,
+            req.mode,
+            req.target_branch.as_deref(),
+            &req.message,
+            &req.files,
+            &cfg.allowed_paths,
+            &cfg.ignore_paths,
+            req.allow_outside_allowed,
+        )
+        .await;
+
+    let promoted = match res {
+        Ok(p) => p,
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.starts_with("CONFLICT:") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return (status, msg).into_response();
+        }
+    };
+
+    let source_ids = if req.source_message_ids.is_empty() {
+        state
+            .store
+            .list_diff_messages_for_worktree(&slug, 50)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.id)
+            .collect()
+    } else {
+        req.source_message_ids
+    };
+
+    let mode_str = if promoted.mode == PromoteMode::Head {
+        "head"
+    } else {
+        "branch"
+    };
+    let mut patch = HashMap::new();
+    patch.insert(
+        "promoted_commit".into(),
+        Value::String(promoted.commit_sha.clone()),
+    );
+    patch.insert(
+        "promoted_short".into(),
+        Value::String(promoted.commit_short.clone()),
+    );
+    patch.insert(
+        "promoted_branch".into(),
+        Value::String(promoted.target_branch.clone()),
+    );
+    patch.insert("promoted_mode".into(), Value::String(mode_str.into()));
+    patch.insert("promoted_at".into(), Value::from(Utc::now().timestamp()));
+
+    for id in &source_ids {
+        if let Ok(Some(updated)) = state.store.merge_message_meta(*id, &patch) {
+            state.broadcast_json(&serde_json::json!({
+                "type": "message_updated",
+                "message": updated,
+            }));
+        }
+    }
+
+    let mut audit_meta = HashMap::new();
+    audit_meta.insert(
+        "title".into(),
+        Value::String(format!(
+            "Promoted {slug} -> {} ({})",
+            promoted.target_branch, promoted.commit_short
+        )),
+    );
+    audit_meta.insert("tags".into(), serde_json::json!(["promote", mode_str]));
+    audit_meta.insert("worktree".into(), Value::String(slug.clone()));
+    audit_meta.insert(
+        "promoted_commit".into(),
+        Value::String(promoted.commit_sha.clone()),
+    );
+    audit_meta.insert(
+        "promoted_branch".into(),
+        Value::String(promoted.target_branch.clone()),
+    );
+
+    let files_summary = if promoted.files.is_empty() {
+        "(clean ahead commits)".to_string()
+    } else {
+        promoted.files.join(", ")
+    };
+    let audit_content = format!(
+        "Promoted worktree `{slug}` ({mode_str}) to `{}` at commit `{}`.\nFiles: {files_summary}",
+        promoted.target_branch, promoted.commit_sha
+    );
+    let conv_id = normalize_opt_str(Some(req.conversation_id)).unwrap_or_else(default_conv_id);
+    if let Ok(audit_msg) = state.store.insert_message(
+        &conv_id,
+        MessageKind::Record,
+        None,
+        &audit_content,
+        &source_ids,
+        None,
+        None,
+        None,
+        &audit_meta,
+    ) {
+        state.broadcast_json(&serde_json::json!({
+            "type": "message",
+            "message": audit_msg,
+        }));
+    }
+
+    state.broadcast_json(&serde_json::json!({
+        "type": "worktrees_updated",
+    }));
+
+    Json::<PromoteResult>(promoted).into_response()
+}
+
+async fn discard_worktree_api(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    body: Option<Json<DiscardWorktreeRequest>>,
+) -> impl IntoResponse {
+    let reset_to_repo_head = body.map(|b| b.0.reset_to_repo_head).unwrap_or(false);
+    match state
+        .worktrees
+        .discard_worktree(&slug, reset_to_repo_head)
+        .await
+    {
+        Ok(()) => {
+            state.broadcast_json(&serde_json::json!({
+                "type": "worktrees_updated",
+            }));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
 }
 
 fn extract_diff_meta(
@@ -909,7 +1807,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         "acp": state.acp_availability(),
         "provider_catalogs": state.snapshot_catalogs(),
         "conversations": state.store.list_conversations().unwrap_or_default(),
-        "messages": state.store.list_messages(None, 200).unwrap_or_default(),
+        "messages": state.store.list_messages(Some("main"), 200).unwrap_or_default(),
         "active_runs": state.snapshot_active_runs(),
         "pending_permissions": state.snapshot_pending_permissions(),
     });

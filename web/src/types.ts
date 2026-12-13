@@ -157,6 +157,26 @@ export interface ToolCallState {
   output?: unknown;
 }
 
+export type VerdictKind =
+  | "confirmed"
+  | "artifact"
+  | "needs-this-null"
+  | "inconclusive";
+
+export interface Verdict {
+  verdict: VerdictKind;
+  null_test: string;
+  null_result: string;
+  evidence: string;
+  reasoning: string;
+}
+
+export interface Conversation {
+  id: string;
+  title: string;
+  created_at: number;
+}
+
 export interface Message {
   id: number;
   conversation_id: string;
@@ -164,6 +184,7 @@ export interface Message {
   role: string | null;
   content: string;
   refs: number[];
+  verdict?: Verdict | null;
   diff_blob?: string | null;
   usage?: TokenUsage | null;
   meta?: Record<string, unknown>;
@@ -215,6 +236,127 @@ export interface DiffSummaryItem {
   files: DiffFileStat[];
   additions: number;
   deletions: number;
+  committed_sha?: string | null;
+  promoted_commit?: string | null;
+  verdict_summary?: VerdictKind | null;
+}
+
+export interface SearchHit {
+  message: Message;
+  snippet: string | null;
+}
+
+export interface LedgerCounts {
+  total: number;
+  records: number;
+  citations: number;
+  knowledge: number;
+  verdicts: number;
+  diffs: number;
+}
+
+export interface LedgerResponse {
+  hits: SearchHit[];
+  counts: LedgerCounts;
+}
+
+export type FileKind =
+  | "markdown"
+  | "csv"
+  | "tsv"
+  | "json"
+  | "jsonl"
+  | "image"
+  | "code"
+  | "text"
+  | "binary";
+
+export interface FileEntry {
+  path: string;
+  name: string;
+  is_dir: boolean;
+  size: number;
+  modified_at: number;
+  kind: FileKind | null;
+}
+
+export interface FileListResponse {
+  root_label: string;
+  dir: string;
+  entries: FileEntry[];
+  truncated: boolean;
+}
+
+export interface FileContentResponse {
+  path: string;
+  kind: FileKind;
+  language: string | null;
+  mime_type: string;
+  is_image: boolean;
+  is_binary: boolean;
+  content: string | null;
+  line_count: number;
+  total_bytes: number;
+  truncated: boolean;
+}
+
+export type PathPolicyStatus = "allowed" | "outside-allowed" | "ignored";
+
+export interface WorktreeFileStatus {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+  policy: PathPolicyStatus;
+}
+
+export interface RepoStatusInfo {
+  is_git: boolean;
+  branch: string | null;
+  head: string | null;
+  head_short: string | null;
+  is_detached: boolean;
+  is_clean: boolean;
+  dirty_files: number;
+}
+
+export interface WorktreeStatusResponse {
+  slug: string;
+  path: string;
+  is_git: boolean;
+  branch: string | null;
+  head: string | null;
+  head_short: string | null;
+  is_detached: boolean;
+  dirty_files: number;
+  files: WorktreeFileStatus[];
+  unified_diff: string;
+  total_additions: number;
+  total_deletions: number;
+  ahead_of_repo_head: number;
+  committed_diff: string;
+  repo_status: RepoStatusInfo;
+  diff_message_ids: number[];
+  verdicts: Message[];
+  has_confirmed_verdict: boolean;
+}
+
+export interface CommitResult {
+  worktree: string;
+  branch: string;
+  commit_sha: string;
+  commit_short: string;
+  files: string[];
+}
+
+export interface PromoteResult {
+  mode: "branch" | "head";
+  worktree: string;
+  target_branch: string;
+  commit_sha: string;
+  commit_short: string;
+  files: string[];
 }
 
 export interface MessageDiffResponse {

@@ -1,11 +1,48 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use args0_core::models::{Conversation, Message, MessageKind, TokenUsage, Turn, Verdict};
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchFilter {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub verdict: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub has_diff: Option<bool>,
+    #[serde(default)]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub message: Message,
+    pub snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LedgerCounts {
+    pub total: usize,
+    pub records: usize,
+    pub citations: usize,
+    pub knowledge: usize,
+    pub verdicts: usize,
+    pub diffs: usize,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedAgentSession {
@@ -58,24 +95,6 @@ impl Store {
                 created_at INTEGER NOT NULL
             );
 
-            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-                content,
-                role,
-                kind,
-                content='messages',
-                content_rowid='id'
-            );
-
-            CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-                INSERT INTO messages_fts(rowid, content, role, kind)
-                VALUES (new.id, new.content, coalesce(new.role, ''), new.kind);
-            END;
-
-            CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-                INSERT INTO messages_fts(messages_fts, rowid, content, role, kind)
-                VALUES ('delete', old.id, old.content, coalesce(old.role, ''), old.kind);
-            END;
-
             CREATE TABLE IF NOT EXISTS agent_sessions (
                 conversation_id TEXT NOT NULL,
                 role TEXT NOT NULL,
@@ -88,12 +107,154 @@ impl Store {
             ",
         )?;
 
+        Self::ensure_fts_schema(&conn)?;
+
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path,
         };
         store.ensure_default_conversation()?;
         Ok(store)
+    }
+
+    fn ensure_fts_schema(conn: &Connection) -> Result<()> {
+        let existing_sql: Option<String> = match conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages_fts'",
+            [],
+            |r| r.get(0),
+        ) {
+            Ok(s) => s,
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+
+        let needs_rebuild = match existing_sql {
+            Some(ref sql) => !sql.contains("verdict_json") || !sql.contains("meta_json"),
+            None => true,
+        };
+
+        if needs_rebuild {
+            conn.execute_batch(
+                "
+                DROP TRIGGER IF EXISTS messages_ai;
+                DROP TRIGGER IF EXISTS messages_ad;
+                DROP TRIGGER IF EXISTS messages_au;
+                DROP TABLE IF EXISTS messages_fts;
+
+                CREATE VIRTUAL TABLE messages_fts USING fts5(
+                    content,
+                    role,
+                    kind,
+                    verdict_json,
+                    meta_json,
+                    content='messages',
+                    content_rowid='id'
+                );
+
+                CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+                    INSERT INTO messages_fts(rowid, content, role, kind, verdict_json, meta_json)
+                    VALUES (
+                        new.id,
+                        new.content,
+                        coalesce(new.role, ''),
+                        new.kind,
+                        coalesce(new.verdict_json, ''),
+                        coalesce(new.meta_json, '{}')
+                    );
+                END;
+
+                CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+                    INSERT INTO messages_fts(messages_fts, rowid, content, role, kind, verdict_json, meta_json)
+                    VALUES (
+                        'delete',
+                        old.id,
+                        old.content,
+                        coalesce(old.role, ''),
+                        old.kind,
+                        coalesce(old.verdict_json, ''),
+                        coalesce(old.meta_json, '{}')
+                    );
+                END;
+
+                CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
+                    INSERT INTO messages_fts(messages_fts, rowid, content, role, kind, verdict_json, meta_json)
+                    VALUES (
+                        'delete',
+                        old.id,
+                        old.content,
+                        coalesce(old.role, ''),
+                        old.kind,
+                        coalesce(old.verdict_json, ''),
+                        coalesce(old.meta_json, '{}')
+                    );
+                    INSERT INTO messages_fts(rowid, content, role, kind, verdict_json, meta_json)
+                    VALUES (
+                        new.id,
+                        new.content,
+                        coalesce(new.role, ''),
+                        new.kind,
+                        coalesce(new.verdict_json, ''),
+                        coalesce(new.meta_json, '{}')
+                    );
+                END;
+
+                INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
+                ",
+            )?;
+        } else {
+            conn.execute_batch(
+                "
+                CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+                    INSERT INTO messages_fts(rowid, content, role, kind, verdict_json, meta_json)
+                    VALUES (
+                        new.id,
+                        new.content,
+                        coalesce(new.role, ''),
+                        new.kind,
+                        coalesce(new.verdict_json, ''),
+                        coalesce(new.meta_json, '{}')
+                    );
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+                    INSERT INTO messages_fts(messages_fts, rowid, content, role, kind, verdict_json, meta_json)
+                    VALUES (
+                        'delete',
+                        old.id,
+                        old.content,
+                        coalesce(old.role, ''),
+                        old.kind,
+                        coalesce(old.verdict_json, ''),
+                        coalesce(old.meta_json, '{}')
+                    );
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+                    INSERT INTO messages_fts(messages_fts, rowid, content, role, kind, verdict_json, meta_json)
+                    VALUES (
+                        'delete',
+                        old.id,
+                        old.content,
+                        coalesce(old.role, ''),
+                        old.kind,
+                        coalesce(old.verdict_json, ''),
+                        coalesce(old.meta_json, '{}')
+                    );
+                    INSERT INTO messages_fts(rowid, content, role, kind, verdict_json, meta_json)
+                    VALUES (
+                        new.id,
+                        new.content,
+                        coalesce(new.role, ''),
+                        new.kind,
+                        coalesce(new.verdict_json, ''),
+                        coalesce(new.meta_json, '{}')
+                    );
+                END;
+                ",
+            )?;
+        }
+
+        Ok(())
     }
 
     pub fn db_path(&self) -> &Path {
@@ -126,6 +287,127 @@ impl Store {
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, created_at FROM conversations WHERE id = ?1",
+        )?;
+        match stmt.query_row(params![id], |r| {
+            Ok(Conversation {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                created_at: r.get(2)?,
+            })
+        }) {
+            Ok(c) => Ok(Some(c)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn create_conversation(&self, id: Option<&str>, title: &str) -> Result<Conversation> {
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            bail!("conversation title cannot be empty");
+        }
+        let conn = self.conn.lock().unwrap();
+        let conv_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => {
+                let slug = sanitize_conv_id(explicit);
+                if slug.is_empty() {
+                    bail!("conversation id cannot be empty");
+                }
+                let exists: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM conversations WHERE id = ?1",
+                    params![slug],
+                    |r| r.get(0),
+                )?;
+                if exists > 0 {
+                    bail!("conversation `{slug}` already exists");
+                }
+                slug
+            }
+            None => {
+                let base = sanitize_conv_id(clean_title);
+                let base = if base.is_empty() {
+                    "thread".to_string()
+                } else {
+                    base.chars().take(24).collect::<String>()
+                };
+                let mut candidate = base.clone();
+                let mut n = 2u32;
+                loop {
+                    let exists: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM conversations WHERE id = ?1",
+                        params![candidate],
+                        |r| r.get(0),
+                    )?;
+                    if exists == 0 {
+                        break candidate;
+                    }
+                    candidate = format!("{base}-{n}");
+                    n += 1;
+                }
+            }
+        };
+
+        let created_at = Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO conversations (id, title, created_at) VALUES (?1, ?2, ?3)",
+            params![conv_id, clean_title, created_at],
+        )?;
+        Ok(Conversation {
+            id: conv_id,
+            title: clean_title.to_string(),
+            created_at,
+        })
+    }
+
+    pub fn rename_conversation(&self, id: &str, title: &str) -> Result<Option<Conversation>> {
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            bail!("conversation title cannot be empty");
+        }
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE conversations SET title = ?1 WHERE id = ?2",
+            params![clean_title, id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, title, created_at FROM conversations WHERE id = ?1",
+        )?;
+        let conv = stmt.query_row(params![id], |r| {
+            Ok(Conversation {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                created_at: r.get(2)?,
+            })
+        })?;
+        Ok(Some(conv))
+    }
+
+    pub fn delete_conversation(&self, id: &str) -> Result<bool> {
+        if id == "main" {
+            bail!("cannot delete the main conversation");
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM agent_sessions WHERE conversation_id = ?1",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM messages WHERE conversation_id = ?1",
+            params![id],
+        )?;
+        let deleted = tx.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(deleted > 0)
     }
 
     pub fn insert_message(
@@ -407,8 +689,170 @@ impl Store {
         Ok(())
     }
 
+    pub fn update_message(
+        &self,
+        id: i64,
+        kind: Option<MessageKind>,
+        content: &str,
+        refs: &[i64],
+        verdict: Option<&Verdict>,
+        update_verdict: bool,
+        meta: &HashMap<String, Value>,
+    ) -> Result<Option<Message>> {
+        let conn = self.conn.lock().unwrap();
+        let current = {
+            let mut stmt = conn.prepare(
+                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+                 FROM messages WHERE id = ?1",
+            )?;
+            match stmt.query_row(params![id], row_to_message) {
+                Ok(m) => m,
+                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        };
+
+        let next_kind = kind.unwrap_or(current.kind);
+        let kind_str = serde_json::to_value(&next_kind)?
+            .as_str()
+            .unwrap_or("note")
+            .to_string();
+        let refs_json = serde_json::to_string(refs)?;
+        let next_verdict = if update_verdict {
+            verdict.cloned()
+        } else {
+            current.verdict.clone()
+        };
+        let verdict_json = next_verdict.as_ref().map(serde_json::to_string).transpose()?;
+        let meta_json = serde_json::to_string(meta)?;
+
+        conn.execute(
+            "UPDATE messages
+             SET kind = ?1, content = ?2, refs_json = ?3, verdict_json = ?4, meta_json = ?5
+             WHERE id = ?6",
+            params![kind_str, content, refs_json, verdict_json, meta_json, id],
+        )?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+             FROM messages WHERE id = ?1",
+        )?;
+        Ok(Some(stmt.query_row(params![id], row_to_message)?))
+    }
+
+    pub fn set_message_verdict(&self, id: i64, verdict: Option<&Verdict>) -> Result<Option<Message>> {
+        let conn = self.conn.lock().unwrap();
+        let verdict_json = verdict.map(serde_json::to_string).transpose()?;
+        let changed = conn.execute(
+            "UPDATE messages SET verdict_json = ?1 WHERE id = ?2",
+            params![verdict_json, id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+             FROM messages WHERE id = ?1",
+        )?;
+        Ok(Some(stmt.query_row(params![id], row_to_message)?))
+    }
+
+    pub fn merge_message_meta(
+        &self,
+        id: i64,
+        patch: &HashMap<String, Value>,
+    ) -> Result<Option<Message>> {
+        let conn = self.conn.lock().unwrap();
+        let mut msg = {
+            let mut stmt = conn.prepare(
+                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+                 FROM messages WHERE id = ?1",
+            )?;
+            match stmt.query_row(params![id], row_to_message) {
+                Ok(m) => m,
+                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        for (k, v) in patch {
+            msg.meta.insert(k.clone(), v.clone());
+        }
+        let meta_json = serde_json::to_string(&msg.meta)?;
+        conn.execute(
+            "UPDATE messages SET meta_json = ?1 WHERE id = ?2",
+            params![meta_json, id],
+        )?;
+        Ok(Some(msg))
+    }
+
+    pub fn delete_message(&self, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn.execute("DELETE FROM messages WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn find_verdicts_referencing(
+        &self,
+        message_ids: &[i64],
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        if message_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+             FROM messages
+             WHERE verdict_json IS NOT NULL
+             ORDER BY id DESC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_message)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        for msg in rows {
+            if msg.refs.iter().any(|r| message_ids.contains(r)) {
+                out.push(msg);
+                if limit > 0 && out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_diff_messages_for_worktree(
+        &self,
+        slug: &str,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+             FROM messages
+             WHERE diff_blob IS NOT NULL
+             ORDER BY id DESC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_message)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        for msg in rows {
+            if msg.meta.get("worktree").and_then(Value::as_str) == Some(slug) {
+                out.push(msg);
+                if limit > 0 && out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Full-text search across all research messages/records/verdicts via FTS5.
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<Message>> {
+        let Some(fts_query) = build_safe_fts_query(query) else {
+            return Ok(Vec::new());
+        };
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT m.id, m.conversation_id, m.kind, m.role, m.content, m.refs_json, m.verdict_json, m.diff_blob, m.usage_json, m.meta_json, m.created_at
@@ -419,9 +863,157 @@ impl Store {
              LIMIT ?2",
         )?;
         let items = stmt
-            .query_map(params![query, limit as i64], row_to_message)?
+            .query_map(params![fts_query, limit.max(1) as i64], row_to_message)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(items)
+    }
+
+    /// Filtered research ledger & message search with safe FTS5 query construction.
+    pub fn search_filtered(&self, filter: &SearchFilter) -> Result<Vec<SearchHit>> {
+        let effective_limit = if filter.limit == 0 {
+            100
+        } else {
+            filter.limit.min(500)
+        };
+        let needs_rust_post_filter = filter
+            .tag
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+            || filter
+                .verdict
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty() && !v.eq_ignore_ascii_case("any"));
+        let sql_limit = if needs_rust_post_filter {
+            (effective_limit * 5).max(500)
+        } else {
+            effective_limit
+        };
+
+        let raw_trimmed = filter.query.trim();
+        let direct_id = raw_trimmed
+            .strip_prefix('#')
+            .unwrap_or(raw_trimmed)
+            .parse::<i64>()
+            .ok();
+        let fts_query = build_safe_fts_query(raw_trimmed);
+
+        let conn = self.conn.lock().unwrap();
+        let mut hits = Vec::new();
+
+        if let Some(id) = direct_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at
+                 FROM messages WHERE id = ?1",
+            )?;
+            if let Ok(msg) = stmt.query_row(params![id], row_to_message) {
+                if message_matches_filter(&msg, filter) {
+                    hits.push(SearchHit {
+                        message: msg,
+                        snippet: None,
+                    });
+                }
+            }
+        }
+
+        if raw_trimmed.is_empty() {
+            let mut sql = String::from(
+                "SELECT m.id, m.conversation_id, m.kind, m.role, m.content, m.refs_json, m.verdict_json, m.diff_blob, m.usage_json, m.meta_json, m.created_at
+                 FROM messages m WHERE 1=1",
+            );
+            let mut sql_params: Vec<SqlValue> = Vec::new();
+            append_sql_filters(&mut sql, &mut sql_params, filter, "m");
+            sql_params.push(SqlValue::Integer(sql_limit as i64));
+            sql.push_str(&format!(" ORDER BY m.id DESC LIMIT ?{}", sql_params.len()));
+
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params_from_iter(sql_params), row_to_message)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for msg in rows {
+                if message_matches_filter(&msg, filter) && !hits.iter().any(|h| h.message.id == msg.id) {
+                    hits.push(SearchHit {
+                        message: msg,
+                        snippet: None,
+                    });
+                }
+            }
+        } else if let Some(ref fts) = fts_query {
+            let mut sql = String::from(
+                "SELECT m.id, m.conversation_id, m.kind, m.role, m.content, m.refs_json, m.verdict_json, m.diff_blob, m.usage_json, m.meta_json, m.created_at,
+                        snippet(messages_fts, 0, '«', '»', '…', 24)
+                 FROM messages_fts
+                 JOIN messages m ON m.id = messages_fts.rowid
+                 WHERE messages_fts MATCH ?1",
+            );
+            let mut sql_params: Vec<SqlValue> = vec![SqlValue::Text(fts.clone())];
+            append_sql_filters(&mut sql, &mut sql_params, filter, "m");
+            sql_params.push(SqlValue::Integer(sql_limit as i64));
+            sql.push_str(&format!(
+                " ORDER BY bm25(messages_fts), m.id DESC LIMIT ?{}",
+                sql_params.len()
+            ));
+
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params_from_iter(sql_params), |r| {
+                    let msg = row_to_message(r)?;
+                    let snip: Option<String> = r.get(11)?;
+                    Ok((msg, snip))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for (msg, snip) in rows {
+                if message_matches_filter(&msg, filter) && !hits.iter().any(|h| h.message.id == msg.id) {
+                    let cleaned_snip = snip.filter(|s| !s.trim().is_empty());
+                    hits.push(SearchHit {
+                        message: msg,
+                        snippet: cleaned_snip,
+                    });
+                }
+            }
+        }
+
+        hits.truncate(effective_limit);
+        Ok(hits)
+    }
+
+    pub fn ledger_counts(&self, conversation_id: Option<&str>) -> Result<LedgerCounts> {
+        let conn = self.conn.lock().unwrap();
+        let (sql, p): (&str, Vec<SqlValue>) = if let Some(cid) = conversation_id {
+            (
+                "SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN kind = 'record' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN kind = 'citation' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN kind = 'knowledge' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN verdict_json IS NOT NULL THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN diff_blob IS NOT NULL THEN 1 ELSE 0 END), 0)
+                 FROM messages WHERE conversation_id = ?1",
+                vec![SqlValue::Text(cid.to_string())],
+            )
+        } else {
+            (
+                "SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN kind = 'record' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN kind = 'citation' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN kind = 'knowledge' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN verdict_json IS NOT NULL THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN diff_blob IS NOT NULL THEN 1 ELSE 0 END), 0)
+                 FROM messages",
+                Vec::new(),
+            )
+        };
+        let counts = conn.query_row(sql, params_from_iter(p), |r| {
+            Ok(LedgerCounts {
+                total: r.get::<_, i64>(0)? as usize,
+                records: r.get::<_, i64>(1)? as usize,
+                citations: r.get::<_, i64>(2)? as usize,
+                knowledge: r.get::<_, i64>(3)? as usize,
+                verdicts: r.get::<_, i64>(4)? as usize,
+                diffs: r.get::<_, i64>(5)? as usize,
+            })
+        })?;
+        Ok(counts)
     }
 
     /// Hot, WAL-safe snapshot backup using SQLite `VACUUM INTO` + zstd compression.
@@ -467,6 +1059,175 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         meta: serde_json::from_str(&meta_json).unwrap_or_default(),
         created_at: r.get(10)?,
     })
+}
+
+/// Converts arbitrary user input into a crash-proof FTS5 MATCH query.
+pub fn build_safe_fts_query(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut terms = Vec::new();
+    for part in trimmed.split_whitespace() {
+        let candidate = if let Some(rest) = part.strip_prefix('#') {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                rest
+            } else {
+                part
+            }
+        } else {
+            part
+        };
+        let cleaned = candidate.replace('"', "");
+        if !cleaned.chars().any(|c| c.is_alphanumeric()) {
+            continue;
+        }
+        terms.push(format!("\"{cleaned}\"*"));
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
+    }
+}
+
+fn append_sql_filters(
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+    filter: &SearchFilter,
+    alias: &str,
+) {
+    if let Some(ref cid) = filter.conversation_id {
+        let trimmed = cid.trim();
+        if !trimmed.is_empty() {
+            params.push(SqlValue::Text(trimmed.to_string()));
+            sql.push_str(&format!(" AND {alias}.conversation_id = ?{}", params.len()));
+        }
+    }
+    if !filter.kinds.is_empty() {
+        let mut placeholders = Vec::new();
+        for kind in &filter.kinds {
+            let clean = kind.trim().to_ascii_lowercase();
+            if !clean.is_empty() {
+                params.push(SqlValue::Text(clean));
+                placeholders.push(format!("?{}", params.len()));
+            }
+        }
+        if !placeholders.is_empty() {
+            sql.push_str(&format!(
+                " AND {alias}.kind IN ({})",
+                placeholders.join(", ")
+            ));
+        }
+    }
+    if let Some(ref role) = filter.role {
+        let trimmed = role.trim();
+        if !trimmed.is_empty() {
+            params.push(SqlValue::Text(trimmed.to_ascii_lowercase()));
+            sql.push_str(&format!(
+                " AND LOWER(COALESCE({alias}.role, '')) = ?{}",
+                params.len()
+            ));
+        }
+    }
+    if filter.verdict.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+        sql.push_str(&format!(" AND {alias}.verdict_json IS NOT NULL"));
+    }
+    if let Some(has_diff) = filter.has_diff {
+        if has_diff {
+            sql.push_str(&format!(" AND {alias}.diff_blob IS NOT NULL"));
+        } else {
+            sql.push_str(&format!(" AND {alias}.diff_blob IS NULL"));
+        }
+    }
+}
+
+fn message_matches_filter(msg: &Message, filter: &SearchFilter) -> bool {
+    if let Some(ref cid) = filter.conversation_id {
+        if !cid.trim().is_empty() && msg.conversation_id != cid.trim() {
+            return false;
+        }
+    }
+    if !filter.kinds.is_empty() {
+        let msg_kind = serde_json::to_value(&msg.kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default();
+        if !filter
+            .kinds
+            .iter()
+            .any(|k| k.trim().eq_ignore_ascii_case(&msg_kind))
+        {
+            return false;
+        }
+    }
+    if let Some(ref role) = filter.role {
+        let want = role.trim();
+        if !want.is_empty()
+            && !msg
+                .role
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case(want))
+        {
+            return false;
+        }
+    }
+    if let Some(has_diff) = filter.has_diff {
+        if has_diff != msg.diff_blob.is_some() {
+            return false;
+        }
+    }
+    if let Some(ref verdict_filter) = filter.verdict {
+        let want = verdict_filter.trim().to_ascii_lowercase();
+        if !want.is_empty() {
+            let Some(ref v) = msg.verdict else {
+                return false;
+            };
+            if want != "any" {
+                let actual = serde_json::to_value(&v.verdict)
+                    .ok()
+                    .and_then(|x| x.as_str().map(ToString::to_string))
+                    .unwrap_or_default();
+                if actual != want {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(ref tag_filter) = filter.tag {
+        let want = tag_filter.trim();
+        if !want.is_empty() {
+            let has_tag = msg
+                .meta
+                .get("tags")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .any(|t| t.eq_ignore_ascii_case(want))
+                });
+            if !has_tag {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn sanitize_conv_id(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for c in lower.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
 }
 
 #[cfg(test)]
@@ -597,6 +1358,153 @@ mod tests {
 
         store.delete_agent_session("main", "Runner").unwrap();
         assert!(store.get_agent_session("main", "Runner").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_fts_searches_safely_and_supports_ledger_and_conversations() {
+        use args0_core::models::VerdictKind;
+
+        let dir = std::env::temp_dir().join(format!(
+            "args0-store-m2-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+
+        // 1. Seed a legacy M1 3-column FTS5 schema directly.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL);
+                INSERT INTO conversations (id, title, created_at) VALUES ('main', 'Main', 1);
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    role TEXT,
+                    content TEXT NOT NULL,
+                    refs_json TEXT NOT NULL DEFAULT '[]',
+                    verdict_json TEXT,
+                    diff_blob TEXT,
+                    usage_json TEXT,
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    created_at INTEGER NOT NULL
+                );
+                CREATE VIRTUAL TABLE messages_fts USING fts5(content, role, kind, content='messages', content_rowid='id');
+                CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+                    INSERT INTO messages_fts(rowid, content, role, kind) VALUES (new.id, new.content, coalesce(new.role, ''), new.kind);
+                END;
+                INSERT INTO messages (conversation_id, kind, role, content, verdict_json, meta_json, created_at)
+                VALUES ('main', 'result', 'Referee', 'Legacy check', '{\"verdict\":\"needs-this-null\",\"null_test\":\"perm\",\"null_result\":\"todo\",\"evidence\":\"x\",\"reasoning\":\"y\"}', '{\"tags\":[\"sri\"]}', 10);
+                ",
+            )
+            .unwrap();
+        }
+
+        // 2. Re-open with M2 Store and verify schema migration + rebuild works.
+        let store = Store::open(&db_path).unwrap();
+        let hits = store
+            .search_filtered(&SearchFilter {
+                query: "needs-this-null".into(),
+                verdict: Some("needs-this-null".into()),
+                tag: Some("SRI".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message.id, 1);
+
+        // 3. Special characters in queries never crash FTS5.
+        let _ = store.search_messages("needs-this-null \"quoted\" https://arxiv.org/abs/1 #1 ---", 10).unwrap();
+        let id_hits = store
+            .search_filtered(&SearchFilter {
+                query: "#1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(id_hits.len(), 1);
+        assert_eq!(id_hits[0].message.id, 1);
+
+        // 4. Ledger update, verdict attachment, and provenance queries.
+        let mut meta = HashMap::new();
+        meta.insert("title".into(), serde_json::json!("Baseline Gate"));
+        meta.insert("tags".into(), serde_json::json!(["gate", "seed42"]));
+        let rec = store
+            .insert_message(
+                "main",
+                MessageKind::Record,
+                Some("Proposer"),
+                "Initial gate record",
+                &[1],
+                None,
+                Some("diffhash1"),
+                None,
+                &meta,
+            )
+            .unwrap();
+
+        let verdict = Verdict {
+            verdict: VerdictKind::Confirmed,
+            null_test: "label shuffle".into(),
+            null_result: "chance".into(),
+            evidence: "3 seeds".into(),
+            reasoning: "holds".into(),
+        };
+        let updated = store
+            .set_message_verdict(rec.id, Some(&verdict))
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.verdict.as_ref().unwrap().verdict, VerdictKind::Confirmed);
+
+        // AFTER UPDATE trigger re-indexed verdict_json.
+        let v_hits = store
+            .search_filtered(&SearchFilter {
+                query: "shuffle".into(),
+                verdict: Some("confirmed".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(v_hits.len(), 1);
+        assert_eq!(v_hits[0].message.id, rec.id);
+
+        let ref_verdicts = store.find_verdicts_referencing(&[1], 10).unwrap();
+        assert_eq!(ref_verdicts.len(), 1);
+        assert_eq!(ref_verdicts[0].id, rec.id);
+
+        let counts = store.ledger_counts(Some("main")).unwrap();
+        assert_eq!(counts.total, 2);
+        assert_eq!(counts.records, 1);
+        assert_eq!(counts.verdicts, 2);
+        assert_eq!(counts.diffs, 1);
+
+        // 5. Conversations CRUD + main protection.
+        let conv = store.create_conversation(None, "Ablation Study").unwrap();
+        assert_eq!(conv.id, "ablation-study");
+        store
+            .insert_message(
+                &conv.id,
+                MessageKind::Note,
+                None,
+                "Thread note",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let renamed = store
+            .rename_conversation(&conv.id, "Ablation Study v2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(renamed.title, "Ablation Study v2");
+        assert!(store.delete_conversation("main").is_err());
+        assert!(store.delete_conversation(&conv.id).unwrap());
+        assert!(store.list_messages(Some(&conv.id), 10).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

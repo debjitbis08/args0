@@ -1072,4 +1072,366 @@ for raw in sys.stdin:
         server_task2.abort();
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn dispatches_verdict_and_auto_records_then_manages_ledger_conversations_files_and_promote()
+    {
+        let root = std::env::temp_dir().join(format!("args0-m2-e2e-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("reports")).unwrap();
+
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join("src/lib.rs"), "pub fn gate() -> bool { false }\n").unwrap();
+        std::fs::write(repo.join("reports/summary.md"), "# Study\n\nAll good.\n").unwrap();
+        std::fs::write(
+            repo.join("reports/plot.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"4\"/></svg>",
+        )
+        .unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let runner_script = root.join("mock_runner.py");
+        std::fs::write(
+            &runner_script,
+            r##"import json, os, sys
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"run-1"}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        with open(os.path.join(os.getcwd(), "src/lib.rs"), "w") as f:
+            f.write("pub fn gate() -> bool { true }\n")
+        with open(os.path.join(os.getcwd(), "model.pt"), "w") as f:
+            f.write("ignored-weights")
+        out_text = (
+            "Implemented gate fix.\n\n"
+            "```args0-record\n"
+            "{\"title\":\"Gate Fix\",\"content\":\"Enabled gate() on seed 42\",\"tags\":[\"gate\",\"sri\"]}\n"
+            "```\n\n"
+            "```args0-citation\n"
+            "{\"title\":\"Relational Core\",\"authors\":\"Biswas\",\"year\":2026,\"url\":\"https://example.org/paper\"}\n"
+            "```\n"
+        )
+        sys.stdout.write(json.dumps({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"run-1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":out_text}}}
+        }) + "\n")
+        sys.stdout.flush()
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+"##,
+        )
+        .unwrap();
+
+        let referee_script = root.join("mock_referee.py");
+        std::fs::write(
+            &referee_script,
+            r##"import json, sys
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"ref-1"}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        out_text = (
+            "Independent review passed.\n\n"
+            "```args0-verdict\n"
+            "{\"verdict\":\"confirmed\",\"null_test\":\"label-shuffle\",\"null_result\":\"0.50 chance\",\"evidence\":\"unittest pass\",\"reasoning\":\"Gain disappears under null.\"}\n"
+            "```\n"
+        )
+        sys.stdout.write(json.dumps({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"ref-1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":out_text}}}
+        }) + "\n")
+        sys.stdout.flush()
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+"##,
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.acp.codex = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![runner_script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.acp.claude_code = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![referee_script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Dispatch Runner -> produces diff + auto-records Record & Citation.
+        let runner_role = state
+            .config_snapshot()
+            .roles
+            .into_iter()
+            .find(|r| r.name == "Runner")
+            .unwrap();
+        let inv1 = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Runner"),
+                "@Runner fix gate",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let runner_msg = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv1.id,
+            runner_role,
+            "@Runner fix gate".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(runner_msg.diff_blob.is_some());
+
+        // 2. Dispatch Referee referencing runner_msg -> extracts structured Confirmed verdict.
+        let referee_role = state
+            .config_snapshot()
+            .roles
+            .into_iter()
+            .find(|r| r.name == "Referee")
+            .unwrap();
+        let inv2 = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Referee"),
+                &format!("@Referee check #{}", runner_msg.id),
+                &[runner_msg.id],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let referee_msg = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv2.id,
+            referee_role,
+            format!("@Referee check #{}", runner_msg.id),
+            vec![runner_msg.id],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            referee_msg
+                .verdict
+                .as_ref()
+                .map(|v| serde_json::to_value(&v.verdict).unwrap()),
+            Some(serde_json::json!("confirmed"))
+        );
+
+        // 3. Verify /api/diffs includes verdict_summary = "confirmed".
+        let (code, diffs_body) = http_get(addr, "/api/diffs").await;
+        assert_eq!(code, 200);
+        let diffs_json: Vec<Value> = serde_json::from_str(&diffs_body).unwrap();
+        assert_eq!(diffs_json[0]["verdict_summary"], "confirmed");
+
+        // 4. Ledger query, safe special-char search, CRUD, and manual verdict override.
+        let (code, ledger_body) = http_get(addr, "/api/ledger?verdict=confirmed").await;
+        assert_eq!(code, 200);
+        let ledger_json: Value = serde_json::from_str(&ledger_body).unwrap();
+        assert_eq!(ledger_json["hits"].as_array().unwrap().len(), 1);
+        assert!(ledger_json["counts"]["records"].as_u64().unwrap() >= 1);
+        assert!(ledger_json["counts"]["citations"].as_u64().unwrap() >= 1);
+
+        let (code, _) = http_get(addr, "/api/ledger?q=needs-this-null%20%22test%22").await;
+        assert_eq!(code, 200);
+
+        let (code, created_body) = http_request(
+            addr,
+            "POST",
+            "/api/ledger",
+            Some(
+                &serde_json::json!({
+                    "kind": "knowledge",
+                    "title": "Eval invariant",
+                    "content": format!("Always check #{}", runner_msg.id),
+                    "tags": ["invariant"]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(code, 201);
+        let created_json: Value = serde_json::from_str(&created_body).unwrap();
+        let kid = created_json["id"].as_i64().unwrap();
+
+        let (code, upd_body) = http_request(
+            addr,
+            "PUT",
+            &format!("/api/ledger/{kid}"),
+            Some(r#"{"content":"Updated invariant","tags":["invariant","verified"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let upd_json: Value = serde_json::from_str(&upd_body).unwrap();
+        assert_eq!(upd_json["content"], "Updated invariant");
+
+        let (code, _) = http_request(addr, "DELETE", &format!("/api/ledger/{kid}"), None).await;
+        assert_eq!(code, 204);
+
+        // 5. Conversations CRUD.
+        let (code, conv_body) = http_request(
+            addr,
+            "POST",
+            "/api/conversations",
+            Some(r#"{"title":"Null Study"}"#),
+        )
+        .await;
+        assert_eq!(code, 201);
+        let conv_json: Value = serde_json::from_str(&conv_body).unwrap();
+        let conv_id = conv_json["id"].as_str().unwrap().to_string();
+
+        let (code, _) = http_request(
+            addr,
+            "PATCH",
+            &format!("/api/conversations/{conv_id}"),
+            Some(r#"{"title":"Null Study v2"}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        let (code, _) = http_request(addr, "DELETE", "/api/conversations/main", None).await;
+        assert_eq!(code, 400);
+
+        let (code, _) =
+            http_request(addr, "DELETE", &format!("/api/conversations/{conv_id}"), None).await;
+        assert_eq!(code, 204);
+
+        // 6. Files & Reports endpoints + SVG sandbox + traversal guard.
+        let (code, files_body) = http_get(addr, "/api/files?q=summary").await;
+        assert_eq!(code, 200);
+        let files_json: Value = serde_json::from_str(&files_body).unwrap();
+        assert_eq!(files_json["entries"][0]["path"], "reports/summary.md");
+
+        let (code, content_body) =
+            http_get(addr, "/api/files/content?path=reports/summary.md").await;
+        assert_eq!(code, 200);
+        let content_json: Value = serde_json::from_str(&content_body).unwrap();
+        assert_eq!(content_json["kind"], "markdown");
+
+        let (code, raw_head, _) =
+            http_request_full(addr, "GET", "/api/files/raw?path=reports/plot.svg", None).await;
+        assert_eq!(code, 200);
+        let raw_head_lc = raw_head.to_ascii_lowercase();
+        assert!(raw_head_lc.contains("content-security-policy: sandbox"));
+        assert!(raw_head_lc.contains("x-content-type-options: nosniff"));
+
+        let (code, _) = http_get(addr, "/api/files/content?path=../secret.txt").await;
+        assert_eq!(code, 400);
+
+        // 7. Worktree status + Commit + Promote + Audit Trail.
+        let (code, wt_status_body) = http_get(addr, "/api/worktrees/main-runner/status").await;
+        assert_eq!(code, 200);
+        let wt_status_json: Value = serde_json::from_str(&wt_status_body).unwrap();
+        assert!(wt_status_json["has_confirmed_verdict"].as_bool().unwrap());
+        assert_eq!(wt_status_json["dirty_files"].as_u64().unwrap(), 2);
+
+        // Dirty target repo produces 409 Conflict on Head promote.
+        std::fs::write(repo.join("dirty.tmp"), "dirty").unwrap();
+        let (code, _) = http_request(
+            addr,
+            "POST",
+            "/api/worktrees/main-runner/promote",
+            Some(r#"{"mode":"head","files":["src/lib.rs"],"message":"promote gate fix"}"#),
+        )
+        .await;
+        assert_eq!(code, 409);
+        std::fs::remove_file(repo.join("dirty.tmp")).unwrap();
+
+        // Clean repo promotes cleanly and records audit trail.
+        let (code, prom_body) = http_request(
+            addr,
+            "POST",
+            "/api/worktrees/main-runner/promote",
+            Some(r#"{"mode":"head","files":["src/lib.rs"],"message":"promote gate fix"}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let prom_json: Value = serde_json::from_str(&prom_body).unwrap();
+        assert_eq!(prom_json["mode"], "head");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("src/lib.rs")).unwrap(),
+            "pub fn gate() -> bool { true }\n"
+        );
+
+        let updated_runner = state.store.get_message(runner_msg.id).unwrap().unwrap();
+        assert!(updated_runner.meta.contains_key("promoted_commit"));
+
+        // Discard clears remaining ignored/untracked worktree clutter if desired, or verify worktree discard works.
+        let (code, _) = http_request(
+            addr,
+            "POST",
+            "/api/worktrees/main-runner/discard",
+            Some(r#"{}"#),
+        )
+        .await;
+        assert_eq!(code, 204);
+
+        server_task.abort();
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
