@@ -1,5 +1,7 @@
 export type SessionMode = "fresh" | "continue";
 
+export type WorktreeScope = "thread" | "role";
+
 export type AcpProvider = string | Record<string, string>;
 
 export interface Role {
@@ -12,6 +14,7 @@ export interface Role {
   role_class: string;
   default_mode: SessionMode;
   git_policy: string;
+  worktree_scope?: WorktreeScope | null;
   kernel_access: boolean;
   want_verdict: boolean;
   can_record?: boolean;
@@ -356,6 +359,14 @@ export interface RepoStatusInfo {
   dirty_files: number;
 }
 
+export interface CommitSummary {
+  sha: string;
+  short_sha: string;
+  subject: string;
+  author: string;
+  timestamp: number;
+}
+
 export interface WorktreeStatusResponse {
   slug: string;
   path: string;
@@ -370,6 +381,9 @@ export interface WorktreeStatusResponse {
   total_additions: number;
   total_deletions: number;
   ahead_of_repo_head: number;
+  behind_repo_head: number;
+  can_fast_forward: boolean;
+  ahead_commits: CommitSummary[];
   committed_diff: string;
   repo_status: RepoStatusInfo;
   diff_message_ids: number[];
@@ -392,6 +406,23 @@ export interface PromoteResult {
   commit_sha: string;
   commit_short: string;
   files: string[];
+  synced_to_head?: boolean;
+  worktree_removed?: boolean;
+  sync_warning?: string | null;
+}
+
+export type SyncStrategy = "rebase" | "merge";
+
+export interface SyncResult {
+  worktree: string;
+  strategy: SyncStrategy;
+  repo_branch: string | null;
+  old_head: string;
+  new_head: string;
+  new_head_short: string;
+  ahead_of_repo_head: number;
+  behind_repo_head: number;
+  stashed_dirty: boolean;
 }
 
 export interface MessageDiffResponse {
@@ -413,6 +444,9 @@ export interface WorktreeInfo {
   branch: string | null;
   head: string | null;
   dirty_files: number;
+  ahead_of_repo_head?: number;
+  behind_repo_head?: number;
+  is_detached?: boolean;
 }
 
 export interface AcpAvailability {

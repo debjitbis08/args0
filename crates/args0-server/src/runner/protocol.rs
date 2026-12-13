@@ -171,6 +171,10 @@ pub struct RunnerDispatchRequest {
     pub mcp_transport: McpTransport,
     #[serde(default)]
     pub kernel_enabled: bool,
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
+    #[serde(default)]
+    pub scratch_source_worktree: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

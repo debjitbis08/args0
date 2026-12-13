@@ -7,7 +7,7 @@ Right now, **args[0]** is best suited for iterative research, ML/scientific expe
 ## Features
 
 - **`@Role` Dispatch & `#ID` Context Packets**: Route targeted tasks to configured roles (`@Proposer`, `@Runner`, cold `@Referee`, etc.) with curated `#ID` message references and approval-gated delegation.
-- **Isolated Worktrees & Diff Review**: Run agents in managed Git worktrees with per-turn diff capture and a built-in review console.
+- **Shared Thread Worktrees & Merge Review**: Worker roles in a thread collaborate in a shared managed Git worktree (`thread-<id>`, or per-role if configured) with per-turn diff capture, cold `@Referee` scratch snapshots, and a Review Console for syncing, squashing, merging to `main`, and cleaning up worktrees.
 - **Research Ledger & Sealed Artifacts**: Store structured verdicts, records, citations, knowledge entries, and SHA-256 verified artifact manifests in SQLite.
 - **Python COW Kernel & MCP Bridge**: Inspect variables via copy-on-write Python kernel forks and expose role-scoped MCP tools to agents.
 - **Integrated Workspace UI**: Browse/edit repository files (Read/Quick mode or CodeMirror 6), render CommonMark + KaTeX math, and switch between coding themes.

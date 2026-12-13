@@ -18,10 +18,12 @@ export default function KernelPanel(props: {
   initialNode?: string | null;
   nodeSelectToken?: number;
   statusEvent?: KernelStatusResponse | null;
+  verifyRole?: string;
   onCiteId: (id: number) => void;
   onAskReferee: (prompt: string) => void;
   onSummaryChange?: (running: boolean, forksCount: number) => void;
 }) {
+  const verifyRoleName = () => props.verifyRole?.trim() || "Referee";
   const [selectedNode, setSelectedNode] = createSignal<string>(
     props.initialNode?.trim() || "local"
   );
@@ -742,11 +744,11 @@ export default function KernelPanel(props: {
                               class="link-btn"
                               onClick={() =>
                                 props.onAskReferee(
-                                  `@Referee verify kernel cell #${mid()}`
+                                  `@${verifyRoleName()} verify kernel cell #${mid()}`
                                 )
                               }
                             >
-                              Verify (@Referee)
+                              Verify (@{verifyRoleName()})
                             </button>
                           </>
                         )}

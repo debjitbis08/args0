@@ -204,6 +204,7 @@ export default function FilesWorkspace(props: {
   navToken?: number;
   worktreesTick?: number;
   defaultRole?: string;
+  verifyRole?: string;
   onCitePath: (path: string) => void;
   onAskRole?: (promptText: string, mode?: "auto" | "fresh") => void;
   onOpenWorktreeInReview: (slug: string) => void;
@@ -1290,12 +1291,12 @@ export default function FilesWorkspace(props: {
                         class="secondary compact-btn"
                         onClick={() =>
                           props.onAskRole?.(
-                            `@Referee review \`${citeTarget()}\` `,
+                            `@${props.verifyRole?.trim() || "Referee"} review \`${citeTarget()}\` `,
                             "fresh"
                           )
                         }
                       >
-                        @Referee
+                        @{props.verifyRole?.trim() || "Referee"}
                       </button>
                     </Show>
                   </div>

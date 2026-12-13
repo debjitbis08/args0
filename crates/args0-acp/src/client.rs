@@ -2556,6 +2556,7 @@ for raw in sys.stdin:
             role_class: RoleClass::Worker,
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
+            worktree_scope: None,
             kernel_access: true,
             want_verdict: false,
             can_record: true,

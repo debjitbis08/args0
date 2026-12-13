@@ -10,6 +10,8 @@ import type {
   FileListResponse,
   MessageDiffResponse,
   PromoteResult,
+  SyncResult,
+  SyncStrategy,
   WorktreeInfo,
   WorktreeStatusResponse,
 } from "../types";
@@ -26,12 +28,14 @@ export default function ReviewConsole(props: {
   initialFileTarget?: { path: string; worktree?: string | null } | null;
   initialWorktreeSlug?: string | null;
   navToken?: number;
+  verifyRole?: string;
   onSelectDiff: (messageId: number) => void;
   onRefresh: () => void;
   onAskReferee: (prompt: string) => void;
   onCiteId: (id: number) => void;
   onOpenInEditor?: (path: string, worktree?: string | null) => void;
 }) {
+  const verifyRoleName = () => props.verifyRole?.trim() || "Referee";
   const [subTab, setSubTab] = createSignal<ReviewSubTab>(
     props.initialSubTab ?? "diffs"
   );
@@ -49,7 +53,12 @@ export default function ReviewConsole(props: {
   const [commitMsg, setCommitMsg] = createSignal("");
   const [branchInput, setBranchInput] = createSignal("");
   const [allowOutside, setAllowOutside] = createSignal(false);
+  const [squashMerge, setSquashMerge] = createSignal(false);
+  const [removeAfterMerge, setRemoveAfterMerge] = createSignal(false);
   const [confirmDiscard, setConfirmDiscard] = createSignal(false);
+  const [confirmResetHead, setConfirmResetHead] = createSignal(false);
+  const [confirmDeleteWt, setConfirmDeleteWt] = createSignal(false);
+  const [deleteNeedsForce, setDeleteNeedsForce] = createSignal(false);
   const [actionBusy, setActionBusy] = createSignal(false);
   const [actionError, setActionError] = createSignal<string | null>(null);
   const [actionOk, setActionOk] = createSignal<string | null>(null);
@@ -68,6 +77,20 @@ export default function ReviewConsole(props: {
   );
   const [fileError, setFileError] = createSignal<string | null>(null);
 
+  const preferredWorktreeSlug = (wts: WorktreeInfo[]): string => {
+    const activeThreadSlug = `thread-${props.activeConversationId}`;
+    return (
+      wts.find((w) => w.slug === activeThreadSlug)?.slug ?? wts[0]?.slug ?? ""
+    );
+  };
+
+  const resetActionConfirmations = () => {
+    setConfirmDiscard(false);
+    setConfirmResetHead(false);
+    setConfirmDeleteWt(false);
+    setDeleteNeedsForce(false);
+  };
+
   const loadWorktreeStatus = async (slug: string) => {
     if (!slug) {
       setWtStatus(null);
@@ -75,7 +98,9 @@ export default function ReviewConsole(props: {
     }
     setWtLoading(true);
     setActionError(null);
-    setConfirmDiscard(false);
+    resetActionConfirmations();
+    setSquashMerge(false);
+    setRemoveAfterMerge(false);
     try {
       const res = await fetch(
         `/api/worktrees/${encodeURIComponent(slug)}/status`
@@ -93,7 +118,7 @@ export default function ReviewConsole(props: {
       setCheckedFiles(allowedDefaults);
       setAllowOutside(false);
       if (!commitMsg().trim()) {
-        setCommitMsg(`args0: apply changes from ${slug}`);
+        setCommitMsg(`Merge changes from ${slug}`);
       }
       if (!branchInput().trim()) {
         setBranchInput(
@@ -178,16 +203,16 @@ export default function ReviewConsole(props: {
     }
   });
 
-  // Auto-select first worktree when switching to worktrees sub-tab
+  // Auto-select active thread's worktree (or first worktree) when switching to worktrees sub-tab
   createEffect(() => {
     if (subTab() === "worktrees") {
       const wts = props.worktrees;
       if (wts.length > 0 && !wts.some((w) => w.slug === selectedSlug())) {
-        const first = wts[0].slug;
-        setSelectedSlug(first);
+        const preferred = preferredWorktreeSlug(wts);
+        setSelectedSlug(preferred);
         setBranchInput("");
         setCommitMsg("");
-        void loadWorktreeStatus(first);
+        void loadWorktreeStatus(preferred);
       }
     } else if (subTab() === "files" && !fileList()) {
       void loadFiles(fileSource(), fileDir(), fileSearch());
@@ -216,6 +241,21 @@ export default function ReviewConsole(props: {
       st.files.filter((f) => f.policy === "allowed").map((f) => f.path)
     );
   };
+
+  const selectAllEligible = () => {
+    const st = wtStatus();
+    if (!st) return;
+    setCheckedFiles(
+      st.files.filter((f) => f.policy !== "ignored").map((f) => f.path)
+    );
+  };
+
+  const hasUncheckedEligibleDirty = createMemo(() => {
+    const st = wtStatus();
+    if (!st) return false;
+    const checked = new Set(checkedFiles());
+    return st.files.some((f) => f.policy !== "ignored" && !checked.has(f.path));
+  });
 
   const handleCommit = async () => {
     const st = wtStatus();
@@ -256,9 +296,15 @@ export default function ReviewConsole(props: {
   const handlePromote = async (mode: "branch" | "head") => {
     const st = wtStatus();
     if (!st) return;
+    const doRemove =
+      mode === "head" &&
+      removeAfterMerge() &&
+      !hasUncheckedEligibleDirty() &&
+      st.slug !== "workspace-repo";
     setActionBusy(true);
     setActionError(null);
     setActionOk(null);
+    resetActionConfirmations();
     try {
       const res = await fetch(
         `/api/worktrees/${encodeURIComponent(st.slug)}/promote`,
@@ -272,6 +318,9 @@ export default function ReviewConsole(props: {
             message: commitMsg().trim(),
             files: checkedFiles(),
             allow_outside_allowed: allowOutside(),
+            squash: mode === "head" ? squashMerge() : false,
+            remove_worktree_after: doRemove,
+            delete_branch: doRemove,
             conversation_id: props.activeConversationId,
             source_message_ids: st.diff_message_ids,
           }),
@@ -282,8 +331,61 @@ export default function ReviewConsole(props: {
         return;
       }
       const data: PromoteResult = await res.json();
+      if (data.mode === "head") {
+        let msg = `Merged to ${data.target_branch} at ${data.commit_short}`;
+        if (data.worktree_removed) {
+          msg += "; worktree removed";
+        } else if (data.synced_to_head) {
+          msg += "; worktree synced";
+        }
+        if (data.sync_warning) {
+          msg += ` (${data.sync_warning})`;
+        }
+        setActionOk(msg);
+      } else {
+        setActionOk(
+          `Committed to branch ${data.target_branch} at ${data.commit_short}`
+        );
+      }
+      props.onRefresh();
+      if (data.worktree_removed) {
+        setWtStatus(null);
+        setSelectedSlug("");
+      } else {
+        await loadWorktreeStatus(st.slug);
+      }
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleSync = async (strategy: SyncStrategy = "rebase") => {
+    const st = wtStatus();
+    if (!st) return;
+    setActionBusy(true);
+    setActionError(null);
+    setActionOk(null);
+    resetActionConfirmations();
+    try {
+      const res = await fetch(
+        `/api/worktrees/${encodeURIComponent(st.slug)}/sync`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ strategy }),
+        }
+      );
+      if (!res.ok) {
+        setActionError((await res.text()) || `HTTP ${res.status}`);
+        return;
+      }
+      const data: SyncResult = await res.json();
+      const target = data.repo_branch ?? "HEAD";
+      const stashNote = data.stashed_dirty
+        ? " (re-applied uncommitted edits)"
+        : "";
       setActionOk(
-        `Promoted (${data.mode}) to ${data.target_branch} at ${data.commit_short}`
+        `Synced ${st.slug} with ${target} at ${data.new_head_short}${stashNote}`
       );
       props.onRefresh();
       await loadWorktreeStatus(st.slug);
@@ -292,29 +394,66 @@ export default function ReviewConsole(props: {
     }
   };
 
-  const handleDiscard = async () => {
+  const handleDiscard = async (resetToRepoHead: boolean) => {
     const st = wtStatus();
     if (!st) return;
     setActionBusy(true);
     setActionError(null);
     setActionOk(null);
+    resetActionConfirmations();
     try {
       const res = await fetch(
         `/api/worktrees/${encodeURIComponent(st.slug)}/discard`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ reset_to_repo_head: false }),
+          body: JSON.stringify({ reset_to_repo_head: resetToRepoHead }),
         }
       );
       if (!res.ok) {
         setActionError((await res.text()) || `HTTP ${res.status}`);
         return;
       }
-      setConfirmDiscard(false);
-      setActionOk(`Discarded uncommitted changes in ${st.slug}`);
+      setActionOk(
+        resetToRepoHead
+          ? `Reset ${st.slug} to ${st.repo_status.branch ?? "repo HEAD"}`
+          : `Discarded uncommitted changes in ${st.slug}`
+      );
       props.onRefresh();
       await loadWorktreeStatus(st.slug);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleDeleteWorktree = async (force: boolean) => {
+    const st = wtStatus();
+    if (!st) return;
+    setActionBusy(true);
+    setActionError(null);
+    setActionOk(null);
+    try {
+      const params = new URLSearchParams({
+        force: String(force),
+        delete_branch: "true",
+      });
+      const res = await fetch(
+        `/api/worktrees/${encodeURIComponent(st.slug)}?${params.toString()}`,
+        { method: "DELETE" }
+      );
+      if (!res.ok) {
+        const errText = (await res.text()) || `HTTP ${res.status}`;
+        setActionError(errText);
+        if (res.status === 409 && !force) {
+          setDeleteNeedsForce(true);
+        }
+        return;
+      }
+      resetActionConfirmations();
+      setWtStatus(null);
+      setSelectedSlug("");
+      setActionOk(`Removed worktree ${st.slug}`);
+      props.onRefresh();
     } finally {
       setActionBusy(false);
     }
@@ -379,7 +518,7 @@ export default function ReviewConsole(props: {
             class={`compact-btn ${subTab() === "worktrees" ? "primary" : ""}`}
             onClick={() => setSubTab("worktrees")}
           >
-            Worktrees & Promote ({props.worktrees.length})
+            Worktrees &amp; Merge ({props.worktrees.length})
           </button>
           <button
             type="button"
@@ -462,11 +601,11 @@ export default function ReviewConsole(props: {
                         class="link-btn"
                         onClick={() =>
                           props.onAskReferee(
-                            `@Referee verify #${item.id} (${item.worktree ?? "worktree"})`
+                            `@${verifyRoleName()} verify #${item.id} (${item.worktree ?? "worktree"})`
                           )
                         }
                       >
-                        Send to @Referee
+                        Send to @{verifyRoleName()}
                       </button>
                       <Show when={item.worktree}>
                         {(wt) => (
@@ -479,7 +618,7 @@ export default function ReviewConsole(props: {
                               void loadWorktreeStatus(wt());
                             }}
                           >
-                            Promote...
+                            Review &amp; Merge...
                           </button>
                         )}
                       </Show>
@@ -520,25 +659,39 @@ export default function ReviewConsole(props: {
         >
           <div class="worktree-strip">
             <For each={props.worktrees}>
-              {(wt) => (
-                <button
-                  type="button"
-                  class={`chip-btn ${
-                    selectedSlug() === wt.slug ? "active-chip" : ""
-                  }`}
-                  onClick={() => {
-                    setSelectedSlug(wt.slug);
-                    setBranchInput("");
-                    setCommitMsg("");
-                    void loadWorktreeStatus(wt.slug);
-                  }}
-                >
-                  <span>{wt.slug}</span>
-                  <span class="muted">
-                    ({wt.head ?? "?"} · {wt.dirty_files} dirty)
-                  </span>
-                </button>
-              )}
+              {(wt) => {
+                const isActiveThread = () =>
+                  wt.slug === `thread-${props.activeConversationId}`;
+                return (
+                  <button
+                    type="button"
+                    class={`chip-btn ${
+                      selectedSlug() === wt.slug ? "active-chip" : ""
+                    } ${isActiveThread() ? "wt-active-chip" : ""}`}
+                    onClick={() => {
+                      setSelectedSlug(wt.slug);
+                      setBranchInput("");
+                      setCommitMsg("");
+                      void loadWorktreeStatus(wt.slug);
+                    }}
+                  >
+                    <span>{wt.slug}</span>
+                    <Show when={isActiveThread()}>
+                      <span class="pill ok-pill">active thread</span>
+                    </Show>
+                    <span class="muted">
+                      ({wt.head ?? "?"} · {wt.dirty_files} dirty
+                      {(wt.ahead_of_repo_head ?? 0) > 0
+                        ? ` · +${wt.ahead_of_repo_head}`
+                        : ""}
+                      {(wt.behind_repo_head ?? 0) > 0
+                        ? ` · ↓${wt.behind_repo_head}`
+                        : ""}
+                      )
+                    </span>
+                  </button>
+                );
+              }}
             </For>
           </div>
 
@@ -562,8 +715,22 @@ export default function ReviewConsole(props: {
                   </span>
                   <Show when={st().ahead_of_repo_head > 0}>
                     <span class="pill running">
-                      {st().ahead_of_repo_head} commit(s) ahead
+                      +{st().ahead_of_repo_head} ahead
                     </span>
+                  </Show>
+                  <Show when={st().behind_repo_head > 0}>
+                    <span class="pill behind-pill">
+                      ↓{st().behind_repo_head} behind{" "}
+                      {st().repo_status.branch ?? "HEAD"}
+                    </span>
+                    <button
+                      type="button"
+                      class="secondary compact-btn"
+                      disabled={actionBusy()}
+                      onClick={() => void handleSync("rebase")}
+                    >
+                      Sync with {st().repo_status.branch ?? "main"}
+                    </button>
                   </Show>
                   <span
                     class={`pill ${
@@ -589,9 +756,9 @@ export default function ReviewConsole(props: {
                   fallback={
                     <div class="warn-banner">
                       <span>
-                        No <strong>Confirmed</strong> @Referee verdict linked
-                        to this worktree yet. You can still commit or promote, or
-                        request a cold review first.
+                        No <strong>Confirmed</strong> @{verifyRoleName()} verdict
+                        linked to this worktree yet. You can still commit or
+                        promote, or request a cold review first.
                       </span>
                       <button
                         type="button"
@@ -602,11 +769,11 @@ export default function ReviewConsole(props: {
                             .map((id) => `#${id}`)
                             .join(" ");
                           props.onAskReferee(
-                            `@Referee verify ${refs || st().slug}`.trim()
+                            `@${verifyRoleName()} verify ${refs || st().slug}`.trim()
                           );
                         }}
                       >
-                        Ask @Referee
+                        Ask @{verifyRoleName()}
                       </button>
                     </div>
                   }
@@ -643,6 +810,13 @@ export default function ReviewConsole(props: {
                           onClick={selectAllAllowed}
                         >
                           Select Allowed
+                        </button>
+                        <button
+                          type="button"
+                          class="link-btn"
+                          onClick={selectAllEligible}
+                        >
+                          Select All Eligible
                         </button>
                         <button
                           type="button"
@@ -710,20 +884,125 @@ export default function ReviewConsole(props: {
                   </div>
                 </Show>
 
-                {/* Commit & Promote controls */}
+                {/* Ahead commits ready to merge */}
+                <Show when={(st().ahead_commits?.length ?? 0) > 0}>
+                  <div class="card wt-ahead-commits">
+                    <div class="wt-files-hdr">
+                      <strong>
+                        Ahead Commits ({st().ahead_commits.length})
+                      </strong>
+                      <span class="muted">
+                        Ready to merge into {st().repo_status.branch ?? "HEAD"}
+                      </span>
+                    </div>
+                    <div class="wt-file-list">
+                      <For each={st().ahead_commits}>
+                        {(c) => (
+                          <div class="wt-commit-row">
+                            <code class="mono-small">{c.short_sha}</code>
+                            <span>{c.subject}</span>
+                            <span class="muted mono-small">{c.author}</span>
+                          </div>
+                        )}
+                      </For>
+                    </div>
+                  </div>
+                </Show>
+
+                {/* Commit & Merge controls */}
                 <div class="card wt-actions-card">
+                  <div class="wt-hint">
+                    <Show
+                      when={st().slug !== "workspace-repo"}
+                      fallback={
+                        <span>
+                          Separate workspace repository — commit checkpoints to
+                          a branch; cannot merge directly into target repo.
+                        </span>
+                      }
+                    >
+                      <Show
+                        when={st().behind_repo_head > 0}
+                        fallback={
+                          <Show
+                            when={
+                              st().ahead_of_repo_head > 0 ||
+                              st().dirty_files > 0
+                            }
+                            fallback={
+                              <span>
+                                <code>{st().slug}</code> is up to date with{" "}
+                                <code>{st().repo_status.branch ?? "main"}</code>
+                                .
+                              </span>
+                            }
+                          >
+                            <span>
+                              Ready to merge <code>{st().slug}</code> into{" "}
+                              <code>{st().repo_status.branch ?? "main"}</code>.
+                              Merging updates the target branch and auto-syncs
+                              this worktree.
+                            </span>
+                          </Show>
+                        }
+                      >
+                        <span>
+                          <code>{st().slug}</code> is{" "}
+                          <strong>{st().behind_repo_head} commit(s)</strong>{" "}
+                          behind{" "}
+                          <code>{st().repo_status.branch ?? "main"}</code>. Sync
+                          first to test against latest changes, or merge
+                          directly.
+                        </span>
+                      </Show>
+                    </Show>
+                  </div>
+
+                  <Show
+                    when={
+                      st().slug !== "workspace-repo" &&
+                      (!st().repo_status.is_clean ||
+                        st().repo_status.is_detached)
+                    }
+                  >
+                    <div class="warn-banner">
+                      <span>
+                        <Show
+                          when={st().repo_status.is_detached}
+                          fallback={
+                            <>
+                              Target repository{" "}
+                              <code>{st().repo_status.branch ?? "HEAD"}</code>{" "}
+                              has{" "}
+                              <strong>
+                                {st().repo_status.dirty_files} uncommitted
+                                file(s)
+                              </strong>
+                              . Commit or stash them in the main repo before
+                              merging.
+                            </>
+                          }
+                        >
+                          Target repository is on a detached HEAD. Check out{" "}
+                          <code>main</code> (or a target branch) in the repo
+                          before merging.
+                        </Show>
+                      </span>
+                    </div>
+                  </Show>
+
                   <div class="field-grid">
                     <label class="field">
-                      <span>Commit / Promote Message</span>
+                      <span>Merge / Commit Message</span>
                       <input
                         type="text"
                         value={commitMsg()}
                         onInput={(e) => setCommitMsg(e.currentTarget.value)}
-                        placeholder={`args0: apply changes from ${st().slug}`}
+                        placeholder={`Merge changes from ${st().slug}`}
                       />
                     </label>
                     <label class="field">
-                      <span>Target Branch (Branch mode)</span>
+                      <span>Checkpoint Branch (Branch mode)</span>
                       <input
                         type="text"
                         value={branchInput()}
@@ -733,7 +1012,62 @@ export default function ReviewConsole(props: {
                     </label>
                   </div>
 
+                  <Show when={st().slug !== "workspace-repo"}>
+                    <div class="wt-action-bar">
+                      <Show when={st().ahead_of_repo_head > 0}>
+                        <label class="checkbox-inline">
+                          <input
+                            type="checkbox"
+                            checked={squashMerge()}
+                            onChange={(e) =>
+                              setSquashMerge(e.currentTarget.checked)
+                            }
+                          />
+                          <span>Squash into 1 commit</span>
+                        </label>
+                      </Show>
+                      <label
+                        class="checkbox-inline"
+                        title={
+                          hasUncheckedEligibleDirty()
+                            ? "Select all changed files or discard extras before removing worktree"
+                            : "Remove this worktree after merging cleanly"
+                        }
+                      >
+                        <input
+                          type="checkbox"
+                          disabled={hasUncheckedEligibleDirty()}
+                          checked={
+                            removeAfterMerge() && !hasUncheckedEligibleDirty()
+                          }
+                          onChange={(e) =>
+                            setRemoveAfterMerge(e.currentTarget.checked)
+                          }
+                        />
+                        <span>Remove worktree after merge</span>
+                      </label>
+                    </div>
+                  </Show>
+
                   <div class="wt-action-bar">
+                    <button
+                      type="button"
+                      class="primary"
+                      disabled={actionBusy() || !canPromoteHead()}
+                      title={
+                        st().slug === "workspace-repo"
+                          ? "workspace-repo cannot be merged directly to repo HEAD"
+                          : !st().repo_status.is_clean
+                          ? "Target repository has uncommitted changes"
+                          : st().repo_status.is_detached
+                          ? "Target repository is on detached HEAD"
+                          : "Merge selected changes onto target repo branch"
+                      }
+                      onClick={() => void handlePromote("head")}
+                    >
+                      Merge to {st().repo_status.branch ?? "HEAD"}
+                    </button>
+
                     <button
                       type="button"
                       class="secondary"
@@ -742,51 +1076,51 @@ export default function ReviewConsole(props: {
                         !canCommitOrPromoteDirty() ||
                         !commitMsg().trim()
                       }
-                      onClick={handleCommit}
+                      onClick={() => void handleCommit()}
                     >
                       Commit to Branch
                     </button>
+                  </div>
 
-                    <button
-                      type="button"
-                      class="primary"
-                      disabled={actionBusy() || !canPromoteHead()}
-                      title={
-                        st().slug === "workspace-repo"
-                          ? "workspace-repo cannot be promoted to repo HEAD"
-                          : !st().repo_status.is_clean
-                          ? "Target repository has uncommitted changes"
-                          : st().repo_status.is_detached
-                          ? "Target repository is on detached HEAD"
-                          : "Apply selected changes onto target repo branch"
-                      }
-                      onClick={() => handlePromote("head")}
-                    >
-                      Promote to {st().repo_status.branch ?? "HEAD"}
-                    </button>
-
+                  <div class="wt-maint-bar">
                     <Show
-                      when={st().dirty_files > 0}
-                      fallback={null}
+                      when={
+                        st().slug !== "workspace-repo" &&
+                        st().behind_repo_head > 0
+                      }
                     >
+                      <button
+                        type="button"
+                        class="secondary compact-btn"
+                        disabled={actionBusy()}
+                        onClick={() => void handleSync("rebase")}
+                      >
+                        Sync with {st().repo_status.branch ?? "main"}
+                      </button>
+                    </Show>
+
+                    <Show when={st().dirty_files > 0}>
                       <Show
                         when={confirmDiscard()}
                         fallback={
                           <button
                             type="button"
-                            class="danger-btn"
+                            class="danger-btn compact-btn"
                             disabled={actionBusy()}
-                            onClick={() => setConfirmDiscard(true)}
+                            onClick={() => {
+                              resetActionConfirmations();
+                              setConfirmDiscard(true);
+                            }}
                           >
-                            Discard
+                            Discard Uncommitted
                           </button>
                         }
                       >
                         <button
                           type="button"
-                          class="danger-btn"
+                          class="danger-btn compact-btn"
                           disabled={actionBusy()}
-                          onClick={handleDiscard}
+                          onClick={() => void handleDiscard(false)}
                         >
                           Confirm Discard
                         </button>
@@ -796,6 +1130,115 @@ export default function ReviewConsole(props: {
                           onClick={() => setConfirmDiscard(false)}
                         >
                           Keep
+                        </button>
+                      </Show>
+                    </Show>
+
+                    <Show
+                      when={
+                        st().slug !== "workspace-repo" &&
+                        (st().dirty_files > 0 ||
+                          st().ahead_of_repo_head > 0 ||
+                          st().behind_repo_head > 0)
+                      }
+                    >
+                      <Show
+                        when={confirmResetHead()}
+                        fallback={
+                          <button
+                            type="button"
+                            class="danger-btn compact-btn"
+                            disabled={actionBusy()}
+                            onClick={() => {
+                              resetActionConfirmations();
+                              setConfirmResetHead(true);
+                            }}
+                          >
+                            Reset to {st().repo_status.branch ?? "main"}
+                          </button>
+                        }
+                      >
+                        <button
+                          type="button"
+                          class="danger-btn compact-btn"
+                          disabled={actionBusy()}
+                          onClick={() => void handleDiscard(true)}
+                        >
+                          Confirm Reset to{" "}
+                          {st().repo_status.branch ?? "main"}
+                        </button>
+                        <button
+                          type="button"
+                          class="compact-btn"
+                          onClick={() => setConfirmResetHead(false)}
+                        >
+                          Cancel
+                        </button>
+                      </Show>
+                    </Show>
+
+                    <Show
+                      when={confirmDeleteWt()}
+                      fallback={
+                        <button
+                          type="button"
+                          class="danger-btn compact-btn"
+                          disabled={actionBusy()}
+                          onClick={() => {
+                            resetActionConfirmations();
+                            setConfirmDeleteWt(true);
+                          }}
+                        >
+                          Delete Worktree
+                        </button>
+                      }
+                    >
+                      <Show
+                        when={
+                          !deleteNeedsForce() &&
+                          st().dirty_files === 0 &&
+                          st().ahead_of_repo_head === 0
+                        }
+                        fallback={
+                          <>
+                            <span class="warn-text">
+                              Has unmerged/uncommitted work
+                            </span>
+                            <button
+                              type="button"
+                              class="danger-btn compact-btn"
+                              disabled={actionBusy()}
+                              onClick={() => void handleDeleteWorktree(true)}
+                            >
+                              Force Delete
+                            </button>
+                            <button
+                              type="button"
+                              class="compact-btn"
+                              onClick={() => {
+                                setConfirmDeleteWt(false);
+                                setDeleteNeedsForce(false);
+                              }}
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        }
+                      >
+                        <button
+                          type="button"
+                          class="danger-btn compact-btn"
+                          disabled={actionBusy()}
+                          onClick={() => void handleDeleteWorktree(false)}
+                        >
+                          Confirm Delete
+                        </button>
+                        <button
+                          type="button"
+                          class="compact-btn"
+                          onClick={() => setConfirmDeleteWt(false)}
+                        >
+                          Cancel
                         </button>
                       </Show>
                     </Show>

@@ -34,6 +34,7 @@ pub struct WorktreeHandle {
     pub base_commit: Option<String>,
     pub is_git: bool,
     pub ephemeral: bool,
+    pub snapshot_from_worktree: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +44,21 @@ pub struct WorktreeInfo {
     pub branch: Option<String>,
     pub head: Option<String>,
     pub dirty_files: usize,
+    #[serde(default)]
+    pub ahead_of_repo_head: usize,
+    #[serde(default)]
+    pub behind_repo_head: usize,
+    #[serde(default)]
+    pub is_detached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitSummary {
+    pub sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    pub author: String,
+    pub timestamp: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +97,12 @@ pub struct WorktreeStatusDetail {
     pub total_additions: u64,
     pub total_deletions: u64,
     pub ahead_of_repo_head: usize,
+    #[serde(default)]
+    pub behind_repo_head: usize,
+    #[serde(default)]
+    pub can_fast_forward: bool,
+    #[serde(default)]
+    pub ahead_commits: Vec<CommitSummary>,
     pub committed_diff: String,
     pub repo_status: RepoStatusInfo,
 }
@@ -101,6 +123,11 @@ pub struct CommitResult {
     pub files: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PromoteOptions {
+    pub squash: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromoteResult {
     pub mode: PromoteMode,
@@ -109,6 +136,37 @@ pub struct PromoteResult {
     pub commit_sha: String,
     pub commit_short: String,
     pub files: Vec<String>,
+    #[serde(default)]
+    pub synced_to_head: bool,
+    #[serde(default)]
+    pub worktree_removed: bool,
+    #[serde(default)]
+    pub sync_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncStrategy {
+    #[default]
+    Rebase,
+    Merge,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncResult {
+    pub worktree: String,
+    pub strategy: SyncStrategy,
+    pub repo_branch: Option<String>,
+    pub old_head: String,
+    pub new_head: String,
+    pub new_head_short: String,
+    pub ahead_of_repo_head: usize,
+    pub behind_repo_head: usize,
+    pub stashed_dirty: bool,
+}
+
+pub fn thread_worktree_slug(conversation_id: &str) -> String {
+    format!("thread-{}", sanitize_slug(conversation_id))
 }
 
 /// Manages isolated git worktrees and captures per-turn unified diffs
@@ -194,6 +252,7 @@ impl WorktreeManager {
                     base_commit: None,
                     is_git: false,
                     ephemeral: true,
+                    snapshot_from_worktree: None,
                 });
             }
             return Ok(WorktreeHandle {
@@ -202,6 +261,7 @@ impl WorktreeManager {
                 base_commit: None,
                 is_git: false,
                 ephemeral: false,
+                snapshot_from_worktree: None,
             });
         }
 
@@ -228,6 +288,7 @@ impl WorktreeManager {
                     base_commit,
                     is_git: true,
                     ephemeral: false,
+                    snapshot_from_worktree: None,
                 })
             }
             GitPolicy::BranchAuto => {
@@ -271,6 +332,7 @@ impl WorktreeManager {
                     base_commit,
                     is_git: true,
                     ephemeral: false,
+                    snapshot_from_worktree: None,
                 })
             }
             GitPolicy::Scratch => {
@@ -284,6 +346,7 @@ impl WorktreeManager {
                     base_commit,
                     is_git: true,
                     ephemeral: true,
+                    snapshot_from_worktree: None,
                 })
             }
             GitPolicy::WorkspaceRepo => unreachable!(),
@@ -347,16 +410,115 @@ impl WorktreeManager {
             base_commit,
             is_git: true,
             ephemeral: false,
+            snapshot_from_worktree: None,
+        })
+    }
+
+    /// Creates an ephemeral detached scratch worktree initialized to the exact
+    /// commit and working-tree state (including modified, deleted, and untracked
+    /// non-ignored files) of `source_slug`. Falls back to repo `HEAD` if `source_slug`
+    /// is unavailable.
+    pub async fn prepare_scratch_from_worktree(
+        &self,
+        scratch_slug: &str,
+        source_slug: &str,
+    ) -> Result<WorktreeHandle> {
+        if !self.has_valid_head().await || source_slug == "workspace-repo" {
+            return self
+                .prepare_worktree(scratch_slug, &GitPolicy::Scratch)
+                .await;
+        }
+        let Ok(source_path) = self.resolve_worktree_path(source_slug) else {
+            return self
+                .prepare_worktree(scratch_slug, &GitPolicy::Scratch)
+                .await;
+        };
+        if !source_path.join(".git").exists() {
+            return self
+                .prepare_worktree(scratch_slug, &GitPolicy::Scratch)
+                .await;
+        }
+        let Some(source_head) = head_commit_in(&source_path).await else {
+            return self
+                .prepare_worktree(scratch_slug, &GitPolicy::Scratch)
+                .await;
+        };
+
+        let safe_slug = sanitize_slug(scratch_slug);
+        std::fs::create_dir_all(&self.worktrees_dir)?;
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo_root)
+            .args(["worktree", "prune"])
+            .output()
+            .await;
+
+        let wt_path = self.worktrees_dir.join(&safe_slug);
+        if wt_path.exists() {
+            let _ = self.cleanup_worktree(&wt_path).await;
+        }
+        self.git_worktree_add_detached_at(&wt_path, &source_head)
+            .await?;
+
+        let tree_sha = match self.snapshot_tree(&source_path).await {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = self.cleanup_worktree(&wt_path).await;
+                return Err(err);
+            }
+        };
+
+        let read_out = Command::new("git")
+            .arg("-C")
+            .arg(&wt_path)
+            .args(["read-tree", "--reset", "-u", &tree_sha])
+            .output()
+            .await
+            .context("failed materializing scratch snapshot tree")?;
+        if !read_out.status.success() {
+            let _ = self.cleanup_worktree(&wt_path).await;
+            bail!(
+                "git read-tree --reset -u failed: {}",
+                String::from_utf8_lossy(&read_out.stderr).trim()
+            );
+        }
+
+        let reset_out = Command::new("git")
+            .arg("-C")
+            .arg(&wt_path)
+            .args(["reset", "--mixed", "HEAD"])
+            .output()
+            .await
+            .context("failed resetting scratch snapshot index")?;
+        if !reset_out.status.success() {
+            let _ = self.cleanup_worktree(&wt_path).await;
+            bail!(
+                "git reset --mixed HEAD failed: {}",
+                String::from_utf8_lossy(&reset_out.stderr).trim()
+            );
+        }
+
+        Ok(WorktreeHandle {
+            slug: safe_slug,
+            path: wt_path,
+            base_commit: Some(source_head),
+            is_git: true,
+            ephemeral: true,
+            snapshot_from_worktree: Some(source_slug.to_string()),
         })
     }
 
     async fn git_worktree_add_detached(&self, wt_path: &Path) -> Result<()> {
+        self.git_worktree_add_detached_at(wt_path, "HEAD").await
+    }
+
+    async fn git_worktree_add_detached_at(&self, wt_path: &Path, commit_ref: &str) -> Result<()> {
         let output = Command::new("git")
             .arg("-C")
             .arg(&self.repo_root)
             .args(["worktree", "add", "--detach"])
             .arg(wt_path)
-            .arg("HEAD")
+            .arg(commit_ref)
             .output()
             .await
             .context("failed running git worktree add")?;
@@ -558,6 +720,7 @@ impl WorktreeManager {
         let Ok(entries) = std::fs::read_dir(&self.worktrees_dir) else {
             return Ok(out);
         };
+        let repo_head = self.head_commit().await;
         for entry in entries.flatten() {
             let path = entry.path();
             let slug = entry.file_name().to_string_lossy().into_owned();
@@ -574,20 +737,23 @@ impl WorktreeManager {
                 .filter(|o| o.status.success())
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
 
-            let branch = Command::new("git")
-                .arg("-C")
-                .arg(&path)
-                .args(["rev-parse", "--abbrev-ref", "HEAD"])
-                .output()
-                .await
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+            let branch = git_branch_in(&path).await;
+            let is_detached = branch.as_deref() == Some("HEAD");
 
             let dirty_files = porcelain_status(&path)
                 .await
                 .map(|v| v.len())
                 .unwrap_or(0);
+
+            let (behind_repo_head, ahead_of_repo_head) = if slug != "workspace-repo" {
+                if let Some(ref rh) = repo_head {
+                    rev_list_counts(&path, rh).await
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            };
 
             out.push(WorktreeInfo {
                 slug,
@@ -595,6 +761,9 @@ impl WorktreeManager {
                 branch,
                 head,
                 dirty_files,
+                ahead_of_repo_head,
+                behind_repo_head,
+                is_detached,
             });
         }
         out.sort_by(|a, b| a.slug.cmp(&b.slug));
@@ -657,6 +826,9 @@ impl WorktreeManager {
                 total_additions: 0,
                 total_deletions: 0,
                 ahead_of_repo_head: 0,
+                behind_repo_head: 0,
+                can_fast_forward: false,
+                ahead_commits: Vec::new(),
                 committed_diff: String::new(),
                 repo_status,
             });
@@ -704,24 +876,15 @@ impl WorktreeManager {
         }
 
         let mut ahead_of_repo_head = 0usize;
+        let mut behind_repo_head = 0usize;
+        let mut ahead_commits = Vec::new();
         let mut committed_diff = String::new();
         if slug != "workspace-repo" {
             if let (Some(ref repo_head), Some(ref wt_head)) = (&repo_status.head, &head) {
                 if repo_head != wt_head {
-                    let count_out = Command::new("git")
-                        .arg("-C")
-                        .arg(&wt_path)
-                        .args(["rev-list", "--count", &format!("{repo_head}..HEAD")])
-                        .output()
-                        .await;
-                    if let Ok(out) = count_out {
-                        if out.status.success() {
-                            ahead_of_repo_head = String::from_utf8_lossy(&out.stdout)
-                                .trim()
-                                .parse::<usize>()
-                                .unwrap_or(0);
-                        }
-                    }
+                    let (behind, ahead) = rev_list_counts(&wt_path, repo_head).await;
+                    behind_repo_head = behind;
+                    ahead_of_repo_head = ahead;
                     if ahead_of_repo_head > 0 {
                         if let Ok(diff_out) = Command::new("git")
                             .arg("-C")
@@ -740,10 +903,16 @@ impl WorktreeManager {
                                     String::from_utf8_lossy(&diff_out.stdout).into_owned();
                             }
                         }
+                        ahead_commits = list_ahead_commits(&wt_path, repo_head, 50).await;
                     }
                 }
             }
         }
+        let can_fast_forward = slug != "workspace-repo"
+            && repo_status.is_git
+            && !repo_status.is_detached
+            && behind_repo_head == 0
+            && (ahead_of_repo_head > 0 || !files.is_empty());
 
         Ok(WorktreeStatusDetail {
             slug: slug.to_string(),
@@ -759,6 +928,9 @@ impl WorktreeManager {
             total_additions,
             total_deletions,
             ahead_of_repo_head,
+            behind_repo_head,
+            can_fast_forward,
+            ahead_commits,
             committed_diff,
             repo_status,
         })
@@ -835,6 +1007,33 @@ impl WorktreeManager {
         ignore_paths: &[String],
         allow_outside_allowed: bool,
     ) -> Result<PromoteResult> {
+        self.promote_worktree_with_options(
+            slug,
+            mode,
+            target_branch,
+            message,
+            selected_files,
+            allowed_paths,
+            ignore_paths,
+            allow_outside_allowed,
+            PromoteOptions::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn promote_worktree_with_options(
+        &self,
+        slug: &str,
+        mode: PromoteMode,
+        target_branch: Option<&str>,
+        message: &str,
+        selected_files: &[String],
+        allowed_paths: &[String],
+        ignore_paths: &[String],
+        allow_outside_allowed: bool,
+        options: PromoteOptions,
+    ) -> Result<PromoteResult> {
         let wt_path = self.resolve_worktree_path(slug)?;
         if !wt_path.join(".git").exists() {
             bail!("worktree `{slug}` is not a git repository");
@@ -870,6 +1069,9 @@ impl WorktreeManager {
                         commit_sha: committed.commit_sha,
                         commit_short: committed.commit_short,
                         files: committed.files,
+                        synced_to_head: false,
+                        worktree_removed: false,
+                        sync_warning: None,
                     });
                 }
 
@@ -904,6 +1106,9 @@ impl WorktreeManager {
                     commit_sha: wt_head,
                     commit_short,
                     files: ahead_files,
+                    synced_to_head: false,
+                    worktree_removed: false,
+                    sync_warning: None,
                 })
             }
             PromoteMode::Head => {
@@ -974,78 +1179,150 @@ impl WorktreeManager {
                     }
                 }
 
-                let is_ancestor = Command::new("git")
-                    .arg("-C")
-                    .arg(&self.repo_root)
-                    .args(["merge-base", "--is-ancestor", &repo_head, &wt_head])
-                    .status()
-                    .await
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-
-                if is_ancestor {
-                    let merge_out = Command::new("git")
+                if options.squash {
+                    let squash_msg = if message.trim().is_empty() {
+                        format!("args0: merge worktree {slug}")
+                    } else {
+                        message.trim().to_string()
+                    };
+                    let sq_out = Command::new("git")
                         .arg("-C")
                         .arg(&self.repo_root)
-                        .args(["merge", "--ff-only", &wt_head])
+                        .args(["merge", "--squash", &wt_head])
                         .output()
                         .await
-                        .context("failed running git merge --ff-only")?;
-                    if !merge_out.status.success() {
-                        if created_temp_commit {
-                            let _ = git_reset_mixed_prev(&wt_path).await;
-                        }
-                        bail!(
-                            "CONFLICT: fast-forward promote failed: {}",
-                            String::from_utf8_lossy(&merge_out.stderr).trim()
-                        );
-                    }
-                } else {
-                    let merge_base_out = Command::new("git")
-                        .arg("-C")
-                        .arg(&self.repo_root)
-                        .args(["merge-base", &repo_head, &wt_head])
-                        .output()
-                        .await
-                        .context("failed finding merge-base")?;
-                    if !merge_base_out.status.success() {
-                        if created_temp_commit {
-                            let _ = git_reset_mixed_prev(&wt_path).await;
-                        }
-                        bail!("CONFLICT: worktree and target repo share no common ancestor");
-                    }
-                    let merge_base = String::from_utf8_lossy(&merge_base_out.stdout)
-                        .trim()
-                        .to_string();
-                    let range = format!("{merge_base}..{wt_head}");
-                    let cp_out = Command::new("git")
-                        .arg("-C")
-                        .arg(&self.repo_root)
-                        .args(["cherry-pick", &range])
-                        .output()
-                        .await
-                        .context("failed running git cherry-pick")?;
-                    if !cp_out.status.success() {
+                        .context("failed running git merge --squash")?;
+                    if !sq_out.status.success() {
+                        cleanup_squash_msg(&self.repo_root).await;
                         let _ = Command::new("git")
                             .arg("-C")
                             .arg(&self.repo_root)
-                            .args(["cherry-pick", "--abort"])
+                            .args(["reset", "--hard", "HEAD"])
+                            .output()
+                            .await;
+                        let _ = Command::new("git")
+                            .arg("-C")
+                            .arg(&self.repo_root)
+                            .args(["clean", "-fd"])
                             .output()
                             .await;
                         if created_temp_commit {
                             let _ = git_reset_mixed_prev(&wt_path).await;
                         }
                         bail!(
-                            "CONFLICT: cherry-pick onto `{}` conflicted and was rolled back cleanly: {}",
+                            "CONFLICT: squash merge onto `{}` conflicted and was rolled back cleanly: {}",
                             repo_branch,
-                            String::from_utf8_lossy(&cp_out.stderr).trim()
+                            String::from_utf8_lossy(&sq_out.stderr).trim()
                         );
+                    }
+                    let has_staged = Command::new("git")
+                        .arg("-C")
+                        .arg(&self.repo_root)
+                        .args(["diff", "--cached", "--quiet"])
+                        .status()
+                        .await
+                        .map(|s| !s.success())
+                        .unwrap_or(false);
+                    if !has_staged {
+                        cleanup_squash_msg(&self.repo_root).await;
+                        if created_temp_commit {
+                            let _ = git_reset_mixed_prev(&wt_path).await;
+                        }
+                        bail!("nothing to merge: worktree changes are already present on `{repo_branch}`");
+                    }
+                    if let Err(err) =
+                        git_commit_with_identity_fallback(&self.repo_root, &squash_msg).await
+                    {
+                        cleanup_squash_msg(&self.repo_root).await;
+                        let _ = Command::new("git")
+                            .arg("-C")
+                            .arg(&self.repo_root)
+                            .args(["reset", "--hard", "HEAD"])
+                            .output()
+                            .await;
+                        if created_temp_commit {
+                            let _ = git_reset_mixed_prev(&wt_path).await;
+                        }
+                        return Err(err);
+                    }
+                } else {
+                    let is_ancestor = Command::new("git")
+                        .arg("-C")
+                        .arg(&self.repo_root)
+                        .args(["merge-base", "--is-ancestor", &repo_head, &wt_head])
+                        .status()
+                        .await
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+
+                    if is_ancestor {
+                        let merge_out = Command::new("git")
+                            .arg("-C")
+                            .arg(&self.repo_root)
+                            .args(["merge", "--ff-only", &wt_head])
+                            .output()
+                            .await
+                            .context("failed running git merge --ff-only")?;
+                        if !merge_out.status.success() {
+                            if created_temp_commit {
+                                let _ = git_reset_mixed_prev(&wt_path).await;
+                            }
+                            bail!(
+                                "CONFLICT: fast-forward promote failed: {}",
+                                String::from_utf8_lossy(&merge_out.stderr).trim()
+                            );
+                        }
+                    } else {
+                        let merge_base_out = Command::new("git")
+                            .arg("-C")
+                            .arg(&self.repo_root)
+                            .args(["merge-base", &repo_head, &wt_head])
+                            .output()
+                            .await
+                            .context("failed finding merge-base")?;
+                        if !merge_base_out.status.success() {
+                            if created_temp_commit {
+                                let _ = git_reset_mixed_prev(&wt_path).await;
+                            }
+                            bail!("CONFLICT: worktree and target repo share no common ancestor");
+                        }
+                        let merge_base = String::from_utf8_lossy(&merge_base_out.stdout)
+                            .trim()
+                            .to_string();
+                        let range = format!("{merge_base}..{wt_head}");
+                        let mut cp_cmd = git_cmd_with_identity(&self.repo_root).await;
+                        let cp_out = cp_cmd
+                            .args(["cherry-pick", &range])
+                            .output()
+                            .await
+                            .context("failed running git cherry-pick")?;
+                        if !cp_out.status.success() {
+                            let _ = Command::new("git")
+                                .arg("-C")
+                                .arg(&self.repo_root)
+                                .args(["cherry-pick", "--abort"])
+                                .output()
+                                .await;
+                            if created_temp_commit {
+                                let _ = git_reset_mixed_prev(&wt_path).await;
+                            }
+                            bail!(
+                                "CONFLICT: cherry-pick onto `{}` conflicted and was rolled back cleanly: {}",
+                                repo_branch,
+                                String::from_utf8_lossy(&cp_out.stderr).trim()
+                            );
+                        }
                     }
                 }
 
                 let new_head = head_commit_in(&self.repo_root)
                     .await
                     .context("missing repo HEAD after promote")?;
+                let (synced_to_head, sync_warning) = if new_head == wt_head {
+                    (true, None)
+                } else {
+                    sync_worktree_head_after_promote(&wt_path, &wt_head, &new_head).await
+                };
                 let commit_short = new_head.chars().take(8).collect();
                 Ok(PromoteResult {
                     mode: PromoteMode::Head,
@@ -1054,9 +1331,216 @@ impl WorktreeManager {
                     commit_sha: new_head,
                     commit_short,
                     files: promoted_files,
+                    synced_to_head,
+                    worktree_removed: false,
+                    sync_warning,
                 })
             }
         }
+    }
+
+    /// Re-bases or merges target repository `HEAD` into `slug` so the worktree
+    /// catches up with changes landed on `main` since it branched.
+    pub async fn sync_worktree(&self, slug: &str, strategy: SyncStrategy) -> Result<SyncResult> {
+        if slug == "workspace-repo" {
+            bail!("workspace-repo is an independent workspace and cannot sync with target repo HEAD");
+        }
+        let wt_path = self.resolve_worktree_path(slug)?;
+        if !wt_path.join(".git").exists() {
+            bail!("worktree `{slug}` is not a git repository");
+        }
+        let repo = self.repo_status().await?;
+        if !repo.is_git {
+            bail!("target repository has no initial commit yet");
+        }
+        let repo_head = repo.head.context("target repository has no HEAD commit")?;
+        let old_head = head_commit_in(&wt_path)
+            .await
+            .context("worktree has no HEAD commit")?;
+        let (behind_before, ahead_before) = rev_list_counts(&wt_path, &repo_head).await;
+
+        if behind_before == 0 {
+            let new_head_short = old_head.chars().take(8).collect();
+            return Ok(SyncResult {
+                worktree: slug.to_string(),
+                strategy,
+                repo_branch: repo.branch,
+                old_head: old_head.clone(),
+                new_head: old_head,
+                new_head_short,
+                ahead_of_repo_head: ahead_before,
+                behind_repo_head: 0,
+                stashed_dirty: false,
+            });
+        }
+
+        let status_entries = porcelain_status(&wt_path).await?;
+        let has_tracked_dirty = status_entries.iter().any(|(st, _)| st != "??");
+        let wt_branch = git_branch_in(&wt_path).await;
+        let is_detached = wt_branch.as_deref() == Some("HEAD");
+        let repo_branch_disp = repo.branch.as_deref().unwrap_or("HEAD").to_string();
+
+        let mut stashed_dirty = false;
+        if ahead_before == 0 && !has_tracked_dirty {
+            let ff_out = if is_detached {
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&wt_path)
+                    .args(["checkout", "--detach", &repo_head])
+                    .output()
+                    .await
+                    .context("failed fast-forwarding detached worktree")?
+            } else {
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&wt_path)
+                    .args(["merge", "--ff-only", &repo_head])
+                    .output()
+                    .await
+                    .context("failed fast-forwarding worktree")?
+            };
+            if !ff_out.status.success() {
+                bail!(
+                    "CONFLICT: fast-forward sync with `{}` failed: {}",
+                    repo_branch_disp,
+                    String::from_utf8_lossy(&ff_out.stderr).trim()
+                );
+            }
+        } else {
+            if has_tracked_dirty {
+                let mut stash_cmd = git_cmd_with_identity(&wt_path).await;
+                let stash_out = stash_cmd
+                    .args(["stash", "push", "-m", "args0-sync-autostash"])
+                    .output()
+                    .await
+                    .context("failed stashing dirty files before sync")?;
+                if !stash_out.status.success() {
+                    bail!(
+                        "failed stashing uncommitted changes before sync: {}",
+                        String::from_utf8_lossy(&stash_out.stderr).trim()
+                    );
+                }
+                stashed_dirty = true;
+            }
+
+            let op_out = match strategy {
+                SyncStrategy::Rebase => {
+                    let mut cmd = git_cmd_with_identity(&wt_path).await;
+                    cmd.args(["rebase", &repo_head])
+                        .output()
+                        .await
+                        .context("failed running git rebase")?
+                }
+                SyncStrategy::Merge => {
+                    let mut cmd = git_cmd_with_identity(&wt_path).await;
+                    cmd.args(["merge", "--no-edit", &repo_head])
+                        .output()
+                        .await
+                        .context("failed running git merge")?
+                }
+            };
+
+            if !op_out.status.success() {
+                let abort_args = match strategy {
+                    SyncStrategy::Rebase => ["rebase", "--abort"],
+                    SyncStrategy::Merge => ["merge", "--abort"],
+                };
+                let _ = Command::new("git")
+                    .arg("-C")
+                    .arg(&wt_path)
+                    .args(abort_args)
+                    .output()
+                    .await;
+                if stashed_dirty {
+                    let _ = Command::new("git")
+                        .arg("-C")
+                        .arg(&wt_path)
+                        .args(["stash", "pop"])
+                        .output()
+                        .await;
+                }
+                let verb = match strategy {
+                    SyncStrategy::Rebase => "rebase",
+                    SyncStrategy::Merge => "merge",
+                };
+                let stderr = String::from_utf8_lossy(&op_out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&op_out.stdout).trim().to_string();
+                let detail = if !stderr.is_empty() { stderr } else { stdout };
+                bail!(
+                    "CONFLICT: {verb} onto `{repo_branch_disp}` conflicted and was rolled back cleanly: {detail}"
+                );
+            }
+
+            if stashed_dirty {
+                let pop_out = Command::new("git")
+                    .arg("-C")
+                    .arg(&wt_path)
+                    .args(["stash", "pop"])
+                    .output()
+                    .await
+                    .context("failed restoring stashed changes after sync")?;
+                if !pop_out.status.success() {
+                    let _ = Command::new("git")
+                        .arg("-C")
+                        .arg(&wt_path)
+                        .args(["reset", "--hard", &old_head])
+                        .output()
+                        .await;
+                    let _ = Command::new("git")
+                        .arg("-C")
+                        .arg(&wt_path)
+                        .args(["stash", "pop"])
+                        .output()
+                        .await;
+                    bail!(
+                        "CONFLICT: uncommitted changes conflicted with updates from `{repo_branch_disp}` (rolled back cleanly): {}",
+                        String::from_utf8_lossy(&pop_out.stderr).trim()
+                    );
+                }
+            }
+        }
+
+        let new_head = head_commit_in(&wt_path)
+            .await
+            .context("worktree missing HEAD after sync")?;
+        let new_head_short = new_head.chars().take(8).collect();
+        let (behind_after, ahead_after) = rev_list_counts(&wt_path, &repo_head).await;
+
+        Ok(SyncResult {
+            worktree: slug.to_string(),
+            strategy,
+            repo_branch: repo.branch,
+            old_head,
+            new_head,
+            new_head_short,
+            ahead_of_repo_head: ahead_after,
+            behind_repo_head: behind_after,
+            stashed_dirty,
+        })
+    }
+
+    /// Removes an isolated worktree directory and optionally deletes its `args0/*` branch.
+    pub async fn remove_worktree(&self, slug: &str, delete_branch: bool) -> Result<()> {
+        let wt_path = self.resolve_worktree_path(slug)?;
+        let cur_branch = if wt_path.join(".git").exists() {
+            git_branch_in(&wt_path).await
+        } else {
+            None
+        };
+        self.cleanup_worktree(&wt_path).await?;
+        if delete_branch && slug != "workspace-repo" {
+            if let Some(branch) = cur_branch {
+                if branch.starts_with("args0/") {
+                    let _ = Command::new("git")
+                        .arg("-C")
+                        .arg(&self.repo_root)
+                        .args(["branch", "-D", &branch])
+                        .output()
+                        .await;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn discard_worktree(&self, slug: &str, reset_to_repo_head: bool) -> Result<()> {
@@ -1335,7 +1819,7 @@ async fn git_stage_files(wt_path: &Path, files: &[String]) -> Result<()> {
     Ok(())
 }
 
-async fn git_commit_with_identity_fallback(dir: &Path, message: &str) -> Result<()> {
+async fn git_cmd_with_identity(dir: &Path) -> Command {
     let has_name = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -1361,6 +1845,11 @@ async fn git_commit_with_identity_fallback(dir: &Path, message: &str) -> Result<
     if !has_email {
         cmd.args(["-c", "user.email=args0@local"]);
     }
+    cmd
+}
+
+async fn git_commit_with_identity_fallback(dir: &Path, message: &str) -> Result<()> {
+    let mut cmd = git_cmd_with_identity(dir).await;
     let out = cmd
         .args(["commit", "-m", message])
         .output()
@@ -1373,6 +1862,205 @@ async fn git_commit_with_identity_fallback(dir: &Path, message: &str) -> Result<
         );
     }
     Ok(())
+}
+
+async fn cleanup_squash_msg(repo_root: &Path) {
+    if let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--git-path", "SQUASH_MSG"])
+        .output()
+        .await
+    {
+        if out.status.success() {
+            let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !raw.is_empty() {
+                let p = PathBuf::from(&raw);
+                let full = if p.is_absolute() { p } else { repo_root.join(p) };
+                let _ = std::fs::remove_file(full);
+            }
+        }
+    }
+}
+
+async fn rev_list_counts(dir: &Path, repo_head: &str) -> (usize, usize) {
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-list", "--left-right", "--count", &format!("{repo_head}...HEAD")])
+        .output()
+        .await
+    else {
+        return (0, 0);
+    };
+    if !out.status.success() {
+        return (0, 0);
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut parts = raw.trim().split_whitespace();
+    let behind = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+    let ahead = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+    (behind, ahead)
+}
+
+async fn list_ahead_commits(dir: &Path, repo_head: &str, limit: usize) -> Vec<CommitSummary> {
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "log",
+            "-n",
+            &limit.to_string(),
+            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ct",
+            &format!("{repo_head}..HEAD"),
+        ])
+        .output()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line.split('\x1f');
+            let sha = cols.next()?.trim().to_string();
+            let short_sha = cols.next()?.trim().to_string();
+            let subject = cols.next()?.trim().to_string();
+            let author = cols.next()?.trim().to_string();
+            let timestamp = cols.next()?.trim().parse::<i64>().unwrap_or(0);
+            if sha.is_empty() {
+                None
+            } else {
+                Some(CommitSummary {
+                    sha,
+                    short_sha,
+                    subject,
+                    author,
+                    timestamp,
+                })
+            }
+        })
+        .collect()
+}
+
+async fn sync_worktree_head_after_promote(
+    wt_path: &Path,
+    old_wt_head: &str,
+    new_repo_head: &str,
+) -> (bool, Option<String>) {
+    let status_entries = porcelain_status(wt_path).await.unwrap_or_default();
+    let has_tracked_dirty = status_entries.iter().any(|(st, _)| st != "??");
+    let is_detached = git_branch_in(wt_path).await.as_deref() == Some("HEAD");
+
+    let mut stashed = false;
+    if has_tracked_dirty {
+        let mut stash_cmd = git_cmd_with_identity(wt_path).await;
+        let Ok(stash_out) = stash_cmd
+            .args(["stash", "push", "-m", "args0-post-promote-sync"])
+            .output()
+            .await
+        else {
+            return (
+                false,
+                Some("Merged to main, but failed stashing remaining uncommitted changes during auto-sync; run Sync with main.".into()),
+            );
+        };
+        if !stash_out.status.success() {
+            return (
+                false,
+                Some(format!(
+                    "Merged to main, but auto-sync stash failed: {}",
+                    String::from_utf8_lossy(&stash_out.stderr).trim()
+                )),
+            );
+        }
+        stashed = true;
+    }
+
+    let move_res = if is_detached {
+        Command::new("git")
+            .arg("-C")
+            .arg(wt_path)
+            .args(["checkout", "--detach", new_repo_head])
+            .output()
+            .await
+    } else {
+        Command::new("git")
+            .arg("-C")
+            .arg(wt_path)
+            .args(["reset", "--hard", new_repo_head])
+            .output()
+            .await
+    };
+
+    match move_res {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            if stashed {
+                let _ = Command::new("git")
+                    .arg("-C")
+                    .arg(wt_path)
+                    .args(["stash", "pop"])
+                    .output()
+                    .await;
+            }
+            return (
+                false,
+                Some(format!(
+                    "Merged to main, but auto-syncing worktree failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )),
+            );
+        }
+        Err(err) => {
+            if stashed {
+                let _ = Command::new("git")
+                    .arg("-C")
+                    .arg(wt_path)
+                    .args(["stash", "pop"])
+                    .output()
+                    .await;
+            }
+            return (
+                false,
+                Some(format!(
+                    "Merged to main, but auto-syncing worktree failed: {err}"
+                )),
+            );
+        }
+    }
+
+    if stashed {
+        let pop_res = Command::new("git")
+            .arg("-C")
+            .arg(wt_path)
+            .args(["stash", "pop"])
+            .output()
+            .await;
+        if !pop_res.as_ref().is_ok_and(|o| o.status.success()) {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(wt_path)
+                .args(["reset", "--hard", old_wt_head])
+                .output()
+                .await;
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(wt_path)
+                .args(["stash", "pop"])
+                .output()
+                .await;
+            return (
+                false,
+                Some("Merged to main, but remaining uncommitted files conflicted during auto-sync; run Sync with main.".into()),
+            );
+        }
+    }
+
+    (true, None)
 }
 
 async fn git_reset_mixed_prev(wt_path: &Path) -> Result<()> {
@@ -1409,7 +2097,7 @@ async fn changed_files_between(dir: &Path, from: &str, to: &str) -> Result<Vec<S
         .collect())
 }
 
-fn sanitize_slug(slug: &str) -> String {
+pub fn sanitize_slug(slug: &str) -> String {
     let cleaned: String = slug
         .chars()
         .map(|c| {
@@ -1744,6 +2432,318 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(clean_wt.dirty_files, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn scratch_snapshots_source_worktree_including_uncommitted_and_untracked_changes() {
+        let root = std::env::temp_dir().join(format!("args0-wt-scratch-snap-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let worktrees = root.join("worktrees");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join("src/keep.txt"), "v1\n").unwrap();
+        std::fs::write(repo.join("src/drop.txt"), "remove me\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let mgr = WorktreeManager::new(&repo, &worktrees);
+        let src = mgr
+            .prepare_worktree("thread-main", &GitPolicy::BranchAuto)
+            .await
+            .unwrap();
+
+        // Commit 1 ahead commit + leave uncommitted modified, deleted, and nested untracked files.
+        std::fs::write(src.path.join("src/committed.txt"), "ahead commit\n").unwrap();
+        run_git(&src.path, &["add", "src/committed.txt"]);
+        run_git(
+            &src.path,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "ahead work",
+            ],
+        );
+        std::fs::write(src.path.join("src/keep.txt"), "v2 uncommitted\n").unwrap();
+        std::fs::remove_file(src.path.join("src/drop.txt")).unwrap();
+        std::fs::create_dir_all(src.path.join("src/nested")).unwrap();
+        std::fs::write(src.path.join("src/nested/new.txt"), "brand new\n").unwrap();
+
+        let scratch = mgr
+            .prepare_scratch_from_worktree("scratch-1234", "thread-main")
+            .await
+            .unwrap();
+        assert!(scratch.ephemeral);
+        assert_eq!(scratch.snapshot_from_worktree.as_deref(), Some("thread-main"));
+        assert_eq!(
+            std::fs::read_to_string(scratch.path.join("src/committed.txt")).unwrap(),
+            "ahead commit\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(scratch.path.join("src/keep.txt")).unwrap(),
+            "v2 uncommitted\n"
+        );
+        assert!(!scratch.path.join("src/drop.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(scratch.path.join("src/nested/new.txt")).unwrap(),
+            "brand new\n"
+        );
+
+        // Mutating and cleaning up scratch must not affect the source worktree.
+        std::fs::write(scratch.path.join("src/keep.txt"), "scratch only\n").unwrap();
+        mgr.cleanup_worktree(&scratch.path).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(src.path.join("src/keep.txt")).unwrap(),
+            "v2 uncommitted\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn promote_auto_syncs_squash_merges_syncs_and_removes_worktree() {
+        let root = std::env::temp_dir().join(format!("args0-wt-lifecycle-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let worktrees = root.join("worktrees");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join("src/a.txt"), "a1\n").unwrap();
+        std::fs::write(repo.join("src/b.txt"), "b1\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let allowed = vec!["src/**".to_string()];
+        let ignore = vec![];
+        let mgr = WorktreeManager::new(&repo, &worktrees);
+        let wt = mgr
+            .prepare_worktree("thread-main", &GitPolicy::BranchAuto)
+            .await
+            .unwrap();
+
+        // Make an upstream commit on main so the worktree falls behind by 1.
+        std::fs::write(repo.join("src/b.txt"), "b2 from main\n").unwrap();
+        run_git(&repo, &["add", "src/b.txt"]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "upstream b2",
+            ],
+        );
+
+        let st_behind = mgr
+            .worktree_status("thread-main", &allowed, &ignore)
+            .await
+            .unwrap();
+        assert_eq!(st_behind.behind_repo_head, 1);
+        assert_eq!(st_behind.ahead_of_repo_head, 0);
+        assert!(!st_behind.can_fast_forward);
+
+        // Sync clean worktree fast-forwards cleanly.
+        let sync1 = mgr
+            .sync_worktree("thread-main", SyncStrategy::Rebase)
+            .await
+            .unwrap();
+        assert_eq!(sync1.behind_repo_head, 0);
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("src/b.txt")).unwrap(),
+            "b2 from main\n"
+        );
+
+        // Create 2 commits in worktree while main advances independently on b.txt.
+        std::fs::write(wt.path.join("src/a.txt"), "a2\n").unwrap();
+        mgr.commit_worktree("thread-main", "step 1", &["src/a.txt".into()], None, &allowed, &ignore, false)
+            .await
+            .unwrap();
+        std::fs::write(wt.path.join("src/a.txt"), "a3\n").unwrap();
+        mgr.commit_worktree("thread-main", "step 2", &["src/a.txt".into()], None, &allowed, &ignore, false)
+            .await
+            .unwrap();
+
+        std::fs::write(repo.join("src/b.txt"), "b3 from main\n").unwrap();
+        run_git(&repo, &["add", "src/b.txt"]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "upstream b3",
+            ],
+        );
+
+        // Dirty file in worktree gets stashed & restored during sync.
+        std::fs::write(wt.path.join("src/c.txt"), "dirty c\n").unwrap();
+        let st_div = mgr
+            .worktree_status("thread-main", &allowed, &ignore)
+            .await
+            .unwrap();
+        assert_eq!(st_div.ahead_of_repo_head, 2);
+        assert_eq!(st_div.behind_repo_head, 1);
+        assert_eq!(st_div.ahead_commits.len(), 2);
+
+        let sync2 = mgr
+            .sync_worktree("thread-main", SyncStrategy::Rebase)
+            .await
+            .unwrap();
+        assert_eq!(sync2.behind_repo_head, 0);
+        assert_eq!(sync2.ahead_of_repo_head, 2);
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("src/b.txt")).unwrap(),
+            "b3 from main\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("src/c.txt")).unwrap(),
+            "dirty c\n"
+        );
+
+        // Advance main again so cherry-pick / squash takes non-ff path; verify squash + auto-sync!
+        std::fs::write(repo.join("src/b.txt"), "b4 from main\n").unwrap();
+        run_git(&repo, &["add", "src/b.txt"]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "upstream b4",
+            ],
+        );
+
+        let count_before = String::from_utf8_lossy(
+            &StdCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-list", "--count", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .parse::<usize>()
+        .unwrap();
+
+        let promoted = mgr
+            .promote_worktree_with_options(
+                "thread-main",
+                PromoteMode::Head,
+                None,
+                "squash merge a3 + c",
+                &["src/c.txt".into()],
+                &allowed,
+                &ignore,
+                false,
+                PromoteOptions { squash: true },
+            )
+            .await
+            .unwrap();
+        assert!(promoted.synced_to_head);
+        assert_eq!(promoted.sync_warning, None);
+
+        let count_after = String::from_utf8_lossy(
+            &StdCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-list", "--count", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .parse::<usize>()
+        .unwrap();
+        assert_eq!(count_after, count_before + 1);
+        assert_eq!(std::fs::read_to_string(repo.join("src/a.txt")).unwrap(), "a3\n");
+        assert_eq!(std::fs::read_to_string(repo.join("src/c.txt")).unwrap(), "dirty c\n");
+
+        // Worktree is now synced at repo HEAD with 0 ahead, 0 behind, 0 dirty.
+        let st_after = mgr
+            .worktree_status("thread-main", &allowed, &ignore)
+            .await
+            .unwrap();
+        assert_eq!(st_after.ahead_of_repo_head, 0);
+        assert_eq!(st_after.behind_repo_head, 0);
+        assert_eq!(st_after.dirty_files, 0);
+
+        // Sync conflict rolls back cleanly preserving dirty worktree files.
+        std::fs::write(repo.join("src/a.txt"), "a_upstream\n").unwrap();
+        run_git(&repo, &["add", "src/a.txt"]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "upstream a conflict",
+            ],
+        );
+        std::fs::write(wt.path.join("src/a.txt"), "a_local_dirty\n").unwrap();
+        let sync_err = mgr
+            .sync_worktree("thread-main", SyncStrategy::Rebase)
+            .await
+            .unwrap_err();
+        assert!(sync_err.to_string().contains("CONFLICT"));
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("src/a.txt")).unwrap(),
+            "a_local_dirty\n"
+        );
+
+        // Remove worktree and delete args0/* branch.
+        mgr.remove_worktree("thread-main", true).await.unwrap();
+        assert!(!wt.path.exists());
+        assert!(mgr.list_worktrees().await.unwrap().is_empty());
+        let branch_check = StdCommand::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["show-ref", "--verify", "--quiet", "refs/heads/args0/thread-main"])
+            .status()
+            .unwrap();
+        assert!(!branch_check.success());
 
         let _ = std::fs::remove_dir_all(&root);
     }

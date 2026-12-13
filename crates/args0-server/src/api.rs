@@ -22,7 +22,8 @@ use args0_acp::registry::{
     registry_id_to_provider_key, RegistryAgent, RegistryAgentView, RegistryIndex,
 };
 use args0_acp::worktree::{
-    CommitResult, DiffFileStat, PromoteMode, PromoteResult, WorktreeInfo, WorktreeStatusDetail,
+    thread_worktree_slug, CommitResult, DiffFileStat, PromoteMode, PromoteOptions, PromoteResult,
+    SyncResult, SyncStrategy, WorktreeInfo, WorktreeStatusDetail,
 };
 use args0_core::config::{
     external_data_dir, validate_runner_id, AcpCommandSpec, AcpConfig, DelegationConfig,
@@ -34,7 +35,7 @@ use args0_core::interaction::{
 };
 use args0_core::models::{
     AcpProvider, ArtifactManifest, Conversation, Message, MessageKind, Role, SessionMode, Turn,
-    Verdict, VerdictKind,
+    Verdict, VerdictKind, WorktreeScope,
 };
 use args0_core::optimizer::{
     ExternalPluginInfo, ExternalStdioOptimizer, OptimizationPipeline, OptimizationReport,
@@ -90,6 +91,8 @@ struct DiffsQuery {
 #[derive(Serialize)]
 pub struct RolesResponse {
     pub default_role: String,
+    pub verify_role: String,
+    pub worktree_scope: WorktreeScope,
     pub roles: Vec<Role>,
     pub config_path: String,
 }
@@ -99,6 +102,10 @@ pub struct UpdateRolesRequest {
     pub roles: Vec<Role>,
     #[serde(default)]
     pub default_role: Option<String>,
+    #[serde(default)]
+    pub verify_role: Option<String>,
+    #[serde(default)]
+    pub worktree_scope: Option<WorktreeScope>,
 }
 
 #[derive(Deserialize)]
@@ -397,10 +404,30 @@ struct PromoteWorktreeRequest {
     files: Vec<String>,
     #[serde(default)]
     allow_outside_allowed: bool,
+    #[serde(default)]
+    squash: bool,
+    #[serde(default)]
+    remove_worktree_after: bool,
+    #[serde(default)]
+    delete_branch: bool,
     #[serde(default = "default_conv_id")]
     conversation_id: String,
     #[serde(default)]
     source_message_ids: Vec<i64>,
+}
+
+#[derive(Deserialize, Default)]
+struct SyncWorktreeRequest {
+    #[serde(default)]
+    strategy: SyncStrategy,
+}
+
+#[derive(Deserialize, Default)]
+struct DeleteWorktreeQuery {
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    delete_branch: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -512,9 +539,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/blobs/{hash}", get(get_blob))
         .route("/api/diffs", get(list_diffs))
         .route("/api/worktrees", get(list_worktrees))
+        .route("/api/worktrees/{slug}", delete(delete_worktree_api))
         .route("/api/worktrees/{slug}/status", get(get_worktree_status))
         .route("/api/worktrees/{slug}/commit", post(commit_worktree_api))
         .route("/api/worktrees/{slug}/promote", post(promote_worktree_api))
+        .route("/api/worktrees/{slug}/sync", post(sync_worktree_api))
         .route("/api/worktrees/{slug}/discard", post(discard_worktree_api))
         .route("/api/roles", get(get_roles).put(update_roles))
         .route("/api/acp/catalogs", get(list_catalogs))
@@ -626,8 +655,11 @@ async fn search(
 
 async fn get_roles(State(state): State<AppState>) -> Json<RolesResponse> {
     let cfg = state.config_snapshot();
+    let verify_role = cfg.effective_verify_role();
     Json(RolesResponse {
         default_role: cfg.default_role,
+        verify_role,
+        worktree_scope: cfg.worktree_scope,
         roles: cfg.roles,
         config_path: state
             .project_root
@@ -718,8 +750,52 @@ async fn update_roles(
             .or(kept_default)
             .unwrap_or_else(|| normalized[0].name.clone());
 
+        let requested_verify = req
+            .verify_role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|wanted| {
+                normalized
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(wanted))
+                    .map(|r| r.name.clone())
+            });
+        let kept_verify = cfg
+            .verify_role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|wanted| {
+                normalized
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(wanted))
+                    .map(|r| r.name.clone())
+            });
+        let next_verify = if req.verify_role.is_some() {
+            requested_verify
+        } else {
+            kept_verify
+        };
+
+        let scope_changed = req
+            .worktree_scope
+            .is_some_and(|next| next != cfg.worktree_scope);
+        if let Some(next_scope) = req.worktree_scope {
+            cfg.worktree_scope = next_scope;
+        }
         cfg.roles = normalized;
         cfg.default_role = next_default;
+        cfg.verify_role = next_verify;
+        if scope_changed {
+            for r in &cfg.roles {
+                if r.worktree_scope.is_none()
+                    && !to_reset.iter().any(|n| n.eq_ignore_ascii_case(&r.name))
+                {
+                    to_reset.push(r.name.clone());
+                }
+            }
+        }
         (cfg.clone(), to_reset)
     };
 
@@ -739,14 +815,19 @@ async fn update_roles(
         let _ = state.store.delete_agent_sessions_for_role(&role_name);
     }
 
+    let effective_verify_role = cfg_to_save.effective_verify_role();
     state.broadcast_json(&serde_json::json!({
         "type": "roles_updated",
         "roles": cfg_to_save.roles,
         "default_role": cfg_to_save.default_role,
+        "verify_role": effective_verify_role,
+        "worktree_scope": cfg_to_save.worktree_scope,
     }));
 
     Json(RolesResponse {
         default_role: cfg_to_save.default_role,
+        verify_role: effective_verify_role,
+        worktree_scope: cfg_to_save.worktree_scope,
         roles: cfg_to_save.roles,
         config_path: config_path.to_string_lossy().into_owned(),
     })
@@ -1353,9 +1434,31 @@ async fn delete_conversation_api(
 ) -> impl IntoResponse {
     match state.store.delete_conversation(&id) {
         Ok(true) => {
-            let roles = state.config_snapshot().roles;
-            for r in roles {
+            let cfg = state.config_snapshot();
+            for r in &cfg.roles {
                 state.sessions.reset_session(&id, &r.name).await;
+            }
+            let thread_slug = thread_worktree_slug(&id);
+            if !state.has_active_run_in_worktree(&thread_slug) {
+                if let Ok(detail) = state
+                    .worktrees
+                    .worktree_status(&thread_slug, &cfg.allowed_paths, &cfg.ignore_paths)
+                    .await
+                {
+                    if detail.dirty_files == 0 && detail.ahead_of_repo_head == 0 {
+                        if let Ok(wt_path) = state.worktrees.resolve_worktree_path(&thread_slug) {
+                            state.sessions.reset_sessions_for_worktree(&wt_path).await;
+                            let _ = state
+                                .store
+                                .delete_agent_sessions_for_worktree_path(&wt_path.to_string_lossy());
+                        }
+                        if state.worktrees.remove_worktree(&thread_slug, true).await.is_ok() {
+                            state.broadcast_json(&serde_json::json!({
+                                "type": "worktrees_updated",
+                            }));
+                        }
+                    }
+                }
             }
             let conversations = state.store.list_conversations().unwrap_or_default();
             state.broadcast_json(&serde_json::json!({
@@ -1979,10 +2082,18 @@ async fn promote_worktree_api(
     Path(slug): Path<String>,
     Json(req): Json<PromoteWorktreeRequest>,
 ) -> impl IntoResponse {
+    if req.mode == PromoteMode::Head && state.has_active_run_in_worktree(&slug) {
+        return (
+            StatusCode::CONFLICT,
+            format!("CONFLICT: worktree `{slug}` has an active agent run in progress"),
+        )
+            .into_response();
+    }
+
     let cfg = state.config_snapshot();
     let res = state
         .worktrees
-        .promote_worktree(
+        .promote_worktree_with_options(
             &slug,
             req.mode,
             req.target_branch.as_deref(),
@@ -1991,10 +2102,11 @@ async fn promote_worktree_api(
             &cfg.allowed_paths,
             &cfg.ignore_paths,
             req.allow_outside_allowed,
+            PromoteOptions { squash: req.squash },
         )
         .await;
 
-    let promoted = match res {
+    let mut promoted = match res {
         Ok(p) => p,
         Err(err) => {
             let msg = err.to_string();
@@ -2006,6 +2118,35 @@ async fn promote_worktree_api(
             return (status, msg).into_response();
         }
     };
+
+    if req.mode == PromoteMode::Head
+        && req.remove_worktree_after
+        && promoted.synced_to_head
+        && !state.has_active_run_in_worktree(&slug)
+    {
+        if let Ok(detail) = state
+            .worktrees
+            .worktree_status(&slug, &cfg.allowed_paths, &cfg.ignore_paths)
+            .await
+        {
+            if detail.dirty_files == 0 && detail.ahead_of_repo_head == 0 {
+                if let Ok(wt_path) = state.worktrees.resolve_worktree_path(&slug) {
+                    state.sessions.reset_sessions_for_worktree(&wt_path).await;
+                    let _ = state
+                        .store
+                        .delete_agent_sessions_for_worktree_path(&wt_path.to_string_lossy());
+                }
+                if state
+                    .worktrees
+                    .remove_worktree(&slug, req.delete_branch)
+                    .await
+                    .is_ok()
+                {
+                    promoted.worktree_removed = true;
+                }
+            }
+        }
+    }
 
     let source_ids = if req.source_message_ids.is_empty() {
         state
@@ -2102,15 +2243,116 @@ async fn promote_worktree_api(
     Json::<PromoteResult>(promoted).into_response()
 }
 
+async fn sync_worktree_api(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    body: Option<Json<SyncWorktreeRequest>>,
+) -> impl IntoResponse {
+    if state.has_active_run_in_worktree(&slug) {
+        return (
+            StatusCode::CONFLICT,
+            format!("CONFLICT: worktree `{slug}` has an active agent run in progress"),
+        )
+            .into_response();
+    }
+    let strategy = body.map(|b| b.0.strategy).unwrap_or_default();
+    match state.worktrees.sync_worktree(&slug, strategy).await {
+        Ok(synced) => {
+            state.broadcast_json(&serde_json::json!({
+                "type": "worktrees_updated",
+            }));
+            Json::<SyncResult>(synced).into_response()
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.starts_with("CONFLICT:") {
+                StatusCode::CONFLICT
+            } else if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, msg).into_response()
+        }
+    }
+}
+
 async fn discard_worktree_api(
     State(state): State<AppState>,
     Path(slug): Path<String>,
     body: Option<Json<DiscardWorktreeRequest>>,
 ) -> impl IntoResponse {
+    if state.has_active_run_in_worktree(&slug) {
+        return (
+            StatusCode::CONFLICT,
+            format!("CONFLICT: worktree `{slug}` has an active agent run in progress"),
+        )
+            .into_response();
+    }
     let reset_to_repo_head = body.map(|b| b.0.reset_to_repo_head).unwrap_or(false);
     match state
         .worktrees
         .discard_worktree(&slug, reset_to_repo_head)
+        .await
+    {
+        Ok(()) => {
+            state.broadcast_json(&serde_json::json!({
+                "type": "worktrees_updated",
+            }));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn delete_worktree_api(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Query(query): Query<DeleteWorktreeQuery>,
+) -> impl IntoResponse {
+    if state.has_active_run_in_worktree(&slug) {
+        return (
+            StatusCode::CONFLICT,
+            format!("CONFLICT: worktree `{slug}` has an active agent run in progress"),
+        )
+            .into_response();
+    }
+    let cfg = state.config_snapshot();
+    let detail = match state
+        .worktrees
+        .worktree_status(&slug, &cfg.allowed_paths, &cfg.ignore_paths)
+        .await
+    {
+        Ok(d) => d,
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return (status, msg).into_response();
+        }
+    };
+    if !query.force && (detail.dirty_files > 0 || detail.ahead_of_repo_head > 0) {
+        return (
+            StatusCode::CONFLICT,
+            format!(
+                "CONFLICT: worktree `{slug}` has {} uncommitted file(s) and {} unmerged commit(s); merge, discard, or pass force=true",
+                detail.dirty_files, detail.ahead_of_repo_head
+            ),
+        )
+            .into_response();
+    }
+    if let Ok(wt_path) = state.worktrees.resolve_worktree_path(&slug) {
+        state.sessions.reset_sessions_for_worktree(&wt_path).await;
+        let _ = state
+            .store
+            .delete_agent_sessions_for_worktree_path(&wt_path.to_string_lossy());
+    }
+    match state
+        .worktrees
+        .remove_worktree(&slug, query.delete_branch)
         .await
     {
         Ok(()) => {
@@ -2169,11 +2411,14 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let cfg = state.config_snapshot();
     let (kernel_running, kernel_forks_count) = state.kernel.summary_snapshot();
     let runners = state.runners.snapshot_views(&state).await;
+    let effective_verify_role = cfg.effective_verify_role();
     let snapshot = serde_json::json!({
         "type": "snapshot",
         "project": cfg.project_name,
         "git_policy": cfg.git_policy,
+        "worktree_scope": cfg.worktree_scope,
         "default_role": cfg.default_role,
+        "verify_role": effective_verify_role,
         "config_path": state.project_root.join(".args0").join("config.toml").to_string_lossy(),
         "roles": cfg.roles,
         "acp": state.acp_availability(),

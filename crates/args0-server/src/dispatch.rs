@@ -9,15 +9,17 @@ use args0_acp::client::{
     binary_exists, resolve_effective_command, AcpEvent, AcpSession, PermissionDecision,
     PermissionRequest, ProviderCatalog,
 };
-use args0_acp::worktree::TurnDiff;
+use args0_acp::worktree::{thread_worktree_slug, TurnDiff};
 use args0_core::config::ProjectConfig;
 use args0_core::interaction::{
     extract_delegation_blocks, extract_question_blocks, DelegationProvenance, QaInteractionRecord,
     QuestionPrompt, QuestionResponse,
 };
-use args0_core::models::{Message, MessageKind, Role, RoleClass, SessionMode, TokenUsage, Turn};
+use args0_core::models::{
+    GitPolicy, Message, MessageKind, Role, RoleClass, SessionMode, TokenUsage, Turn, WorktreeScope,
+};
 use args0_core::optimizer::{OptimizationPipeline, OptimizationReport};
-use args0_core::packet::{assemble_packet_with_diffs, ContextPacket};
+use args0_core::packet::{assemble_packet_with_context, ContextPacket, WorktreeContext};
 use args0_core::parser::parse_tokens;
 use args0_core::verdict::{extract_explicit_verdict, extract_ledger_entries, extract_verdict};
 use args0_store::db::{SavedAgentSession, TokenLedgerEntry};
@@ -277,21 +279,25 @@ pub fn run_role_dispatch_with_provenance(
         .unwrap_or("local")
         .to_string();
 
+    let effective_scope = role.effective_worktree_scope(cfg.worktree_scope);
     let wt_slug = match role.git_policy {
-        args0_core::models::GitPolicy::Scratch => format!("scratch-{run8}"),
-        args0_core::models::GitPolicy::WorkspaceRepo => "workspace-repo".to_string(),
-        args0_core::models::GitPolicy::ReviewGated | args0_core::models::GitPolicy::BranchAuto => {
-            if effective_mode == SessionMode::Continue {
-                format!("{}-{}", conversation_id, role.name.to_ascii_lowercase())
-            } else {
-                format!(
-                    "{}-{}-{}",
-                    conversation_id,
-                    role.name.to_ascii_lowercase(),
-                    run8
-                )
+        GitPolicy::Scratch => format!("scratch-{run8}"),
+        GitPolicy::WorkspaceRepo => "workspace-repo".to_string(),
+        GitPolicy::ReviewGated | GitPolicy::BranchAuto => match effective_scope {
+            WorktreeScope::Thread => thread_worktree_slug(&conversation_id),
+            WorktreeScope::Role => {
+                if effective_mode == SessionMode::Continue {
+                    format!("{}-{}", conversation_id, role.name.to_ascii_lowercase())
+                } else {
+                    format!(
+                        "{}-{}-{}",
+                        conversation_id,
+                        role.name.to_ascii_lowercase(),
+                        run8
+                    )
+                }
             }
-        }
+        },
     };
 
     if target_node != "local" {
@@ -301,6 +307,7 @@ pub fn run_role_dispatch_with_provenance(
             &conversation_id,
             invocation_id,
             &role,
+            effective_scope,
             &content,
             &refs,
             &effective_mode,
@@ -313,6 +320,18 @@ pub fn run_role_dispatch_with_provenance(
         .await;
     }
 
+    // Lock order: acquire per-worktree lock BEFORE per-(conversation, role) session slot.
+    let _wt_lock = if role.git_policy != GitPolicy::Scratch {
+        Some(
+            state
+                .worktree_locks
+                .acquire(&wt_slug, &run_id, effective_provenance.parent_run_id.as_deref())
+                .await,
+        )
+    } else {
+        None
+    };
+
     // Serialize turns targeting the same persistent `Continue` (conversation, role) session.
     let mut slot_guard = if effective_mode == SessionMode::Continue {
         let slot = state.sessions.slot(&conversation_id, &role.name);
@@ -321,11 +340,26 @@ pub fn run_role_dispatch_with_provenance(
         None
     };
 
-    let wt = match state
-        .worktrees
-        .prepare_worktree(&wt_slug, &role.git_policy)
-        .await
-    {
+    let wt_res = if role.git_policy == GitPolicy::Scratch {
+        if let Some(src_slug) = resolve_scratch_source_worktree(&state, &conversation_id, &refs) {
+            state
+                .worktrees
+                .prepare_scratch_from_worktree(&wt_slug, &src_slug)
+                .await
+        } else {
+            state
+                .worktrees
+                .prepare_worktree(&wt_slug, &role.git_policy)
+                .await
+        }
+    } else {
+        state
+            .worktrees
+            .prepare_worktree(&wt_slug, &role.git_policy)
+            .await
+    };
+
+    let wt = match wt_res {
         Ok(h) => h,
         Err(err) => {
             return persist_failure_message(
@@ -444,6 +478,7 @@ pub fn run_role_dispatch_with_provenance(
                 qa_interactions: Vec::new(),
                 delegations: Vec::new(),
                 child_message_ids: Vec::new(),
+                before_tree: before_tree.clone(),
             },
         );
     }
@@ -527,6 +562,20 @@ pub fn run_role_dispatch_with_provenance(
             .flatten()
     });
 
+    let repo_branch = state
+        .worktrees
+        .repo_status()
+        .await
+        .ok()
+        .and_then(|s| s.branch);
+    let wt_ctx = WorktreeContext {
+        slug: wt.slug.clone(),
+        scope: effective_scope,
+        git_policy: role.git_policy.clone(),
+        repo_branch,
+        snapshot_from_worktree: wt.snapshot_from_worktree.clone(),
+    };
+
     // Assemble & optimize minimal #ID packet (including bounded referenced diffs & stepped window).
     let (opt_packet, opt_report) = match assemble_and_optimize_packet(
         &state,
@@ -540,6 +589,7 @@ pub fn run_role_dispatch_with_provenance(
         raw_prior_turns,
         already_sent_refs.clone(),
         prev_cache_hash,
+        Some(&wt_ctx),
     )
     .await
     {
@@ -718,10 +768,14 @@ pub fn run_role_dispatch_with_provenance(
     };
 
     let finished_state = remove_active_run(&state, &run_id);
+    let effective_before_tree = finished_state
+        .as_ref()
+        .and_then(|fs| fs.before_tree.clone())
+        .or(before_tree);
 
     // Capture per-turn git diff.
     let turn_diff = if wt.is_git {
-        if let Some(ref from_tree) = before_tree {
+        if let Some(ref from_tree) = effective_before_tree {
             match state.worktrees.snapshot_tree(&wt.path).await {
                 Ok(to_tree) => state
                     .worktrees
@@ -754,6 +808,7 @@ pub fn run_role_dispatch_with_provenance(
         &run_id,
         &wt.slug,
         wt.base_commit,
+        wt.snapshot_from_worktree,
         "local",
         &refs,
         packet_blob,
@@ -777,6 +832,7 @@ async fn run_remote_dispatch(
     conversation_id: &str,
     invocation_id: i64,
     role: &Role,
+    effective_scope: WorktreeScope,
     content: &str,
     refs: &[i64],
     effective_mode: &SessionMode,
@@ -842,6 +898,25 @@ async fn run_remote_dispatch(
         .ok()
         .flatten();
 
+    let remote_scratch_src = if role.git_policy == GitPolicy::Scratch {
+        resolve_remote_scratch_source_hint(state, conversation_id, refs)
+    } else {
+        None
+    };
+    let repo_branch = state
+        .worktrees
+        .repo_status()
+        .await
+        .ok()
+        .and_then(|s| s.branch);
+    let wt_ctx = WorktreeContext {
+        slug: wt_slug.to_string(),
+        scope: effective_scope,
+        git_policy: role.git_policy.clone(),
+        repo_branch,
+        snapshot_from_worktree: None,
+    };
+
     let (opt_packet, opt_report) = match assemble_and_optimize_packet(
         state,
         cfg,
@@ -854,6 +929,7 @@ async fn run_remote_dispatch(
         raw_prior_turns,
         HashMap::new(),
         prev_cache_hash,
+        Some(&wt_ctx),
     )
     .await
     {
@@ -916,6 +992,7 @@ async fn run_remote_dispatch(
                 qa_interactions: Vec::new(),
                 delegations: Vec::new(),
                 child_message_ids: Vec::new(),
+                before_tree: None,
             },
         );
     }
@@ -1019,6 +1096,8 @@ async fn run_remote_dispatch(
         mcp_enabled: cfg.mcp.enabled,
         mcp_transport: cfg.mcp.transport,
         kernel_enabled: cfg.kernel.enabled,
+        parent_run_id: provenance.parent_run_id.clone(),
+        scratch_source_worktree: remote_scratch_src,
     };
 
     let remote_res = runner
@@ -1077,6 +1156,7 @@ async fn run_remote_dispatch(
         run_id,
         &effective_wt,
         base_commit,
+        None,
         target_node,
         refs,
         packet_blob,
@@ -1105,6 +1185,7 @@ async fn assemble_and_optimize_packet(
     raw_prior_turns: Vec<Turn>,
     already_sent_refs: HashMap<i64, String>,
     prev_cache_prefix_hash: Option<String>,
+    worktree_ctx: Option<&WorktreeContext>,
 ) -> anyhow::Result<(ContextPacket, OptimizationReport)> {
     let ref_msgs = state.store.get_messages_by_ids(refs).unwrap_or_default();
     let mut ref_diffs = HashMap::new();
@@ -1121,13 +1202,14 @@ async fn assemble_and_optimize_packet(
     } else {
         cfg.optimizer.max_tool_output_chars
     };
-    let mut packet = assemble_packet_with_diffs(
+    let mut packet = assemble_packet_with_context(
         role,
         project_memory.as_deref(),
         content,
         &ref_msgs,
         &ref_diffs,
         max_diff_inline,
+        worktree_ctx,
     );
     packet.include_system = include_system;
     packet.history_turns = raw_prior_turns;
@@ -1158,6 +1240,7 @@ fn finalize_turn_output(
     run_id: &str,
     wt_slug: &str,
     base_commit: Option<String>,
+    snapshot_from_worktree: Option<String>,
     runner_node: &str,
     refs: &[i64],
     packet_blob: Option<String>,
@@ -1207,6 +1290,9 @@ fn finalize_turn_output(
     }
     meta.insert("stop_reason".into(), Value::String(stop_reason.clone()));
     meta.insert("worktree".into(), Value::String(wt_slug.to_string()));
+    if let Some(ref src) = snapshot_from_worktree {
+        meta.insert("snapshot_from_worktree".into(), Value::String(src.clone()));
+    }
     if let Some(ref base) = base_commit {
         meta.insert("base_commit".into(), Value::String(base.clone()));
     }
@@ -2048,6 +2134,74 @@ fn persist_failure_message(
         }));
     }
     stored
+}
+
+fn resolve_scratch_source_worktree(
+    state: &AppState,
+    conversation_id: &str,
+    refs: &[i64],
+) -> Option<String> {
+    let is_valid_source = |slug: &str| {
+        !slug.is_empty()
+            && slug != "workspace-repo"
+            && !slug.starts_with("scratch-")
+            && state.worktrees.resolve_worktree_path(slug).is_ok()
+    };
+
+    if !refs.is_empty() {
+        let ref_msgs = state.store.get_messages_by_ids(refs).unwrap_or_default();
+        for m in ref_msgs.iter().rev() {
+            if m.diff_blob.is_some() {
+                if let Some(slug) = m.meta.get("worktree").and_then(Value::as_str) {
+                    if is_valid_source(slug) {
+                        return Some(slug.to_string());
+                    }
+                }
+            }
+        }
+        for m in ref_msgs.iter().rev() {
+            if let Some(slug) = m.meta.get("worktree").and_then(Value::as_str) {
+                if is_valid_source(slug) {
+                    return Some(slug.to_string());
+                }
+            }
+        }
+    }
+
+    let thread_slug = thread_worktree_slug(conversation_id);
+    if state.worktrees.resolve_worktree_path(&thread_slug).is_ok() {
+        return Some(thread_slug);
+    }
+    None
+}
+
+fn resolve_remote_scratch_source_hint(
+    state: &AppState,
+    conversation_id: &str,
+    refs: &[i64],
+) -> Option<String> {
+    let is_valid_name =
+        |slug: &str| !slug.is_empty() && slug != "workspace-repo" && !slug.starts_with("scratch-");
+    if !refs.is_empty() {
+        let ref_msgs = state.store.get_messages_by_ids(refs).unwrap_or_default();
+        for m in ref_msgs.iter().rev() {
+            if m.diff_blob.is_some() {
+                if let Some(slug) = m.meta.get("worktree").and_then(Value::as_str) {
+                    if is_valid_name(slug) {
+                        return Some(slug.to_string());
+                    }
+                }
+            }
+        }
+        for m in ref_msgs.iter().rev() {
+            if let Some(slug) = m.meta.get("worktree").and_then(Value::as_str) {
+                if is_valid_name(slug) {
+                    return Some(slug.to_string());
+                }
+            }
+        }
+    }
+    Some(thread_worktree_slug(conversation_id))
 }
 
 fn load_project_memory(project_root: &std::path::Path) -> Option<String> {

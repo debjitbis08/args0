@@ -1,6 +1,6 @@
 use crate::models::{
     AcpProvider, DelegationPolicy, GitPolicy, McpTransport, Role, RoleClass, SessionMode,
-    TokenUsage,
+    TokenUsage, WorktreeScope,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,11 @@ pub struct ProjectConfig {
     #[serde(default = "default_role_name")]
     pub default_role: String,
     #[serde(default)]
+    pub verify_role: Option<String>,
+    #[serde(default)]
     pub git_policy: GitPolicy,
+    #[serde(default)]
+    pub worktree_scope: WorktreeScope,
     /// Paths agents are allowed to track/commit when git_policy permits.
     #[serde(default = "default_allowed_paths")]
     pub allowed_paths: Vec<String>,
@@ -570,6 +574,7 @@ pub fn default_roles() -> Vec<Role> {
             role_class: RoleClass::Worker,
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
+            worktree_scope: None,
             kernel_access: true,
             want_verdict: false,
             can_record: true,
@@ -589,6 +594,7 @@ pub fn default_roles() -> Vec<Role> {
             role_class: RoleClass::Worker,
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
+            worktree_scope: None,
             kernel_access: true,
             want_verdict: false,
             can_record: true,
@@ -608,6 +614,7 @@ pub fn default_roles() -> Vec<Role> {
             role_class: RoleClass::Reviewer,
             default_mode: SessionMode::Fresh,
             git_policy: GitPolicy::Scratch,
+            worktree_scope: None,
             kernel_access: true,
             want_verdict: true,
             can_record: false,
@@ -630,7 +637,9 @@ impl ProjectConfig {
         Self {
             project_name,
             default_role: default_role_name(),
+            verify_role: None,
             git_policy: GitPolicy::ReviewGated,
+            worktree_scope: WorktreeScope::Thread,
             allowed_paths: default_allowed_paths(),
             ignore_paths: default_ignore_paths(),
             acp: AcpConfig::default(),
@@ -664,6 +673,42 @@ impl ProjectConfig {
         let serialized = toml::to_string_pretty(self)?;
         std::fs::write(&cfg_path, serialized)?;
         Ok(cfg_path)
+    }
+
+    pub fn effective_verify_role(&self) -> String {
+        if let Some(ref wanted) = self.verify_role {
+            let clean = wanted.trim();
+            if !clean.is_empty() {
+                if let Some(found) = self
+                    .roles
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(clean))
+                {
+                    return found.name.clone();
+                }
+            }
+        }
+        if let Some(reviewer) = self
+            .roles
+            .iter()
+            .find(|r| r.role_class == RoleClass::Reviewer)
+        {
+            return reviewer.name.clone();
+        }
+        if let Some(verdict_role) = self.roles.iter().find(|r| r.want_verdict) {
+            return verdict_role.name.clone();
+        }
+        if let Some(def) = self
+            .roles
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(&self.default_role))
+        {
+            return def.name.clone();
+        }
+        self.roles
+            .first()
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| "Referee".to_string())
     }
 }
 
@@ -919,5 +964,72 @@ transport = "http"
             toml::from_str(&toml::to_string_pretty(&parsed).unwrap()).unwrap();
         assert_eq!(roundtrip.delegation, parsed.delegation);
         assert_eq!(roundtrip.mcp, parsed.mcp);
+    }
+
+    #[test]
+    fn worktree_scope_defaults_and_roundtrips() {
+        let legacy: ProjectConfig = toml::from_str(r#"project_name = "sri""#).unwrap();
+        assert_eq!(legacy.worktree_scope, WorktreeScope::Thread);
+        assert_eq!(legacy.roles[0].worktree_scope, None);
+        assert_eq!(
+            legacy.roles[0].effective_worktree_scope(legacy.worktree_scope),
+            WorktreeScope::Thread
+        );
+
+        let raw = r#"
+project_name = "sri"
+worktree_scope = "role"
+
+[[roles]]
+name = "Proposer"
+provider = "agy"
+
+[[roles]]
+name = "Runner"
+provider = "codex"
+worktree_scope = "thread"
+"#;
+        let parsed: ProjectConfig = toml::from_str(raw).unwrap();
+        assert_eq!(parsed.worktree_scope, WorktreeScope::Role);
+        assert_eq!(parsed.roles[0].worktree_scope, None);
+        assert_eq!(
+            parsed.roles[0].effective_worktree_scope(parsed.worktree_scope),
+            WorktreeScope::Role
+        );
+        assert_eq!(parsed.roles[1].worktree_scope, Some(WorktreeScope::Thread));
+        assert_eq!(
+            parsed.roles[1].effective_worktree_scope(parsed.worktree_scope),
+            WorktreeScope::Thread
+        );
+
+        let roundtrip: ProjectConfig =
+            toml::from_str(&toml::to_string_pretty(&parsed).unwrap()).unwrap();
+        assert_eq!(roundtrip.worktree_scope, WorktreeScope::Role);
+        assert_eq!(roundtrip.roles[0].worktree_scope, None);
+        assert_eq!(roundtrip.roles[1].worktree_scope, Some(WorktreeScope::Thread));
+    }
+
+    #[test]
+    fn verify_role_resolution_and_roundtrip() {
+        let mut cfg = ProjectConfig::default_for_project(Path::new("/tmp/demo"));
+        assert_eq!(cfg.verify_role, None);
+        assert_eq!(cfg.effective_verify_role(), "Referee");
+
+        cfg.verify_role = Some("runner".into());
+        assert_eq!(cfg.effective_verify_role(), "Runner");
+
+        // Unknown verify_role falls back to Reviewer -> want_verdict -> default_role.
+        cfg.verify_role = Some("DeletedRole".into());
+        assert_eq!(cfg.effective_verify_role(), "Referee");
+
+        cfg.roles.retain(|r| r.name != "Referee");
+        assert_eq!(cfg.effective_verify_role(), "Proposer");
+
+        cfg.roles[1].want_verdict = true;
+        assert_eq!(cfg.effective_verify_role(), "Runner");
+
+        let toml_str = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: ProjectConfig = toml::from_str(&toml_str).unwrap();
+        assert_eq!(parsed.verify_role.as_deref(), Some("DeletedRole"));
     }
 }

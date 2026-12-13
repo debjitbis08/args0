@@ -13,6 +13,7 @@ import {
   type Role,
   type RunnerNodeView,
   type SessionMode,
+  type WorktreeScope,
 } from "../types";
 
 function cloneRole(r: Role): Role {
@@ -180,12 +181,19 @@ function friendlyModeName(
 export default function RoleStudio(props: {
   roles: Role[];
   defaultRole: string;
+  verifyRole: string;
+  worktreeScope: WorktreeScope;
   configPath: string;
   catalogs: ProviderCatalog[];
   runners: RunnerNodeView[];
   delegationConfig: DelegationConfig | null;
   mcpConfig: McpBridgeConfig | null;
-  onSaveRoles: (roles: Role[], defaultRole: string) => Promise<void>;
+  onSaveRoles: (
+    roles: Role[],
+    defaultRole: string,
+    verifyRole: string,
+    worktreeScope: WorktreeScope
+  ) => Promise<void>;
   onSaveDelegationConfig: (
     delegation: DelegationConfig,
     mcp: McpBridgeConfig
@@ -200,6 +208,9 @@ export default function RoleStudio(props: {
 }) {
   const [draftRoles, setDraftRoles] = createSignal<Role[]>([]);
   const [draftDefaultRole, setDraftDefaultRole] = createSignal("");
+  const [draftVerifyRole, setDraftVerifyRole] = createSignal("");
+  const [draftWorktreeScope, setDraftWorktreeScope] =
+    createSignal<WorktreeScope>("thread");
   const [dirty, setDirty] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
   const [saveError, setSaveError] = createSignal<string | null>(null);
@@ -228,9 +239,13 @@ export default function RoleStudio(props: {
   createEffect(() => {
     const incoming = props.roles;
     const def = props.defaultRole;
+    const ver = props.verifyRole;
+    const scope = props.worktreeScope;
     if (!dirty()) {
       setDraftRoles(incoming.map(cloneRole));
       setDraftDefaultRole(def);
+      setDraftVerifyRole(ver);
+      setDraftWorktreeScope(scope);
     }
   });
 
@@ -459,6 +474,7 @@ export default function RoleStudio(props: {
         role_class: "worker",
         default_mode: "continue",
         git_policy: "review-gated",
+        worktree_scope: null,
         kernel_access: true,
         want_verdict: false,
         can_record: true,
@@ -485,11 +501,23 @@ export default function RoleStudio(props: {
     ) {
       setDraftDefaultRole(next[0]?.name ?? "");
     }
+    if (
+      removed &&
+      draftVerifyRole().toLowerCase() === removed.name.toLowerCase()
+    ) {
+      const fallback =
+        next.find((r) => r.role_class === "reviewer") ??
+        next.find((r) => r.want_verdict) ??
+        next[0];
+      setDraftVerifyRole(fallback?.name ?? "");
+    }
   };
 
   const discardChanges = () => {
     setDraftRoles(props.roles.map(cloneRole));
     setDraftDefaultRole(props.defaultRole);
+    setDraftVerifyRole(props.verifyRole);
+    setDraftWorktreeScope(props.worktreeScope);
     setDirty(false);
     setSaveError(null);
     setSaveSuccess(null);
@@ -512,7 +540,12 @@ export default function RoleStudio(props: {
         }
         return r;
       });
-      await props.onSaveRoles(sanitized, draftDefaultRole());
+      await props.onSaveRoles(
+        sanitized,
+        draftDefaultRole(),
+        draftVerifyRole(),
+        draftWorktreeScope()
+      );
       setDraftRoles(sanitized);
       setDirty(false);
       setSaveSuccess("Saved to config.toml and applied live");
@@ -685,6 +718,60 @@ export default function RoleStudio(props: {
           {(ok) => <div class="banner-ok">{ok()}</div>}
         </Show>
 
+        <div class="card policy-card" style={{ "margin-bottom": "12px" }}>
+          <div class="field-grid">
+            <label class="field">
+              <span>Project Worktree Scope</span>
+              <select
+                value={draftWorktreeScope()}
+                onChange={(e) => {
+                  setDirty(true);
+                  setSaveError(null);
+                  setSaveSuccess(null);
+                  setDraftWorktreeScope(e.currentTarget.value as WorktreeScope);
+                }}
+              >
+                <option value="thread">
+                  Shared per thread (Recommended — @Proposer &amp; @Runner edit same worktree)
+                </option>
+                <option value="role">
+                  Isolated per role (each role gets its own worktree)
+                </option>
+              </select>
+              <span class="field-hint">
+                Shared per thread lets @Proposer and @Runner collaborate in{" "}
+                <code>thread-&lt;id&gt;</code> while keeping separate sessions and per-turn diffs.
+              </span>
+            </label>
+
+            <label class="field">
+              <span>Verify / Review Role</span>
+              <select
+                value={draftVerifyRole()}
+                onChange={(e) => {
+                  setDirty(true);
+                  setSaveError(null);
+                  setSaveSuccess(null);
+                  setDraftVerifyRole(e.currentTarget.value);
+                }}
+              >
+                <For each={draftRoles()}>
+                  {(r) => (
+                    <option value={r.name}>
+                      @{r.name}
+                      {r.role_class === "reviewer" ? " (reviewer)" : ""}
+                    </option>
+                  )}
+                </For>
+              </select>
+              <span class="field-hint">
+                Targeted by quick <code>Verify (@Role)</code> buttons across the
+                Stream, Review Console, Kernel, Vault, and Files views.
+              </span>
+            </label>
+          </div>
+        </div>
+
         <div class="role-cards-grid">
           <For each={draftRoles()}>
             {(role, idx) => {
@@ -774,6 +861,8 @@ export default function RoleStudio(props: {
                 );
               const isDefault = () =>
                 draftDefaultRole().toLowerCase() === role.name.toLowerCase();
+              const isVerify = () =>
+                draftVerifyRole().toLowerCase() === role.name.toLowerCase();
 
               return (
                 <article class="card role-editor-card">
@@ -794,6 +883,12 @@ export default function RoleStudio(props: {
                           ) {
                             setDraftDefaultRole(nextName);
                           }
+                          if (
+                            draftVerifyRole().toLowerCase() ===
+                            prevName.toLowerCase()
+                          ) {
+                            setDraftVerifyRole(nextName);
+                          }
                         }}
                       />
                       <button
@@ -805,6 +900,16 @@ export default function RoleStudio(props: {
                         }}
                       >
                         {isDefault() ? "Default Role" : "Set Default"}
+                      </button>
+                      <button
+                        type="button"
+                        class={`chip-btn ${isVerify() ? "active-chip" : ""}`}
+                        onClick={() => {
+                          setDirty(true);
+                          setDraftVerifyRole(role.name);
+                        }}
+                      >
+                        {isVerify() ? "Verify Role" : "Set Verify"}
                       </button>
                     </div>
                     <div class="role-top-btns">
@@ -1118,11 +1223,53 @@ export default function RoleStudio(props: {
                           })
                         }
                       >
-                        <option value="review-gated">review-gated</option>
-                        <option value="branch-auto">branch-auto</option>
-                        <option value="workspace-repo">workspace-repo</option>
-                        <option value="scratch">scratch</option>
+                        <option value="review-gated">
+                          review-gated (edit worktree, human merges)
+                        </option>
+                        <option value="branch-auto">
+                          branch-auto (commit args0/* branch, human merges)
+                        </option>
+                        <option value="workspace-repo">
+                          workspace-repo (separate scratch repo)
+                        </option>
+                        <option value="scratch">
+                          scratch (ephemeral snapshot for cold review)
+                        </option>
                       </select>
+                    </label>
+
+                    <label class="field">
+                      <span>Worktree Scope</span>
+                      <select
+                        disabled={
+                          role.git_policy === "scratch" ||
+                          role.git_policy === "workspace-repo"
+                        }
+                        value={role.worktree_scope ?? ""}
+                        onChange={(e) => {
+                          const v = e.currentTarget.value;
+                          updateRole(idx(), {
+                            worktree_scope:
+                              v === "thread" || v === "role" ? v : null,
+                          });
+                        }}
+                      >
+                        <option value="">
+                          Inherit project default ({draftWorktreeScope()})
+                        </option>
+                        <option value="thread">Shared per thread</option>
+                        <option value="role">Isolated per role</option>
+                      </select>
+                      <Show
+                        when={
+                          role.git_policy === "scratch" ||
+                          role.git_policy === "workspace-repo"
+                        }
+                      >
+                        <span class="field-hint">
+                          Not used by {role.git_policy} policy
+                        </span>
+                      </Show>
                     </label>
 
                     <label class="field">

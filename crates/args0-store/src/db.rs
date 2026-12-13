@@ -1151,6 +1151,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_agent_sessions_for_worktree_path(&self, worktree_path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM agent_sessions WHERE worktree_path = ?1",
+            params![worktree_path],
+        )?;
+        Ok(())
+    }
+
     pub fn update_message(
         &self,
         id: i64,
@@ -2239,6 +2248,32 @@ mod tests {
         );
 
         store.delete_agent_session("main", "Runner").unwrap();
+        assert!(store.get_agent_session("main", "Runner").unwrap().is_none());
+
+        store
+            .upsert_agent_session(&SavedAgentSession {
+                conversation_id: "main".into(),
+                role: "Proposer".into(),
+                provider: "agy".into(),
+                acp_session_id: "sess-p".into(),
+                worktree_path: "/tmp/wt-shared".into(),
+                updated_at: 300,
+            })
+            .unwrap();
+        store
+            .upsert_agent_session(&SavedAgentSession {
+                conversation_id: "main".into(),
+                role: "Runner".into(),
+                provider: "codex".into(),
+                acp_session_id: "sess-r".into(),
+                worktree_path: "/tmp/wt-shared".into(),
+                updated_at: 301,
+            })
+            .unwrap();
+        store
+            .delete_agent_sessions_for_worktree_path("/tmp/wt-shared")
+            .unwrap();
+        assert!(store.get_agent_session("main", "Proposer").unwrap().is_none());
         assert!(store.get_agent_session("main", "Runner").unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);

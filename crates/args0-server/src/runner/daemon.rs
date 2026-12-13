@@ -6,7 +6,7 @@ use crate::runner::protocol::{
     RunnerKernelReply, RunnerNodeStatus, RunnerRequest, RunnerResponse, RunnerStreamEvent,
     RunnerStreamFrame, RUNNER_PROTOCOL_VERSION,
 };
-use crate::state::{LiveSessionEntry, SessionPool};
+use crate::state::{LiveSessionEntry, SessionPool, WorktreeLockPool};
 use anyhow::{bail, Context, Result};
 use args0_acp::client::{
     binary_exists, probe_availability, resolve_effective_command, AcpSession, PermissionDecision,
@@ -34,6 +34,7 @@ pub struct RunnerDaemonState {
     pub config: ProjectConfig,
     pub worktrees: WorktreeManager,
     pub sessions: Arc<SessionPool>,
+    pub worktree_locks: Arc<WorktreeLockPool>,
     pub kernel: Arc<KernelManager>,
     pub mcp: Arc<McpBridgeHub>,
     pub auth_token: Option<String>,
@@ -51,6 +52,7 @@ impl RunnerDaemonState {
         let worktrees = WorktreeManager::new(&project_root, data_dir.join("worktrees"));
         let mcp = McpBridgeHub::new_remote_runner();
         let sessions = Arc::new(SessionPool::with_mcp(Arc::downgrade(&mcp)));
+        let worktree_locks = Arc::new(WorktreeLockPool::default());
         Self {
             node_name,
             project_root,
@@ -58,6 +60,7 @@ impl RunnerDaemonState {
             config,
             worktrees,
             sessions,
+            worktree_locks,
             kernel: Arc::new(KernelManager::new()),
             mcp,
             auth_token: auth_token
@@ -342,6 +345,23 @@ where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    let effective_slug = if req.role.git_policy == GitPolicy::Scratch {
+        format!("scratch-{}", &req.run_id[..8.min(req.run_id.len())])
+    } else {
+        req.wt_slug.clone()
+    };
+
+    let _wt_lock = if req.role.git_policy != GitPolicy::Scratch {
+        Some(
+            state
+                .worktree_locks
+                .acquire(&effective_slug, &req.run_id, req.parent_run_id.as_deref())
+                .await,
+        )
+    } else {
+        None
+    };
+
     let mut slot_guard = if req.effective_mode == SessionMode::Continue {
         let slot = state.sessions.slot(&req.conversation_id, &req.role.name);
         Some(slot.lock_owned().await)
@@ -349,17 +369,25 @@ where
         None
     };
 
-    let effective_slug = if req.role.git_policy == GitPolicy::Scratch {
-        format!("scratch-{}", &req.run_id[..8.min(req.run_id.len())])
+    let wt = if req.role.git_policy == GitPolicy::Scratch {
+        if let Some(ref src) = req.scratch_source_worktree {
+            state
+                .worktrees
+                .prepare_scratch_from_worktree(&effective_slug, src)
+                .await
+        } else {
+            state
+                .worktrees
+                .prepare_worktree(&effective_slug, &req.role.git_policy)
+                .await
+        }
     } else {
-        req.wt_slug.clone()
-    };
-
-    let wt = state
-        .worktrees
-        .prepare_worktree(&effective_slug, &req.role.git_policy)
-        .await
-        .with_context(|| format!("failed preparing remote worktree `{effective_slug}`"))?;
+        state
+            .worktrees
+            .prepare_worktree(&effective_slug, &req.role.git_policy)
+            .await
+    }
+    .with_context(|| format!("failed preparing remote worktree `{effective_slug}`"))?;
 
     let before_tree = if wt.is_git {
         state.worktrees.snapshot_tree(&wt.path).await.ok()
@@ -454,11 +482,23 @@ where
         let w_arc = Arc::clone(writer_arc);
         let calls_map = Arc::clone(&pending_mcp_calls);
         let wt_str = wt.path.to_string_lossy().into_owned();
+        let wt_locks = Arc::clone(&state.worktree_locks);
+        let wt_slug_lock = wt.slug.clone();
+        let run_id_lock = req.run_id.clone();
+        let is_non_scratch = req.role.git_policy != GitPolicy::Scratch;
         let proxy: RemoteMcpProxy = Arc::new(move |tool_name, arguments| {
             let w_arc = Arc::clone(&w_arc);
             let calls = Arc::clone(&calls_map);
             let wt_path = wt_str.clone();
+            let wt_locks = Arc::clone(&wt_locks);
+            let wt_slug_lock = wt_slug_lock.clone();
+            let run_id_lock = run_id_lock.clone();
             Box::pin(async move {
+                let yield_guard = if is_non_scratch && tool_name == "delegate_to_role" {
+                    wt_locks.yield_for_child(&wt_slug_lock, &run_id_lock)
+                } else {
+                    None
+                };
                 let call_id = Uuid::new_v4().to_string();
                 let (tx, rx) = oneshot::channel();
                 calls.lock().unwrap().insert(call_id.clone(), tx);
@@ -480,13 +520,17 @@ where
                     calls.lock().unwrap().remove(&call_id);
                     return serde_json::json!({"error": "failed forwarding MCP tool call to Hub"});
                 }
-                match rx.await {
+                let res = match rx.await {
                     Ok(val) => val,
                     Err(_) => {
                         calls.lock().unwrap().remove(&call_id);
                         serde_json::json!({"error": "MCP tool call cancelled"})
                     }
+                };
+                if let Some(yg) = yield_guard {
+                    yg.resume().await;
                 }
+                res
             })
         });
         state.mcp.attach_remote_proxy(tok, proxy);

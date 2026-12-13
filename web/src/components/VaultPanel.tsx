@@ -36,8 +36,10 @@ export default function VaultPanel(props: {
   artifactsTick?: number;
   backupsTick?: number;
   backupStatusEvent?: BackupStatusView | null;
+  verifyRole?: string;
   onAskReferee: (prompt: string) => void;
 }) {
+  const verifyRoleName = () => props.verifyRole?.trim() || "Referee";
   const [subTab, setSubTab] = createSignal<VaultSubTab>("artifacts");
 
   // Sealed Artifacts state
@@ -919,11 +921,11 @@ export default function VaultPanel(props: {
                       class="compact-btn"
                       onClick={() =>
                         props.onAskReferee(
-                          `@Referee verify sealed artifact ${m().name} (root=${m().sha256_root.slice(0, 12)})`
+                          `@${verifyRoleName()} verify sealed artifact ${m().name} (root=${m().sha256_root.slice(0, 12)})`
                         )
                       }
                     >
-                      Ask @Referee
+                      Ask @{verifyRoleName()}
                     </button>
                     <input
                       type="text"

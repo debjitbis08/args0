@@ -35,6 +35,16 @@ pub enum RoleClass {
     Reviewer,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeScope {
+    /// All worker roles in the same thread share one worktree (`thread-<conv_id>`).
+    #[default]
+    Thread,
+    /// Each worker role gets its own isolated worktree (`<conv_id>-<role>`).
+    Role,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum GitPolicy {
@@ -127,6 +137,9 @@ pub struct Role {
     pub default_mode: SessionMode,
     #[serde(default)]
     pub git_policy: GitPolicy,
+    /// Optional per-role override of project `worktree_scope` (`thread` vs `role`).
+    #[serde(default)]
+    pub worktree_scope: Option<WorktreeScope>,
     #[serde(default = "default_true")]
     pub kernel_access: bool,
     #[serde(default)]
@@ -145,6 +158,12 @@ pub struct Role {
     pub runner_node: Option<String>,
     #[serde(default)]
     pub standing_discipline: String,
+}
+
+impl Role {
+    pub fn effective_worktree_scope(&self, project_default: WorktreeScope) -> WorktreeScope {
+        self.worktree_scope.unwrap_or(project_default)
+    }
 }
 
 fn default_role_class() -> RoleClass {

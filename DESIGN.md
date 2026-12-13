@@ -104,12 +104,15 @@ Token efficiency is a first-class architectural constraint:
   - `blobs/` — zstd-compressed content-addressed store for large stdout, figures, and per-turn diff snapshots.
   - **Automatic hot backups:** `VACUUM INTO` + zstd compression on schedule or via `args0 backup`, targeting a local synced folder or S3/R2.
 - **Continuous per-turn diff capture + User Git Policy:**
-  - Every agent turn runs in an isolated git worktree; `args0` automatically records the resulting patch/diff tied to `#ID` ("agent blame").
+  - Every agent turn captures a per-turn patch/diff tied to `#ID` ("agent blame") without mutating `.git/index`.
+  - **Worktree scope (`worktree_scope`, configurable globally and per role):**
+    - `thread` *(default)*: worker roles in the same conversation (`@Proposer`, `@Runner`, etc.) share a single worktree (`thread-<id>`) while keeping separate ACP sessions, prompt caches, and per-turn diffs—eliminating cross-worktree merging between roles.
+    - `role`: isolates each worker role in `<id>-<role>`.
   - Configurable `git_policy` per project/role:
-    - `review-gated` *(default)*: agents edit freely, human clicks Commit/Promote after review.
-    - `branch-auto`: agents may commit experiment code to isolated `args0/<thread>` branches (never `main`, never `push`).
+    - `review-gated` *(default)*: agents edit freely without committing; human reviews diffs and clicks **Merge to `main`** (supporting fast-forward, cherry-pick, squash, auto-sync, and optional worktree removal), **Sync with `main`**, **Reset to `main`**, or **Delete Worktree** in the Review Console.
+    - `branch-auto`: agents may commit experiment code to isolated `args0/<slug>` branches (never `main`, never `push`); human merges via the Review Console.
     - `workspace-repo`: separate local Git repo for scratch/commons.
-    - `scratch`: read-only repo + ephemeral dir (default for cold `@Referee` roles).
+    - `scratch`: ephemeral checkout snapshotted from the thread's active worktree (including uncommitted edits) for cold `@Referee` review and test runs, discarded when the turn ends.
 - **Three-Tier Artifact Seal Store (inspired by `relweblearner`):**
   - **Tier 1 (Git):** code, seed commitments, validation manifests, small CSV/JSON reports.
   - **Tier 2 (Sealed CAS + SHA-256 Manifest):** multi-GB study blocks/checkpoints sealed read-only into external CAS (`/data/args0-cas` or configured path), linked into worktrees via zero-copy read-only symlinks/hardlinks, verified by SHA-256 receipt before cold reviews.

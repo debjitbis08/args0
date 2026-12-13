@@ -1134,6 +1134,7 @@ for raw in sys.stdin:
             role_class: RoleClass::Worker,
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
+            worktree_scope: None,
             kernel_access: true,
             want_verdict: false,
             can_record: true,
@@ -1252,7 +1253,7 @@ for raw in sys.stdin:
         assert_eq!(code, 200);
         let wt_json: Vec<Value> = serde_json::from_str(&wt_body).unwrap();
         assert_eq!(wt_json.len(), 1);
-        assert_eq!(wt_json[0]["slug"].as_str().unwrap(), "main-proposer");
+        assert_eq!(wt_json[0]["slug"].as_str().unwrap(), "thread-main");
 
         server_task.abort();
         // Shutdown persistent session cleanly before removing temp dir.
@@ -2075,7 +2076,7 @@ for raw in sys.stdin:
         assert_eq!(code, 400);
 
         // 7. Worktree status + Commit + Promote + Audit Trail.
-        let (code, wt_status_body) = http_get(addr, "/api/worktrees/main-runner/status").await;
+        let (code, wt_status_body) = http_get(addr, "/api/worktrees/thread-main/status").await;
         assert_eq!(code, 200);
         let wt_status_json: Value = serde_json::from_str(&wt_status_body).unwrap();
         assert!(wt_status_json["has_confirmed_verdict"].as_bool().unwrap());
@@ -2086,7 +2087,7 @@ for raw in sys.stdin:
         let (code, _) = http_request(
             addr,
             "POST",
-            "/api/worktrees/main-runner/promote",
+            "/api/worktrees/thread-main/promote",
             Some(r#"{"mode":"head","files":["src/lib.rs"],"message":"promote gate fix"}"#),
         )
         .await;
@@ -2097,7 +2098,7 @@ for raw in sys.stdin:
         let (code, prom_body) = http_request(
             addr,
             "POST",
-            "/api/worktrees/main-runner/promote",
+            "/api/worktrees/thread-main/promote",
             Some(r#"{"mode":"head","files":["src/lib.rs"],"message":"promote gate fix"}"#),
         )
         .await;
@@ -2116,7 +2117,7 @@ for raw in sys.stdin:
         let (code, _) = http_request(
             addr,
             "POST",
-            "/api/worktrees/main-runner/discard",
+            "/api/worktrees/thread-main/discard",
             Some(r#"{}"#),
         )
         .await;
@@ -4849,6 +4850,781 @@ for raw in sys.stdin:
             .collect();
         assert!(result_roles.contains(&"Proposer"));
         assert!(result_roles.contains(&"Reviewer"));
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn shared_thread_worktree_and_referee_scratch_snapshot() {
+        let root = std::env::temp_dir().join(format!("args0-shared-wt-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("README.md"), "# shared wt\n").unwrap();
+        for args in [
+            vec!["init"],
+            vec!["checkout", "-B", "main"],
+            vec!["config", "user.email", "test@args0.dev"],
+            vec!["config", "user.name", "args0-test"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            StdCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .output()
+                .unwrap();
+        }
+
+        let prop_script = root.join("prop_shared.py");
+        std::fs::write(
+            &prop_script,
+            r#"import json, os, sys
+cwd = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif m == "session/new":
+        cwd = msg["params"]["cwd"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"p-sess"}}) + "\n")
+    elif m == "session/prompt":
+        p = json.dumps(msg["params"]["prompt"])
+        assert "shared thread worktree `thread-main`" in p, p
+        os.makedirs(os.path.join(cwd, "src"), exist_ok=True)
+        with open(os.path.join(cwd, "src", "spec.txt"), "w") as f:
+            f.write("proposer_v1\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"p-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Wrote src/spec.txt"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn","usage":{"inputTokens":50,"outputTokens":10,"cachedReadTokens":0}}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let run_script = root.join("run_shared.py");
+        std::fs::write(
+            &run_script,
+            r#"import json, os, sys
+cwd = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif m == "session/new":
+        cwd = msg["params"]["cwd"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"r-sess"}}) + "\n")
+    elif m == "session/prompt":
+        spec_path = os.path.join(cwd, "src", "spec.txt")
+        assert os.path.exists(spec_path), f"Runner did not see Proposer file in {cwd}"
+        with open(spec_path) as f:
+            prev = f.read()
+        assert "proposer_v1" in prev, prev
+        with open(spec_path, "w") as f:
+            f.write(prev + "runner_v2\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"r-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Updated src/spec.txt"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn","usage":{"inputTokens":60,"outputTokens":12,"cachedReadTokens":0}}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let ref_script = root.join("ref_shared.py");
+        std::fs::write(
+            &ref_script,
+            r#"import json, os, sys
+cwd = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif m == "session/new":
+        cwd = msg["params"]["cwd"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"ref-sess"}}) + "\n")
+    elif m == "session/prompt":
+        p = json.dumps(msg["params"]["prompt"])
+        assert "ephemeral scratch snapshot" in p and "thread-main" in p, p
+        spec_path = os.path.join(cwd, "src", "spec.txt")
+        assert os.path.exists(spec_path), f"Referee scratch missing uncommitted spec.txt in {cwd}"
+        with open(spec_path) as f:
+            content = f.read()
+        assert "proposer_v1" in content and "runner_v2" in content, content
+        # Ephemeral edit in scratch must never leak back to thread-main.
+        with open(os.path.join(cwd, "src", "scratch_only.txt"), "w") as f:
+            f.write("scratch temp\n")
+        out = "Verified shared changes.\n```args0-verdict\n{\"verdict\":\"confirmed\",\"null_test\":\"uncommitted check\",\"null_result\":\"passed\",\"evidence\":\"spec.txt matches\",\"reasoning\":\"clean\"}\n```\n"
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ref-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":out}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn","usage":{"inputTokens":40,"outputTokens":10,"cachedReadTokens":0}}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.acp.auto_approve_permissions = true;
+        cfg.acp.agy = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![prop_script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.acp.codex = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![run_script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.acp.claude_code = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![ref_script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+
+        let roles = state.config_snapshot().roles;
+        let proposer = roles[0].clone();
+        let runner = roles[1].clone();
+        let referee = roles[2].clone();
+
+        let inv1 = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Proposer"),
+                "@Proposer write spec",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let p_msg = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv1.id,
+            proposer,
+            "@Proposer write spec".into(),
+            vec![],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(p_msg.meta["worktree"].as_str(), Some("thread-main"));
+        assert!(p_msg.diff_blob.is_some());
+
+        let inv2 = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Runner"),
+                "@Runner update spec",
+                &[p_msg.id],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let r_msg = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv2.id,
+            runner,
+            "@Runner update spec".into(),
+            vec![p_msg.id],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_msg.meta["worktree"].as_str(), Some("thread-main"));
+        assert!(r_msg.diff_blob.is_some());
+        assert_ne!(p_msg.diff_blob, r_msg.diff_blob);
+
+        let r_diff_bytes = state.blobs.get(r_msg.diff_blob.as_deref().unwrap()).unwrap();
+        let r_diff_str = String::from_utf8_lossy(&r_diff_bytes);
+        assert!(r_diff_str.contains("+runner_v2"));
+        assert!(!r_diff_str.contains("+proposer_v1"));
+
+        let inv3 = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Referee"),
+                &format!("@Referee inspect #{}", r_msg.id),
+                &[r_msg.id],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let ref_msg = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv3.id,
+            referee,
+            format!("@Referee inspect #{}", r_msg.id),
+            vec![r_msg.id],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(ref_msg.meta["worktree"]
+            .as_str()
+            .unwrap()
+            .starts_with("scratch-"));
+        assert_eq!(
+            ref_msg.meta["snapshot_from_worktree"].as_str(),
+            Some("thread-main")
+        );
+        assert_eq!(
+            ref_msg.verdict.as_ref().map(|v| v.verdict.clone()),
+            Some(args0_core::models::VerdictKind::Confirmed)
+        );
+
+        let wt_path = state.worktrees.resolve_worktree_path("thread-main").unwrap();
+        assert!(!wt_path.join("src/scratch_only.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join("src/spec.txt")).unwrap(),
+            "proposer_v1\nrunner_v2\n"
+        );
+        assert!(!repo.join("src/spec.txt").exists());
+
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn role_worktree_scope_override_isolates_per_role() {
+        let root = std::env::temp_dir().join(format!("args0-role-scope-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("README.md"), "# role scope\n").unwrap();
+        for args in [
+            vec!["init"],
+            vec!["checkout", "-B", "main"],
+            vec!["config", "user.email", "test@args0.dev"],
+            vec!["config", "user.name", "args0-test"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            StdCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .output()
+                .unwrap();
+        }
+
+        let script = root.join("role_scope_acp.py");
+        std::fs::write(
+            &script,
+            r#"import json, os, sys
+cwd = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif m == "session/new":
+        cwd = msg["params"]["cwd"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"rs-sess"}}) + "\n")
+    elif m == "session/prompt":
+        marker = "prop.txt" if "Proposer" in json.dumps(msg["params"]["prompt"]) else "run.txt"
+        with open(os.path.join(cwd, marker), "w") as f:
+            f.write(cwd + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rs-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":5,"cachedReadTokens":0}}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.acp.auto_approve_permissions = true;
+        let spec = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.acp.agy = spec.clone();
+        cfg.acp.codex = spec;
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (code, init_roles_body) = http_get(addr, "/api/roles").await;
+        assert_eq!(code, 200);
+        let init_roles_json: Value = serde_json::from_str(&init_roles_body).unwrap();
+        assert_eq!(init_roles_json["verify_role"], "Referee");
+
+        let roles = state.config_snapshot().roles;
+        let put_body = serde_json::json!({
+            "roles": roles,
+            "default_role": "Proposer",
+            "verify_role": "runner",
+            "worktree_scope": "role"
+        });
+        let (code, resp_body) = http_request(
+            addr,
+            "PUT",
+            "/api/roles",
+            Some(&put_body.to_string()),
+        )
+        .await;
+        assert_eq!(code, 200, "PUT /api/roles failed: {resp_body}");
+        let resp_json: Value = serde_json::from_str(&resp_body).unwrap();
+        assert_eq!(resp_json["worktree_scope"], "role");
+        assert_eq!(resp_json["verify_role"], "Runner");
+
+        let (code, get_body) = http_get(addr, "/api/roles").await;
+        assert_eq!(code, 200);
+        let get_json: Value = serde_json::from_str(&get_body).unwrap();
+        assert_eq!(get_json["worktree_scope"], "role");
+        assert_eq!(get_json["verify_role"], "Runner");
+
+        // Clearing verify_role falls back cleanly to configured reviewer role.
+        let clear_body = serde_json::json!({
+            "roles": roles,
+            "default_role": "Proposer",
+            "verify_role": ""
+        });
+        let (code, cleared_resp) = http_request(
+            addr,
+            "PUT",
+            "/api/roles",
+            Some(&clear_body.to_string()),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let cleared_json: Value = serde_json::from_str(&cleared_resp).unwrap();
+        assert_eq!(cleared_json["verify_role"], "Referee");
+
+        let updated_roles = state.config_snapshot().roles;
+        for (role, text) in [(&updated_roles[0], "@Proposer p"), (&updated_roles[1], "@Runner r")] {
+            let inv = state
+                .store
+                .insert_message(
+                    "main",
+                    MessageKind::Invocation,
+                    Some(&role.name),
+                    text,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    &HashMap::new(),
+                )
+                .unwrap();
+            dispatch::run_role_dispatch(
+                state.clone(),
+                "main".into(),
+                inv.id,
+                role.clone(),
+                text.into(),
+                vec![],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        let (code, wt_body) = http_get(addr, "/api/worktrees").await;
+        assert_eq!(code, 200);
+        let wts: Vec<Value> = serde_json::from_str(&wt_body).unwrap();
+        let slugs: Vec<&str> = wts.iter().filter_map(|w| w["slug"].as_str()).collect();
+        assert!(slugs.contains(&"main-proposer"), "{slugs:?}");
+        assert!(slugs.contains(&"main-runner"), "{slugs:?}");
+
+        let prop_wt = state.worktrees.resolve_worktree_path("main-proposer").unwrap();
+        let run_wt = state.worktrees.resolve_worktree_path("main-runner").unwrap();
+        assert!(prop_wt.join("prop.txt").exists());
+        assert!(!prop_wt.join("run.txt").exists());
+        assert!(run_wt.join("run.txt").exists());
+        assert!(!run_wt.join("prop.txt").exists());
+
+        server_task.abort();
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn awaited_delegation_on_shared_worktree_avoids_deadlock_and_duplicate_diff() {
+        let root = std::env::temp_dir().join(format!("args0-del-shared-wt-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("README.md"), "# del shared\n").unwrap();
+        for args in [
+            vec!["init"],
+            vec!["checkout", "-B", "main"],
+            vec!["config", "user.email", "test@args0.dev"],
+            vec!["config", "user.name", "args0-test"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            StdCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .output()
+                .unwrap();
+        }
+
+        let prop_script = root.join("del_shared_prop.py");
+        std::fs::write(
+            &prop_script,
+            r#"import json, sys, urllib.request
+def call_mcp(endpoint, token, rpc_id, method, params=None):
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps({"jsonrpc":"2.0","id":rpc_id,"method":method,"params":params or {}}).encode("utf-8"),
+        headers={"Content-Type":"application/json","Authorization":f"Bearer {token}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+mcp_endpoint = None
+mcp_token = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif m == "session/new":
+        srv = msg["params"]["mcpServers"][0]
+        args = srv["args"]
+        mcp_endpoint = args[args.index("--endpoint") + 1]
+        mcp_token = {e["name"]: e["value"] for e in srv["env"]}["ARGS0_MCP_TOKEN"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"dp-sess"}}) + "\n")
+    elif m == "session/prompt":
+        res = call_mcp(mcp_endpoint, mcp_token, 1, "tools/call", {
+            "name": "delegate_to_role",
+            "arguments": {
+                "target_role": "Runner",
+                "instruction": "Create src/delegated.rs",
+                "await_result": True
+            }
+        })["result"]
+        assert not res.get("isError"), res
+        child = json.loads(res["content"][0]["text"])
+        assert child["status"] == "completed", child
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dp-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Delegated cleanly"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn","usage":{"inputTokens":30,"outputTokens":10,"cachedReadTokens":0}}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let run_script = root.join("del_shared_run.py");
+        std::fs::write(
+            &run_script,
+            r#"import json, os, sys
+cwd = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif m == "session/new":
+        cwd = msg["params"]["cwd"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"dr-sess"}}) + "\n")
+    elif m == "session/prompt":
+        os.makedirs(os.path.join(cwd, "src"), exist_ok=True)
+        with open(os.path.join(cwd, "src", "delegated.rs"), "w") as f:
+            f.write("pub fn delegated() -> i32 { 42 }\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dr-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Implemented delegated.rs"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn","usage":{"inputTokens":25,"outputTokens":8,"cachedReadTokens":0}}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.mcp.enabled = true;
+        cfg.delegation.policy = args0_core::models::DelegationPolicy::Auto;
+        cfg.acp.auto_approve_permissions = true;
+        cfg.acp.agy = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![prop_script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.acp.codex = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![run_script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+
+        let proposer = state.config_snapshot().roles[0].clone();
+        let inv = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Proposer"),
+                "@Proposer delegate to Runner",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        let prop_msg = tokio::time::timeout(
+            Duration::from_secs(15),
+            dispatch::run_role_dispatch(
+                state.clone(),
+                "main".into(),
+                inv.id,
+                proposer,
+                "@Proposer delegate to Runner".into(),
+                vec![],
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("awaited delegation on shared worktree deadlocked/timed out")
+        .unwrap();
+
+        assert_eq!(prop_msg.meta["worktree"].as_str(), Some("thread-main"));
+        assert!(
+            prop_msg.diff_blob.is_none(),
+            "Proposer must not duplicate Runner's diff: {:?}",
+            prop_msg.diff_blob
+        );
+
+        let msgs = state.store.list_messages(Some("main"), 50).unwrap();
+        let runner_res = msgs
+            .iter()
+            .find(|m| m.kind == MessageKind::Result && m.role.as_deref() == Some("Runner"))
+            .unwrap();
+        assert_eq!(runner_res.meta["worktree"].as_str(), Some("thread-main"));
+        assert!(runner_res.diff_blob.is_some());
+        let wt_path = state.worktrees.resolve_worktree_path("thread-main").unwrap();
+        assert!(wt_path.join("src/delegated.rs").exists());
+
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn http_worktree_lifecycle_sync_squash_autosync_and_delete() {
+        let root = std::env::temp_dir().join(format!("args0-http-wt-life-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/app.txt"), "v1\n").unwrap();
+        std::fs::write(repo.join("src/up.txt"), "up1\n").unwrap();
+        for args in [
+            vec!["init"],
+            vec!["checkout", "-B", "main"],
+            vec!["config", "user.email", "test@args0.dev"],
+            vec!["config", "user.name", "args0-test"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            StdCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .output()
+                .unwrap();
+        }
+
+        let cfg = ProjectConfig::default_for_project(&repo);
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+
+        let wt = state
+            .worktrees
+            .prepare_worktree("thread-main", &args0_core::models::GitPolicy::BranchAuto)
+            .await
+            .unwrap();
+        std::fs::write(wt.path.join("src/app.txt"), "v2\n").unwrap();
+        state
+            .worktrees
+            .commit_worktree(
+                "thread-main",
+                "commit app v2",
+                &["src/app.txt".into()],
+                None,
+                &["src/**".into()],
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        std::fs::write(wt.path.join("src/extra.txt"), "extra dirty\n").unwrap();
+
+        // Advance main upstream so thread-main is behind by 1.
+        std::fs::write(repo.join("src/up.txt"), "up2\n").unwrap();
+        for args in [vec!["add", "src/up.txt"], vec!["commit", "-m", "upstream up2"]] {
+            StdCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .output()
+                .unwrap();
+        }
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (code, list_body) = http_get(addr, "/api/worktrees").await;
+        assert_eq!(code, 200);
+        let list_json: Vec<Value> = serde_json::from_str(&list_body).unwrap();
+        assert_eq!(list_json[0]["ahead_of_repo_head"], 1);
+        assert_eq!(list_json[0]["behind_repo_head"], 1);
+
+        let (code, status_body) = http_get(addr, "/api/worktrees/thread-main/status").await;
+        assert_eq!(code, 200);
+        let status_json: Value = serde_json::from_str(&status_body).unwrap();
+        assert_eq!(status_json["ahead_of_repo_head"], 1);
+        assert_eq!(status_json["behind_repo_head"], 1);
+        assert_eq!(status_json["ahead_commits"].as_array().unwrap().len(), 1);
+
+        // Sync with main over HTTP.
+        let (code, sync_body) = http_request(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/sync",
+            Some(r#"{"strategy":"rebase"}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "sync failed: {sync_body}");
+        let sync_json: Value = serde_json::from_str(&sync_body).unwrap();
+        assert_eq!(sync_json["behind_repo_head"], 0);
+        assert_eq!(sync_json["ahead_of_repo_head"], 1);
+
+        // Advance main again, then squash merge to main and verify auto-sync!
+        std::fs::write(repo.join("src/up.txt"), "up3\n").unwrap();
+        for args in [vec!["add", "src/up.txt"], vec!["commit", "-m", "upstream up3"]] {
+            StdCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .output()
+                .unwrap();
+        }
+        let (code, prom_body) = http_request(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/promote",
+            Some(r#"{"mode":"head","squash":true,"files":["src/extra.txt"],"message":"squash thread-main"}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "squash promote failed: {prom_body}");
+        let prom_json: Value = serde_json::from_str(&prom_body).unwrap();
+        assert_eq!(prom_json["synced_to_head"], true);
+        assert_eq!(prom_json["worktree_removed"], false);
+
+        let (code, post_status) = http_get(addr, "/api/worktrees/thread-main/status").await;
+        assert_eq!(code, 200);
+        let post_json: Value = serde_json::from_str(&post_status).unwrap();
+        assert_eq!(post_json["ahead_of_repo_head"], 0);
+        assert_eq!(post_json["behind_repo_head"], 0);
+        assert_eq!(post_json["dirty_files"], 0);
+
+        // Dirty worktree refuses non-forced delete with 409, then removes on force=true.
+        std::fs::write(wt.path.join("src/dirty_del.txt"), "unsaved\n").unwrap();
+        let (code, _) = http_request(addr, "DELETE", "/api/worktrees/thread-main", None).await;
+        assert_eq!(code, 409);
+
+        let (code, _) = http_request(
+            addr,
+            "DELETE",
+            "/api/worktrees/thread-main?force=true&delete_branch=true",
+            None,
+        )
+        .await;
+        assert_eq!(code, 204);
+        let (code, list_after_del) = http_get(addr, "/api/worktrees").await;
+        assert_eq!(code, 200);
+        assert_eq!(list_after_del, "[]");
+
+        // Promote with remove_worktree_after: true removes clean worktree automatically.
+        let wt2 = state
+            .worktrees
+            .prepare_worktree("thread-main", &args0_core::models::GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+        std::fs::write(wt2.path.join("src/final.txt"), "final\n").unwrap();
+        let (code, rem_prom_body) = http_request(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/promote",
+            Some(r#"{"mode":"head","remove_worktree_after":true,"delete_branch":true,"files":["src/final.txt"],"message":"merge and remove"}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "promote+remove failed: {rem_prom_body}");
+        let rem_json: Value = serde_json::from_str(&rem_prom_body).unwrap();
+        assert_eq!(rem_json["synced_to_head"], true);
+        assert_eq!(rem_json["worktree_removed"], true);
+        let (code, list_after_rem) = http_get(addr, "/api/worktrees").await;
+        assert_eq!(code, 200);
+        assert_eq!(list_after_rem, "[]");
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&root);

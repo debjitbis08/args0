@@ -19,9 +19,9 @@ use args0_store::db::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
-use tokio::sync::{broadcast, oneshot, watch, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, oneshot, watch, Mutex as AsyncMutex, Notify};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallState {
@@ -80,6 +80,7 @@ pub struct ActiveRunState {
     pub qa_interactions: Vec<QaInteractionRecord>,
     pub delegations: Vec<Value>,
     pub child_message_ids: Vec<i64>,
+    pub before_tree: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,6 +244,183 @@ impl SessionPool {
             }
         }
     }
+
+    pub async fn reset_sessions_for_worktree(&self, wt_path: &Path) {
+        let canon_target = wt_path.canonicalize().ok();
+        let all_slots: Vec<Arc<AsyncMutex<Option<LiveSessionEntry>>>> = {
+            let map = self.slots.lock().unwrap();
+            map.values().map(Arc::clone).collect()
+        };
+        for slot in all_slots {
+            let entry = {
+                let mut guard = slot.lock().await;
+                let matches = guard.as_ref().is_some_and(|live| {
+                    live.worktree_path == wt_path
+                        || canon_target.as_ref().is_some_and(|ct| {
+                            live.worktree_path.canonicalize().ok().as_ref() == Some(ct)
+                        })
+                });
+                if matches {
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(mut live) = entry {
+                self.unregister_entry_mcp(&live);
+                live.session.close_session().await;
+                let _ = live.session.shutdown().await;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct WorktreeLockSlot {
+    stack: Vec<String>,
+    top_paused: bool,
+}
+
+#[derive(Default)]
+struct WorktreeLockEntry {
+    inner: Mutex<WorktreeLockSlot>,
+    notify: Notify,
+}
+
+/// Reentrant-to-child per-worktree lock pool.
+/// Unrelated runs targeting the same worktree serialize cleanly, while a parent run
+/// awaiting a delegated child on the same worktree yields ownership to that child
+/// and resumes once the child releases.
+#[derive(Default)]
+pub struct WorktreeLockPool {
+    entries: Mutex<HashMap<String, Arc<WorktreeLockEntry>>>,
+}
+
+pub struct WorktreeLockGuard {
+    entry: Arc<WorktreeLockEntry>,
+    run_id: String,
+}
+
+impl Drop for WorktreeLockGuard {
+    fn drop(&mut self) {
+        let mut slot = self.entry.inner.lock().unwrap();
+        if slot.stack.last().map(String::as_str) == Some(self.run_id.as_str()) {
+            slot.stack.pop();
+            slot.top_paused = !slot.stack.is_empty();
+        } else if let Some(pos) = slot.stack.iter().rposition(|id| id == &self.run_id) {
+            slot.stack.remove(pos);
+        }
+        self.entry.notify.notify_waiters();
+    }
+}
+
+pub struct WorktreeYieldGuard {
+    entry: Arc<WorktreeLockEntry>,
+    parent_run_id: String,
+    resumed: bool,
+}
+
+impl WorktreeYieldGuard {
+    pub async fn resume(mut self) {
+        loop {
+            let notified = self.entry.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut slot = self.entry.inner.lock().unwrap();
+                if slot.stack.last().map(String::as_str) == Some(self.parent_run_id.as_str()) {
+                    slot.top_paused = false;
+                    self.resumed = true;
+                    return;
+                }
+                if !slot.stack.iter().any(|id| id == &self.parent_run_id) {
+                    self.resumed = true;
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for WorktreeYieldGuard {
+    fn drop(&mut self) {
+        if self.resumed {
+            return;
+        }
+        let mut slot = self.entry.inner.lock().unwrap();
+        if slot.stack.last().map(String::as_str) == Some(self.parent_run_id.as_str()) {
+            slot.top_paused = false;
+            self.entry.notify.notify_waiters();
+        }
+    }
+}
+
+impl WorktreeLockPool {
+    fn entry(&self, slug: &str) -> Arc<WorktreeLockEntry> {
+        let mut map = self.entries.lock().unwrap();
+        map.entry(slug.to_string())
+            .or_insert_with(|| Arc::new(WorktreeLockEntry::default()))
+            .clone()
+    }
+
+    pub async fn acquire(
+        &self,
+        slug: &str,
+        run_id: &str,
+        parent_run_id: Option<&str>,
+    ) -> WorktreeLockGuard {
+        let entry = self.entry(slug);
+        loop {
+            let notified = entry.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut slot = entry.inner.lock().unwrap();
+                let eligible = if slot.stack.is_empty() {
+                    true
+                } else if slot.top_paused {
+                    parent_run_id
+                        .is_some_and(|pid| slot.stack.last().map(String::as_str) == Some(pid))
+                } else {
+                    false
+                };
+                if eligible {
+                    slot.stack.push(run_id.to_string());
+                    slot.top_paused = false;
+                    return WorktreeLockGuard {
+                        entry: Arc::clone(&entry),
+                        run_id: run_id.to_string(),
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+
+    pub fn yield_for_child(&self, slug: &str, parent_run_id: &str) -> Option<WorktreeYieldGuard> {
+        let entry = self.entry(slug);
+        let mut slot = entry.inner.lock().unwrap();
+        if slot.stack.last().map(String::as_str) == Some(parent_run_id) {
+            slot.top_paused = true;
+            entry.notify.notify_waiters();
+            Some(WorktreeYieldGuard {
+                entry: Arc::clone(&entry),
+                parent_run_id: parent_run_id.to_string(),
+                resumed: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn is_locked(&self, slug: &str) -> bool {
+        let entry = {
+            let map = self.entries.lock().unwrap();
+            map.get(slug).cloned()
+        };
+        entry.is_some_and(|e| !e.inner.lock().unwrap().stack.is_empty())
+    }
 }
 
 #[derive(Clone)]
@@ -259,6 +437,7 @@ pub struct HubServices {
     pub registry_cache: Arc<Mutex<Option<(RegistryIndex, bool, Option<String>)>>>,
     pub tx: broadcast::Sender<String>,
     pub sessions: Arc<SessionPool>,
+    pub worktree_locks: Arc<WorktreeLockPool>,
     pub active_runs: Arc<Mutex<HashMap<String, ActiveRunState>>>,
     pub pending_permissions: Arc<Mutex<HashMap<String, PendingPermissionEntry>>>,
     pub pending_questions: Arc<Mutex<HashMap<String, PendingQuestionEntry>>>,
@@ -285,6 +464,7 @@ impl HubServices {
             registry_cache: Arc::clone(&self.registry_cache),
             tx: self.tx.clone(),
             sessions: Arc::clone(&self.sessions),
+            worktree_locks: Arc::clone(&self.worktree_locks),
             active_runs: Arc::clone(&self.active_runs),
             pending_permissions: Arc::clone(&self.pending_permissions),
             pending_questions: Arc::clone(&self.pending_questions),
@@ -311,6 +491,7 @@ pub struct AppState {
     pub registry_cache: Arc<Mutex<Option<(RegistryIndex, bool, Option<String>)>>>,
     pub tx: broadcast::Sender<String>,
     pub sessions: Arc<SessionPool>,
+    pub worktree_locks: Arc<WorktreeLockPool>,
     pub active_runs: Arc<Mutex<HashMap<String, ActiveRunState>>>,
     pub pending_permissions: Arc<Mutex<HashMap<String, PendingPermissionEntry>>>,
     pub pending_questions: Arc<Mutex<HashMap<String, PendingQuestionEntry>>>,
@@ -366,6 +547,7 @@ impl AppState {
         let (tx, _) = broadcast::channel::<String>(1024);
         let mcp = McpBridgeHub::new_hub();
         let sessions = Arc::new(SessionPool::with_mcp(Arc::downgrade(&mcp)));
+        let worktree_locks = Arc::new(WorktreeLockPool::default());
         let state = Self {
             project_root,
             data_dir,
@@ -379,6 +561,7 @@ impl AppState {
             registry_cache: Arc::new(Mutex::new(None)),
             tx,
             sessions,
+            worktree_locks,
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
             pending_questions: Arc::new(Mutex::new(HashMap::new())),
@@ -401,6 +584,7 @@ impl AppState {
             registry_cache: Arc::clone(&state.registry_cache),
             tx: state.tx.clone(),
             sessions: Arc::clone(&state.sessions),
+            worktree_locks: Arc::clone(&state.worktree_locks),
             active_runs: Arc::clone(&state.active_runs),
             pending_permissions: Arc::clone(&state.pending_permissions),
             pending_questions: Arc::clone(&state.pending_questions),
@@ -522,5 +706,68 @@ impl AppState {
         if let Some(tx) = cancel_tx {
             let _ = tx.send(true);
         }
+    }
+
+    pub fn has_active_run_in_worktree(&self, slug: &str) -> bool {
+        if self.worktree_locks.is_locked(slug) {
+            return true;
+        }
+        let runs = self.active_runs.lock().unwrap();
+        runs.values()
+            .any(|r| r.view.worktree == slug && r.view.runner_node == "local")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn worktree_lock_pool_serializes_unrelated_runs_and_yields_reentrantly() {
+        let pool = Arc::new(WorktreeLockPool::default());
+
+        // Parent acquires lock on thread-main.
+        let parent_guard = pool.acquire("thread-main", "run-parent", None).await;
+        assert!(pool.is_locked("thread-main"));
+
+        // Unrelated run cannot acquire while parent holds lock.
+        let unrelated_acquired = Arc::new(AtomicBool::new(false));
+        let unrelated_flag = Arc::clone(&unrelated_acquired);
+        let pool_u = Arc::clone(&pool);
+        let unrelated_task = tokio::spawn(async move {
+            let _g = pool_u.acquire("thread-main", "run-other", None).await;
+            unrelated_flag.store(true, Ordering::SeqCst);
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!unrelated_acquired.load(Ordering::SeqCst));
+
+        // Parent yields to child (and child yields to grandchild) without deadlocking,
+        // while unrelated run stays blocked until parent finishes.
+        let y_parent = pool.yield_for_child("thread-main", "run-parent").unwrap();
+        let child_guard = pool
+            .acquire("thread-main", "run-child", Some("run-parent"))
+            .await;
+        assert!(!unrelated_acquired.load(Ordering::SeqCst));
+
+        let y_child = pool.yield_for_child("thread-main", "run-child").unwrap();
+        let grandchild_guard = pool
+            .acquire("thread-main", "run-grandchild", Some("run-child"))
+            .await;
+        assert!(!unrelated_acquired.load(Ordering::SeqCst));
+
+        drop(grandchild_guard);
+        y_child.resume().await;
+        assert!(!unrelated_acquired.load(Ordering::SeqCst));
+
+        drop(child_guard);
+        y_parent.resume().await;
+        assert!(!unrelated_acquired.load(Ordering::SeqCst));
+
+        drop(parent_guard);
+        unrelated_task.await.unwrap();
+        assert!(unrelated_acquired.load(Ordering::SeqCst));
+        assert!(!pool.is_locked("thread-main"));
     }
 }

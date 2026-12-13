@@ -439,6 +439,48 @@ pub async fn execute_validated_delegation(
     let child_run_id = Uuid::new_v4().to_string();
 
     if validated.proposal.await_result {
+        let (parent_wt_slug, parent_before_tree, parent_is_local) =
+            if let Some(ref pid) = validated.child_provenance.parent_run_id {
+                let runs = state.active_runs.lock().unwrap();
+                if let Some(run) = runs.get(pid) {
+                    (
+                        Some(run.view.worktree.clone()),
+                        run.before_tree.clone(),
+                        run.view.runner_node == "local",
+                    )
+                } else {
+                    (None, None, false)
+                }
+            } else {
+                (None, None, false)
+            };
+
+        let pre_child_tree = if parent_is_local {
+            if let Some(ref slug) = parent_wt_slug {
+                if let Ok(wt_path) = state.worktrees.resolve_worktree_path(slug) {
+                    state.worktrees.snapshot_tree(&wt_path).await.ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let yield_guard = if parent_is_local {
+            if let (Some(ref pid), Some(ref slug)) =
+                (&validated.child_provenance.parent_run_id, &parent_wt_slug)
+            {
+                state.worktree_locks.yield_for_child(slug, pid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut child_fut = crate::dispatch::run_role_dispatch_with_provenance(
             state.clone(),
             conversation_id.to_string(),
@@ -468,6 +510,32 @@ pub async fn execute_validated_delegation(
         } else {
             child_fut.await
         };
+
+        if let Some(yg) = yield_guard {
+            yg.resume().await;
+        }
+
+        let child_wt_matches = child_msg
+            .as_ref()
+            .and_then(|m| m.meta.get("worktree").and_then(Value::as_str))
+            .is_some_and(|w| parent_wt_slug.as_deref() == Some(w));
+        if parent_is_local
+            && child_wt_matches
+            && pre_child_tree.is_some()
+            && pre_child_tree == parent_before_tree
+        {
+            if let (Some(ref pid), Some(ref slug)) =
+                (&validated.child_provenance.parent_run_id, &parent_wt_slug)
+            {
+                if let Ok(wt_path) = state.worktrees.resolve_worktree_path(slug) {
+                    if let Ok(post_child_tree) = state.worktrees.snapshot_tree(&wt_path).await {
+                        if let Some(run) = state.active_runs.lock().unwrap().get_mut(pid) {
+                            run.before_tree = Some(post_child_tree);
+                        }
+                    }
+                }
+            }
+        }
 
         let Some(msg) = child_msg else {
             bail!(

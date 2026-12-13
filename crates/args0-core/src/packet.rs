@@ -1,4 +1,4 @@
-use crate::models::{Message, Role, SessionMode, Turn};
+use crate::models::{GitPolicy, Message, Role, SessionMode, Turn, WorktreeScope};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -25,6 +25,17 @@ pub struct PacketContextMeta {
     pub already_sent_refs: HashMap<i64, String>,
     #[serde(default)]
     pub prev_cache_prefix_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorktreeContext {
+    pub slug: String,
+    pub scope: WorktreeScope,
+    pub git_policy: GitPolicy,
+    #[serde(default)]
+    pub repo_branch: Option<String>,
+    #[serde(default)]
+    pub snapshot_from_worktree: Option<String>,
 }
 
 /// A self-contained, minimal packet sent to an ACP agent for a single invocation.
@@ -74,6 +85,52 @@ fn build_mcp_workbench_instruction(role: &Role) -> String {
         role.name,
         capabilities.join("; ")
     )
+}
+
+fn build_worktree_workflow_instruction(wt: &WorktreeContext) -> String {
+    let branch = wt
+        .repo_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main");
+    let detail = match wt.git_policy {
+        GitPolicy::ReviewGated => match wt.scope {
+            WorktreeScope::Thread => format!(
+                "You are working in the shared thread worktree `{}`. All worker roles in this thread edit the same working tree directly, so no cross-worktree merging is needed. Edit files without creating commits; the human reviews diffs and merges to `{branch}` via the Review Console. Never checkout or modify `{branch}` directly and never run `git push`.",
+                wt.slug
+            ),
+            WorktreeScope::Role => format!(
+                "You are working in your role-isolated worktree `{}`. Edit files without creating commits; the human reviews diffs and merges to `{branch}` via the Review Console. Never checkout or modify `{branch}` directly and never run `git push`.",
+                wt.slug
+            ),
+        },
+        GitPolicy::BranchAuto => {
+            let scope_label = match wt.scope {
+                WorktreeScope::Thread => "shared thread",
+                WorktreeScope::Role => "role-isolated",
+            };
+            format!(
+                "You are working in the {scope_label} worktree `{slug}` on branch `args0/{slug}`. You may commit checkpoints on `args0/{slug}`; the human merges into `{branch}` via the Review Console. Never commit to or modify `{branch}` directly and never run `git push`.",
+                slug = wt.slug
+            )
+        }
+        GitPolicy::Scratch => match wt.snapshot_from_worktree.as_deref() {
+            Some(src) if !src.trim().is_empty() => format!(
+                "You are running in an ephemeral scratch snapshot `{}` copied from worktree `{src}` (including uncommitted edits). Tests and inspections reflect current thread changes, and any scratch edits are discarded when this turn ends. Never modify `{branch}` or run `git push`.",
+                wt.slug
+            ),
+            _ => format!(
+                "You are running in an ephemeral scratch checkout `{}` of `{branch}`. Any edits are discarded when this turn ends. Never modify `{branch}` or run `git push`.",
+                wt.slug
+            ),
+        },
+        GitPolicy::WorkspaceRepo => format!(
+            "You are working in the separate managed workspace repository `{}`, isolated from the target repository `{branch}`.",
+            wt.slug
+        ),
+    };
+    format!("\n\n## Workspace & Git Workflow\n{detail}")
 }
 
 impl ContextPacket {
@@ -178,6 +235,26 @@ pub fn assemble_packet_with_diffs(
     ref_diffs: &HashMap<i64, String>,
     max_diff_chars: usize,
 ) -> ContextPacket {
+    assemble_packet_with_context(
+        role,
+        project_memory,
+        user_instruction,
+        referenced_messages,
+        ref_diffs,
+        max_diff_chars,
+        None,
+    )
+}
+
+pub fn assemble_packet_with_context(
+    role: &Role,
+    project_memory: Option<&str>,
+    user_instruction: &str,
+    referenced_messages: &[Message],
+    ref_diffs: &HashMap<i64, String>,
+    max_diff_chars: usize,
+    worktree: Option<&WorktreeContext>,
+) -> ContextPacket {
     let mut sys = String::new();
     if let Some(mem) = project_memory {
         if !mem.trim().is_empty() {
@@ -199,6 +276,9 @@ pub fn assemble_packet_with_diffs(
         sys.push_str(RECORD_INSTRUCTION);
     }
     sys.push_str(&build_mcp_workbench_instruction(role));
+    if let Some(wt) = worktree {
+        sys.push_str(&build_worktree_workflow_instruction(wt));
+    }
     sys.push_str(QUESTION_BLOCK_INSTRUCTION);
     if role.can_delegate {
         sys.push_str(DELEGATION_INSTRUCTION);
@@ -325,6 +405,7 @@ mod tests {
             role_class: RoleClass::Reviewer,
             default_mode: SessionMode::Fresh,
             git_policy: GitPolicy::Scratch,
+            worktree_scope: None,
             kernel_access: true,
             want_verdict: true,
             can_record: false,
@@ -451,5 +532,102 @@ mod tests {
         assert!(prop_pkt.system_prompt.contains("delegate_to_role"));
         assert!(prop_pkt.system_prompt.contains("args0-question"));
         assert!(prop_pkt.system_prompt.contains("args0-delegate"));
+    }
+
+    #[test]
+    fn includes_cache_stable_worktree_workflow_guidance() {
+        let role = test_role();
+        let thread_wt = WorktreeContext {
+            slug: "thread-main".into(),
+            scope: WorktreeScope::Thread,
+            git_policy: GitPolicy::ReviewGated,
+            repo_branch: Some("main".into()),
+            snapshot_from_worktree: None,
+        };
+        let pkt = assemble_packet_with_context(
+            &role,
+            None,
+            "Implement step 1",
+            &[],
+            &HashMap::new(),
+            0,
+            Some(&thread_wt),
+        );
+        assert!(pkt.system_prompt.contains("## Workspace & Git Workflow"));
+        assert!(pkt.system_prompt.contains("shared thread worktree `thread-main`"));
+        assert!(pkt.system_prompt.contains("merges to `main` via the Review Console"));
+
+        let role_wt = WorktreeContext {
+            slug: "main-runner".into(),
+            scope: WorktreeScope::Role,
+            git_policy: GitPolicy::ReviewGated,
+            repo_branch: Some("develop".into()),
+            snapshot_from_worktree: None,
+        };
+        let role_pkt = assemble_packet_with_context(
+            &role,
+            None,
+            "Implement",
+            &[],
+            &HashMap::new(),
+            0,
+            Some(&role_wt),
+        );
+        assert!(role_pkt.system_prompt.contains("role-isolated worktree `main-runner`"));
+        assert!(role_pkt.system_prompt.contains("`develop`"));
+
+        let branch_wt = WorktreeContext {
+            slug: "thread-main".into(),
+            scope: WorktreeScope::Thread,
+            git_policy: GitPolicy::BranchAuto,
+            repo_branch: Some("main".into()),
+            snapshot_from_worktree: None,
+        };
+        let branch_pkt = assemble_packet_with_context(
+            &role,
+            None,
+            "Checkpoint",
+            &[],
+            &HashMap::new(),
+            0,
+            Some(&branch_wt),
+        );
+        assert!(branch_pkt.system_prompt.contains("branch `args0/thread-main`"));
+
+        let scratch_wt = WorktreeContext {
+            slug: "scratch-deadbeef".into(),
+            scope: WorktreeScope::Thread,
+            git_policy: GitPolicy::Scratch,
+            repo_branch: Some("main".into()),
+            snapshot_from_worktree: Some("thread-main".into()),
+        };
+        let scratch_pkt = assemble_packet_with_context(
+            &role,
+            None,
+            "Verify #1",
+            &[],
+            &HashMap::new(),
+            0,
+            Some(&scratch_wt),
+        );
+        assert!(scratch_pkt.system_prompt.contains("ephemeral scratch snapshot `scratch-deadbeef` copied from worktree `thread-main`"));
+
+        let ws_wt = WorktreeContext {
+            slug: "workspace-repo".into(),
+            scope: WorktreeScope::Thread,
+            git_policy: GitPolicy::WorkspaceRepo,
+            repo_branch: Some("main".into()),
+            snapshot_from_worktree: None,
+        };
+        let ws_pkt = assemble_packet_with_context(
+            &role,
+            None,
+            "Explore",
+            &[],
+            &HashMap::new(),
+            0,
+            Some(&ws_wt),
+        );
+        assert!(ws_pkt.system_prompt.contains("separate managed workspace repository `workspace-repo`"));
     }
 }

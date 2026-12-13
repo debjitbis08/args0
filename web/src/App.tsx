@@ -46,6 +46,7 @@ import {
   type SessionMode,
   type ToolCallState,
   type WorktreeInfo,
+  type WorktreeScope,
 } from "./types";
 
 type WorkspaceTab =
@@ -75,7 +76,9 @@ export default function App() {
   const [connected, setConnected] = createSignal(false);
   const [project, setProject] = createSignal("args0");
   const [gitPolicy, setGitPolicy] = createSignal("review-gated");
+  const [worktreeScope, setWorktreeScope] = createSignal<WorktreeScope>("thread");
   const [defaultRole, setDefaultRole] = createSignal("Proposer");
+  const [verifyRole, setVerifyRole] = createSignal("");
   const [configPath, setConfigPath] = createSignal("");
   const [roles, setRoles] = createSignal<Role[]>([]);
   const [acp, setAcp] = createSignal<AcpAvailability>({
@@ -506,7 +509,11 @@ export default function App() {
         case "snapshot":
           setProject(data.project);
           setGitPolicy(data.git_policy);
+          if (data.worktree_scope === "thread" || data.worktree_scope === "role") {
+            setWorktreeScope(data.worktree_scope);
+          }
           if (data.default_role) setDefaultRole(data.default_role);
+          if (typeof data.verify_role === "string") setVerifyRole(data.verify_role);
           if (data.config_path) setConfigPath(data.config_path);
           setRoles(data.roles ?? []);
           setAcp(data.acp ?? { agy: false, claude_code: false, codex: false });
@@ -613,6 +620,12 @@ export default function App() {
           }
           if (data.default_role) {
             setDefaultRole(data.default_role);
+          }
+          if (typeof data.verify_role === "string") {
+            setVerifyRole(data.verify_role);
+          }
+          if (data.worktree_scope === "thread" || data.worktree_scope === "role") {
+            setWorktreeScope(data.worktree_scope);
           }
           showNotice("Roles updated");
           break;
@@ -1040,11 +1053,40 @@ export default function App() {
     });
   };
 
-  const saveRoles = async (nextRoles: Role[], nextDefault: string) => {
+  const resolvedVerifyRole = createMemo(() => {
+    const list = roles();
+    const wanted = verifyRole().trim();
+    if (wanted) {
+      const match = list.find(
+        (r) => r.name.toLowerCase() === wanted.toLowerCase()
+      );
+      if (match) return match.name;
+    }
+    const reviewer = list.find((r) => r.role_class === "reviewer");
+    if (reviewer) return reviewer.name;
+    const verdictRole = list.find((r) => r.want_verdict);
+    if (verdictRole) return verdictRole.name;
+    const def = list.find(
+      (r) => r.name.toLowerCase() === defaultRole().toLowerCase()
+    );
+    return def?.name ?? list[0]?.name ?? "Referee";
+  });
+
+  const saveRoles = async (
+    nextRoles: Role[],
+    nextDefault: string,
+    nextVerify: string,
+    nextScope: WorktreeScope
+  ) => {
     const res = await fetch("/api/roles", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ roles: nextRoles, default_role: nextDefault }),
+      body: JSON.stringify({
+        roles: nextRoles,
+        default_role: nextDefault,
+        verify_role: nextVerify,
+        worktree_scope: nextScope,
+      }),
     });
     if (!res.ok) {
       throw new Error((await res.text()) || `HTTP ${res.status}`);
@@ -1052,6 +1094,16 @@ export default function App() {
     const data = await res.json();
     setRoles(data.roles);
     setDefaultRole(data.default_role);
+    if (typeof data.verify_role === "string") {
+      setVerifyRole(data.verify_role);
+    } else {
+      setVerifyRole(nextVerify);
+    }
+    if (data.worktree_scope === "thread" || data.worktree_scope === "role") {
+      setWorktreeScope(data.worktree_scope);
+    } else {
+      setWorktreeScope(nextScope);
+    }
     if (data.config_path) setConfigPath(data.config_path);
   };
 
@@ -1654,18 +1706,30 @@ export default function App() {
             >
               <div class="side-wt-list">
                 <For each={worktrees()}>
-                  {(wt) => (
-                    <button
-                      type="button"
-                      class="side-wt-item side-wt-btn"
-                      onClick={() => openWorktreeInReview(wt.slug)}
-                    >
-                      <span class="wt-slug">{wt.slug}</span>
-                      <span class="muted">
-                        {wt.head ?? "?"} · {wt.dirty_files} dirty
-                      </span>
-                    </button>
-                  )}
+                  {(wt) => {
+                    const isActiveThread = () =>
+                      wt.slug === `thread-${activeConversationId()}`;
+                    return (
+                      <button
+                        type="button"
+                        class={`side-wt-item side-wt-btn ${
+                          isActiveThread() ? "active-wt" : ""
+                        }`}
+                        onClick={() => openWorktreeInReview(wt.slug)}
+                      >
+                        <span class="wt-slug">{wt.slug}</span>
+                        <span class="muted">
+                          {wt.head ?? "?"} · {wt.dirty_files}d
+                          {(wt.ahead_of_repo_head ?? 0) > 0
+                            ? ` · +${wt.ahead_of_repo_head}`
+                            : ""}
+                          {(wt.behind_repo_head ?? 0) > 0
+                            ? ` · ↓${wt.behind_repo_head}`
+                            : ""}
+                        </span>
+                      </button>
+                    );
+                  }}
                 </For>
               </div>
             </Show>
@@ -1842,8 +1906,8 @@ export default function App() {
                       <h3>No dispatches yet</h3>
                       <p>
                         Cite specific items with <code>#ID</code> and route to{" "}
-                        <code>@Proposer</code>, <code>@Runner</code>, or cold{" "}
-                        <code>@Referee</code>.
+                        <code>@{defaultRole()}</code>, <code>@Runner</code>, or
+                        cold <code>@{resolvedVerifyRole()}</code>.
                       </p>
                     </div>
                   }
@@ -2165,9 +2229,13 @@ export default function App() {
                             <button
                               type="button"
                               class="link-btn"
-                              onClick={() => askReferee(`@Referee verify #${m.id}`)}
+                              onClick={() =>
+                                askReferee(
+                                  `@${resolvedVerifyRole()} verify #${m.id}`
+                                )
+                              }
                             >
-                              Verify (@Referee)
+                              Verify (@{resolvedVerifyRole()})
                             </button>
                           </Show>
                           <button
@@ -2410,6 +2478,7 @@ export default function App() {
                 navToken={filesNavToken()}
                 worktreesTick={worktreesTick()}
                 defaultRole={defaultRole()}
+                verifyRole={resolvedVerifyRole()}
                 onCitePath={(path) => {
                   selectWorkspaceTab("stream");
                   insertToken(`\`${path}\``);
@@ -2436,6 +2505,7 @@ export default function App() {
               initialFileTarget={reviewFileTarget()}
               initialWorktreeSlug={reviewWorktreeSlug()}
               navToken={reviewNavToken()}
+              verifyRole={resolvedVerifyRole()}
               onSelectDiff={(id) => void openDiff(id)}
               onRefresh={() => void refreshReviewData(false)}
               onAskReferee={askReferee}
@@ -2469,6 +2539,7 @@ export default function App() {
               initialNode={kernelNodeTarget()}
               nodeSelectToken={kernelNodeToken()}
               statusEvent={kernelStatusEvent()}
+              verifyRole={resolvedVerifyRole()}
               onCiteId={(id) => {
                 selectWorkspaceTab("stream");
                 insertToken(`#${id}`);
@@ -2488,6 +2559,7 @@ export default function App() {
               artifactsTick={artifactsTick()}
               backupsTick={backupsTick()}
               backupStatusEvent={backupStatusEvent()}
+              verifyRole={resolvedVerifyRole()}
               onAskReferee={askReferee}
             />
           </Show>
@@ -2499,6 +2571,8 @@ export default function App() {
               onBack={closeSettings}
               roles={roles()}
               defaultRole={defaultRole()}
+              verifyRole={resolvedVerifyRole()}
+              worktreeScope={worktreeScope()}
               configPath={configPath()}
               catalogs={catalogs()}
               runners={runners()}

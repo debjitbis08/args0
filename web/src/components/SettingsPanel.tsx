@@ -6,6 +6,7 @@ import type {
   ProviderCatalog,
   Role,
   RunnerNodeView,
+  WorktreeScope,
 } from "../types";
 import AgentsPanel from "./AgentsPanel";
 import BrandLogo from "./BrandLogo";
@@ -35,12 +36,19 @@ export default function SettingsPanel(props: {
   // RoleStudio props
   roles: Role[];
   defaultRole: string;
+  verifyRole: string;
+  worktreeScope: WorktreeScope;
   configPath: string;
   catalogs: ProviderCatalog[];
   runners: RunnerNodeView[];
   delegationConfig: DelegationConfig | null;
   mcpConfig: McpBridgeConfig | null;
-  onSaveRoles: (roles: Role[], defaultRole: string) => Promise<void>;
+  onSaveRoles: (
+    roles: Role[],
+    defaultRole: string,
+    verifyRole: string,
+    worktreeScope: WorktreeScope
+  ) => Promise<void>;
   onSaveDelegationConfig: (
     delegation: DelegationConfig,
     mcp: McpBridgeConfig
@@ -256,6 +264,8 @@ export default function SettingsPanel(props: {
           <RoleStudio
             roles={props.roles}
             defaultRole={props.defaultRole}
+            verifyRole={props.verifyRole}
+            worktreeScope={props.worktreeScope}
             configPath={props.configPath}
             catalogs={props.catalogs}
             runners={props.runners}
