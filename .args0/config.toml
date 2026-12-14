@@ -1,0 +1,155 @@
+project_name = "args0"
+profile = "dev"
+default_role = "AltCoder"
+verify_role = "Reviewer"
+git_policy = "review-gated"
+worktree_scope = "thread"
+context_files = []
+allowed_paths = []
+ignore_paths = [
+    ".args0/state.db*",
+    ".env",
+    ".env.*",
+    "*.log",
+]
+runners = []
+
+[worktree]
+symlink_paths = ["web/node_modules"]
+copy_paths = []
+
+[worktree.env]
+CARGO_TARGET_DIR = "${DATA_DIR}/cache/cargo-target"
+
+[acp]
+auto_approve_permissions = false
+
+[acp.agy]
+program = "agy"
+args = ["acp"]
+
+[acp.agy.env]
+
+[acp.claude_code]
+program = "/home/debjit/.local/share/args0/agents/claude-acp/0.117.1/claude-agent-acp"
+args = []
+
+[acp.claude_code.env]
+
+[acp.codex]
+program = "/home/debjit/.local/share/args0/agents/codex-acp/2.14.1/node_modules/.bin/codex-acp"
+args = []
+
+[acp.codex.env]
+
+[acp.custom]
+
+[kernel]
+enabled = false
+kind = "python-cow"
+timeout_secs = 60
+
+[optimizer]
+max_thread_turns = 24
+thread_step = 12
+max_tool_output_chars = 4000
+max_packet_chars = 0
+enable_ref_dedup = true
+enable_session_ref_dedup = true
+enable_diff_compaction = true
+enable_tool_compaction = true
+diff_context_lines = 3
+external_plugin_timeout_ms = 5000
+external_plugin_fail_open = true
+budget_warn_pct = 80
+
+[optimizer.external_plugin_env]
+
+[optimizer.pricing]
+
+[artifacts]
+enabled = false
+
+[backup]
+interval_hours = 24
+keep_snapshots = 14
+
+[delegation]
+policy = "approval-gated"
+max_depth = 3
+max_chain_runs = 8
+detect_cycles = true
+
+[mcp]
+enabled = true
+transport = "stdio"
+
+[[roles]]
+name = "Coder"
+provider = "claude-code"
+model = "opus"
+thinking_level = "medium"
+agent_mode = "auto"
+role_class = "worker"
+default_mode = "continue"
+git_policy = "review-gated"
+kernel_access = false
+want_verdict = false
+can_record = false
+can_search_records = true
+can_delegate = true
+standing_discipline = "Implement clean, idiomatic changes in the shared thread worktree. Write or update tests, run build/test checks before finishing, never relax tests or assertions, and never commit or push directly to main."
+
+[roles.acp_config]
+
+[[roles]]
+name = "Planner"
+provider = "agy"
+model = "gemini-4-neon"
+thinking_level = "medium"
+agent_mode = "auto"
+role_class = "worker"
+default_mode = "continue"
+git_policy = "review-gated"
+kernel_access = false
+want_verdict = false
+can_record = true
+can_search_records = true
+can_delegate = true
+standing_discipline = "Inspect the codebase carefully, clarify ambiguous tradeoffs with ask_user, produce concrete implementation specs and architecture decisions (#IDs), and delegate focused implementation tasks to @Coder."
+
+[roles.acp_config]
+
+[[roles]]
+name = "Reviewer"
+provider = "codex"
+model = "gpt-6.3-astra"
+role_class = "reviewer"
+default_mode = "continue"
+git_policy = "scratch"
+kernel_access = false
+want_verdict = true
+verdict_schema = "code-review"
+can_record = true
+can_search_records = false
+can_delegate = true
+standing_discipline = "Act as a cold, independent senior code reviewer in the isolated scratch snapshot. Inspect referenced specs and diffs, run tests/checks when possible, check correctness, security, edge cases, and test coverage, and end with a structured code-review verdict."
+
+[roles.acp_config]
+
+[[roles]]
+name = "AltCoder"
+provider = "agy"
+model = "gemini-pro-orchestrator-neon"
+agent_mode = "auto"
+role_class = "worker"
+default_mode = "continue"
+git_policy = "review-gated"
+kernel_access = false
+want_verdict = false
+can_record = true
+can_search_records = true
+can_delegate = true
+standing_discipline = ""
+
+[roles.acp_config]
