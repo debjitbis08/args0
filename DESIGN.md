@@ -45,9 +45,17 @@ It combines:
 └────────────────────────────────────────────────────────────────────┘
 ```
 
-### Cross-Machine Model
-- **Phase 1 (v1):** Single-hub daemon (`args0 serve --project ../sri --bind 0.0.0.0:7420`) accessed securely over Tailscale/LAN from any laptop or phone via the installed SolidJS PWA.
-- **Phase 2:** Pluggable `RunnerNode` trait so compute-heavy worktrees, GPU experiments, or remote kernels can execute on a second machine while reporting back to the same hub.
+### Cross-Machine & Deployment Model
+`args0` uses a single **Hub (Control Plane) + Outbound Execution Node** protocol that supports three first-class deployment modes with zero lock-in:
+
+1. **Offline / Local Solo (`args0 serve --local`):** Single binary running Hub + embedded `local` node on `127.0.0.1:7420`. Zero account required, zero cloud calls, works completely offline; also accessible over Tailscale/LAN or a user's own tunnel.
+2. **Self-Hosted Hub (`args0 hub` + `args0 node --hub <url>`):** Users deploy one open-source Hub on their own workstation, home server, or VPS; worker machines (laptop, GPU server) dial **outbound** over WSS/TLS (no inbound ports or VPN required on worker nodes).
+3. **Hosted Control Plane (Optional Cloud Hub, e.g., `app.args0.dev`):** Zero-config Claude Code / Antigravity-style UX—run `args0 login` (OAuth Device Flow) + `args0 up` on any machine and manage all projects from one phone PWA with synced **3-tier settings** (User-Global / Machine-Local / Repo-Local), **cross-project numeric analytics rollups**, and **Web Push notifications**.
+
+**Non-Negotiable Invariants (see [SECURITY.md](SECURITY.md)):**
+- **Local-first execution:** Code, Git worktrees, ACP CLIs (`agy`, `claude-code`, `codex`), and Python kernels always execute on the user's machines—never in the cloud.
+- **End-to-End Encryption (`SEC-8`):** All relayed prompts, diffs, file contents, tool outputs, and ledger payloads are E2EE between the user's phone/browser and `args0` nodes; any hosted or self-hosted Control Plane is cryptographically blind to repository contents.
+- **Pluggable `RunnerNode` foundation:** Extends the existing `RunnerNode` trait (`crates/args0-server/src/runner/`) from single-project remote execution to multi-repo outbound nodes.
 
 ---
 
