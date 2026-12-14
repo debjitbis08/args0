@@ -2,9 +2,11 @@ import { render } from "solid-js/web";
 import "katex/dist/katex.min.css";
 import App from "./App";
 import { initTheme } from "./themes";
+import { captureApiTokenFromUrl } from "./utils/apiAuth";
 import "./styles.css";
 
 initTheme();
+captureApiTokenFromUrl();
 
 if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
   const hadController = Boolean(navigator.serviceWorker.controller);

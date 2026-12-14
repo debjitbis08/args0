@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use args0_core::checks::{CheckRun, CheckStatus};
 use args0_core::config::OptimizerConfig;
 use args0_core::models::{Conversation, Message, MessageKind, TokenUsage, Turn, Verdict};
 use args0_core::optimizer::{OptimizationReport, StageMetric};
@@ -248,6 +249,27 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_token_ledger_created ON token_ledger(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_token_ledger_role ON token_ledger(role);
+
+            CREATE TABLE IF NOT EXISTS check_runs (
+                id TEXT PRIMARY KEY,
+                worktree TEXT NOT NULL,
+                name TEXT NOT NULL,
+                cmd TEXT NOT NULL,
+                required INTEGER NOT NULL DEFAULT 1,
+                tree_sha TEXT,
+                status TEXT NOT NULL,
+                exit_code INTEGER,
+                created_at INTEGER NOT NULL,
+                started_at INTEGER,
+                finished_at INTEGER,
+                duration_ms INTEGER,
+                output TEXT NOT NULL DEFAULT '',
+                output_truncated INTEGER NOT NULL DEFAULT 0,
+                triggered_by TEXT NOT NULL DEFAULT '',
+                error TEXT,
+                spec_fingerprint TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_check_runs_wt_name ON check_runs(worktree, name, created_at DESC);
             ",
         )?;
 
@@ -255,6 +277,7 @@ impl Store {
         Self::ensure_delegation_columns(&conn)?;
         Self::ensure_fts_schema(&conn)?;
         Self::ensure_token_ledger_backfill(&conn)?;
+        Self::ensure_check_run_columns(&conn)?;
 
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -1942,6 +1965,163 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     })
 }
 
+const CHECK_RUN_COLUMNS: &str = "id, worktree, name, cmd, required, tree_sha, status, exit_code, created_at, started_at, finished_at, duration_ms, output, output_truncated, triggered_by, error, spec_fingerprint";
+
+fn row_to_check_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<CheckRun> {
+    let status_raw: String = r.get(6)?;
+    Ok(CheckRun {
+        id: r.get(0)?,
+        worktree: r.get(1)?,
+        name: r.get(2)?,
+        cmd: r.get(3)?,
+        required: r.get::<_, i64>(4)? != 0,
+        tree_sha: r.get(5)?,
+        status: CheckStatus::parse(&status_raw).unwrap_or(CheckStatus::Error),
+        exit_code: r.get::<_, Option<i64>>(7)?.map(|c| c as i32),
+        created_at: r.get(8)?,
+        started_at: r.get(9)?,
+        finished_at: r.get(10)?,
+        duration_ms: r.get::<_, Option<i64>>(11)?.map(|d| d.max(0) as u64),
+        output: r.get(12)?,
+        output_truncated: r.get::<_, i64>(13)? != 0,
+        triggered_by: r.get(14)?,
+        error: r.get(15)?,
+        spec_fingerprint: r.get(16)?,
+    })
+}
+
+impl Store {
+    fn ensure_check_run_columns(conn: &Connection) -> Result<()> {
+        let mut cols = Vec::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(check_runs)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in rows {
+                cols.push(col?);
+            }
+        }
+        if !cols.iter().any(|c| c == "spec_fingerprint") {
+            conn.execute("ALTER TABLE check_runs ADD COLUMN spec_fingerprint TEXT", [])?;
+        }
+        Ok(())
+    }
+
+    /// Marks check runs left `queued`/`running` by a previous hub process as interrupted errors.
+    ///
+    /// Must only be called by the process that owns check execution (hub `serve` startup):
+    /// secondary opens (backup/optimizer CLI commands, tests) would otherwise clobber checks
+    /// that a live hub is still running.
+    pub fn fail_interrupted_check_runs(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "UPDATE check_runs
+             SET status = 'error',
+                 error = COALESCE(error, 'interrupted: args0 server restarted while the check was active'),
+                 finished_at = COALESCE(finished_at, started_at, created_at)
+             WHERE status IN ('queued', 'running')",
+            [],
+        )?)
+    }
+
+    /// Inserts or fully replaces a check run row.
+    pub fn upsert_check_run(&self, run: &CheckRun) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO check_runs (id, worktree, name, cmd, required, tree_sha, status, exit_code, created_at, started_at, finished_at, duration_ms, output, output_truncated, triggered_by, error, spec_fingerprint)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(id) DO UPDATE SET
+                worktree = excluded.worktree,
+                name = excluded.name,
+                cmd = excluded.cmd,
+                required = excluded.required,
+                tree_sha = excluded.tree_sha,
+                status = excluded.status,
+                exit_code = excluded.exit_code,
+                created_at = excluded.created_at,
+                started_at = excluded.started_at,
+                finished_at = excluded.finished_at,
+                duration_ms = excluded.duration_ms,
+                output = excluded.output,
+                output_truncated = excluded.output_truncated,
+                triggered_by = excluded.triggered_by,
+                error = excluded.error,
+                spec_fingerprint = excluded.spec_fingerprint",
+            params![
+                run.id,
+                run.worktree,
+                run.name,
+                run.cmd,
+                run.required as i64,
+                run.tree_sha,
+                run.status.as_str(),
+                run.exit_code.map(i64::from),
+                run.created_at,
+                run.started_at,
+                run.finished_at,
+                run.duration_ms.map(|d| d.min(i64::MAX as u64) as i64),
+                run.output,
+                run.output_truncated as i64,
+                run.triggered_by,
+                run.error,
+                run.spec_fingerprint,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_check_run(&self, id: &str) -> Result<Option<CheckRun>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!("SELECT {CHECK_RUN_COLUMNS} FROM check_runs WHERE id = ?1");
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query_map(params![id], row_to_check_run)?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// Latest run per check name for a worktree (output omitted for compact listing).
+    pub fn latest_check_runs(&self, worktree: &str) -> Result<Vec<CheckRun>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT {CHECK_RUN_COLUMNS} FROM (
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY name ORDER BY created_at DESC, rowid DESC) AS rn
+                FROM check_runs WHERE worktree = ?1
+             ) WHERE rn = 1 ORDER BY name"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![worktree], row_to_check_run)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().map(|r| r.without_output()).collect())
+    }
+
+    /// Recent runs for a worktree (optionally a single check), newest first, output omitted.
+    pub fn list_check_runs(
+        &self,
+        worktree: &str,
+        name: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CheckRun>> {
+        let conn = self.conn.lock().unwrap();
+        let limit = if limit == 0 { 50 } else { limit.min(500) } as i64;
+        let sql = format!(
+            "SELECT {CHECK_RUN_COLUMNS} FROM check_runs
+             WHERE worktree = ?1 AND (?2 IS NULL OR name = ?2)
+             ORDER BY created_at DESC, rowid DESC LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![worktree, name, limit], row_to_check_run)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().map(|r| r.without_output()).collect())
+    }
+
+    /// Deletes all recorded check runs for a removed worktree.
+    pub fn delete_check_runs_for_worktree(&self, worktree: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("DELETE FROM check_runs WHERE worktree = ?1", params![worktree])?)
+    }
+}
+
+
 /// Converts arbitrary user input into a crash-proof FTS5 MATCH query.
 pub fn build_safe_fts_query(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -2812,6 +2992,128 @@ mod tests {
         assert_eq!(store.get_conversation(&c1.id).unwrap().unwrap().group_name, None);
         assert_eq!(store.get_conversation(&c2.id).unwrap().unwrap().group_name, None);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn check_runs_upsert_latest_and_interrupt_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "args0-store-checks-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        let mk = |id: &str, name: &str, status: CheckStatus, created_at: i64| CheckRun {
+            id: id.into(),
+            worktree: "thread-a".into(),
+            name: name.into(),
+            cmd: "cargo test".into(),
+            required: true,
+            tree_sha: Some("abc".into()),
+            status,
+            exit_code: None,
+            created_at,
+            started_at: Some(created_at),
+            finished_at: None,
+            duration_ms: None,
+            output: "full log".into(),
+            output_truncated: false,
+            triggered_by: "user".into(),
+            spec_fingerprint: Some("fp1".into()),
+            error: None,
+        };
+        {
+            let store = Store::open(&db_path).unwrap();
+            store.upsert_check_run(&mk("r1", "test", CheckStatus::Failed, 10)).unwrap();
+            let mut r2 = mk("r2", "test", CheckStatus::Running, 20);
+            store.upsert_check_run(&r2).unwrap();
+            store.upsert_check_run(&mk("r3", "build", CheckStatus::Queued, 15)).unwrap();
+            let mut other = mk("r4", "test", CheckStatus::Passed, 30);
+            other.worktree = "thread-b".into();
+            store.upsert_check_run(&other).unwrap();
+
+            let latest = store.latest_check_runs("thread-a").unwrap();
+            assert_eq!(latest.len(), 2);
+            assert_eq!(latest[0].name, "build");
+            assert_eq!(latest[1].id, "r2");
+            assert!(latest[1].output.is_empty());
+
+            r2.status = CheckStatus::Passed;
+            r2.exit_code = Some(0);
+            r2.duration_ms = Some(1234);
+            r2.finished_at = Some(25);
+            store.upsert_check_run(&r2).unwrap();
+            let got = store.get_check_run("r2").unwrap().unwrap();
+            assert_eq!(got.status, CheckStatus::Passed);
+            assert_eq!(got.exit_code, Some(0));
+            assert_eq!(got.duration_ms, Some(1234));
+            assert_eq!(got.output, "full log");
+
+            // Opening a second connection while runs are active leaves them alone.
+            let second = Store::open(&db_path).unwrap();
+            assert_eq!(second.get_check_run("r3").unwrap().unwrap().status, CheckStatus::Queued);
+            drop(second);
+
+            let hist = store.list_check_runs("thread-a", Some("test"), 10).unwrap();
+            assert_eq!(hist.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["r2", "r1"]);
+            assert!(store.get_check_run("missing").unwrap().is_none());
+        }
+
+        // A secondary open (e.g. `args0 backup` while the hub runs) must not touch live runs.
+        let store = Store::open(&db_path).unwrap();
+        let r3 = store.get_check_run("r3").unwrap().unwrap();
+        assert_eq!(r3.status, CheckStatus::Queued);
+        assert_eq!(r3.spec_fingerprint.as_deref(), Some("fp1"));
+
+        // Hub startup recovery fails the still-queued run; terminal runs untouched.
+        assert_eq!(store.fail_interrupted_check_runs().unwrap(), 1);
+        let r3 = store.get_check_run("r3").unwrap().unwrap();
+        assert_eq!(r3.status, CheckStatus::Error);
+        assert!(r3.error.unwrap().contains("interrupted"));
+        assert_eq!(store.get_check_run("r2").unwrap().unwrap().status, CheckStatus::Passed);
+        assert_eq!(store.delete_check_runs_for_worktree("thread-a").unwrap(), 3);
+        assert!(store.latest_check_runs("thread-a").unwrap().is_empty());
+        assert_eq!(store.latest_check_runs("thread-b").unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod check_run_migration_tests {
+    use super::*;
+
+    #[test]
+    fn adds_spec_fingerprint_column_to_pre_fingerprint_table() {
+        let dir = std::env::temp_dir().join(format!(
+            "args0-store-chkmig-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE check_runs (
+                    id TEXT PRIMARY KEY, worktree TEXT NOT NULL, name TEXT NOT NULL, cmd TEXT NOT NULL,
+                    required INTEGER NOT NULL DEFAULT 1, tree_sha TEXT, status TEXT NOT NULL,
+                    exit_code INTEGER, created_at INTEGER NOT NULL, started_at INTEGER,
+                    finished_at INTEGER, duration_ms INTEGER, output TEXT NOT NULL DEFAULT '',
+                    output_truncated INTEGER NOT NULL DEFAULT 0, triggered_by TEXT NOT NULL DEFAULT '',
+                    error TEXT
+                 );
+                 INSERT INTO check_runs (id, worktree, name, cmd, status, created_at)
+                 VALUES ('old', 'thread-a', 'test', 'x', 'passed', 1);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let old = store.get_check_run("old").unwrap().unwrap();
+        assert_eq!(old.status, CheckStatus::Passed);
+        assert!(old.spec_fingerprint.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

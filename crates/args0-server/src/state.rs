@@ -1,4 +1,5 @@
 use crate::backup::BackupManager;
+use crate::checks::CheckManager;
 use crate::kernel::KernelManager;
 use crate::mcp::McpBridgeHub;
 use crate::runner::RunnerManager;
@@ -447,6 +448,9 @@ pub struct HubServices {
     pub kernel: Arc<KernelManager>,
     pub backups: Arc<BackupManager>,
     pub runners: Arc<RunnerManager>,
+    pub checks: Arc<CheckManager>,
+    pub api_token: Arc<String>,
+    pub allowed_origins: Arc<Vec<String>>,
     pub mcp_weak: Weak<McpBridgeHub>,
 }
 
@@ -474,9 +478,21 @@ impl HubServices {
             kernel: Arc::clone(&self.kernel),
             backups: Arc::clone(&self.backups),
             runners: Arc::clone(&self.runners),
+            checks: Arc::clone(&self.checks),
+            api_token: Arc::clone(&self.api_token),
+            allowed_origins: Arc::clone(&self.allowed_origins),
             mcp,
         })
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn generate_api_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 #[derive(Clone)]
@@ -501,16 +517,40 @@ pub struct AppState {
     pub kernel: Arc<KernelManager>,
     pub backups: Arc<BackupManager>,
     pub runners: Arc<RunnerManager>,
+    pub checks: Arc<CheckManager>,
+    pub api_token: Arc<String>,
+    pub allowed_origins: Arc<Vec<String>>,
     pub mcp: Arc<McpBridgeHub>,
 }
 
 impl AppState {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         project_root: PathBuf,
         config: ProjectConfig,
         store: Store,
         blobs: BlobStore,
         worktrees: WorktreeManager,
+    ) -> Self {
+        Self::new_with_security(
+            project_root,
+            config,
+            store,
+            blobs,
+            worktrees,
+            generate_api_token(),
+            Vec::new(),
+        )
+    }
+
+    pub fn new_with_security(
+        project_root: PathBuf,
+        config: ProjectConfig,
+        store: Store,
+        blobs: BlobStore,
+        worktrees: WorktreeManager,
+        api_token: String,
+        allowed_origins: Vec<String>,
     ) -> Self {
         let data_dir = store
             .db_path()
@@ -550,6 +590,8 @@ impl AppState {
         let mcp = McpBridgeHub::new_hub();
         let sessions = Arc::new(SessionPool::with_mcp(Arc::downgrade(&mcp)));
         let worktree_locks = Arc::new(WorktreeLockPool::default());
+        let api_token = Arc::new(api_token);
+        let allowed_origins = Arc::new(allowed_origins);
         let state = Self {
             project_root,
             data_dir,
@@ -571,6 +613,9 @@ impl AppState {
             kernel: Arc::new(KernelManager::new()),
             backups: Arc::new(BackupManager::new()),
             runners,
+            checks: Arc::new(CheckManager::new()),
+            api_token: Arc::clone(&api_token),
+            allowed_origins: Arc::clone(&allowed_origins),
             mcp,
         };
         let services = HubServices {
@@ -594,10 +639,17 @@ impl AppState {
             kernel: Arc::clone(&state.kernel),
             backups: Arc::clone(&state.backups),
             runners: Arc::clone(&state.runners),
+            checks: Arc::clone(&state.checks),
+            api_token,
+            allowed_origins,
             mcp_weak: Arc::downgrade(&state.mcp),
         };
         state.mcp.attach_hub_services(services);
         state
+    }
+
+    pub fn api_token(&self) -> &str {
+        self.api_token.as_str()
     }
 
     pub fn artifact_cas_dir(&self) -> PathBuf {

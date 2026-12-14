@@ -22,6 +22,13 @@ import SettingsPanel, { type SettingsSection } from "./components/SettingsPanel"
 import VaultPanel from "./components/VaultPanel";
 import VerdictCard from "./components/VerdictCard";
 import { resolveMessageDisplay } from "./utils/markdown";
+import { emitServerEvent } from "./utils/serverEvents";
+import { conversationOwningWorktree } from "./utils/worktreeOwner";
+import {
+  buildWsAuthMessage,
+  getApiToken,
+  onApiTokenChange,
+} from "./utils/apiAuth";
 import {
   formatProvider,
   type AcpAvailability,
@@ -646,13 +653,20 @@ export default function App() {
   const connect = () => {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     ws = new WebSocket(`${proto}//${location.host}/ws`);
-    ws.onopen = () => setConnected(true);
+    ws.onopen = () => {
+      setConnected(true);
+      const tok = getApiToken();
+      if (tok && ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(buildWsAuthMessage(tok));
+      }
+    };
     ws.onclose = () => {
       setConnected(false);
       setTimeout(connect, 2000);
     };
     ws.onmessage = (evt) => {
       const data = JSON.parse(evt.data);
+      emitServerEvent(data);
       switch (data.type) {
         case "snapshot":
           setProject(data.project);
@@ -1083,8 +1097,15 @@ export default function App() {
     };
   };
 
+  let stopTokenSync: (() => void) | undefined;
+
   onMount(() => {
     connect();
+    stopTokenSync = onApiTokenChange((token) => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(buildWsAuthMessage(token));
+      }
+    });
     if (typeof window !== "undefined") {
       const mql = window.matchMedia("(min-width: 1280px)");
       setIsWideDesktop(mql.matches);
@@ -1113,6 +1134,7 @@ export default function App() {
     }
   });
   onCleanup(() => {
+    stopTokenSync?.();
     stopInspectorResize?.();
     cancelPendingScroll();
     ws?.close();
@@ -1164,6 +1186,57 @@ export default function App() {
       setDraft("");
       scheduleScrollToBottom(true);
     }
+  };
+
+  /**
+   * Dispatches review comments to the conversation that owns the reviewed worktree, so the
+   * coder runs in that worktree. Falls back to prefilling the composer when the owner can't
+   * be determined or the socket is offline.
+   */
+  const dispatchPromptNow = (
+    content: string,
+    target: { conversationId?: string | null; worktree?: string | null } = {}
+  ) => {
+    const trimmed = content.trim();
+    if (!trimmed) return;
+    const targetConv =
+      target.conversationId ||
+      (target.worktree
+        ? conversationOwningWorktree(target.worktree, conversations(), defaultRole())
+        : null);
+    const placeInComposer = (why: string) => {
+      setDraft(trimmed);
+      setModeOverride("auto");
+      showNotice(why);
+      selectWorkspaceTab("stream");
+    };
+    if (!targetConv) {
+      placeInComposer(
+        `Couldn't find the thread that owns ${target.worktree ?? "this diff"} — review comments placed in the composer`
+      );
+      return;
+    }
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      placeInComposer("Not connected — review comments placed in the composer");
+      return;
+    }
+    const sent = sendWs({
+      type: "dispatch",
+      conversation_id: targetConv,
+      content: trimmed,
+    });
+    if (!sent) {
+      placeInComposer("Not connected — review comments placed in the composer");
+      return;
+    }
+    if (targetConv !== activeConversationId()) {
+      void switchConversation(targetConv);
+      showNotice(`Sent review comments to thread ${targetConv}`);
+    } else {
+      showNotice("Sent review comments to the thread");
+      scheduleScrollToBottom(true);
+    }
+    selectWorkspaceTab("stream");
   };
 
   const cancelRun = (runId: string) => {
@@ -3027,6 +3100,7 @@ export default function App() {
                 setModeOverride("auto");
                 selectWorkspaceTab("stream");
               }}
+              onSendToRole={dispatchPromptNow}
               onCiteId={(id) => {
                 selectWorkspaceTab("stream");
                 insertToken(`#${id}`);

@@ -1,5 +1,6 @@
 mod api;
 mod backup;
+mod checks;
 mod delegation;
 mod dispatch;
 mod kernel;
@@ -75,6 +76,12 @@ enum Commands {
         bind: SocketAddr,
         #[arg(long)]
         web_dist: Option<PathBuf>,
+        #[arg(long)]
+        auth_token: Option<String>,
+        #[arg(long)]
+        auth_token_env: Option<String>,
+        #[arg(long = "allow-origin")]
+        allow_origins: Vec<String>,
     },
     /// Create, list, verify, or restore hot, zstd-compressed SQLite backup snapshots.
     Backup {
@@ -313,18 +320,318 @@ async fn main() -> Result<()> {
             project,
             bind,
             web_dist,
+            auth_token,
+            auth_token_env,
+            allow_origins,
         } => {
-            run_server(project, bind, web_dist).await?;
+            run_server(project, bind, web_dist, auth_token, auth_token_env, allow_origins).await?;
         }
     }
 
     Ok(())
 }
 
-async fn run_server(project_root: PathBuf, bind: SocketAddr, web_dist: Option<PathBuf>) -> Result<()> {
+enum ExistingApiToken {
+    Missing,
+    Empty,
+    Present(String),
+}
+
+fn read_existing_api_token(token_path: &std::path::Path) -> Result<ExistingApiToken> {
+    use std::io::Read;
+
+    let link_meta = match std::fs::symlink_metadata(token_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ExistingApiToken::Missing);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if !link_meta.file_type().is_file() {
+        bail!(
+            "API token file {} must be a regular file",
+            token_path.display()
+        );
+    }
+    let mut file = std::fs::File::open(token_path)?;
+    let file_meta = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if !file_meta.is_file() {
+            bail!(
+                "API token file {} must be a regular file",
+                token_path.display()
+            );
+        }
+        if file_meta.dev() != link_meta.dev() || file_meta.ino() != link_meta.ino() {
+            let refreshed = std::fs::symlink_metadata(token_path)?;
+            if !refreshed.file_type().is_file() {
+                bail!(
+                    "API token file {} must be a regular file",
+                    token_path.display()
+                );
+            }
+            if file_meta.dev() != refreshed.dev() || file_meta.ino() != refreshed.ino() {
+                bail!(
+                    "API token file {} changed while opening",
+                    token_path.display()
+                );
+            }
+        }
+        let mode = file_meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            bail!(
+                "refusing to load API token from {} with overly permissive mode {:04o}; restrict permissions to 0600 or remove the file to regenerate",
+                token_path.display(),
+                mode
+            );
+        }
+    }
+    let mut existing = String::new();
+    file.read_to_string(&mut existing)?;
+    let trimmed = existing.trim();
+    if trimmed.is_empty() {
+        Ok(ExistingApiToken::Empty)
+    } else {
+        Ok(ExistingApiToken::Present(trimmed.to_string()))
+    }
+}
+
+fn generate_hex_api_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+fn write_temp_api_token_file(data_dir: &std::path::Path, token: &str) -> Result<PathBuf> {
+    use std::io::Write;
+
+    let tmp_path = data_dir.join(format!(".api.token.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    let write_res: Result<()> = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = file.metadata()?.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                bail!(
+                    "created temporary API token file {} with unexpected permissions {:04o}",
+                    tmp_path.display(),
+                    mode
+                );
+            }
+        }
+        file.write_all(format!("{token}\n").as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(tmp_path)
+}
+
+struct InitLockGuard(PathBuf);
+
+impl Drop for InitLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn try_serialized_token_init(
+    data_dir: &std::path::Path,
+    token_path: &std::path::Path,
+    allow_replace_empty: bool,
+) -> Result<Option<String>> {
+    let lock_path = data_dir.join(".api.token.init.lock");
+    for _ in 0..200 {
+        if let ExistingApiToken::Present(tok) = read_existing_api_token(token_path)? {
+            return Ok(Some(tok));
+        }
+        std::fs::create_dir_all(data_dir)?;
+        let mut lock_opts = std::fs::OpenOptions::new();
+        lock_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            lock_opts.mode(0o600);
+        }
+        match lock_opts.open(&lock_path) {
+            Ok(_lock) => {
+                let _guard = InitLockGuard(lock_path);
+                match read_existing_api_token(token_path)? {
+                    ExistingApiToken::Present(tok) => return Ok(Some(tok)),
+                    ExistingApiToken::Missing => {
+                        let generated = generate_hex_api_token();
+                        let tmp_path = write_temp_api_token_file(data_dir, &generated)?;
+                        return match std::fs::hard_link(&tmp_path, token_path) {
+                            Ok(()) => {
+                                let _ = std::fs::remove_file(&tmp_path);
+                                Ok(Some(generated))
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                                let _ = std::fs::remove_file(&tmp_path);
+                                match read_existing_api_token(token_path)? {
+                                    ExistingApiToken::Present(tok) => Ok(Some(tok)),
+                                    _ => Ok(None),
+                                }
+                            }
+                            Err(_) => {
+                                if let Err(err) = std::fs::rename(&tmp_path, token_path) {
+                                    let _ = std::fs::remove_file(&tmp_path);
+                                    Err(err.into())
+                                } else {
+                                    Ok(Some(generated))
+                                }
+                            }
+                        };
+                    }
+                    ExistingApiToken::Empty => {
+                        if !allow_replace_empty {
+                            return Ok(None);
+                        }
+                        let generated = generate_hex_api_token();
+                        let tmp_path = write_temp_api_token_file(data_dir, &generated)?;
+                        if let Err(err) = std::fs::rename(&tmp_path, token_path) {
+                            let _ = std::fs::remove_file(&tmp_path);
+                            return Err(err.into());
+                        }
+                        return Ok(Some(generated));
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    bail!(
+        "timed out waiting for API token initialization lock {}",
+        lock_path.display()
+    );
+}
+
+fn load_or_create_api_token_file(data_dir: &std::path::Path) -> Result<(String, PathBuf)> {
+    let token_path = data_dir.join("api.token");
+    for _attempt in 0..16 {
+        match read_existing_api_token(&token_path)? {
+            ExistingApiToken::Present(tok) => return Ok((tok, token_path)),
+            ExistingApiToken::Missing => {
+                std::fs::create_dir_all(data_dir)?;
+                let generated = generate_hex_api_token();
+                let tmp_path = write_temp_api_token_file(data_dir, &generated)?;
+                match std::fs::hard_link(&tmp_path, &token_path) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Ok((generated, token_path));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        continue;
+                    }
+                    Err(err) => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        if let Some(tok) = try_serialized_token_init(data_dir, &token_path, false)? {
+                            return Ok((tok, token_path));
+                        }
+                        return Err(err.into());
+                    }
+                }
+            }
+            ExistingApiToken::Empty => {
+                if let Some(tok) = try_serialized_token_init(data_dir, &token_path, true)? {
+                    return Ok((tok, token_path));
+                }
+            }
+        }
+    }
+    bail!(
+        "failed to initialize API token file {} after repeated contention",
+        token_path.display()
+    );
+}
+
+fn resolve_or_create_server_api_token(
+    data_dir: &std::path::Path,
+    auth_token: Option<String>,
+    auth_token_env: Option<String>,
+) -> Result<(String, Option<PathBuf>)> {
+    if let Some(tok) = auth_token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return Ok((tok, None));
+    }
+    if let Some(var) = auth_token_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(tok) = std::env::var(var)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return Ok((tok, None));
+        }
+    }
+    if let Some(tok) = std::env::var("ARGS0_API_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Ok((tok, None));
+    }
+
+    let (token, token_path) = load_or_create_api_token_file(data_dir)?;
+    Ok((token, Some(token_path)))
+}
+
+fn resolve_allowed_origins(cli_origins: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_norm = |raw: &str| {
+        let norm = raw.trim().trim_end_matches('/');
+        if !norm.is_empty() && !out.iter().any(|existing| existing == norm) {
+            out.push(norm.to_string());
+        }
+    };
+    for origin in cli_origins {
+        push_norm(&origin);
+    }
+    if let Ok(env_origins) = std::env::var("ARGS0_ALLOWED_ORIGINS") {
+        for origin in env_origins.split(',') {
+            push_norm(origin);
+        }
+    }
+    out
+}
+
+async fn run_server(
+    project_root: PathBuf,
+    bind: SocketAddr,
+    web_dist: Option<PathBuf>,
+    auth_token: Option<String>,
+    auth_token_env: Option<String>,
+    allow_origins: Vec<String>,
+) -> Result<()> {
     let project_root = project_root.canonicalize().unwrap_or(project_root);
     let config = ProjectConfig::load_or_default(&project_root)?;
     let data_dir = external_data_dir(&project_root);
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let (api_token, token_file) =
+        resolve_or_create_server_api_token(&data_dir, auth_token, auth_token_env)?;
+    let allowed_origins = resolve_allowed_origins(allow_origins);
     let store = Store::open(data_dir.join("state.db"))?;
     if config.profile == Some(WorkspaceProfile::Dev) {
         if let Ok(Some(main_conv)) = store.get_conversation("main") {
@@ -349,13 +656,36 @@ async fn run_server(project_root: PathBuf, bind: SocketAddr, web_dist: Option<Pa
         codex = acp_status.codex,
         "Starting args0 server"
     );
+    if let Some(ref path) = token_file {
+        info!(
+            token_file = %path.display(),
+            "Check API requires bearer auth (Authorization: Bearer <token> or open UI with ?token=<token>)"
+        );
+    } else {
+        info!("Check API requires configured bearer auth token");
+    }
 
-    let state = AppState::new(project_root, config, store, blobs, worktrees);
+    let state = AppState::new_with_security(
+        project_root,
+        config,
+        store,
+        blobs,
+        worktrees,
+        api_token,
+        allowed_origins,
+    );
+    // Only the hub that owns check execution recovers runs left active by a previous process;
+    // done after binding so a second `serve` that fails on a port conflict can't clobber a
+    // live hub's checks.
+    match state.store.fail_interrupted_check_runs() {
+        Ok(0) => {}
+        Ok(n) => info!(count = n, "Marked interrupted check runs as errors"),
+        Err(err) => tracing::warn!(error = %err, "failed recovering interrupted check runs"),
+    }
     let _backup_scheduler = state.backups.spawn_scheduler(state.clone(), None);
     spawn_startup_catalog_probe(state.clone());
     let app = attach_web_ui(api::router(state), web_dist)?;
 
-    let listener = tokio::net::TcpListener::bind(bind).await?;
     info!("Listening on http://{bind}");
     axum::serve(listener, app).await?;
     Ok(())
@@ -969,23 +1299,164 @@ mod tests {
     use serde_json::Value;
     use std::collections::HashMap;
     use std::process::Command as StdCommand;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use uuid::Uuid;
 
-    async fn http_request_full(
+    struct TestWsClient {
+        reader: BufReader<tokio::net::TcpStream>,
+    }
+
+    impl TestWsClient {
+        async fn send_frame(&mut self, opcode: u8, payload: &[u8]) {
+            let mut frame = Vec::with_capacity(payload.len() + 14);
+            frame.push(0x80 | (opcode & 0x0f));
+            let len = payload.len();
+            if len < 126 {
+                frame.push(0x80 | (len as u8));
+            } else if len <= u16::MAX as usize {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(len as u16).to_be_bytes());
+            } else {
+                frame.push(0x80 | 127);
+                frame.extend_from_slice(&(len as u64).to_be_bytes());
+            }
+            let mask = [0x12u8, 0x34, 0x56, 0x78];
+            frame.extend_from_slice(&mask);
+            for (i, b) in payload.iter().enumerate() {
+                frame.push(b ^ mask[i % 4]);
+            }
+            let stream = self.reader.get_mut();
+            stream.write_all(&frame).await.unwrap();
+            stream.flush().await.unwrap();
+        }
+
+        async fn send_text(&mut self, text: &str) {
+            self.send_frame(0x1, text.as_bytes()).await;
+        }
+
+        async fn recv_text(&mut self) -> Option<String> {
+            let mut text_buf = Vec::new();
+            loop {
+                let mut hdr = [0u8; 2];
+                if self.reader.read_exact(&mut hdr).await.is_err() {
+                    return None;
+                }
+                let fin = (hdr[0] & 0x80) != 0;
+                let opcode = hdr[0] & 0x0f;
+                let masked = (hdr[1] & 0x80) != 0;
+                let len_byte = hdr[1] & 0x7f;
+                let len: usize = match len_byte {
+                    0..=125 => len_byte as usize,
+                    126 => {
+                        let mut ext = [0u8; 2];
+                        self.reader.read_exact(&mut ext).await.ok()?;
+                        u16::from_be_bytes(ext) as usize
+                    }
+                    127 => {
+                        let mut ext = [0u8; 8];
+                        self.reader.read_exact(&mut ext).await.ok()?;
+                        u64::from_be_bytes(ext) as usize
+                    }
+                    _ => unreachable!(),
+                };
+                let mask = if masked {
+                    let mut m = [0u8; 4];
+                    self.reader.read_exact(&mut m).await.ok()?;
+                    Some(m)
+                } else {
+                    None
+                };
+                let mut payload = vec![0u8; len];
+                self.reader.read_exact(&mut payload).await.ok()?;
+                if let Some(m) = mask {
+                    for (i, b) in payload.iter_mut().enumerate() {
+                        *b ^= m[i % 4];
+                    }
+                }
+                match opcode {
+                    0x8 => return None,
+                    0x9 => self.send_frame(0xA, &payload).await,
+                    0xA => {}
+                    0x1 | 0x0 => {
+                        text_buf.extend_from_slice(&payload);
+                        if fin {
+                            return Some(String::from_utf8(text_buf).unwrap());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        async fn recv_json_timeout(&mut self, dur: std::time::Duration) -> Value {
+            let txt = tokio::time::timeout(dur, self.recv_text())
+                .await
+                .expect("timed out waiting for ws frame")
+                .expect("ws closed unexpectedly");
+            serde_json::from_str(&txt).unwrap()
+        }
+    }
+
+    async fn ws_connect(
+        addr: std::net::SocketAddr,
+        headers: &[(&str, &str)],
+    ) -> (u16, String, Option<TestWsClient>) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut extra = String::new();
+        for (k, v) in headers {
+            extra.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{extra}\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        let mut status_code: Option<u16> = None;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            if status_code.is_none() {
+                status_code = line.split_whitespace().nth(1).and_then(|s| s.parse().ok());
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            head.push_str(&line);
+        }
+        let code = status_code.unwrap_or(0);
+        let client = if code == 101 {
+            Some(TestWsClient { reader })
+        } else {
+            None
+        };
+        (code, head, client)
+    }
+
+    async fn http_request_with_headers(
         addr: std::net::SocketAddr,
         method: &str,
         path: &str,
+        headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> (u16, String, String) {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut extra = String::new();
+        for (k, v) in headers {
+            extra.push_str(&format!("{k}: {v}\r\n"));
+        }
         let req = if let Some(b) = body {
             format!(
-                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
                 b.len()
             )
         } else {
-            format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+            format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{extra}Connection: close\r\n\r\n")
         };
         stream.write_all(req.as_bytes()).await.unwrap();
         let mut buf = Vec::new();
@@ -995,6 +1466,15 @@ mod tests {
         let status_line = head.lines().next().unwrap();
         let code: u16 = status_line.split_whitespace().nth(1).unwrap().parse().unwrap();
         (code, head.to_string(), resp_body.to_string())
+    }
+
+    async fn http_request_full(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        http_request_with_headers(addr, method, path, &[], body).await
     }
 
     async fn http_request(
@@ -1009,6 +1489,23 @@ mod tests {
 
     async fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
         http_request(addr, "GET", path, None).await
+    }
+
+    async fn http_request_auth(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let auth = format!("Bearer {token}");
+        let (code, _, resp_body) =
+            http_request_with_headers(addr, method, path, &[("Authorization", &auth)], body).await;
+        (code, resp_body)
+    }
+
+    async fn http_get_auth(addr: std::net::SocketAddr, path: &str, token: &str) -> (u16, String) {
+        http_request_auth(addr, "GET", path, token, None).await
     }
 
     fn run_git(dir: &std::path::Path, args: &[&str]) {
@@ -6135,6 +6632,1691 @@ for raw in sys.stdin:
         assert_eq!(wt_json["has_confirmed_verdict"], true);
 
         server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+
+    async fn wait_checks_idle(
+        addr: std::net::SocketAddr,
+        slug: &str,
+        token: &str,
+    ) -> Value {
+        for _ in 0..200 {
+            let (code, body) =
+                http_get_auth(addr, &format!("/api/worktrees/{slug}/checks"), token).await;
+            assert_eq!(code, 200, "{body}");
+            let view: Value = serde_json::from_str(&body).unwrap();
+            if view["summary"]["running"].as_u64() == Some(0) {
+                return view;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("checks never became idle for {slug}");
+    }
+
+    fn check_entry<'a>(view: &'a Value, name: &str) -> &'a Value {
+        view["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["spec"]["name"] == name)
+            .unwrap_or_else(|| panic!("check {name} missing in {view}"))
+    }
+
+    #[tokio::test]
+    async fn m7_checks_run_stream_track_staleness_timeout_cancel_and_mcp_tools() {
+        use args0_core::checks::{CheckSpec, CheckStatus};
+
+        let root = std::env::temp_dir().join(format!("args0-m7-checks-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("README.md"), "# m7\n").unwrap();
+        std::fs::write(repo.join("sub/keep.txt"), "x\n").unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "init"],
+        );
+
+        let mut env_check = CheckSpec::new("env", "echo \"name=$ARGS0_CHECK wt=$ARGS0_WORKTREE foo=$FOO pwd=$(basename \"$PWD\")\"");
+        env_check.env.insert("FOO".into(), "${WORKTREE_SLUG}-bar".into());
+        env_check.cwd = Some("sub".into());
+        env_check.required = false;
+        let mut slow = CheckSpec::new("slow", "sleep 30");
+        slow.timeout_secs = Some(1);
+        let mut hang = CheckSpec::new("hang", "sleep 30");
+        hang.timeout_secs = Some(120);
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.checks = vec![
+            CheckSpec::new("ok", "printf '\\033[32mhello\\033[0m\\n'; echo err-line 1>&2"),
+            CheckSpec::new("fail", "echo boom; exit 3"),
+            env_check,
+            slow,
+            hang,
+            CheckSpec::new("writer", "echo generated > generated.txt"),
+            CheckSpec::new("bg", "sleep 30 & echo started"),
+        ];
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        let token = state.api_token().to_string();
+        let wt = state
+            .worktrees
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut events = state.tx.subscribe();
+
+        // 1. Fresh worktree: every check never-run, not ready.
+        let view = wait_checks_idle(addr, "thread-main", &token).await;
+        assert_eq!(view["summary"]["never_run"], 7);
+        assert_eq!(view["summary"]["ready"], false);
+        assert!(view["tree_sha"].as_str().is_some());
+
+        // 2. Unknown check / unknown worktree are rejected.
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &token,
+            Some(r#"{"names":["nope"]}"#),
+        )
+        .await;
+        assert_eq!(code, 400);
+        assert!(body.contains("unknown check `nope`"));
+        let (code, _) = http_request_auth(addr, "POST", "/api/worktrees/thread-ghost/checks/run", &token, Some("{}")).await;
+        assert_eq!(code, 404);
+
+        // 3. Run ok + fail + env sequentially; results persist with exit codes.
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &token,
+            Some(r#"{"names":["ok","fail","env"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let queued: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(queued["runs"].as_array().unwrap().len(), 3);
+        let ok_id = queued["runs"][0]["id"].as_str().unwrap().to_string();
+        let view = wait_checks_idle(addr, "thread-main", &token).await;
+        let ok = check_entry(&view, "ok");
+        assert_eq!(ok["state"], "passed");
+        assert_eq!(ok["latest"]["exit_code"], 0);
+        assert_eq!(ok["latest"]["tree_sha"], view["tree_sha"]);
+        let fail = check_entry(&view, "fail");
+        assert_eq!(fail["state"], "failed");
+        assert_eq!(fail["latest"]["exit_code"], 3);
+        assert_eq!(check_entry(&view, "env")["state"], "passed");
+        assert_eq!(view["summary"]["ready"], false);
+        let blocking: Vec<&str> = view["summary"]["blocking"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(blocking.contains(&"fail"));
+        assert!(!blocking.contains(&"ok"));
+        assert!(!blocking.contains(&"env"), "optional checks never block");
+
+        let (code, body) = http_get_auth(addr, &format!("/api/checks/runs/{ok_id}"), &token).await;
+        assert_eq!(code, 200);
+        let ok_run: Value = serde_json::from_str(&body).unwrap();
+        let out = ok_run["output"].as_str().unwrap();
+        assert!(out.contains("hello") && out.contains("err-line"), "{out}");
+        assert!(!out.contains('\u{1b}'), "ANSI must be stripped: {out:?}");
+        let env_run = state
+            .store
+            .get_check_run(check_entry(&view, "env")["latest"]["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            env_run.output.contains("name=env wt=thread-main foo=thread-main-bar pwd=sub"),
+            "{}",
+            env_run.output
+        );
+
+        // Live log + status events were broadcast.
+        let mut saw_log = false;
+        let mut saw_finished = false;
+        while let Ok(raw) = events.try_recv() {
+            let ev: Value = serde_json::from_str(&raw).unwrap();
+            if ev["type"] == "check_log" && ev["run_id"] == ok_id.as_str() {
+                saw_log |= ev["lines"].as_array().unwrap().iter().any(|l| l.as_str().is_some_and(|s| s.contains("hello")));
+            }
+            if ev["type"] == "check_updated" && ev["run"]["id"] == ok_id.as_str() && ev["run"]["status"] == "passed" {
+                assert_eq!(ev["run"]["output"], "", "broadcasts omit full output");
+                saw_finished = true;
+            }
+        }
+        assert!(saw_log && saw_finished);
+
+        // 4. Editing the worktree makes prior results stale.
+        std::fs::write(wt.path.join("README.md"), "# m7 changed\n").unwrap();
+        let view = wait_checks_idle(addr, "thread-main", &token).await;
+        assert_eq!(check_entry(&view, "ok")["state"], "stale");
+        assert_eq!(check_entry(&view, "ok")["stale"], true);
+        assert!(view["summary"]["stale"].as_u64().unwrap() >= 2);
+
+        // 5. A check that mutates the tree while running can't attest to it.
+        let (code, _) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["writer"]}"#)).await;
+        assert_eq!(code, 200);
+        let view = wait_checks_idle(addr, "thread-main", &token).await;
+        let writer = check_entry(&view, "writer");
+        assert_eq!(writer["latest"]["status"], "passed");
+        assert_eq!(writer["state"], "stale");
+        assert!(writer["latest"]["tree_sha"].is_null());
+        std::fs::remove_file(wt.path.join("generated.txt")).unwrap();
+
+        // 6. Timeout kills the process quickly.
+        let started = std::time::Instant::now();
+        let (code, _) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["slow"]}"#)).await;
+        assert_eq!(code, 200);
+        let view = wait_checks_idle(addr, "thread-main", &token).await;
+        assert_eq!(check_entry(&view, "slow")["latest"]["status"], "timed-out");
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+
+        // 6b. Background processes left by a check are reaped (they'd otherwise hold the
+        // output pipe open until the drain timeout and keep running).
+        let started = std::time::Instant::now();
+        let (code, _) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["bg"]}"#)).await;
+        assert_eq!(code, 200);
+        let view = wait_checks_idle(addr, "thread-main", &token).await;
+        assert_eq!(check_entry(&view, "bg")["latest"]["status"], "passed");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(2500),
+            "background job delayed completion: {:?}",
+            started.elapsed()
+        );
+
+        // 7. Cancel a running check; duplicate enqueue reuses the active run.
+        let (_, body) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["hang"]}"#)).await;
+        let hang_id = serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"].as_str().unwrap().to_string();
+        let (_, body) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["hang"]}"#)).await;
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"], hang_id.as_str());
+        for _ in 0..100 {
+            if state.checks.live_run(&hang_id).is_some_and(|r| r.status == CheckStatus::Running) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (code, _) = http_request_auth(addr, "POST", &format!("/api/checks/runs/{hang_id}/cancel"), &token, None).await;
+        assert_eq!(code, 202);
+        let view = wait_checks_idle(addr, "thread-main", &token).await;
+        assert_eq!(check_entry(&view, "hang")["latest"]["status"], "cancelled");
+        let (code, _) = http_request_auth(addr, "POST", &format!("/api/checks/runs/{hang_id}/cancel"), &token, None).await;
+        assert_eq!(code, 404);
+
+        let (code, body) = http_get_auth(addr, "/api/worktrees/thread-main/checks/history?name=ok", &token).await;
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["runs"].as_array().unwrap().len(), 1);
+
+        // 8. MCP check_list / check_run inside the turn's worktree.
+        let role = state.config_snapshot().roles[0].clone();
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let turn = mcp::McpTurnContext {
+            run_id: "run-m7".into(),
+            invocation_id: 1,
+            worktree_slug: "thread-main".into(),
+            worktree_path: wt.path.clone(),
+            target_node: "local".into(),
+            provenance: Default::default(),
+            cancel_rx,
+        };
+        let listed = mcp::execute_hub_tool(&state, &role, "main", false, false, &turn, "check_list", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(listed["checks"].as_array().unwrap().len(), 7);
+        let ran = mcp::execute_hub_tool(
+            &state, &role, "main", false, false, &turn, "check_run",
+            serde_json::json!({"names": ["ok", "fail"]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ran["all_passed"], false);
+        assert_eq!(ran["results"][0]["status"], "passed");
+        assert_eq!(ran["results"][1]["status"], "failed");
+        assert!(ran["results"][1]["output_tail"].as_str().unwrap().contains("boom"));
+        let latest = state.store.latest_check_runs("thread-main").unwrap();
+        assert_eq!(latest.iter().find(|r| r.name == "ok").unwrap().triggered_by, format!("@{}", role.name));
+        let err = mcp::execute_hub_tool(
+            &state, &role, "main", false, false, &turn, "check_run",
+            serde_json::json!({"names": ["missing"]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("unknown check"));
+        let remote_turn = mcp::McpTurnContext { target_node: "gpu-box".into(), ..turn.clone() };
+        assert!(mcp::execute_hub_tool(&state, &role, "main", false, false, &remote_turn, "check_list", serde_json::json!({}))
+            .await
+            .unwrap_err()
+            .contains("remote runner"));
+        let tool_names: Vec<String> = mcp::check_tool_specs()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(String::from))
+            .collect();
+        assert_eq!(tool_names, vec!["check_list", "check_run"]);
+
+        // 9. Config API validates and persists [[checks]].
+        let (code, body) = http_request_auth(
+            addr,
+            "PUT",
+            "/api/checks",
+            &token,
+            Some(r#"{"checks":[{"name":"a","cmd":"true"},{"name":"A","cmd":"false"}]}"#),
+        )
+        .await;
+        assert_eq!(code, 400);
+        assert!(body.contains("duplicate"));
+        let (code, _) = http_request_auth(
+            addr,
+            "PUT",
+            "/api/checks",
+            &token,
+            Some(r#"{"checks":[{"name":"lint","cmd":"true","required":false}]}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let saved = ProjectConfig::load_or_default(&repo).unwrap();
+        assert_eq!(saved.checks.len(), 1);
+        assert!(!saved.checks[0].required);
+
+        // 10. Deleting the worktree drops its check history.
+        let (code, _) = http_request(addr, "DELETE", "/api/worktrees/thread-main?force=true", None).await;
+        assert_eq!(code, 204);
+        assert!(state.store.latest_check_runs("thread-main").unwrap().is_empty());
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+
+    async fn wait_run_status(state: &AppState, run_id: &str, want: args0_core::checks::CheckStatus) {
+        for _ in 0..250 {
+            if state.checks.live_run(run_id).is_some_and(|r| r.status == want)
+                || state
+                    .store
+                    .get_check_run(run_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.status == want)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("run {run_id} never reached {want:?}");
+    }
+
+    #[tokio::test]
+    async fn m7_review_fixes_cancel_cleanup_ownership_fingerprint_cwd_and_config() {
+        use args0_core::checks::{CheckSpec, CheckStatus};
+
+        let root = std::env::temp_dir().join(format!("args0-m7-fixes-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(repo.join("README.md"), "# fixes\n").unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "init"],
+        );
+
+        let mut hang = CheckSpec::new("hang", "sleep 30");
+        hang.timeout_secs = Some(120);
+        let mut escape = CheckSpec::new("escape", "pwd");
+        escape.cwd = Some("escape".into());
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.checks = vec![
+            CheckSpec::new("ok", "echo ok"),
+            hang,
+            CheckSpec::new("marker", "touch marker.txt"),
+            escape,
+            CheckSpec::new("huge", "head -c 5000000 /dev/zero | tr '\\000' z"),
+        ];
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        let token = state.api_token().to_string();
+        let wt = state
+            .worktrees
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, wt.path.join("escape")).unwrap();
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let run_ids = |body: &str| -> Vec<String> {
+            serde_json::from_str::<Value>(body).unwrap()["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // 1. Cancelling a *queued* run sticks: it never executes.
+        let (code, body) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["hang","marker"]}"#)).await;
+        assert_eq!(code, 200, "{body}");
+        let ids = run_ids(&body);
+        wait_run_status(&state, &ids[0], CheckStatus::Running).await;
+        let (code, _) = http_request_auth(addr, "POST", &format!("/api/checks/runs/{}/cancel", ids[1]), &token, None).await;
+        assert_eq!(code, 202);
+        let (code, _) = http_request_auth(addr, "POST", &format!("/api/checks/runs/{}/cancel", ids[0]), &token, None).await;
+        assert_eq!(code, 202);
+        let view = wait_checks_idle(addr, "thread-main", &token).await;
+        assert_eq!(check_entry(&view, "marker")["latest"]["status"], "cancelled");
+        assert_eq!(check_entry(&view, "hang")["latest"]["status"], "cancelled");
+        assert!(!wt.path.join("marker.txt").exists(), "cancelled queued check must not run");
+
+        // 2. Forgetting a worktree with active + queued runs never resurrects history.
+        let (_, body) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["hang","marker"]}"#)).await;
+        let ids = run_ids(&body);
+        wait_run_status(&state, &ids[0], CheckStatus::Running).await;
+        let started = std::time::Instant::now();
+        let closing = checks::forget_worktree(&state, "thread-main").await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(state.checks.active_runs(Some("thread-main")).is_empty());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(state.store.latest_check_runs("thread-main").unwrap().is_empty());
+        assert!(state.store.get_check_run(&ids[0]).unwrap().is_none());
+        assert!(!wt.path.join("marker.txt").exists());
+
+        // 2b. While the guard is held (i.e. until the caller has removed the directory), a
+        // concurrent request that still resolves the existing directory is refused, even
+        // when cleanups overlap; exclusion ends only when the last guard drops.
+        let (code, body) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["ok"]}"#)).await;
+        assert_eq!(code, 409, "{body}");
+        assert!(body.contains("being removed"));
+        let overlapping = checks::forget_worktree(&state, " thread-main ").await;
+        drop(closing);
+        let (code, _) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["ok"]}"#)).await;
+        assert_eq!(code, 409, "overlapping cleanup must keep the worktree closed");
+        assert!(state.store.latest_check_runs("thread-main").unwrap().is_empty());
+        drop(overlapping);
+        let (code, _) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["ok"]}"#)).await;
+        assert_eq!(code, 200);
+        wait_checks_idle(addr, "thread-main", &token).await;
+
+        // 2c. A request that resolved the path *before* a cleanup, and only reaches
+        // registration after the directory was really removed and the guard dropped, is
+        // refused and leaves no history behind.
+        let gone = state
+            .worktrees
+            .prepare_worktree("thread-gone", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+        let stale_path = state.worktrees.resolve_worktree_path("thread-gone").unwrap();
+        let closing = checks::forget_worktree(&state, "thread-gone").await;
+        state.worktrees.remove_worktree("thread-gone", true).await.unwrap();
+        assert!(!gone.path.exists());
+        drop(closing);
+        let specs = checks::resolve_specs(&state, &["ok".to_string()]).unwrap();
+        let err = checks::enqueue_checks(&state, "thread-gone", stale_path, specs, "user")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no longer exists"), "{err}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(state.checks.active_runs(Some("thread-gone")).is_empty());
+        assert!(state.store.latest_check_runs("thread-gone").unwrap().is_empty());
+        assert!(!gone.path.exists(), "a refused run must not recreate the directory");
+
+        // 2d. A cancel accepted while the run is still `Queued` (after the awaited start
+        // snapshot, at the very last point before the Queued -> Running transition) prevents
+        // the command from ever spawning: started_at stays unset and nothing runs.
+        {
+            let mgr = std::sync::Arc::clone(&state.checks);
+            *state.checks.before_start_hook.lock().unwrap() = Some(Box::new(move |id: &str| {
+                assert_eq!(
+                    mgr.live_run(id).map(|r| r.status),
+                    Some(CheckStatus::Queued),
+                    "cancel must land before the run is marked running"
+                );
+                assert!(mgr.cancel(id));
+            }));
+        }
+        let (code, body) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["marker"]}"#)).await;
+        assert_eq!(code, 200, "{body}");
+        let view = wait_checks_idle(addr, "thread-main", &token).await;
+        *state.checks.before_start_hook.lock().unwrap() = None;
+        assert_eq!(check_entry(&view, "marker")["latest"]["status"], "cancelled");
+        assert!(check_entry(&view, "marker")["latest"]["started_at"].is_null());
+        assert!(!wt.path.join("marker.txt").exists(), "cancelled-while-preparing check must not run");
+
+        // 3. MCP: cancelling a waiting turn doesn't cancel a run it merely reused...
+        let role = state.config_snapshot().roles[0].clone();
+        let mk_turn = |rx: tokio::sync::watch::Receiver<bool>| mcp::McpTurnContext {
+            run_id: "run-fix".into(),
+            invocation_id: 1,
+            worktree_slug: "thread-main".into(),
+            worktree_path: wt.path.clone(),
+            target_node: "local".into(),
+            provenance: Default::default(),
+            cancel_rx: rx,
+        };
+        let (_, body) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["hang"]}"#)).await;
+        let user_hang = run_ids(&body)[0].clone();
+        wait_run_status(&state, &user_hang, CheckStatus::Running).await;
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let turn = mk_turn(cancel_rx);
+        let (res, _) = tokio::join!(
+            mcp::execute_hub_tool(&state, &role, "main", false, false, &turn, "check_run", serde_json::json!({"names": ["hang"]})),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                cancel_tx.send(true).unwrap();
+            }
+        );
+        assert!(res.unwrap_err().contains("turn cancelled"));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            state.checks.live_run(&user_hang).map(|r| r.status),
+            Some(CheckStatus::Running),
+            "another caller's run must survive this turn's cancellation"
+        );
+        assert!(state.checks.cancel(&user_hang));
+        wait_checks_idle(addr, "thread-main", &token).await;
+
+        // ...while wait=false runs it created are cancelled with the turn.
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let turn = mk_turn(cancel_rx);
+        let queued = mcp::execute_hub_tool(&state, &role, "main", false, false, &turn, "check_run", serde_json::json!({"names": ["hang"], "wait": false}))
+            .await
+            .unwrap();
+        let mcp_hang = queued["queued"][0]["run_id"].as_str().unwrap().to_string();
+        wait_run_status(&state, &mcp_hang, CheckStatus::Running).await;
+        cancel_tx.send(true).unwrap();
+        wait_run_status(&state, &mcp_hang, CheckStatus::Cancelled).await;
+
+        // 4. Changing a check definition invalidates an otherwise fresh pass.
+        let (code, _) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["ok"]}"#)).await;
+        assert_eq!(code, 200);
+        let view = wait_checks_idle(addr, "thread-main", &token).await;
+        assert_eq!(check_entry(&view, "ok")["state"], "passed");
+        let mut next = state.config_snapshot().checks;
+        next[0].cmd = "echo changed".into();
+        let body = serde_json::json!({ "checks": next }).to_string();
+        let (code, _) = http_request_auth(addr, "PUT", "/api/checks", &token, Some(&body)).await;
+        assert_eq!(code, 200);
+        let view = wait_checks_idle(addr, "thread-main", &token).await;
+        assert_eq!(check_entry(&view, "ok")["state"], "stale");
+        assert_eq!(check_entry(&view, "ok")["stale_reason"], "definition-changed");
+        assert!(view["summary"]["blocking"].as_array().unwrap().iter().any(|b| b == "ok"));
+
+        // 5. cwd symlinked outside the worktree is refused before spawning.
+        #[cfg(unix)]
+        {
+            let (code, _) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["escape"]}"#)).await;
+            assert_eq!(code, 200);
+            let view = wait_checks_idle(addr, "thread-main", &token).await;
+            let esc = check_entry(&view, "escape");
+            assert_eq!(esc["latest"]["status"], "error");
+            assert!(esc["latest"]["error"].as_str().unwrap().contains("outside the worktree"));
+        }
+
+        // 6. Newline-free output stays bounded in memory and storage.
+        let (code, _) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["huge"]}"#)).await;
+        assert_eq!(code, 200);
+        let view = wait_checks_idle(addr, "thread-main", &token).await;
+        let huge = check_entry(&view, "huge");
+        assert_eq!(huge["latest"]["status"], "passed");
+        let stored = state.store.get_check_run(huge["latest"]["id"].as_str().unwrap()).unwrap().unwrap();
+        assert!(stored.output.len() < 100_000, "stored {} bytes", stored.output.len());
+        assert!(stored.output.contains("bytes)"));
+
+        // 7. Whitespace-padded slugs share the canonical worktree queue/history.
+        let (code, body) = http_request_auth(addr, "POST", "/api/worktrees/%20thread-main/checks/run", &token, Some(r#"{"names":["ok"]}"#)).await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["worktree"], "thread-main");
+        wait_checks_idle(addr, "thread-main", &token).await;
+
+        // 8. `all` is reserved as a check name.
+        let (code, body) = http_request_auth(addr, "PUT", "/api/checks", &token, Some(r#"{"checks":[{"name":"all","cmd":"true"}]}"#)).await;
+        assert_eq!(code, 400);
+        assert!(body.contains("reserved"));
+
+        // 9. A failed config save doesn't leave the rejected checks active in memory.
+        let before = state.config_snapshot().checks;
+        let cfg_path = repo.join(".args0/config.toml");
+        let _ = std::fs::remove_file(&cfg_path);
+        std::fs::create_dir_all(&cfg_path).unwrap();
+        let (code, _) = http_request_auth(addr, "PUT", "/api/checks", &token, Some(r#"{"checks":[{"name":"other","cmd":"true"}]}"#)).await;
+        assert_eq!(code, 500);
+        assert_eq!(state.config_snapshot().checks, before);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn m7_active_redefinition_executes_replacement_check() {
+        use args0_core::checks::{CheckSpec, CheckStatus};
+
+        let root = std::env::temp_dir().join(format!("args0-m7-redef-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("README.md"), "# redef\n").unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "init"],
+        );
+
+        let mut hang = CheckSpec::new("hang", "sleep 30");
+        hang.timeout_secs = Some(120);
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.checks = vec![
+            CheckSpec::new("ok", "sleep 0.4; echo old-pass"),
+            hang,
+        ];
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        let token = state.api_token().to_string();
+        let wt = state
+            .worktrees
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Start passing `ok` check and wait until it is running.
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &token,
+            Some(r#"{"names":["ok"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let orig_id = serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_run_status(&state, &orig_id, CheckStatus::Running).await;
+
+        // 2. While `ok` is running, redefine it to a failing command and invoke MCP `check_run`.
+        let mut next = state.config_snapshot().checks;
+        next[0].cmd = "echo replacement-failed; exit 7".into();
+        let update_body = serde_json::json!({ "checks": next }).to_string();
+        let (code, body) =
+            http_request_auth(addr, "PUT", "/api/checks", &token, Some(&update_body)).await;
+        assert_eq!(code, 200, "{body}");
+
+        let role = state.config_snapshot().roles[0].clone();
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let turn = mcp::McpTurnContext {
+            run_id: "run-redef".into(),
+            invocation_id: 1,
+            worktree_slug: "thread-main".into(),
+            worktree_path: wt.path.clone(),
+            target_node: "local".into(),
+            provenance: Default::default(),
+            cancel_rx,
+        };
+        let ran = mcp::execute_hub_tool(
+            &state,
+            &role,
+            "main",
+            false,
+            false,
+            &turn,
+            "check_run",
+            serde_json::json!({"names": ["ok"]}),
+        )
+        .await
+        .unwrap();
+
+        assert_ne!(ran["results"][0]["run_id"], orig_id.as_str());
+        assert_eq!(ran["results"][0]["status"], "failed");
+        assert_eq!(ran["results"][0]["exit_code"], 7);
+        assert!(ran["results"][0]["output_tail"]
+            .as_str()
+            .unwrap()
+            .contains("replacement-failed"));
+        assert_eq!(ran["all_passed"], false);
+        assert_eq!(ran["summary"]["ready"], false);
+        assert_eq!(ran["summary"]["failed"], 1);
+        assert_eq!(ran["summary"]["stale"], 0);
+
+        // 3. Redefined active deduplication targets the replacement run (not the obsolete one)
+        // and never reuses a cancelled active run.
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &token,
+            Some(r#"{"names":["hang"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let old_hang_id = serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_run_status(&state, &old_hang_id, CheckStatus::Running).await;
+
+        let mut next = state.config_snapshot().checks;
+        next[1].cmd = "echo new-hang".into();
+        let update_body = serde_json::json!({ "checks": next }).to_string();
+        let (code, _) =
+            http_request_auth(addr, "PUT", "/api/checks", &token, Some(&update_body)).await;
+        assert_eq!(code, 200);
+
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &token,
+            Some(r#"{"names":["hang"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let rep_id_1 = serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(rep_id_1, old_hang_id);
+
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &token,
+            Some(r#"{"names":["hang"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let rep_id_2 = serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(rep_id_2, rep_id_1);
+
+        let (code, _) = http_request_auth(
+            addr,
+            "POST",
+            &format!("/api/checks/runs/{rep_id_1}/cancel"),
+            &token,
+            None,
+        )
+        .await;
+        assert_eq!(code, 202);
+
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &token,
+            Some(r#"{"names":["hang"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let rep_id_3 = serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(rep_id_3, rep_id_1);
+        assert_ne!(rep_id_3, old_hang_id);
+
+        assert!(state.checks.cancel(&old_hang_id));
+        let view = wait_checks_idle(addr, "thread-main", &token).await;
+        assert_eq!(check_entry(&view, "hang")["latest"]["id"], rep_id_3.as_str());
+        assert_eq!(check_entry(&view, "hang")["state"], "passed");
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn m7_checks_api_enforces_origin_guard_and_authorization() {
+        use args0_core::checks::{CheckSpec, CheckStatus};
+
+        let root = std::env::temp_dir().join(format!("args0-m7-auth-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("README.md"), "# auth\n").unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "init"],
+        );
+
+        let mut hang = CheckSpec::new("hang", "sleep 30");
+        hang.timeout_secs = Some(120);
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.checks = vec![
+            CheckSpec::new("marker", "touch marker.txt"),
+            hang,
+        ];
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        let token = state.api_token().to_string();
+        let wt = state
+            .worktrees
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let has_header = |head: &str, name: &str| -> bool {
+            head.lines().any(|line| {
+                line.split_once(':')
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            })
+        };
+        let header_val = |head: &str, name: &str| -> Option<String> {
+            head.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case(name)
+                    .then(|| v.trim().to_string())
+            })
+        };
+
+        // Start a real active run (with valid auth) so run/cancel routes can be tested unauthenticated.
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &token,
+            Some(r#"{"names":["hang"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let active_id = serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_run_status(&state, &active_id, CheckStatus::Running).await;
+
+        // 1. All 7 check endpoints reject missing authorization with 401 + WWW-Authenticate.
+        for (method, path, body) in [
+            ("GET", "/api/checks", None),
+            ("PUT", "/api/checks", Some(r#"{"checks":[{"name":"pwn","cmd":"touch pwned.txt"}]}"#)),
+            ("GET", "/api/worktrees/thread-main/checks", None),
+            ("POST", "/api/worktrees/thread-main/checks/run", Some(r#"{"names":["marker"]}"#)),
+            ("GET", "/api/worktrees/thread-main/checks/history", None),
+            ("GET", &format!("/api/checks/runs/{active_id}"), None),
+            ("POST", &format!("/api/checks/runs/{active_id}/cancel"), None),
+        ] {
+            let (code, head, _) = http_request_with_headers(addr, method, path, &[], body).await;
+            assert_eq!(code, 401, "{method} {path} must reject unauthenticated request");
+            assert!(has_header(&head, "www-authenticate"));
+        }
+        assert_eq!(state.config_snapshot().checks.len(), 2);
+        assert!(!wt.path.join("marker.txt").exists());
+        assert_eq!(
+            state.checks.live_run(&active_id).map(|r| r.status),
+            Some(CheckStatus::Running)
+        );
+
+        // 2. Wrong tokens are rejected with 401.
+        let (code, _, _) = http_request_with_headers(
+            addr,
+            "PUT",
+            "/api/checks",
+            &[("Authorization", "Bearer wrong-token")],
+            Some(r#"{"checks":[{"name":"pwn","cmd":"true"}]}"#),
+        )
+        .await;
+        assert_eq!(code, 401);
+        let (code, _, _) = http_request_with_headers(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &[("X-Args0-Token", "wrong-token")],
+            Some(r#"{"names":["marker"]}"#),
+        )
+        .await;
+        assert_eq!(code, 401);
+
+        // 3. Untrusted Origin / cross-site headers fail closed with 403 even with valid token.
+        let auth_hdr = format!("Bearer {token}");
+        for headers in [
+            vec![("Origin", "https://evil.example"), ("Authorization", auth_hdr.as_str())],
+            vec![("Origin", "null"), ("Authorization", auth_hdr.as_str())],
+            vec![("Sec-Fetch-Site", "cross-site"), ("Authorization", auth_hdr.as_str())],
+            vec![("Sec-Fetch-Site", "same-site"), ("Authorization", auth_hdr.as_str())],
+        ] {
+            let (code, head, _) = http_request_with_headers(
+                addr,
+                "PUT",
+                "/api/checks",
+                &headers,
+                Some(r#"{"checks":[{"name":"pwn","cmd":"true"}]}"#),
+            )
+            .await;
+            assert_eq!(code, 403, "expected 403 for {headers:?}");
+            assert!(!has_header(&head, "access-control-allow-origin"));
+
+            let (code, head, _) = http_request_with_headers(
+                addr,
+                "POST",
+                "/api/worktrees/thread-main/checks/run",
+                &headers,
+                Some(r#"{"names":["marker"]}"#),
+            )
+            .await;
+            assert_eq!(code, 403, "expected 403 for {headers:?}");
+            assert!(!has_header(&head, "access-control-allow-origin"));
+        }
+        assert_eq!(state.config_snapshot().checks.len(), 2);
+        assert!(!wt.path.join("marker.txt").exists());
+
+        // 4. Preflight OPTIONS from untrusted origin is rejected; normal routes emit no wildcard CORS.
+        let (code, head, _) = http_request_with_headers(
+            addr,
+            "OPTIONS",
+            "/api/checks",
+            &[
+                ("Origin", "https://evil.example"),
+                ("Access-Control-Request-Method", "PUT"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(code, 403);
+        assert!(!has_header(&head, "access-control-allow-origin"));
+
+        let (code, head, _) = http_request_full(addr, "GET", "/api/health", None).await;
+        assert_eq!(code, 200);
+        assert!(!has_header(&head, "access-control-allow-origin"));
+
+        // 5. Same-origin + valid token succeeds via Authorization Bearer or X-Args0-Token.
+        let same_origin = format!("http://{addr}");
+        let mut next = state.config_snapshot().checks;
+        next[0].cmd = "echo trusted-ok".into();
+        let update_body = serde_json::json!({ "checks": next }).to_string();
+        let (code, head, _) = http_request_with_headers(
+            addr,
+            "PUT",
+            "/api/checks",
+            &[
+                ("Origin", &same_origin),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("Authorization", &auth_hdr),
+            ],
+            Some(&update_body),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(!has_header(&head, "access-control-allow-origin"));
+
+        assert!(state.checks.cancel(&active_id));
+        wait_checks_idle(addr, "thread-main", &token).await;
+
+        let (code, _, _) = http_request_with_headers(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &[("Origin", &same_origin), ("X-Args0-Token", &token)],
+            Some(r#"{"names":["marker"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let view = wait_checks_idle(addr, "thread-main", &token).await;
+        assert_eq!(check_entry(&view, "marker")["state"], "passed");
+
+        server_task.abort();
+
+        // 6. Explicitly allowlisted cross-origin works with exact ACAO reflection (never '*').
+        let store2 = Store::open(data.join("state2.db")).unwrap();
+        let blobs2 = BlobStore::open(data.join("blobs2")).unwrap();
+        let wt2 = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state2 = AppState::new_with_security(
+            repo.clone(),
+            state.config_snapshot(),
+            store2,
+            blobs2,
+            wt2,
+            "custom-allow-token".into(),
+            vec!["https://trusted.example".into()],
+        );
+        let app2 = api::router(state2);
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, app2).await;
+        });
+
+        let (code, head, _) = http_request_with_headers(
+            addr2,
+            "OPTIONS",
+            "/api/checks",
+            &[("Origin", "https://trusted.example")],
+            None,
+        )
+        .await;
+        assert_eq!(code, 204);
+        assert_eq!(
+            header_val(&head, "access-control-allow-origin").as_deref(),
+            Some("https://trusted.example")
+        );
+
+        let (code, head, _) = http_request_with_headers(
+            addr2,
+            "GET",
+            "/api/checks",
+            &[
+                ("Origin", "https://trusted.example"),
+                ("Sec-Fetch-Site", "cross-site"),
+                ("Authorization", "Bearer custom-allow-token"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            header_val(&head, "access-control-allow-origin").as_deref(),
+            Some("https://trusted.example")
+        );
+
+        let (code, head, _) = http_request_with_headers(
+            addr2,
+            "GET",
+            "/api/checks",
+            &[
+                ("Origin", "https://evil.example"),
+                ("Authorization", "Bearer custom-allow-token"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(code, 403);
+        assert!(!has_header(&head, "access-control-allow-origin"));
+
+        server2.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn m7_websocket_enforces_check_authorization() {
+        use args0_core::checks::{CheckSpec, CheckStatus};
+
+        let root = std::env::temp_dir().join(format!("args0-m7-ws-auth-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("README.md"), "# ws-auth\n").unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "init"],
+        );
+
+        let mut secret_check = CheckSpec::new("secret_echo", "echo secret-log-line");
+        secret_check
+            .env
+            .insert("SECRET_KEY".into(), "TOP_SECRET_ENV_VALUE".into());
+        let mut hang = CheckSpec::new("hang", "sleep 30");
+        hang.timeout_secs = Some(120);
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.checks = vec![secret_check, hang];
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        let token = state.api_token().to_string();
+        let _wt = state
+            .worktrees
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let has_header = |head: &str, name: &str| -> bool {
+            head.lines().any(|line| {
+                line.split_once(':')
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            })
+        };
+        let timeout = std::time::Duration::from_secs(5);
+        async fn drain_until_sentinel(
+            ws: &mut TestWsClient,
+            seq: i64,
+            timeout: std::time::Duration,
+        ) -> Vec<Value> {
+            let mut events = Vec::new();
+            loop {
+                let ev = ws.recv_json_timeout(timeout).await;
+                if ev["type"] == "worktrees_updated" && ev["seq"].as_i64() == Some(seq) {
+                    return events;
+                }
+                events.push(ev);
+            }
+        }
+
+        // Start a hang run so `active_checks` is populated in snapshots and sync_pending.
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &token,
+            Some(r#"{"names":["hang"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let hang_id = serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_run_status(&state, &hang_id, CheckStatus::Running).await;
+
+        let sync_unauth = api::build_sync_pending_event(&state, false);
+        assert!(sync_unauth.get("active_checks").is_none());
+        let sync_auth = api::build_sync_pending_event(&state, true);
+        assert_eq!(sync_auth["active_checks"].as_array().unwrap().len(), 1);
+
+        // 1. Invalid tokens and untrusted Origin are rejected on /ws upgrade.
+        for headers in [
+            vec![("Authorization", "Bearer wrong-token")],
+            vec![("X-Args0-Token", "wrong-token")],
+            vec![("Authorization", "Basic YWJj")],
+        ] {
+            let (code, head, ws) = ws_connect(addr, &headers).await;
+            assert_eq!(code, 401, "expected 401 for {headers:?}");
+            assert!(has_header(&head, "www-authenticate"));
+            assert!(ws.is_none());
+        }
+        let (code, _, ws) = ws_connect(addr, &[("Origin", "https://evil.example")]).await;
+        assert_eq!(code, 403);
+        assert!(ws.is_none());
+
+        // 2. Unauthenticated /ws connects for general UI events, omitting checks_config and active_checks.
+        let (code, _, unauth_ws) = ws_connect(addr, &[]).await;
+        assert_eq!(code, 101);
+        let mut unauth_ws = unauth_ws.unwrap();
+        let unauth_snap = unauth_ws.recv_json_timeout(timeout).await;
+        assert_eq!(unauth_snap["type"], "snapshot");
+        assert!(unauth_snap.get("checks_config").is_none());
+        assert!(unauth_snap.get("active_checks").is_none());
+        let unauth_snap_str = unauth_snap.to_string();
+        assert!(!unauth_snap_str.contains("TOP_SECRET_ENV_VALUE"));
+        assert!(!unauth_snap_str.contains("secret-log-line"));
+
+        // 3. Header-authenticated /ws receives checks_config and active_checks in snapshot.
+        let auth_hdr = format!("Bearer {token}");
+        let (code, _, auth_ws) = ws_connect(addr, &[("Authorization", &auth_hdr)]).await;
+        assert_eq!(code, 101);
+        let mut auth_ws = auth_ws.unwrap();
+        let auth_snap = auth_ws.recv_json_timeout(timeout).await;
+        assert_eq!(auth_snap["type"], "snapshot");
+        assert_eq!(auth_snap["checks_config"].as_array().unwrap().len(), 2);
+        assert_eq!(auth_snap["active_checks"].as_array().unwrap().len(), 1);
+        assert!(auth_snap.to_string().contains("TOP_SECRET_ENV_VALUE"));
+
+        let (code, _, x_ws) = ws_connect(addr, &[("X-Args0-Token", &token)]).await;
+        assert_eq!(code, 101);
+        let x_snap = x_ws.unwrap().recv_json_timeout(timeout).await;
+        assert_eq!(x_snap["checks_config"].as_array().unwrap().len(), 2);
+        assert_eq!(x_snap["active_checks"].as_array().unwrap().len(), 1);
+
+        // Cancel hang and drain its broadcast events cleanly before Phase 4.
+        assert!(state.checks.cancel(&hang_id));
+        let _ = state.checks.wait_for(&hang_id).await;
+        state.broadcast_json(&serde_json::json!({ "type": "worktrees_updated", "seq": 0 }));
+        let pre_unauth = drain_until_sentinel(&mut unauth_ws, 0, timeout).await;
+        assert!(!pre_unauth.iter().any(|e| {
+            matches!(
+                e["type"].as_str(),
+                Some("check_log" | "check_updated" | "checks_config_updated")
+            )
+        }));
+        let _ = drain_until_sentinel(&mut auth_ws, 0, timeout).await;
+
+        // 4. Subsequent broadcasts filter check_log, check_updated, and checks_config_updated from unauth WS.
+        let mut next = state.config_snapshot().checks;
+        next[0]
+            .env
+            .insert("SECRET_KEY".into(), "ROTATED_SECRET_ENV".into());
+        let update_body = serde_json::json!({ "checks": next }).to_string();
+        let (code, _) =
+            http_request_auth(addr, "PUT", "/api/checks", &token, Some(&update_body)).await;
+        assert_eq!(code, 200);
+
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &token,
+            Some(r#"{"names":["secret_echo"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let echo_id = serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let _ = state.checks.wait_for(&echo_id).await;
+        state.broadcast_json(&serde_json::json!({ "type": "worktrees_updated", "seq": 1 }));
+
+        let auth_events = drain_until_sentinel(&mut auth_ws, 1, timeout).await;
+        assert!(auth_events.iter().any(|e| {
+            e["type"] == "checks_config_updated" && e.to_string().contains("ROTATED_SECRET_ENV")
+        }));
+        assert!(auth_events.iter().any(|e| {
+            e["type"] == "check_updated"
+                && e["run"]["id"] == echo_id.as_str()
+                && e["run"]["status"] == "passed"
+        }));
+        assert!(auth_events.iter().any(|e| {
+            e["type"] == "check_log"
+                && e["run_id"] == echo_id.as_str()
+                && e.to_string().contains("secret-log-line")
+        }));
+
+        let unauth_events = drain_until_sentinel(&mut unauth_ws, 1, timeout).await;
+        assert!(unauth_events.is_empty(), "unexpected unauth events: {unauth_events:?}");
+
+        // Malformed/incomplete envelopes (including single-element arrays and missing,
+        // null, or empty `type`) fail closed and are withheld from unauthenticated subscribers.
+        let _ = state.tx.send(r#"["message"]"#.to_string());
+        let _ = state
+            .tx
+            .send(r#"{"active_checks":[{"id":"leak"}]}"#.to_string());
+        let _ = state
+            .tx
+            .send(r#"{"type":null,"lines":["secret-null-type"]}"#.to_string());
+        let _ = state
+            .tx
+            .send(r#"{"type":"","lines":["secret-empty-type"]}"#.to_string());
+        state.broadcast_json(&serde_json::json!({ "type": "worktrees_updated", "seq": 10 }));
+        let malformed_unauth = drain_until_sentinel(&mut unauth_ws, 10, timeout).await;
+        assert!(
+            malformed_unauth.is_empty(),
+            "malformed envelopes leaked to unauth WS: {malformed_unauth:?}"
+        );
+
+        // 5. In-band WebSocket authentication upgrades and downgrades check visibility.
+        unauth_ws
+            .send_text(&serde_json::json!({"type": "authenticate", "token": "wrong-token"}).to_string())
+            .await;
+        let bad_auth = unauth_ws.recv_json_timeout(timeout).await;
+        assert_eq!(bad_auth["type"], "checks_auth");
+        assert_eq!(bad_auth["authorized"], false);
+        assert!(bad_auth.get("checks_config").is_none());
+        assert!(bad_auth.get("active_checks").is_none());
+
+        let (code, _) =
+            http_request_auth(addr, "PUT", "/api/checks", &token, Some(&update_body)).await;
+        assert_eq!(code, 200);
+        state.broadcast_json(&serde_json::json!({ "type": "worktrees_updated", "seq": 2 }));
+        let still_unauth = drain_until_sentinel(&mut unauth_ws, 2, timeout).await;
+        assert!(still_unauth.is_empty(), "still-unauth WS leaked: {still_unauth:?}");
+
+        unauth_ws
+            .send_text(&serde_json::json!({"type": "authenticate", "token": token}).to_string())
+            .await;
+        let good_auth = unauth_ws.recv_json_timeout(timeout).await;
+        assert_eq!(good_auth["type"], "checks_auth");
+        assert_eq!(good_auth["authorized"], true);
+        assert_eq!(good_auth["checks_config"].as_array().unwrap().len(), 2);
+        assert!(good_auth["active_checks"].is_array());
+
+        let (code, _) =
+            http_request_auth(addr, "PUT", "/api/checks", &token, Some(&update_body)).await;
+        assert_eq!(code, 200);
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &token,
+            Some(r#"{"names":["secret_echo"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let echo_id_2 = serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let _ = state.checks.wait_for(&echo_id_2).await;
+        state.broadcast_json(&serde_json::json!({ "type": "worktrees_updated", "seq": 3 }));
+
+        let upgraded_events = drain_until_sentinel(&mut unauth_ws, 3, timeout).await;
+        assert!(upgraded_events.iter().any(|e| e["type"] == "checks_config_updated"));
+        assert!(upgraded_events.iter().any(|e| {
+            e["type"] == "check_updated"
+                && e["run"]["id"] == echo_id_2.as_str()
+                && e["run"]["status"] == "passed"
+        }));
+        assert!(upgraded_events.iter().any(|e| {
+            e["type"] == "check_log"
+                && e["run_id"] == echo_id_2.as_str()
+                && e.to_string().contains("secret-log-line")
+        }));
+
+        // Clearing token in-band revokes check broadcasts again.
+        unauth_ws
+            .send_text(&serde_json::json!({"type": "authenticate", "token": null}).to_string())
+            .await;
+        let cleared_auth = unauth_ws.recv_json_timeout(timeout).await;
+        assert_eq!(cleared_auth["type"], "checks_auth");
+        assert_eq!(cleared_auth["authorized"], false);
+
+        let (code, _) =
+            http_request_auth(addr, "PUT", "/api/checks", &token, Some(&update_body)).await;
+        assert_eq!(code, 200);
+        state.broadcast_json(&serde_json::json!({ "type": "worktrees_updated", "seq": 4 }));
+        let revoked_events = drain_until_sentinel(&mut unauth_ws, 4, timeout).await;
+        assert!(revoked_events.is_empty(), "revoked WS leaked: {revoked_events:?}");
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn m7_queued_redefinition_preserves_fifo_execution_order() {
+        use args0_core::checks::{CheckSpec, CheckStatus};
+
+        let root = std::env::temp_dir().join(format!("args0-m7-fifo-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        let order_log = root.join("order.log");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("README.md"), "# fifo\n").unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "init"],
+        );
+
+        let mut hang = CheckSpec::new("hang", "sleep 30");
+        hang.timeout_secs = Some(120);
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.checks = vec![
+            CheckSpec::new("ok", format!("echo v1 >> '{}'", order_log.display())),
+            hang,
+        ];
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        let token = state.api_token().to_string();
+        let _wt = state
+            .worktrees
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Part A: Redefine repeatedly while the original check is still Queued behind `hang`.
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &token,
+            Some(r#"{"names":["hang"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let hang_id = serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_run_status(&state, &hang_id, CheckStatus::Running).await;
+
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &token,
+            Some(r#"{"names":["ok"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let v1_id = serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            state.checks.live_run(&v1_id).map(|r| r.status),
+            Some(CheckStatus::Queued)
+        );
+
+        let mut next = state.config_snapshot().checks;
+        next[0].cmd = format!("echo v2 >> '{}'", order_log.display());
+        let (code, _) = http_request_auth(
+            addr,
+            "PUT",
+            "/api/checks",
+            &token,
+            Some(&serde_json::json!({ "checks": next }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &token,
+            Some(r#"{"names":["ok"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let v2_id = serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(v2_id, v1_id);
+        assert_eq!(
+            state.checks.live_run(&v1_id).map(|r| r.status),
+            Some(CheckStatus::Queued)
+        );
+        assert_eq!(
+            state.checks.live_run(&v2_id).map(|r| r.status),
+            Some(CheckStatus::Queued)
+        );
+
+        // Duplicate enqueue reuses v2 while both v1 and v2 are still queued.
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &token,
+            Some(r#"{"names":["ok"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let v2_dup_id = serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(v2_dup_id, v2_id);
+
+        let mut next = state.config_snapshot().checks;
+        next[0].cmd = format!("echo v3 >> '{}'", order_log.display());
+        let (code, _) = http_request_auth(
+            addr,
+            "PUT",
+            "/api/checks",
+            &token,
+            Some(&serde_json::json!({ "checks": next }).to_string()),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/checks/run",
+            &token,
+            Some(r#"{"names":["ok"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let v3_id = serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(v3_id, v2_id);
+        assert_eq!(
+            state.checks.live_run(&v3_id).map(|r| r.status),
+            Some(CheckStatus::Queued)
+        );
+
+        assert!(state.checks.cancel(&hang_id));
+        let view = wait_checks_idle(addr, "thread-main", &token).await;
+        let recorded = std::fs::read_to_string(&order_log).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines, vec!["v1", "v2", "v3"]);
+        assert_eq!(check_entry(&view, "ok")["latest"]["id"], v3_id.as_str());
+        assert_eq!(check_entry(&view, "ok")["state"], "passed");
+
+        // Part B: Rapid back-to-back redefinitions on an idle worktree preserve exact FIFO order.
+        std::fs::write(&order_log, "").unwrap();
+        let mut rapid_ids = Vec::new();
+        for i in 0..5 {
+            let mut next = state.config_snapshot().checks;
+            next[0].cmd = format!("echo r{i} >> '{}'", order_log.display());
+            let (code, _) = http_request_auth(
+                addr,
+                "PUT",
+                "/api/checks",
+                &token,
+                Some(&serde_json::json!({ "checks": next }).to_string()),
+            )
+            .await;
+            assert_eq!(code, 200);
+
+            let (code, body) = http_request_auth(
+                addr,
+                "POST",
+                "/api/worktrees/thread-main/checks/run",
+                &token,
+                Some(r#"{"names":["ok"]}"#),
+            )
+            .await;
+            assert_eq!(code, 200, "{body}");
+            let id = serde_json::from_str::<Value>(&body).unwrap()["runs"][0]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            rapid_ids.push(id);
+        }
+
+        let view = wait_checks_idle(addr, "thread-main", &token).await;
+        let recorded = std::fs::read_to_string(&order_log).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines, vec!["r0", "r1", "r2", "r3", "r4"]);
+        assert_eq!(check_entry(&view, "ok")["latest"]["id"], rapid_ids[4].as_str());
+        assert_eq!(check_entry(&view, "ok")["state"], "passed");
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m7_api_token_file_atomic_permissions_and_validation() {
+        let root = std::env::temp_dir().join(format!("args0-m7-token-file-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let (tok1, path1) = load_or_create_api_token_file(&root).unwrap();
+        assert_eq!(path1, root.join("api.token"));
+        assert!(!tok1.is_empty());
+
+        let (tok_again, path_again) = load_or_create_api_token_file(&root).unwrap();
+        assert_eq!(tok_again, tok1);
+        assert_eq!(path_again, path1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = std::fs::metadata(&path1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            for bad_mode in [0o644, 0o640, 0o604] {
+                std::fs::set_permissions(&path1, std::fs::Permissions::from_mode(bad_mode))
+                    .unwrap();
+                let err = load_or_create_api_token_file(&root)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("overly permissive"),
+                    "expected permissive mode error for {bad_mode:04o}, got: {err}"
+                );
+            }
+
+            for ok_mode in [0o600, 0o400] {
+                std::fs::set_permissions(&path1, std::fs::Permissions::from_mode(ok_mode))
+                    .unwrap();
+                let (loaded, _) = load_or_create_api_token_file(&root).unwrap();
+                assert_eq!(loaded, tok1);
+            }
+
+            // Empty token file with valid permissions regenerates atomically with 0600 and leaves no temp files.
+            std::fs::set_permissions(&path1, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::write(&path1, "   \n").unwrap();
+            let (tok2, _) = load_or_create_api_token_file(&root).unwrap();
+            assert!(!tok2.is_empty());
+            assert_ne!(tok2, tok1);
+            assert_eq!(
+                std::fs::metadata(&path1).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let entries: Vec<String> = std::fs::read_dir(&root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries, vec!["api.token"]);
+
+            // Symlinks are rejected even when the target has mode 0600.
+            let target = root.join("real.token");
+            std::fs::remove_file(&path1).unwrap();
+            std::fs::write(&target, "symlink-secret\n").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::os::unix::fs::symlink(&target, &path1).unwrap();
+            let err = load_or_create_api_token_file(&root)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("regular file"), "{err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m7_api_token_file_concurrent_initialization_converges() {
+        let root = std::env::temp_dir().join(format!("args0-m7-token-conc-{}", Uuid::new_v4()));
+        let dir = root.join("data");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let run_concurrent = |target_dir: &std::path::Path| -> Vec<String> {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let b = std::sync::Arc::clone(&barrier);
+                    let d = target_dir.to_path_buf();
+                    std::thread::spawn(move || {
+                        b.wait();
+                        let (tok, path) = load_or_create_api_token_file(&d).unwrap();
+                        assert_eq!(path, d.join("api.token"));
+                        tok
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        };
+
+        // 1. Concurrent callers on an initially empty directory all converge on one token.
+        let tokens1 = run_concurrent(&dir);
+        let disk_tok1 = std::fs::read_to_string(dir.join("api.token")).unwrap();
+        let disk_tok1 = disk_tok1.trim().to_string();
+        assert!(!disk_tok1.is_empty());
+        assert!(tokens1.iter().all(|t| t == &disk_tok1), "{tokens1:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(dir.join("api.token"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        let entries1: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries1, vec!["api.token"]);
+
+        // 2. Concurrent callers on an initially empty/whitespace 0600 file converge on one new token.
+        std::fs::write(dir.join("api.token"), "   \n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.join("api.token"), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let tokens2 = run_concurrent(&dir);
+        let disk_tok2 = std::fs::read_to_string(dir.join("api.token")).unwrap();
+        let disk_tok2 = disk_tok2.trim().to_string();
+        assert!(!disk_tok2.is_empty());
+        assert_ne!(disk_tok2, disk_tok1);
+        assert!(tokens2.iter().all(|t| t == &disk_tok2), "{tokens2:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(dir.join("api.token"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        let entries2: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries2, vec!["api.token"]);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

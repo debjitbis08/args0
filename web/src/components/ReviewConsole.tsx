@@ -1,8 +1,30 @@
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
-import DiffViewer, { type FetchedFileDiff } from "./DiffViewer";
+import ChecksStrip from "./ChecksStrip";
+import {
+  fetchChecksReadiness,
+  readinessKey,
+  readinessNeedsConfirm,
+} from "../utils/checksReadiness";
+import { MergeVerificationGate, verifyMergeTarget } from "../utils/mergeGate";
+import DiffViewer, {
+  type FetchedFileDiff,
+  type NewReviewComment,
+} from "./DiffViewer";
 import ReportViewer from "./ReportViewer";
 import VerdictCard, { VerdictBadge } from "./VerdictCard";
+import {
+  basketKeyForMessage,
+  basketKeyForWorktree,
+  buildReviewCommentsPrompt,
+  loadReviewBasket,
+  makeReviewComment,
+  saveReviewBasket,
+  sortComments,
+  type ReviewBasket,
+} from "../utils/reviewBasket";
 import type {
+  ChecksReadiness,
+  ReviewComment,
   CommitResult,
   DiffFileStat,
   DiffSummaryItem,
@@ -43,6 +65,11 @@ export default function ReviewConsole(props: {
   onRefresh: () => void;
   onAskReferee: (prompt: string) => void;
   onFixFindings?: (prompt: string) => void;
+  /** Dispatches a prompt immediately (used by "Send N comments to @Coder"). */
+  onSendToRole?: (
+    prompt: string,
+    target: { conversationId?: string | null; worktree?: string | null }
+  ) => void;
   onCiteId: (id: number) => void;
   onOpenInEditor?: (path: string, worktree?: string | null) => void;
   onNotice?: (msg: string) => void;
@@ -88,6 +115,213 @@ export default function ReviewConsole(props: {
   const [actionError, setActionError] = createSignal<string | null>(null);
   const [actionOk, setActionOk] = createSignal<string | null>(null);
 
+  // M7: deterministic checks & inline review comment basket
+  // Readiness starts as "loading" (never "no checks") so Merge fails closed until verified.
+  const [readiness, setReadinessRaw] = createSignal<ChecksReadiness>({
+    kind: "loading",
+  });
+  const [mergeVerifying, setMergeVerifying] = createSignal(false);
+  /** Updates readiness; any meaningful change invalidates a pending "merge anyway". */
+  const setReadiness = (next: ChecksReadiness) => {
+    if (readinessKey(next) !== readinessKey(readiness())) {
+      setConfirmUncheckedMerge(null);
+    }
+    setReadinessRaw(next);
+  };
+  const needsMergeConfirm = () => readinessNeedsConfirm(readiness());
+  const readinessWarning = (): string | null => {
+    const r = readiness();
+    if (r.kind === "loading") return "Check status is still loading.";
+    if (r.kind === "unavailable")
+      return `Check status is unavailable (${r.error.slice(0, 160)}).`;
+    if (r.kind === "summary" && !r.summary.ready) {
+      const running =
+        r.summary.running > 0 ? `Checks still running (${r.summary.running}). ` : "";
+      return `${running}Required checks not passing on the current tree: ${r.summary.blocking.join(", ")}`;
+    }
+    return null;
+  };
+  /** Invalidated on every worktree selection change / status reload. */
+  const mergeGate = new MergeVerificationGate();
+  createEffect(() => {
+    selectedSlug();
+    mergeGate.invalidate();
+  });
+  /** The worktree a verification result may apply to: selected *and* loaded. */
+  const currentMergeSlug = () =>
+    wtStatus()?.slug === selectedSlug() ? selectedSlug() : null;
+
+  /** Re-verifies readiness against the live tree right before merging (fails closed). */
+  const handleMergeClick = async (slug: string) => {
+    if (currentMergeSlug() !== slug) return;
+    if (confirmUncheckedMerge() === slug) {
+      await handlePromote("head", slug);
+      return;
+    }
+    setMergeVerifying(true);
+    let decision;
+    try {
+      decision = await verifyMergeTarget(
+        mergeGate,
+        slug,
+        currentMergeSlug,
+        fetchChecksReadiness
+      );
+    } finally {
+      setMergeVerifying(false);
+    }
+    if (decision.action === "stale") {
+      // The user switched (or reloaded) worktrees while verifying: never apply this result
+      // to whatever is selected now.
+      setActionError(
+        `Worktree selection changed while verifying checks for ${slug}; merge cancelled.`
+      );
+      return;
+    }
+    setReadiness(decision.readiness);
+    setChecksRefreshKey((n) => n + 1);
+    if (decision.action === "confirm") {
+      setConfirmUncheckedMerge(slug);
+      return;
+    }
+    await handlePromote("head", slug);
+  };
+  const [checksRefreshKey, setChecksRefreshKey] = createSignal(0);
+  /** Slug the user explicitly confirmed "merge anyway" for (null = no confirmation). */
+  const [confirmUncheckedMerge, setConfirmUncheckedMerge] = createSignal<
+    string | null
+  >(null);
+  const [basket, setBasket] = createSignal<ReviewBasket>(loadReviewBasket());
+  createEffect(() => saveReviewBasket(basket()));
+  const coderRoleName = () =>
+    props.defaultRole?.trim() || (isDev() ? "Coder" : "Proposer");
+  const basketFor = (key: string): ReviewComment[] => basket()[key] ?? [];
+  const addBasketComment = (key: string, c: NewReviewComment) =>
+    setBasket((prev) => ({
+      ...prev,
+      [key]: [...(prev[key] ?? []), makeReviewComment(c)],
+    }));
+  const removeBasketComment = (key: string, id: string) =>
+    setBasket((prev) => ({
+      ...prev,
+      [key]: (prev[key] ?? []).filter((c) => c.id !== id),
+    }));
+  const clearBasket = (key: string) =>
+    setBasket((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  const sendBasket = (
+    key: string,
+    opts: {
+      worktree?: string | null;
+      messageId?: number | null;
+      conversationId?: string | null;
+    }
+  ) => {
+    const comments = basketFor(key);
+    if (comments.length === 0) return;
+    const prompt = buildReviewCommentsPrompt({
+      coderRole: coderRoleName(),
+      comments,
+      worktree: opts.worktree,
+      messageId: opts.messageId,
+    });
+    if (props.onSendToRole) {
+      props.onSendToRole(prompt, {
+        conversationId: opts.conversationId,
+        worktree: opts.worktree,
+      });
+    } else {
+      props.onFixFindings?.(prompt);
+    }
+    clearBasket(key);
+  };
+
+  const ReviewBasketBar = (barProps: {
+    basketKey: string;
+    worktree?: string | null;
+    messageId?: number | null;
+    conversationId?: string | null;
+  }) => {
+    const [expanded, setExpanded] = createSignal(false);
+    const comments = () => sortComments(basketFor(barProps.basketKey));
+    return (
+      <Show
+        when={comments().length > 0}
+        fallback={
+          <p class="muted review-basket-hint">
+            Tip: click a line number in the diff to leave inline review
+            comments, then send them to @{coderRoleName()} in one batch.
+          </p>
+        }
+      >
+        <div class="review-basket">
+          <div class="review-basket-bar">
+            <button
+              type="button"
+              class="link-btn"
+              aria-expanded={expanded()}
+              onClick={() => setExpanded((v) => !v)}
+            >
+              {expanded() ? "▾" : "▸"} 💬 {comments().length} review comment
+              {comments().length === 1 ? "" : "s"}
+            </button>
+            <div class="review-basket-actions">
+              <button
+                type="button"
+                class="compact-btn primary"
+                onClick={() =>
+                  sendBasket(barProps.basketKey, {
+                    worktree: barProps.worktree,
+                    messageId: barProps.messageId,
+                    conversationId: barProps.conversationId,
+                  })
+                }
+              >
+                Send {comments().length} comment
+                {comments().length === 1 ? "" : "s"} to @{coderRoleName()}
+              </button>
+              <button
+                type="button"
+                class="compact-btn"
+                onClick={() => clearBasket(barProps.basketKey)}
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+          <Show when={expanded()}>
+            <ul class="review-basket-list">
+              <For each={comments()}>
+                {(c) => (
+                  <li>
+                    <code class="mono-small">
+                      {c.path}:{c.line}
+                      {c.side === "old" ? " (removed)" : ""}
+                    </code>{" "}
+                    <span>{c.body}</span>
+                    <button
+                      type="button"
+                      class="link-btn"
+                      aria-label="Remove comment"
+                      onClick={() =>
+                        removeBasketComment(barProps.basketKey, c.id)
+                      }
+                    >
+                      ✕
+                    </button>
+                  </li>
+                )}
+              </For>
+            </ul>
+          </Show>
+        </div>
+      </Show>
+    );
+  };
+
   // Files & Reports state
   const [fileSource, setFileSource] = createSignal<string>("");
   const [fileDir, setFileDir] = createSignal<string>("");
@@ -110,6 +344,7 @@ export default function ReviewConsole(props: {
   };
 
   const resetActionConfirmations = () => {
+    setConfirmUncheckedMerge(null);
     setConfirmDiscard(false);
     setConfirmResetHead(false);
     setConfirmDeleteWt(false);
@@ -121,6 +356,7 @@ export default function ReviewConsole(props: {
       setWtStatus(null);
       return;
     }
+    mergeGate.invalidate();
     setWtLoading(true);
     setActionError(null);
     resetActionConfirmations();
@@ -139,6 +375,7 @@ export default function ReviewConsole(props: {
       }
       const data: WorktreeStatusResponse = await res.json();
       setWtStatus(data);
+      setChecksRefreshKey((n) => n + 1);
       const allowedDefaults = data.files
         .filter((f) => f.policy === "allowed")
         .map((f) => f.path);
@@ -392,9 +629,18 @@ export default function ReviewConsole(props: {
     }
   };
 
-  const handlePromote = async (mode: "branch" | "head") => {
+  const handlePromote = async (
+    mode: "branch" | "head",
+    expectedSlug?: string
+  ) => {
     const st = wtStatus();
     if (!st) return;
+    if (expectedSlug !== undefined && st.slug !== expectedSlug) {
+      setActionError(
+        `Refusing to merge ${st.slug}: checks were verified for ${expectedSlug}.`
+      );
+      return;
+    }
     const doRemove =
       mode === "head" &&
       removeAfterMerge() &&
@@ -733,7 +979,24 @@ export default function ReviewConsole(props: {
                 fallback={<p class="muted">Select a turn diff to inspect.</p>}
               >
                 {(d) => (
+                  <>
+                  <ReviewBasketBar
+                    basketKey={basketKeyForMessage(d().message_id)}
+                    worktree={d().worktree}
+                    messageId={d().message_id}
+                    conversationId={
+                      props.diffList.find((i) => i.id === d().message_id)
+                        ?.conversation_id ?? null
+                    }
+                  />
                   <DiffViewer
+                    comments={basketFor(basketKeyForMessage(d().message_id))}
+                    onAddComment={(c) =>
+                      addBasketComment(basketKeyForMessage(d().message_id), c)
+                    }
+                    onRemoveComment={(id) =>
+                      removeBasketComment(basketKeyForMessage(d().message_id), id)
+                    }
                     diffKey={`review-msg-${d().message_id}`}
                     unifiedDiff={d().unified_diff}
                     files={d().files}
@@ -752,6 +1015,7 @@ export default function ReviewConsole(props: {
                         : undefined
                     }
                   />
+                  </>
                 )}
               </Show>
             </div>
@@ -781,6 +1045,7 @@ export default function ReviewConsole(props: {
                     class={`chip-btn ${
                       selectedSlug() === wt.slug ? "active-chip" : ""
                     } ${isActiveThread() ? "wt-active-chip" : ""}`}
+                    disabled={mergeVerifying()}
                     onClick={() => {
                       setSelectedSlug(wt.slug);
                       setBranchInput("");
@@ -925,6 +1190,16 @@ export default function ReviewConsole(props: {
                     </For>
                   </div>
                 </Show>
+
+                {/* Deterministic verification checks (pre-merge strip) */}
+                <ChecksStrip
+                  slug={st().slug}
+                  refreshKey={checksRefreshKey()}
+                  coderRole={coderRoleName()}
+                  onReadiness={setReadiness}
+                  onFixFailure={props.onFixFindings}
+                  onNotice={props.onNotice}
+                />
 
                 {/* Dirty files & policy checklist */}
                 <Show when={st().files.length > 0}>
@@ -1233,11 +1508,29 @@ export default function ReviewConsole(props: {
                     </div>
                   </Show>
 
+                  <Show when={readinessWarning()}>
+                    {(msg) => (
+                      <div class="warn-banner checks-merge-warn">
+                        <span>
+                          {msg()}
+                          <Show when={confirmUncheckedMerge() === st().slug}>
+                            {" "}Click again to merge anyway.
+                          </Show>
+                        </span>
+                      </div>
+                    )}
+                  </Show>
                   <div class="wt-action-bar">
                     <button
                       type="button"
-                      class="primary"
-                      disabled={actionBusy() || !canPromoteHead()}
+                      class={
+                        needsMergeConfirm() && confirmUncheckedMerge() === st().slug
+                          ? "danger-btn"
+                          : "primary"
+                      }
+                      disabled={
+                        actionBusy() || mergeVerifying() || !canPromoteHead()
+                      }
                       title={
                         st().slug === "workspace-repo"
                           ? "workspace-repo cannot be merged directly to repo HEAD"
@@ -1247,9 +1540,15 @@ export default function ReviewConsole(props: {
                           ? "Target repository is on detached HEAD"
                           : "Merge selected changes onto target repo branch"
                       }
-                      onClick={() => void handlePromote("head")}
+                      onClick={() => void handleMergeClick(st().slug)}
                     >
-                      Merge to {st().repo_status.branch ?? "HEAD"}
+                      {mergeVerifying()
+                        ? "Verifying checks…"
+                        : needsMergeConfirm() && confirmUncheckedMerge() === st().slug
+                        ? readiness().kind === "summary"
+                          ? "Confirm merge without passing checks"
+                          : "Confirm merge without verified checks"
+                        : `Merge to ${st().repo_status.branch ?? "HEAD"}`}
                     </button>
 
                     <button
@@ -1463,7 +1762,18 @@ export default function ReviewConsole(props: {
                       </div>
                     </Show>
 
+                    <ReviewBasketBar
+                      basketKey={basketKeyForWorktree(st().slug)}
+                      worktree={st().slug}
+                    />
                     <DiffViewer
+                      comments={basketFor(basketKeyForWorktree(st().slug))}
+                      onAddComment={(c) =>
+                        addBasketComment(basketKeyForWorktree(st().slug), c)
+                      }
+                      onRemoveComment={(id) =>
+                        removeBasketComment(basketKeyForWorktree(st().slug), id)
+                      }
                       diffKey={`wt-${st().slug}-${activeWtDiffKind(st())}-${st().head_short ?? ""}-${st().dirty_files}-${st().ahead_of_repo_head}`}
                       unifiedDiff={
                         activeWtDiffKind(st()) === "committed"

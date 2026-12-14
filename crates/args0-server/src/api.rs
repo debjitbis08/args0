@@ -56,7 +56,7 @@ use args0_store::remote::RemoteTarget;
 use axum::body::Body;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
@@ -67,7 +67,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::broadcast;
-use tower_http::cors::CorsLayer;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -564,9 +563,263 @@ enum ClientEvent {
         conversation_id: String,
         role: String,
     },
+    Authenticate {
+        #[serde(default)]
+        token: Option<String>,
+    },
+}
+
+const X_ARGS0_TOKEN_HEADER: HeaderName = HeaderName::from_static("x-args0-token");
+
+fn parse_authority(raw: &str, default_port: u16) -> Option<(String, u16)> {
+    let authority = raw.trim();
+    if authority.is_empty()
+        || authority.chars().any(char::is_whitespace)
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        let port = if after.is_empty() {
+            default_port
+        } else {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let parsed: u16 = port_str.parse().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            parsed
+        };
+        return Some((format!("[{}]", host.to_ascii_lowercase()), port));
+    }
+
+    let (host, port) = match authority.split_once(':') {
+        Some((h, port_str)) => {
+            if h.is_empty()
+                || port_str.is_empty()
+                || port_str.contains(':')
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let parsed: u16 = port_str.parse().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            (h, parsed)
+        }
+        None => (authority, default_port),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port))
+}
+
+fn parse_origin(raw: &str) -> Option<(String, String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let (scheme_raw, authority) = trimmed.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let (host, port) = parse_authority(authority, default_port)?;
+    Some((scheme, host, port))
+}
+
+fn origin_matches_allowed(origin_raw: &str, allowed: &[String]) -> Option<String> {
+    let parsed_origin = parse_origin(origin_raw)?;
+    for entry in allowed {
+        let candidate = entry.trim().trim_end_matches('/');
+        if let Some(parsed_allowed) = parse_origin(candidate) {
+            if parsed_allowed == parsed_origin {
+                return Some(origin_raw.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn origin_is_same_host(origin_raw: &str, headers: &HeaderMap) -> bool {
+    let Some((scheme, o_host, o_port)) = parse_origin(origin_raw) else {
+        return false;
+    };
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let Some(host_raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some((h_host, h_port)) = parse_authority(host_raw, default_port) else {
+        return false;
+    };
+    o_host == h_host && o_port == h_port
+}
+
+fn append_vary_origin(headers: &mut HeaderMap) {
+    let already = headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|part| part.trim().eq_ignore_ascii_case("origin") || part.trim() == "*");
+    if !already {
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+}
+
+async fn enforce_trusted_origin(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut origin_vals = req.headers().get_all(header::ORIGIN).iter();
+    let origin_header = match (origin_vals.next(), origin_vals.next()) {
+        (Some(_), Some(_)) => {
+            return (StatusCode::FORBIDDEN, "multiple Origin headers").into_response();
+        }
+        (Some(val), None) => match val.to_str() {
+            Ok(s) => Some(s.trim().to_string()),
+            Err(_) => return (StatusCode::FORBIDDEN, "invalid Origin header").into_response(),
+        },
+        (None, _) => None,
+    };
+
+    let mut sfs_vals = req.headers().get_all("sec-fetch-site").iter();
+    let sec_fetch_site = match (sfs_vals.next(), sfs_vals.next()) {
+        (Some(_), Some(_)) => {
+            return (StatusCode::FORBIDDEN, "multiple Sec-Fetch-Site headers").into_response();
+        }
+        (Some(val), None) => match val.to_str() {
+            Ok(s) => Some(s.trim().to_ascii_lowercase()),
+            Err(_) => {
+                return (StatusCode::FORBIDDEN, "invalid Sec-Fetch-Site header").into_response();
+            }
+        },
+        (None, _) => None,
+    };
+
+    let mut allowed_match: Option<String> = None;
+    if let Some(ref origin_str) = origin_header {
+        allowed_match = origin_matches_allowed(origin_str, &state.allowed_origins);
+        let same_origin = origin_is_same_host(origin_str, req.headers());
+        if !same_origin && allowed_match.is_none() {
+            return (StatusCode::FORBIDDEN, "untrusted origin").into_response();
+        }
+    }
+
+    if let Some(ref sfs) = sec_fetch_site {
+        if sfs != "same-origin" && sfs != "none" {
+            let allow_cross_site = origin_header.is_some() && allowed_match.is_some();
+            if !allow_cross_site {
+                return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
+            }
+        }
+    }
+
+    if req.method() == Method::OPTIONS && origin_header.is_some() {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        append_vary_origin(resp.headers_mut());
+        if let Some(ref matched) = allowed_match {
+            if let Ok(val) = HeaderValue::from_str(matched) {
+                resp.headers_mut()
+                    .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+                resp.headers_mut().insert(
+                    header::ACCESS_CONTROL_ALLOW_METHODS,
+                    HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+                );
+                resp.headers_mut().insert(
+                    header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    HeaderValue::from_static("Authorization, Content-Type, X-Args0-Token"),
+                );
+                resp.headers_mut().insert(
+                    header::ACCESS_CONTROL_MAX_AGE,
+                    HeaderValue::from_static("600"),
+                );
+            }
+        }
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    append_vary_origin(resp.headers_mut());
+    if let Some(ref matched) = allowed_match {
+        if let Ok(val) = HeaderValue::from_str(matched) {
+            resp.headers_mut()
+                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+        }
+    }
+    resp
+}
+
+fn extract_api_token(headers: &HeaderMap) -> Option<&str> {
+    if let Some(auth_val) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = auth_val.trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            return Some(trimmed[7..].trim());
+        }
+    }
+    headers
+        .get(&X_ARGS0_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+}
+
+async fn require_api_auth(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let provided = extract_api_token(req.headers());
+    if !args0_core::config::verify_api_token(state.api_token(), provided) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer realm=\"args0\"")],
+            "missing or invalid API authorization token",
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 pub fn router(state: AppState) -> Router {
+    let checks_router = Router::new()
+        .route(
+            "/api/worktrees/{slug}/checks",
+            get(get_worktree_checks_api),
+        )
+        .route(
+            "/api/worktrees/{slug}/checks/run",
+            post(run_worktree_checks_api),
+        )
+        .route(
+            "/api/worktrees/{slug}/checks/history",
+            get(worktree_check_history_api),
+        )
+        .route("/api/checks", get(get_checks_config_api).put(update_checks_config_api))
+        .route("/api/checks/runs/{id}", get(get_check_run_api))
+        .route("/api/checks/runs/{id}/cancel", post(cancel_check_run_api))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_api_auth,
+        ));
+
     Router::new()
         .route("/api/health", get(health))
         .route(
@@ -697,7 +950,11 @@ pub fn router(state: AppState) -> Router {
             get(get_delegation_config_api).put(update_delegation_config_api),
         )
         .route("/ws", get(ws_handler))
-        .layer(CorsLayer::permissive())
+        .merge(checks_router)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            enforce_trusted_origin,
+        ))
         .with_state(state)
 }
 
@@ -1723,6 +1980,7 @@ async fn delete_conversation_api(
                                 .store
                                 .delete_agent_sessions_for_worktree_path(&wt_path.to_string_lossy());
                         }
+                        let _closing = crate::checks::forget_worktree(&state, &thread_slug).await;
                         if state.worktrees.remove_worktree(&thread_slug, true).await.is_ok() {
                             state.broadcast_json(&serde_json::json!({
                                 "type": "worktrees_updated",
@@ -2445,6 +2703,7 @@ async fn promote_worktree_api(
                         .store
                         .delete_agent_sessions_for_worktree_path(&wt_path.to_string_lossy());
                 }
+                let _closing = crate::checks::forget_worktree(&state, &slug).await;
                 if state
                     .worktrees
                     .remove_worktree(&slug, req.delete_branch)
@@ -2659,6 +2918,7 @@ async fn delete_worktree_api(
             .store
             .delete_agent_sessions_for_worktree_path(&wt_path.to_string_lossy());
     }
+    let _closing = crate::checks::forget_worktree(&state, &slug).await;
     match state
         .worktrees
         .remove_worktree(&slug, query.delete_branch)
@@ -2711,11 +2971,115 @@ fn extract_diff_meta(
     (worktree, base_commit, files, additions, deletions)
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+struct EventTypeEnvelope {
+    event_type: String,
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState) {
+impl<'de> Deserialize<'de> for EventTypeEnvelope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct EnvelopeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
+            type Value = EventTypeEnvelope;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object with a string `type` field")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut event_type: Option<String> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "type" {
+                        if event_type.is_some() {
+                            return Err(serde::de::Error::duplicate_field("type"));
+                        }
+                        event_type = Some(map.next_value::<String>()?);
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                let event_type =
+                    event_type.ok_or_else(|| serde::de::Error::missing_field("type"))?;
+                Ok(EventTypeEnvelope { event_type })
+            }
+        }
+
+        deserializer.deserialize_map(EnvelopeVisitor)
+    }
+}
+
+fn is_protected_check_event(raw: &str) -> bool {
+    let Ok(envelope) = serde_json::from_str::<EventTypeEnvelope>(raw) else {
+        // Fail closed on non-JSON, non-object, duplicate `type`, missing `type`,
+        // null `type`, or non-string `type` payloads.
+        return true;
+    };
+    let event_type = envelope.event_type.as_str();
+    if event_type.is_empty() || event_type.trim() != event_type {
+        return true;
+    }
+    event_type
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("check_"))
+        || event_type
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("checks_"))
+}
+
+pub(crate) fn build_sync_pending_event(state: &AppState, checks_authorized: bool) -> Value {
+    let mut sync_msg = serde_json::json!({
+        "type": "sync_pending",
+        "active_runs": state.snapshot_active_runs(),
+        "pending_permissions": state.snapshot_pending_permissions(),
+        "pending_questions": state.snapshot_pending_questions(),
+        "pending_delegations": state.snapshot_pending_delegations(),
+    });
+    if checks_authorized {
+        if let Some(obj) = sync_msg.as_object_mut() {
+            obj.insert(
+                "active_checks".to_string(),
+                serde_json::json!(state.checks.active_runs(None)),
+            );
+        }
+    }
+    sync_msg
+}
+
+async fn ws_handler(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Response {
+    let has_auth_header =
+        headers.contains_key(header::AUTHORIZATION) || headers.contains_key(&X_ARGS0_TOKEN_HEADER);
+    let checks_authorized = if has_auth_header {
+        let provided = extract_api_token(&headers);
+        if !args0_core::config::verify_api_token(state.api_token(), provided) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer realm=\"args0\"")],
+                "missing or invalid API authorization token",
+            )
+                .into_response();
+        }
+        true
+    } else {
+        false
+    };
+
+    match ws {
+        Ok(ws) => ws.on_upgrade(move |socket| handle_socket(socket, state, checks_authorized)),
+        Err(rejection) => rejection.into_response(),
+    }
+}
+
+async fn handle_socket(mut socket: WebSocket, state: AppState, mut checks_authorized: bool) {
     let mut rx = state.tx.subscribe();
     let cfg = state.config_snapshot();
     let (kernel_running, kernel_forks_count) = state.kernel.summary_snapshot();
@@ -2724,7 +3088,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let cfg_path = state.project_root.join(".args0").join("config.toml");
     let config_exists = cfg_path.is_file();
     let detected = detect_repo_dev_defaults(&state.project_root);
-    let snapshot = serde_json::json!({
+    let mut snapshot = serde_json::json!({
         "type": "snapshot",
         "project": cfg.project_name,
         "project_root": state.project_root.to_string_lossy(),
@@ -2759,6 +3123,15 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
             "external_plugin_configured": cfg.optimizer.external_plugin_cmd.as_ref().is_some_and(|c| !c.is_empty()),
         },
     });
+    if checks_authorized {
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.insert("checks_config".to_string(), serde_json::json!(cfg.checks));
+            obj.insert(
+                "active_checks".to_string(),
+                serde_json::json!(state.checks.active_runs(None)),
+            );
+        }
+    }
     if socket
         .send(WsMessage::Text(snapshot.to_string().into()))
         .await
@@ -2772,19 +3145,16 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
             recv = rx.recv() => {
                 match recv {
                     Ok(broadcast_msg) => {
+                        if !checks_authorized && is_protected_check_event(&broadcast_msg) {
+                            continue;
+                        }
                         if socket.send(WsMessage::Text(broadcast_msg.into())).await.is_err() {
                             break;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "WebSocket subscriber lagged behind stream");
-                        let sync_msg = serde_json::json!({
-                            "type": "sync_pending",
-                            "active_runs": state.snapshot_active_runs(),
-                            "pending_permissions": state.snapshot_pending_permissions(),
-                            "pending_questions": state.snapshot_pending_questions(),
-                            "pending_delegations": state.snapshot_pending_delegations(),
-                        });
+                        let sync_msg = build_sync_pending_event(&state, checks_authorized);
                         if socket
                             .send(WsMessage::Text(sync_msg.to_string().into()))
                             .await
@@ -2800,7 +3170,39 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
             Some(Ok(msg)) = socket.recv() => {
                 if let WsMessage::Text(txt) = msg {
                     if let Ok(evt) = serde_json::from_str::<ClientEvent>(&txt) {
-                        handle_client_event(evt, &state).await;
+                        match evt {
+                            ClientEvent::Authenticate { token } => {
+                                let ok = args0_core::config::verify_api_token(
+                                    state.api_token(),
+                                    token.as_deref(),
+                                );
+                                checks_authorized = ok;
+                                let reply = if ok {
+                                    let cfg = state.config_snapshot();
+                                    serde_json::json!({
+                                        "type": "checks_auth",
+                                        "authorized": true,
+                                        "checks_config": cfg.checks,
+                                        "active_checks": state.checks.active_runs(None),
+                                    })
+                                } else {
+                                    serde_json::json!({
+                                        "type": "checks_auth",
+                                        "authorized": false,
+                                    })
+                                };
+                                if socket
+                                    .send(WsMessage::Text(reply.to_string().into()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            other => {
+                                handle_client_event(other, &state).await;
+                            }
+                        }
                     }
                 } else if matches!(msg, WsMessage::Close(_)) {
                     break;
@@ -2932,6 +3334,7 @@ async fn handle_client_event(evt: ClientEvent, state: &AppState) {
                 "role": role,
             }));
         }
+        ClientEvent::Authenticate { .. } => {}
     }
 }
 
@@ -5012,4 +5415,240 @@ async fn update_delegation_config_api(
         mcp: Some(cfg_to_save.mcp),
     })
     .into_response()
+}
+
+
+// ---------------------------------------------------------------------------
+// M7: Deterministic verification checks (`[[checks]]`)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct ChecksConfigPayload {
+    checks: Vec<args0_core::checks::CheckSpec>,
+}
+
+#[derive(Deserialize, Default)]
+struct RunChecksRequest {
+    /// Check names to run; empty (or `["all"]`) runs every configured check.
+    #[serde(default)]
+    names: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct RunChecksResponse {
+    runs: Vec<args0_core::checks::CheckRun>,
+}
+
+#[derive(Deserialize)]
+struct CheckHistoryQuery {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+fn worktree_lookup_error(err: anyhow::Error) -> Response {
+    let msg = err.to_string();
+    let status = if msg.contains("not found") {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, msg).into_response()
+}
+
+async fn get_checks_config_api(State(state): State<AppState>) -> Json<ChecksConfigPayload> {
+    Json(ChecksConfigPayload {
+        checks: state.config_snapshot().checks,
+    })
+}
+
+async fn update_checks_config_api(
+    State(state): State<AppState>,
+    Json(req): Json<ChecksConfigPayload>,
+) -> impl IntoResponse {
+    if let Err(err) = args0_core::checks::validate_checks(&req.checks) {
+        return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+    }
+    // Persist first and publish in memory only on success, so a failed save never leaves an
+    // unsaved check definition active. The write guard serializes concurrent config updates.
+    let cfg_to_save = {
+        let mut guard = state.config.write().unwrap();
+        let mut next = guard.clone();
+        next.checks = req.checks;
+        if let Err(err) = next.save(&state.project_root) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed saving config.toml: {err}"),
+            )
+                .into_response();
+        }
+        *guard = next.clone();
+        next
+    };
+    state.broadcast_json(&serde_json::json!({
+        "type": "checks_config_updated",
+        "checks": cfg_to_save.checks,
+    }));
+    Json(ChecksConfigPayload {
+        checks: cfg_to_save.checks,
+    })
+    .into_response()
+}
+
+async fn get_worktree_checks_api(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> impl IntoResponse {
+    let slug = slug.trim().to_string();
+    let wt_path = match state.worktrees.resolve_worktree_path(&slug) {
+        Ok(p) => p,
+        Err(err) => return worktree_lookup_error(err),
+    };
+    Json(crate::checks::worktree_checks_view(&state, &slug, &wt_path).await).into_response()
+}
+
+async fn run_worktree_checks_api(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    body: Option<Json<RunChecksRequest>>,
+) -> impl IntoResponse {
+    let slug = slug.trim().to_string();
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let wt_path = match state.worktrees.resolve_worktree_path(&slug) {
+        Ok(p) => p,
+        Err(err) => return worktree_lookup_error(err),
+    };
+    let specs = match crate::checks::resolve_specs(&state, &req.names) {
+        Ok(s) => s,
+        Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    };
+    match crate::checks::enqueue_checks(&state, &slug, wt_path, specs, "user") {
+        Ok(enqueued) => Json(RunChecksResponse {
+            runs: enqueued.into_iter().map(|e| e.run).collect(),
+        })
+        .into_response(),
+        Err(err) => (StatusCode::CONFLICT, err.to_string()).into_response(),
+    }
+}
+
+async fn worktree_check_history_api(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Query(query): Query<CheckHistoryQuery>,
+) -> impl IntoResponse {
+    let slug = slug.trim().to_string();
+    let name = query
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match state
+        .store
+        .list_check_runs(&slug, name, query.limit.unwrap_or(50))
+    {
+        Ok(runs) => Json(RunChecksResponse { runs }).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn get_check_run_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match crate::checks::get_run(&state, &id) {
+        Some(run) => Json(run).into_response(),
+        None => (StatusCode::NOT_FOUND, format!("check run `{id}` not found")).into_response(),
+    }
+}
+
+async fn cancel_check_run_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if state.checks.cancel(&id) {
+        StatusCode::ACCEPTED.into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            format!("check run `{id}` is not queued or running"),
+        )
+            .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_parsing_and_host_matching_validate_strictly() {
+        assert_eq!(
+            parse_origin("http://127.0.0.1:7420"),
+            Some(("http".into(), "127.0.0.1".into(), 7420))
+        );
+        assert_eq!(
+            parse_origin("HTTPS://Example.COM"),
+            Some(("https".into(), "example.com".into(), 443))
+        );
+        assert_eq!(
+            parse_origin("http://[::1]:7420"),
+            Some(("http".into(), "[::1]".into(), 7420))
+        );
+        assert!(parse_origin("null").is_none());
+        assert!(parse_origin("NULL").is_none());
+        assert!(parse_origin("file:///etc/passwd").is_none());
+        assert!(parse_origin("javascript:alert(1)").is_none());
+        assert!(parse_origin("http://127.0.0.1:7420/path").is_none());
+        assert!(parse_origin("http://127.0.0.1:7420?q=1").is_none());
+        assert!(parse_origin("http://user@127.0.0.1:7420").is_none());
+        assert!(parse_origin("http://127.0.0.1:0").is_none());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:7420"));
+        assert!(origin_is_same_host("http://127.0.0.1:7420", &headers));
+        assert!(!origin_is_same_host("http://127.0.0.1:7421", &headers));
+        assert!(!origin_is_same_host("http://evil.example:7420", &headers));
+        assert!(!origin_is_same_host("null", &headers));
+
+        headers.insert(header::HOST, HeaderValue::from_static("example.com"));
+        assert!(origin_is_same_host("https://Example.COM:443", &headers));
+        assert!(origin_is_same_host("http://example.com:80", &headers));
+
+        headers.insert(header::HOST, HeaderValue::from_static("[::1]:7420"));
+        assert!(origin_is_same_host("http://[::1]:7420", &headers));
+
+        let allowed = vec!["https://trusted.example:8443/".to_string()];
+        assert_eq!(
+            origin_matches_allowed("https://TRUSTED.example:8443", &allowed).as_deref(),
+            Some("https://TRUSTED.example:8443")
+        );
+        assert!(origin_matches_allowed("http://trusted.example:8443", &allowed).is_none());
+        assert!(origin_matches_allowed("https://trusted.example", &allowed).is_none());
+    }
+
+    #[test]
+    fn protected_check_event_classification() {
+        assert!(is_protected_check_event(r#"{"type":"check_log","lines":["hi"]}"#));
+        assert!(is_protected_check_event(r#"{"type":"check_updated","run":{}}"#));
+        assert!(is_protected_check_event(r#"{"type":"checks_config_updated","checks":[]}"#));
+        assert!(is_protected_check_event(r#"{"type":"CHECK_LOG","lines":["hi"]}"#));
+        assert!(is_protected_check_event(r#"{"type":"\u0063heck_log"}"#));
+        assert!(is_protected_check_event("not json"));
+        assert!(is_protected_check_event("[]"));
+        assert!(is_protected_check_event(r#"["message"]"#));
+        assert!(is_protected_check_event(r#"["worktrees_updated"]"#));
+        assert!(is_protected_check_event(r#""message""#));
+        assert!(is_protected_check_event(r#"{"active_checks":[]}"#));
+        assert!(is_protected_check_event(r#"{"type":null,"lines":["sample"]}"#));
+        assert!(is_protected_check_event(r#"{"type":"","lines":["sample"]}"#));
+        assert!(is_protected_check_event(r#"{"type":"   "}"#));
+        assert!(is_protected_check_event(r#"{"type":" message"}"#));
+        assert!(is_protected_check_event(r#"{"type":123}"#));
+        assert!(is_protected_check_event(r#"{"type":"check_log","type":"message"}"#));
+        assert!(is_protected_check_event(r#"{"\u0074ype":"check_log","type":"message"}"#));
+        assert!(!is_protected_check_event(r#"{"type":"message","message":{}}"#));
+        assert!(!is_protected_check_event(r#"{"type":"worktrees_updated"}"#));
+        assert!(!is_protected_check_event(r#"{"type":"run_delta","text":"ok"}"#));
+    }
 }

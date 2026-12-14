@@ -6,7 +6,9 @@ import {
   Show,
   untrack,
 } from "solid-js";
-import type { DiffFileStat } from "../types";
+import type { DiffFileStat, DiffLineSide, ReviewComment } from "../types";
+
+export type NewReviewComment = Omit<ReviewComment, "id" | "created_at">;
 
 export interface FetchedFileDiff {
   unified_diff: string;
@@ -553,9 +555,125 @@ function formatBytes(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function commentKey(side: DiffLineSide, line: number): string {
+  return `${side}:${line}`;
+}
+
+function CommentComposer(props: {
+  path: string;
+  side: DiffLineSide;
+  line: number;
+  onSubmit: (body: string) => void;
+  onCancel: () => void;
+}) {
+  const [body, setBody] = createSignal("");
+  const submit = () => {
+    const text = body().trim();
+    if (!text) return;
+    props.onSubmit(text);
+    setBody("");
+  };
+  return (
+    <div class="diff-comment-composer">
+      <div class="diff-comment-anchor mono-small">
+        {props.path}:{props.line}
+        {props.side === "old" ? " (removed line)" : ""}
+      </div>
+      <textarea
+        ref={(el) => queueMicrotask(() => el.focus())}
+        rows={3}
+        placeholder="Leave a review comment… (Ctrl/⌘+Enter to add, Esc to cancel)"
+        value={body()}
+        onInput={(e) => setBody(e.currentTarget.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+            e.preventDefault();
+            submit();
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            props.onCancel();
+          }
+        }}
+      />
+      <div class="diff-comment-actions">
+        <button
+          type="button"
+          class="compact-btn primary"
+          disabled={!body().trim()}
+          onClick={submit}
+        >
+          Add to review
+        </button>
+        <button type="button" class="compact-btn" onClick={() => props.onCancel()}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function InlineCommentThread(props: {
+  comments: ReviewComment[];
+  onRemove?: (id: string) => void;
+}) {
+  return (
+    <div class="diff-comment-thread">
+      <For each={props.comments}>
+        {(c) => (
+          <div class="diff-comment">
+            <span class="diff-comment-body">{c.body}</span>
+            <Show when={props.onRemove}>
+              <button
+                type="button"
+                class="link-btn diff-comment-remove"
+                title="Remove comment"
+                aria-label="Remove comment"
+                onClick={() => props.onRemove?.(c.id)}
+              >
+                ✕
+              </button>
+            </Show>
+          </div>
+        )}
+      </For>
+    </div>
+  );
+}
+
+function LineGutter(props: {
+  line: number | null;
+  side: DiffLineSide;
+  class: string;
+  commentable: boolean;
+  hasComments: boolean;
+  onActivate: (side: DiffLineSide, line: number) => void;
+}) {
+  return (
+    <Show
+      when={props.commentable && props.line !== null}
+      fallback={<span class={props.class}>{props.line ?? ""}</span>}
+    >
+      <button
+        type="button"
+        class={`${props.class} diff-gutter-btn ${
+          props.hasComments ? "has-comments" : ""
+        }`}
+        title={`Comment on line ${props.line}`}
+        onClick={() => props.onActivate(props.side, props.line as number)}
+      >
+        {props.line}
+      </button>
+    </Show>
+  );
+}
+
 function DiffFileBody(props: {
+  path: string;
   rawDiff: string;
   mode: "unified" | "split";
+  comments?: ReviewComment[];
+  onAddComment?: (comment: NewReviewComment) => void;
+  onRemoveComment?: (id: string) => void;
   loading: boolean;
   error?: string;
   serverTruncated?: boolean;
@@ -565,11 +683,85 @@ function DiffFileBody(props: {
   onRetry?: () => void;
 }) {
   const [lineLimit, setLineLimit] = createSignal(LINES_INITIAL_LIMIT);
+  const [draftAt, setDraftAt] = createSignal<string | null>(null);
 
   createEffect(() => {
     props.rawDiff;
     setLineLimit(LINES_INITIAL_LIMIT);
+    setDraftAt(null);
   });
+
+  const commentable = () => Boolean(props.onAddComment);
+
+  const commentsByKey = createMemo(() => {
+    const map = new Map<string, ReviewComment[]>();
+    for (const c of props.comments ?? []) {
+      const key = commentKey(c.side, c.line);
+      const list = map.get(key);
+      if (list) list.push(c);
+      else map.set(key, [c]);
+    }
+    return map;
+  });
+
+  const commentsAt = (side: DiffLineSide, line: number | null) =>
+    line === null ? [] : commentsByKey().get(commentKey(side, line)) ?? [];
+
+  const toggleDraft = (side: DiffLineSide, line: number) => {
+    const key = commentKey(side, line);
+    setDraftAt((cur) => (cur === key ? null : key));
+  };
+
+  const submitDraft = (
+    side: DiffLineSide,
+    line: number,
+    lineText: string,
+    body: string
+  ) => {
+    props.onAddComment?.({
+      path: props.path,
+      side,
+      line,
+      line_text: lineText,
+      body,
+    });
+    setDraftAt(null);
+  };
+
+  /** Inline comments + composer rendered beneath a diff row anchored at old/new lines. */
+  const renderAnnotations = (
+    oldLine: number | null,
+    newLine: number | null,
+    oldText: string,
+    newText: string
+  ) => {
+    const anchors: { side: DiffLineSide; line: number; text: string }[] = [];
+    if (oldLine !== null) anchors.push({ side: "old", line: oldLine, text: oldText });
+    if (newLine !== null) anchors.push({ side: "new", line: newLine, text: newText });
+    return (
+      <For each={anchors}>
+        {(a) => (
+          <>
+            <Show when={commentsAt(a.side, a.line).length > 0}>
+              <InlineCommentThread
+                comments={commentsAt(a.side, a.line)}
+                onRemove={props.onRemoveComment}
+              />
+            </Show>
+            <Show when={draftAt() === commentKey(a.side, a.line)}>
+              <CommentComposer
+                path={props.path}
+                side={a.side}
+                line={a.line}
+                onSubmit={(body) => submitDraft(a.side, a.line, a.text, body)}
+                onCancel={() => setDraftAt(null)}
+              />
+            </Show>
+          </>
+        )}
+      </For>
+    );
+  };
 
   const parsedLines = createMemo(() => {
     if (!props.rawDiff) return [];
@@ -622,19 +814,42 @@ function DiffFileBody(props: {
               <div class="diff-lines">
                 <div class="diff-lines-inner">
                   <For each={parsedLines().slice(0, lineLimit())}>
-                    {(line) => (
-                      <div class={`diff-line-row ${line.kind}`}>
-                        <span class="diff-gutter diff-gutter-old">
-                          {line.oldLine ?? ""}
-                        </span>
-                        <span class="diff-gutter diff-gutter-new">
-                          {line.newLine ?? ""}
-                        </span>
-                        <span class="diff-code">
-                          {line.text ? clipDisplayLine(line.text) : " "}
-                        </span>
-                      </div>
-                    )}
+                    {(line) => {
+                      const body = line.text.slice(1);
+                      return (
+                        <>
+                          <div class={`diff-line-row ${line.kind}`}>
+                            <LineGutter
+                              class="diff-gutter diff-gutter-old"
+                              line={line.oldLine}
+                              side="old"
+                              commentable={commentable() && line.kind === "del"}
+                              hasComments={commentsAt("old", line.oldLine).length > 0}
+                              onActivate={toggleDraft}
+                            />
+                            <LineGutter
+                              class="diff-gutter diff-gutter-new"
+                              line={line.newLine}
+                              side="new"
+                              commentable={commentable()}
+                              hasComments={commentsAt("new", line.newLine).length > 0}
+                              onActivate={toggleDraft}
+                            />
+                            <span class="diff-code">
+                              {line.text ? clipDisplayLine(line.text) : " "}
+                            </span>
+                          </div>
+                          <Show when={commentable() || (props.comments?.length ?? 0) > 0}>
+                            {renderAnnotations(
+                              line.kind === "del" ? line.oldLine : null,
+                              line.kind === "del" ? null : line.newLine,
+                              body,
+                              body
+                            )}
+                          </Show>
+                        </>
+                      );
+                    }}
                   </For>
                 </div>
               </div>
@@ -653,18 +868,42 @@ function DiffFileBody(props: {
                   >
                     <div class="diff-split-row">
                       <div class={`diff-split-cell ${row.oldKind}`}>
-                        <span class="diff-gutter">{row.oldLine ?? ""}</span>
+                        <LineGutter
+                          class="diff-gutter"
+                          line={row.oldLine}
+                          side="old"
+                          commentable={commentable() && row.oldKind === "del"}
+                          hasComments={commentsAt("old", row.oldLine).length > 0}
+                          onActivate={toggleDraft}
+                        />
                         <span class="diff-code">
                           {row.oldText ? clipDisplayLine(row.oldText) : " "}
                         </span>
                       </div>
                       <div class={`diff-split-cell ${row.newKind}`}>
-                        <span class="diff-gutter">{row.newLine ?? ""}</span>
+                        <LineGutter
+                          class="diff-gutter"
+                          line={row.newLine}
+                          side="new"
+                          commentable={commentable()}
+                          hasComments={commentsAt("new", row.newLine).length > 0}
+                          onActivate={toggleDraft}
+                        />
                         <span class="diff-code">
                           {row.newText ? clipDisplayLine(row.newText) : " "}
                         </span>
                       </div>
                     </div>
+                    <Show when={commentable() || (props.comments?.length ?? 0) > 0}>
+                      <div class="diff-split-annotations">
+                        {renderAnnotations(
+                          row.oldKind === "del" ? row.oldLine : null,
+                          row.newLine,
+                          row.oldText,
+                          row.newText
+                        )}
+                      </div>
+                    </Show>
                   </Show>
                 )}
               </For>
@@ -732,7 +971,13 @@ export default function DiffViewer(props: {
     path: string,
     full?: boolean
   ) => Promise<FetchedFileDiff | null>;
+  /** Inline review comments to render (all files); enables the comment basket UX with onAddComment. */
+  comments?: ReviewComment[];
+  onAddComment?: (comment: NewReviewComment) => void;
+  onRemoveComment?: (id: string) => void;
 }) {
+  const commentsForPath = (path: string) =>
+    (props.comments ?? []).filter((c) => c.path === path);
   const [mode, setMode] = createSignal<"unified" | "split">("unified");
   const [wrapLines, setWrapLines] = createSignal(loadDiffWrapPreference());
   const [filter, setFilter] = createSignal("");
@@ -1131,6 +1376,14 @@ export default function DiffViewer(props: {
                         <span class="diff-open-label-short">Open</span>
                       </button>
                     </Show>
+                    <Show when={commentsForPath(sec.path).length > 0}>
+                      <span
+                        class="pill diff-comment-count"
+                        title="Review comments on this file"
+                      >
+                        💬 {commentsForPath(sec.path).length}
+                      </span>
+                    </Show>
                     <span class="diff-stats">
                       <span class="stat-add">+{sec.additions}</span>{" "}
                       <span class="stat-del">-{sec.deletions}</span>
@@ -1140,8 +1393,12 @@ export default function DiffViewer(props: {
 
                 <Show when={isExpanded()}>
                   <DiffFileBody
+                    path={sec.path}
                     rawDiff={rawDiff()}
                     mode={mode()}
+                    comments={commentsForPath(sec.path)}
+                    onAddComment={props.onAddComment}
+                    onRemoveComment={props.onRemoveComment}
                     loading={Boolean(loadingPaths()[sec.path])}
                     error={fetchErrors()[sec.path]}
                     serverTruncated={Boolean(fetched()?.truncated)}

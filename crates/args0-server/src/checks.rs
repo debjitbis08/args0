@@ -1,0 +1,990 @@
+//! Deterministic verification checks (`[[checks]]`) executed per worktree.
+//!
+//! Runs are queued per worktree and executed sequentially (so e.g. `cargo test` and
+//! `pnpm build` never fight over the same build directory), stream combined stdout/stderr
+//! over WebSocket as batched `check_log` events, and persist a bounded head+tail log plus
+//! the worktree snapshot `tree_sha` so results can be classified as fresh or stale.
+
+use crate::state::AppState;
+use anyhow::{bail, Result};
+use args0_core::checks::{
+    check_fingerprint, summarize_checks, BoundedLog, CheckRun, CheckSpec, CheckStatus, CheckView,
+    ChecksSummary, LineAssembler, ALL_CHECKS_SELECTOR,
+};
+use args0_core::config::expand_worktree_env;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+/// Interval between batched `check_log` WebSocket broadcasts.
+const LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+/// Maximum lines broadcast per flush (excess lines are still kept in the bounded log).
+const MAX_LINES_PER_FLUSH: usize = 400;
+/// Lines buffered for streaming between flushes; older lines are dropped beyond this.
+const MAX_PENDING_LINES: usize = 2_000;
+/// Read chunk size for check output pipes.
+const READ_CHUNK_BYTES: usize = 8 * 1024;
+/// Grace period for output readers to drain after the process exits or is killed.
+const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Upper bound on how long worktree cleanup waits for cancelled checks to stop.
+const FORGET_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+struct ActiveCheck {
+    run: CheckRun,
+    log: Arc<Mutex<BoundedLog>>,
+    cancel_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<Option<CheckRun>>,
+}
+
+struct QueuedCheckJob {
+    worktree_path: PathBuf,
+    spec: CheckSpec,
+    worktree_env: HashMap<String, String>,
+    run_id: String,
+    /// Signaled once registration has persisted and broadcast the initial `Queued` state,
+    /// preventing a running worker from overtaking `persist(Queued)`/`broadcast_run(Queued)`.
+    ready_rx: watch::Receiver<bool>,
+}
+
+#[derive(Default)]
+struct WorktreeQueue {
+    pending: VecDeque<QueuedCheckJob>,
+    worker_running: bool,
+}
+
+/// In-memory registry of queued/running checks plus per-worktree execution queues.
+#[derive(Default)]
+pub struct CheckManager {
+    active: Mutex<HashMap<String, ActiveCheck>>,
+    /// Completion senders keyed by run id; owned here (not in `ActiveCheck`) so `finalize`
+    /// can remove the active entry and then publish the terminal run to waiters.
+    done_senders: Mutex<HashMap<String, watch::Sender<Option<CheckRun>>>>,
+    queues: Mutex<HashMap<String, WorktreeQueue>>,
+    /// Worktrees currently being removed (refcounted for overlapping cleanups); new runs
+    /// are refused while any `WorktreeClosingGuard` for the slug is alive.
+    closing: Mutex<HashMap<String, usize>>,
+    /// Run ids whose history was deleted; their executors must never write rows again.
+    /// Persisting holds this lock across the check + upsert so deletion can't interleave.
+    discarded: Mutex<HashSet<String>>,
+    /// Monotonic millisecond clock for `created_at` so replacement runs always sort newer
+    /// than superseded active runs queued within the same millisecond.
+    last_created_at: AtomicI64,
+    /// Test-only hook invoked with the run id at the last point the registry still reports
+    /// `Queued` (after the start snapshot, immediately before the Running transition).
+    #[cfg(test)]
+    pub(crate) before_start_hook: Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>,
+}
+
+/// A run returned from `enqueue_checks`; `created` is false when an already
+/// queued/running run for the same worktree, check name, and definition fingerprint
+/// (not yet cancelled) was reused (owned by another caller).
+#[derive(Debug, Clone)]
+pub struct EnqueuedCheck {
+    pub run: CheckRun,
+    pub created: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeChecksView {
+    pub worktree: String,
+    pub tree_sha: Option<String>,
+    pub checks: Vec<CheckView>,
+    pub summary: ChecksSummary,
+}
+
+fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+impl CheckManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn next_created_at(&self) -> i64 {
+        let now = now_ms();
+        let mut prev = self.last_created_at.load(Ordering::Relaxed);
+        loop {
+            let next = now.max(prev.saturating_add(1));
+            match self.last_created_at.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    pub fn active_runs(&self, worktree: Option<&str>) -> Vec<CheckRun> {
+        let map = self.active.lock().unwrap();
+        let mut out: Vec<CheckRun> = map
+            .values()
+            .filter(|a| worktree.is_none_or(|w| a.run.worktree == w))
+            .map(|a| a.run.clone())
+            .collect();
+        out.sort_by_key(|r| r.created_at);
+        out
+    }
+
+    /// Returns an active run including its live (bounded) output so far.
+    pub fn live_run(&self, run_id: &str) -> Option<CheckRun> {
+        let map = self.active.lock().unwrap();
+        map.get(run_id).map(|a| {
+            let log = a.log.lock().unwrap();
+            let mut run = a.run.clone();
+            run.output = log.render();
+            run.output_truncated = log.is_truncated();
+            run
+        })
+    }
+
+    pub fn cancel(&self, run_id: &str) -> bool {
+        let map = self.active.lock().unwrap();
+        match map.get(run_id) {
+            Some(a) => {
+                // `send_replace` stores the flag even when no receiver exists yet (queued runs
+                // subscribe only when their executor starts); `send` would silently drop it.
+                a.cancel_tx.send_replace(true);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Waits until the run reaches a terminal state. Returns `None` if the run is unknown
+    /// to the in-memory registry (e.g. it already finished; callers should consult the store).
+    pub async fn wait_for(&self, run_id: &str) -> Option<CheckRun> {
+        let mut rx = {
+            let map = self.active.lock().unwrap();
+            map.get(run_id)?.done_rx.clone()
+        };
+        loop {
+            if let Some(done) = rx.borrow().clone() {
+                return Some(done);
+            }
+            if rx.changed().await.is_err() {
+                return rx.borrow().clone();
+            }
+        }
+    }
+
+    /// Publishes `run` (status `Running`) unless the run was cancelled. The cancel flag is
+    /// read under the same registry lock `cancel()` takes, so a cancel either lands before
+    /// this transition (and the command never spawns) or observes `Running`.
+    fn try_mark_running(&self, run: &CheckRun) -> bool {
+        let mut map = self.active.lock().unwrap();
+        let Some(a) = map.get_mut(&run.id) else {
+            return false;
+        };
+        if *a.cancel_tx.borrow() {
+            return false;
+        }
+        a.run = run.without_output();
+        true
+    }
+}
+
+fn broadcast_run(state: &AppState, run: &CheckRun) {
+    state.broadcast_json(&json!({
+        "type": "check_updated",
+        "run": run.without_output(),
+    }));
+}
+
+fn persist(state: &AppState, run: &CheckRun) {
+    let discarded = state.checks.discarded.lock().unwrap();
+    if discarded.contains(&run.id) {
+        return;
+    }
+    if let Err(err) = state.store.upsert_check_run(run) {
+        tracing::warn!(error = %err, run_id = %run.id, "failed persisting check run");
+    }
+}
+
+/// Resolves the requested check specs (`names` empty => all configured checks).
+pub fn resolve_specs(state: &AppState, names: &[String]) -> Result<Vec<CheckSpec>> {
+    let cfg = state.config_snapshot();
+    if cfg.checks.is_empty() {
+        bail!("no [[checks]] are configured in .args0/config.toml");
+    }
+    // `all` is reserved by `validate_check_name`, so it can never shadow a real check.
+    let wanted: Vec<&str> = names
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(ALL_CHECKS_SELECTOR))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(cfg.checks.clone());
+    }
+    let mut out: Vec<CheckSpec> = Vec::new();
+    for name in wanted {
+        let Some(spec) = cfg.find_check(name) else {
+            let known: Vec<&str> = cfg.checks.iter().map(|c| c.name.as_str()).collect();
+            bail!("unknown check `{name}` (configured: {})", known.join(", "));
+        };
+        if !out.iter().any(|s| s.name == spec.name) {
+            out.push(spec.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// True when `path` is still a git checkout (a worktree's `.git` file or a repo's `.git` dir).
+fn worktree_checkout_exists(path: &Path) -> bool {
+    path.is_dir() && path.join(".git").exists()
+}
+
+/// Queues the given checks for a worktree and starts a sequential executor task.
+/// Checks already queued/running for the same worktree, name, and definition fingerprint
+/// (and not yet cancelled) are reused rather than duplicated (returned with `created = false`);
+/// redefined checks queue separately behind any obsolete active run. Fails while the worktree
+/// is being removed.
+pub fn enqueue_checks(
+    state: &AppState,
+    worktree: &str,
+    worktree_path: PathBuf,
+    specs: Vec<CheckSpec>,
+    triggered_by: &str,
+) -> Result<Vec<EnqueuedCheck>> {
+    let worktree = worktree.trim();
+    if worktree.is_empty() {
+        bail!("worktree cannot be empty");
+    }
+    let worktree_env = state.config_snapshot().worktree.env;
+    let mut result = Vec::with_capacity(specs.len());
+    let (ready_tx, ready_rx) = watch::channel(false);
+    let mut new_jobs: Vec<QueuedCheckJob> = Vec::new();
+    let mut created: Vec<CheckRun> = Vec::new();
+    let mut spawn_worker = false;
+    {
+        // Hold the registry lock across lookup + insert + FIFO queue append so concurrent
+        // requests for the same worktree/check/definition reuse one active run and any new
+        // runs execute in exact registration order.
+        let mut active = state.checks.active.lock().unwrap();
+        if state.checks.closing.lock().unwrap().contains_key(worktree) {
+            bail!("worktree `{worktree}` is being removed; checks cannot be started");
+        }
+        // The caller resolved `worktree_path` earlier, possibly before a cleanup that has
+        // since removed the directory and dropped its closing guard. Re-validate inside the
+        // registration boundary: `forget_worktree` marks the worktree closing before it
+        // collects active runs, so a run registered here is either seen (and discarded) by
+        // an in-flight cleanup, or registered against a directory that still exists.
+        if !worktree_checkout_exists(&worktree_path) {
+            bail!("worktree `{worktree}` no longer exists; checks cannot be started");
+        }
+        let mut done_senders = state.checks.done_senders.lock().unwrap();
+        for spec in specs {
+            let fingerprint = check_fingerprint(&spec, &worktree_env);
+            let latest_active = active
+                .values()
+                .filter(|a| a.run.worktree == worktree && a.run.name == spec.name)
+                .max_by_key(|a| a.run.created_at);
+            if let Some(existing) = latest_active.filter(|a| {
+                a.run.spec_fingerprint.as_deref() == Some(fingerprint.as_str())
+                    && !*a.cancel_tx.borrow()
+            }) {
+                result.push(EnqueuedCheck {
+                    run: existing.run.clone(),
+                    created: false,
+                });
+                continue;
+            }
+            let run = CheckRun {
+                id: Uuid::new_v4().simple().to_string(),
+                worktree: worktree.to_string(),
+                name: spec.name.clone(),
+                cmd: spec.cmd.clone(),
+                required: spec.required,
+                tree_sha: None,
+                status: CheckStatus::Queued,
+                exit_code: None,
+                created_at: state.checks.next_created_at(),
+                started_at: None,
+                finished_at: None,
+                duration_ms: None,
+                output: String::new(),
+                output_truncated: false,
+                triggered_by: triggered_by.to_string(),
+                spec_fingerprint: Some(fingerprint),
+                error: None,
+            };
+            let (cancel_tx, _) = watch::channel(false);
+            let (done_tx, done_rx) = watch::channel(None);
+            done_senders.insert(run.id.clone(), done_tx);
+            active.insert(
+                run.id.clone(),
+                ActiveCheck {
+                    run: run.clone(),
+                    log: Arc::new(Mutex::new(BoundedLog::default())),
+                    cancel_tx,
+                    done_rx,
+                },
+            );
+            new_jobs.push(QueuedCheckJob {
+                worktree_path: worktree_path.clone(),
+                spec,
+                worktree_env: worktree_env.clone(),
+                run_id: run.id.clone(),
+                ready_rx: ready_rx.clone(),
+            });
+            result.push(EnqueuedCheck {
+                run: run.clone(),
+                created: true,
+            });
+            created.push(run);
+        }
+        if !new_jobs.is_empty() {
+            let mut queues = state.checks.queues.lock().unwrap();
+            let queue = queues.entry(worktree.to_string()).or_default();
+            queue.pending.extend(new_jobs);
+            if !queue.worker_running {
+                queue.worker_running = true;
+                spawn_worker = true;
+            }
+        }
+    }
+    for run in &created {
+        persist(state, run);
+        broadcast_run(state, run);
+    }
+    let _ = ready_tx.send(true);
+
+    if spawn_worker {
+        let st = state.clone();
+        let wt = worktree.to_string();
+        tokio::spawn(run_worktree_queue(st, wt));
+    }
+
+    Ok(result)
+}
+
+struct WorktreeWorkerGuard {
+    manager: Arc<CheckManager>,
+    worktree: String,
+    armed: bool,
+}
+
+impl Drop for WorktreeWorkerGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut map) = self.manager.queues.lock() {
+            if let Some(q) = map.get_mut(&self.worktree) {
+                q.worker_running = false;
+                if q.pending.is_empty() {
+                    map.remove(&self.worktree);
+                }
+            }
+        }
+    }
+}
+
+async fn run_worktree_queue(state: AppState, worktree: String) {
+    let mut guard = WorktreeWorkerGuard {
+        manager: Arc::clone(&state.checks),
+        worktree: worktree.clone(),
+        armed: true,
+    };
+    loop {
+        let mut job = {
+            let mut queues = state.checks.queues.lock().unwrap();
+            match queues.get_mut(&worktree).and_then(|q| q.pending.pop_front()) {
+                Some(job) => job,
+                None => {
+                    queues.remove(&worktree);
+                    guard.armed = false;
+                    break;
+                }
+            }
+        };
+        while !*job.ready_rx.borrow() {
+            if job.ready_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        execute_check(
+            &state,
+            &worktree,
+            &job.worktree_path,
+            &job.spec,
+            &job.worktree_env,
+            &job.run_id,
+        )
+        .await;
+    }
+}
+
+fn finalize(state: &AppState, mut run: CheckRun, log: &Arc<Mutex<BoundedLog>>) -> CheckRun {
+    {
+        let l = log.lock().unwrap();
+        run.output = l.render();
+        run.output_truncated = l.is_truncated();
+    }
+    if run.finished_at.is_none() {
+        run.finished_at = Some(now_ms());
+    }
+    persist(state, &run);
+    broadcast_run(state, &run);
+    state.checks.active.lock().unwrap().remove(&run.id);
+    state.checks.discarded.lock().unwrap().remove(&run.id);
+    let tx = state.checks.done_senders.lock().unwrap().remove(&run.id);
+    if let Some(tx) = tx {
+        let _ = tx.send(Some(run.clone()));
+    }
+    run
+}
+
+/// Lines waiting to be streamed, bounded at ingestion (oldest dropped first).
+#[derive(Default)]
+struct PendingLines {
+    lines: VecDeque<String>,
+    skipped: usize,
+}
+
+impl PendingLines {
+    fn push(&mut self, line: String) {
+        if self.lines.len() >= MAX_PENDING_LINES {
+            self.lines.pop_front();
+            self.skipped += 1;
+        }
+        self.lines.push_back(line);
+    }
+
+    /// Drains up to `max` most recent lines, prefixed by a marker for anything skipped.
+    fn take(&mut self, max: usize) -> Vec<String> {
+        if self.lines.is_empty() && self.skipped == 0 {
+            return Vec::new();
+        }
+        let mut skipped = std::mem::take(&mut self.skipped);
+        let mut lines: Vec<String> = std::mem::take(&mut self.lines).into();
+        if lines.len() > max {
+            let extra = lines.len() - max;
+            lines.drain(..extra);
+            skipped += extra;
+        }
+        if skipped > 0 {
+            lines.insert(0, format!("… [{skipped} lines not streamed; see full log] …"));
+        }
+        lines
+    }
+}
+
+fn spawn_reader<R>(
+    mut reader: R,
+    log: Arc<Mutex<BoundedLog>>,
+    pending: Arc<Mutex<PendingLines>>,
+) -> tokio::task::JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        // Fixed-size chunks + a line assembler that caps each line, so newline-free output
+        // never grows memory beyond CHECK_LOG_MAX_LINE_BYTES per stream.
+        let mut buf = vec![0u8; READ_CHUNK_BYTES];
+        let mut asm = LineAssembler::default();
+        let emit = |line: String| {
+            let stored = log.lock().unwrap().push_line(&line);
+            pending.lock().unwrap().push(stored);
+        };
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    for line in asm.push(&buf[..n]) {
+                        emit(line);
+                    }
+                }
+            }
+        }
+        if let Some(line) = asm.finish() {
+            emit(line);
+        }
+    })
+}
+
+fn flush_pending(state: &AppState, run: &CheckRun, pending: &Arc<Mutex<PendingLines>>) {
+    let lines = pending.lock().unwrap().take(MAX_LINES_PER_FLUSH);
+    if lines.is_empty() {
+        return;
+    }
+    state.broadcast_json(&json!({
+        "type": "check_log",
+        "run_id": run.id,
+        "worktree": run.worktree,
+        "name": run.name,
+        "lines": lines,
+    }));
+}
+
+#[cfg(unix)]
+async fn kill_process_group(pgid: u32) {
+    // The child was spawned as its own process-group leader; signal the whole group so
+    // grandchildren (cargo -> rustc, pnpm -> node, stray `&` jobs) don't keep running or
+    // hold the output pipes open.
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pgid}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+#[cfg(unix)]
+async fn kill_process_tree(child: &mut tokio::process::Child, pgid: Option<u32>) {
+    if let Some(pid) = pgid {
+        kill_process_group(pid).await;
+    }
+    let _ = child.kill().await;
+}
+
+#[cfg(not(unix))]
+async fn kill_process_tree(child: &mut tokio::process::Child, _pgid: Option<u32>) {
+    let _ = child.kill().await;
+}
+
+fn check_env(
+    state: &AppState,
+    spec: &CheckSpec,
+    worktree: &str,
+    worktree_path: &Path,
+    worktree_env: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut env = expand_worktree_env(
+        worktree_env,
+        &state.project_root,
+        &state.data_dir,
+        worktree_path,
+        worktree,
+    );
+    env.extend(expand_worktree_env(
+        &spec.env,
+        &state.project_root,
+        &state.data_dir,
+        worktree_path,
+        worktree,
+    ));
+    env.insert("ARGS0_CHECK".into(), spec.name.clone());
+    env.insert("ARGS0_WORKTREE".into(), worktree.to_string());
+    env.insert(
+        "ARGS0_WORKTREE_PATH".into(),
+        worktree_path.to_string_lossy().into_owned(),
+    );
+    env
+}
+
+/// Resolves the check's working directory and verifies — after following symlinks — that
+/// it is a directory inside the worktree.
+fn resolve_check_cwd(worktree_path: &Path, spec: &CheckSpec) -> Result<PathBuf> {
+    let root = worktree_path
+        .canonicalize()
+        .map_err(|e| anyhow::anyhow!("failed resolving worktree {}: {e}", worktree_path.display()))?;
+    let Some(rel) = spec.safe_cwd()? else {
+        return Ok(root);
+    };
+    let joined = root.join(&rel);
+    let canon = joined.canonicalize().map_err(|_| {
+        anyhow::anyhow!("check working directory `{rel}` does not exist in the worktree")
+    })?;
+    if !canon.starts_with(&root) {
+        bail!(
+            "check working directory `{rel}` resolves outside the worktree ({})",
+            canon.display()
+        );
+    }
+    if !canon.is_dir() {
+        bail!("check working directory `{rel}` is not a directory");
+    }
+    Ok(canon)
+}
+
+async fn execute_check(
+    state: &AppState,
+    worktree: &str,
+    worktree_path: &Path,
+    spec: &CheckSpec,
+    worktree_env: &HashMap<String, String>,
+    run_id: &str,
+) -> CheckRun {
+    let (mut run, log, mut cancel_rx) = {
+        let map = state.checks.active.lock().unwrap();
+        let Some(a) = map.get(run_id) else {
+            return CheckRun {
+                id: run_id.to_string(),
+                worktree: worktree.to_string(),
+                name: spec.name.clone(),
+                cmd: spec.cmd.clone(),
+                required: spec.required,
+                tree_sha: None,
+                status: CheckStatus::Error,
+                exit_code: None,
+                created_at: now_ms(),
+                started_at: None,
+                finished_at: Some(now_ms()),
+                duration_ms: None,
+                output: String::new(),
+                output_truncated: false,
+                triggered_by: String::new(),
+                spec_fingerprint: None,
+                error: Some("check run vanished before execution".into()),
+            };
+        };
+        (a.run.clone(), Arc::clone(&a.log), a.cancel_tx.subscribe())
+    };
+
+    if *cancel_rx.borrow() {
+        run.status = CheckStatus::Cancelled;
+        run.error = Some("cancelled before start".into());
+        return finalize(state, run, &log);
+    }
+
+    let cwd = match resolve_check_cwd(worktree_path, spec) {
+        Ok(p) => p,
+        Err(err) => {
+            run.status = CheckStatus::Error;
+            run.error = Some(err.to_string());
+            return finalize(state, run, &log);
+        }
+    };
+
+    let env = check_env(state, spec, worktree, worktree_path, worktree_env);
+    if let Some(target_dir) = env.get("CARGO_TARGET_DIR") {
+        let p = Path::new(target_dir);
+        if p.starts_with(&state.data_dir) {
+            let _ = std::fs::create_dir_all(p);
+        }
+    }
+
+    let start_tree = state.worktrees.snapshot_tree(worktree_path).await.ok();
+    #[cfg(test)]
+    if let Some(hook) = state.checks.before_start_hook.lock().unwrap().as_ref() {
+        hook(run_id);
+    }
+    run.tree_sha = start_tree.clone();
+    run.status = CheckStatus::Running;
+    run.started_at = Some(now_ms());
+    // Atomic Queued -> Running transition: a cancel accepted while the registry still says
+    // `Queued` (e.g. during the awaited snapshot) prevents the command from ever spawning;
+    // a cancel after this point sees `Running` and kills the process group as usual.
+    if !state.checks.try_mark_running(&run) {
+        run.status = CheckStatus::Cancelled;
+        run.started_at = None;
+        run.error = Some("cancelled before start".into());
+        return finalize(state, run, &log);
+    }
+    persist(state, &run);
+    broadcast_run(state, &run);
+
+    {
+        let mut l = log.lock().unwrap();
+        l.push_line(&format!("$ {}", spec.cmd));
+    }
+
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(&spec.cmd)
+        .current_dir(&cwd)
+        .envs(&env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let started = Instant::now();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            run.status = CheckStatus::Error;
+            run.error = Some(format!("failed to spawn check: {err}"));
+            return finalize(state, run, &log);
+        }
+    };
+    // Captured now: `Child::id()` returns None once the child has been reaped.
+    let pgid = child.id();
+
+    let pending: Arc<Mutex<PendingLines>> = Arc::new(Mutex::new(PendingLines::default()));
+    let mut readers = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        readers.push(spawn_reader(out, Arc::clone(&log), Arc::clone(&pending)));
+    }
+    if let Some(err) = child.stderr.take() {
+        readers.push(spawn_reader(err, Arc::clone(&log), Arc::clone(&pending)));
+    }
+
+    let timeout = Duration::from_secs(spec.effective_timeout_secs());
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let mut ticker = tokio::time::interval(LOG_FLUSH_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    enum Outcome {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Cancelled,
+    }
+
+    let outcome = loop {
+        tokio::select! {
+            status = child.wait() => break Outcome::Exited(status),
+            _ = &mut deadline => break Outcome::TimedOut,
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    break Outcome::Cancelled;
+                }
+            }
+            _ = ticker.tick() => flush_pending(state, &run, &pending),
+        }
+    };
+
+    match &outcome {
+        Outcome::TimedOut | Outcome::Cancelled => kill_process_tree(&mut child, pgid).await,
+        Outcome::Exited(_) => {
+            // Reap any lingering background processes started by the check script.
+            #[cfg(unix)]
+            if let Some(pid) = pgid {
+                kill_process_group(pid).await;
+            }
+        }
+    }
+
+    for mut r in readers {
+        if tokio::time::timeout(READER_DRAIN_TIMEOUT, &mut r).await.is_err() {
+            // A descendant escaped the process group and still holds the pipe open.
+            r.abort();
+        }
+    }
+    flush_pending(state, &run, &pending);
+
+    run.duration_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+    run.finished_at = Some(now_ms());
+    match outcome {
+        Outcome::Exited(Ok(status)) => {
+            run.exit_code = status.code();
+            run.status = if status.success() {
+                CheckStatus::Passed
+            } else {
+                CheckStatus::Failed
+            };
+            if status.code().is_none() {
+                run.error = Some("check terminated by signal".into());
+            }
+        }
+        Outcome::Exited(Err(err)) => {
+            run.status = CheckStatus::Error;
+            run.error = Some(format!("failed waiting for check: {err}"));
+        }
+        Outcome::TimedOut => {
+            run.status = CheckStatus::TimedOut;
+            run.error = Some(format!("timed out after {}s", timeout.as_secs()));
+        }
+        Outcome::Cancelled => {
+            run.status = CheckStatus::Cancelled;
+            run.error = Some("cancelled".into());
+        }
+    }
+
+    // A result only attests to a single tree: if the worktree changed while the check ran
+    // (agent edits, or the check itself writing non-ignored files) it is immediately stale.
+    if start_tree.is_some() {
+        let end_tree = state.worktrees.snapshot_tree(worktree_path).await.ok();
+        if end_tree != start_tree {
+            run.tree_sha = None;
+            let note = "worktree changed while the check was running; result is stale";
+            run.error = Some(match run.error.take() {
+                Some(e) => format!("{e}; {note}"),
+                None => note.to_string(),
+            });
+        }
+    }
+
+    finalize(state, run, &log)
+}
+
+/// Builds the freshness-aware check view for a worktree at its current snapshot tree.
+pub async fn worktree_checks_view(
+    state: &AppState,
+    worktree: &str,
+    worktree_path: &Path,
+) -> WorktreeChecksView {
+    let cfg = state.config_snapshot();
+    let tree_sha = if cfg.checks.is_empty() {
+        None
+    } else {
+        state.worktrees.snapshot_tree(worktree_path).await.ok()
+    };
+    let latest = state.store.latest_check_runs(worktree).unwrap_or_default();
+    let (checks, summary) = summarize_checks(
+        &cfg.checks,
+        &latest,
+        tree_sha.as_deref(),
+        &cfg.worktree.env,
+    );
+    WorktreeChecksView {
+        worktree: worktree.to_string(),
+        tree_sha,
+        checks,
+        summary,
+    }
+}
+
+/// Looks up a run by id, preferring live in-memory output for active runs.
+pub fn get_run(state: &AppState, run_id: &str) -> Option<CheckRun> {
+    state
+        .checks
+        .live_run(run_id)
+        .or_else(|| state.store.get_check_run(run_id).ok().flatten())
+}
+
+/// Awaits a terminal result for a run (live registry first, then the store).
+pub async fn await_run(state: &AppState, run_id: &str) -> Option<CheckRun> {
+    if let Some(done) = state.checks.wait_for(run_id).await {
+        return Some(done);
+    }
+    state.store.get_check_run(run_id).ok().flatten()
+}
+
+/// Resolves once `rx` observes `true`; never resolves if the sender is dropped without
+/// cancelling (a turn that simply ended is not a cancellation).
+pub async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Cancels `owned` runs if the turn is cancelled before they finish. Runs reused from other
+/// callers are never passed here, so one caller's cancellation can't kill another's checks.
+pub fn cancel_owned_on_turn_cancel(
+    state: &AppState,
+    owned: Vec<String>,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    if owned.is_empty() {
+        return;
+    }
+    let st = state.clone();
+    tokio::spawn(async move {
+        let all_done = async {
+            for id in &owned {
+                st.checks.wait_for(id).await;
+            }
+        };
+        tokio::select! {
+            _ = all_done => {}
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                for id in &owned {
+                    st.checks.cancel(id);
+                }
+            }
+        }
+    });
+}
+
+/// Keeps a worktree closed to new check runs until dropped. Callers must hold it until the
+/// worktree directory has actually been removed (or removal failed), so no request can
+/// resolve the still-existing directory and enqueue a run in between.
+#[must_use = "hold the guard until the worktree directory has been removed"]
+pub struct WorktreeClosingGuard {
+    manager: Arc<CheckManager>,
+    worktree: String,
+}
+
+impl Drop for WorktreeClosingGuard {
+    fn drop(&mut self) {
+        let mut closing = self.manager.closing.lock().unwrap();
+        if let Some(n) = closing.get_mut(&self.worktree) {
+            *n -= 1;
+            if *n == 0 {
+                closing.remove(&self.worktree);
+            }
+        }
+    }
+}
+
+/// Cancels a removed worktree's checks, waits for them to stop, and drops its history.
+///
+/// Ordering guarantees: new runs are refused from the start until the returned guard is
+/// dropped (after the caller removes the directory); active run ids are marked discarded
+/// (under the same lock `persist` uses) *before* rows are deleted, so a still-finishing
+/// executor can never resurrect deleted history; and processes are killed (bounded wait)
+/// before this returns.
+pub async fn forget_worktree(state: &AppState, worktree: &str) -> WorktreeClosingGuard {
+    let worktree = worktree.trim().to_string();
+    *state
+        .checks
+        .closing
+        .lock()
+        .unwrap()
+        .entry(worktree.clone())
+        .or_insert(0) += 1;
+    let guard = WorktreeClosingGuard {
+        manager: Arc::clone(&state.checks),
+        worktree: worktree.clone(),
+    };
+    let ids: Vec<String> = {
+        let active = state.checks.active.lock().unwrap();
+        active
+            .values()
+            .filter(|a| a.run.worktree == worktree)
+            .map(|a| a.run.id.clone())
+            .collect()
+    };
+    {
+        let mut discarded = state.checks.discarded.lock().unwrap();
+        discarded.extend(ids.iter().cloned());
+        if let Err(err) = state.store.delete_check_runs_for_worktree(&worktree) {
+            tracing::warn!(error = %err, worktree = %worktree, "failed deleting check runs");
+        }
+    }
+    for id in &ids {
+        state.checks.cancel(id);
+    }
+    let drained = tokio::time::timeout(FORGET_DRAIN_TIMEOUT, async {
+        for id in &ids {
+            state.checks.wait_for(id).await;
+        }
+    })
+    .await;
+    if drained.is_err() {
+        tracing::warn!(worktree = %worktree, "timed out waiting for cancelled checks to stop");
+    }
+    guard
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_lines_are_bounded_at_ingestion_and_flush() {
+        let mut p = PendingLines::default();
+        for i in 0..(MAX_PENDING_LINES + 50) {
+            p.push(format!("l{i}"));
+        }
+        assert_eq!(p.lines.len(), MAX_PENDING_LINES);
+        let out = p.take(10);
+        assert_eq!(out.len(), 11);
+        assert!(out[0].contains(&format!("{} lines not streamed", MAX_PENDING_LINES + 40)));
+        assert_eq!(out.last().unwrap(), &format!("l{}", MAX_PENDING_LINES + 49));
+        assert!(p.take(10).is_empty());
+    }
+}

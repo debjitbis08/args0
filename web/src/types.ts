@@ -1092,3 +1092,116 @@ export interface PendingDelegationView {
   chain_id: string;
   created_at: number;
 }
+
+// ---------------------------------------------------------------------------
+// M7: Deterministic verification checks ([[checks]]) & inline review comments
+// ---------------------------------------------------------------------------
+
+export interface CheckSpec {
+  name: string;
+  cmd: string;
+  description?: string | null;
+  required?: boolean;
+  timeout_secs?: number | null;
+  cwd?: string | null;
+  env?: Record<string, string>;
+}
+
+export type CheckRunStatus =
+  | "queued"
+  | "running"
+  | "passed"
+  | "failed"
+  | "timed-out"
+  | "cancelled"
+  | "error";
+
+export type CheckState =
+  | "never-run"
+  | "queued"
+  | "running"
+  | "passed"
+  | "failed"
+  | "stale";
+
+export interface CheckRun {
+  id: string;
+  worktree: string;
+  name: string;
+  cmd: string;
+  required: boolean;
+  tree_sha?: string | null;
+  status: CheckRunStatus;
+  exit_code?: number | null;
+  created_at: number;
+  started_at?: number | null;
+  finished_at?: number | null;
+  duration_ms?: number | null;
+  output: string;
+  output_truncated: boolean;
+  triggered_by: string;
+  spec_fingerprint?: string | null;
+  error?: string | null;
+}
+
+export type CheckStaleReason = "tree-changed" | "tree-unknown" | "definition-changed";
+
+export interface CheckView {
+  spec: CheckSpec;
+  state: CheckState;
+  latest?: CheckRun | null;
+  stale: boolean;
+  stale_reason?: CheckStaleReason | null;
+}
+
+/** Pre-merge verification state as seen by the Review Console. */
+export type ChecksReadiness =
+  | { kind: "loading" }
+  | { kind: "unavailable"; error: string }
+  | { kind: "none" }
+  | { kind: "summary"; summary: ChecksSummary };
+
+export interface ChecksSummary {
+  total: number;
+  required: number;
+  passed: number;
+  failed: number;
+  stale: number;
+  running: number;
+  never_run: number;
+  ready: boolean;
+  blocking: string[];
+}
+
+export interface WorktreeChecksView {
+  worktree: string;
+  tree_sha?: string | null;
+  checks: CheckView[];
+  summary: ChecksSummary;
+}
+
+export interface CheckLogEvent {
+  type: "check_log";
+  run_id: string;
+  worktree: string;
+  name: string;
+  lines: string[];
+}
+
+export interface CheckUpdatedEvent {
+  type: "check_updated";
+  run: CheckRun;
+}
+
+export type DiffLineSide = "old" | "new";
+
+export interface ReviewComment {
+  id: string;
+  path: string;
+  line: number;
+  side: DiffLineSide;
+  /** Diff line text (without +/- marker) the comment anchors to. */
+  line_text: string;
+  body: string;
+  created_at: number;
+}

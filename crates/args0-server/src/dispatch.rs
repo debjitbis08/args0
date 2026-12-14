@@ -401,6 +401,7 @@ pub fn run_role_dispatch_with_provenance(
         .await
     {
         if wt.ephemeral {
+            let _closing = crate::checks::forget_worktree(&state, &wt.slug).await;
             let _ = state.worktrees.cleanup_worktree(&wt.path).await;
         }
         return persist_failure_message(
@@ -433,6 +434,7 @@ pub fn run_role_dispatch_with_provenance(
 
     let Some(mut spec) = resolve_effective_command(&cfg.acp, &role.provider) else {
         if wt.ephemeral {
+            let _closing = crate::checks::forget_worktree(&state, &wt.slug).await;
             let _ = state.worktrees.cleanup_worktree(&wt.path).await;
         }
         return persist_failure_message(
@@ -460,6 +462,7 @@ pub fn run_role_dispatch_with_provenance(
 
     if !binary_exists(&spec.program) {
         if wt.ephemeral {
+            let _closing = crate::checks::forget_worktree(&state, &wt.slug).await;
             let _ = state.worktrees.cleanup_worktree(&wt.path).await;
         }
         return persist_failure_message(
@@ -557,6 +560,7 @@ pub fn run_role_dispatch_with_provenance(
         Err(err) => {
             remove_active_run(&state, &run_id);
             if wt.ephemeral {
+                let _closing = crate::checks::forget_worktree(&state, &wt.slug).await;
                 let _ = state.worktrees.cleanup_worktree(&wt.path).await;
             }
             let msg = persist_failure_message(
@@ -648,6 +652,7 @@ pub fn run_role_dispatch_with_provenance(
             let _ = session.shutdown().await;
             remove_active_run(&state, &run_id);
             if wt.ephemeral {
+                let _closing = crate::checks::forget_worktree(&state, &wt.slug).await;
                 let _ = state.worktrees.cleanup_worktree(&wt.path).await;
             }
             let msg = persist_failure_message(
@@ -848,6 +853,7 @@ pub fn run_role_dispatch_with_provenance(
     };
 
     if wt.ephemeral {
+        let _closing = crate::checks::forget_worktree(&state, &wt.slug).await;
         let _ = state.worktrees.cleanup_worktree(&wt.path).await;
     }
 

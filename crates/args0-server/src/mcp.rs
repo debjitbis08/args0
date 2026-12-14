@@ -259,11 +259,17 @@ async fn handle_mcp_http(
         "resources/list" => jsonrpc_ok(req_id, json!({ "resources": [] })),
         "prompts/list" => jsonrpc_ok(req_id, json!({ "prompts": [] })),
         "tools/list" => {
-            let tools = list_tools_for_role(
+            let mut tools = list_tools_for_role(
                 &session.role,
                 session.kernel_enabled,
                 session.artifacts_enabled,
             );
+            if hub
+                .upgrade_hub_state()
+                .is_some_and(|st| !st.config_snapshot().checks.is_empty())
+            {
+                tools.extend(check_tool_specs());
+            }
             jsonrpc_ok(req_id, json!({ "tools": tools }))
         }
         "tools/call" => {
@@ -395,6 +401,8 @@ pub fn is_tool_allowed_for_role(
         "ledger_record" => role.can_record,
         "artifact_list" | "artifact_verify" | "artifact_link" => artifacts_enabled,
         "ask_user" => true,
+        // Availability additionally depends on hub `[[checks]]` config (see `hub_has_checks`).
+        "check_list" | "check_run" => true,
         "delegate_to_role" => role.can_delegate,
         _ => false,
     }
@@ -624,6 +632,91 @@ pub fn list_tools_for_role(
     }
 
     tools
+}
+
+/// MCP tool definitions for deterministic `[[checks]]` (listed only when checks are configured).
+pub fn check_tool_specs() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "check_list",
+            "description": "List the project's configured deterministic verification checks ([[checks]]) with their latest status for this turn's worktree, including whether each result is fresh for the current tree or stale.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "check_run",
+            "description": "Run configured verification checks (e.g. tests/build) in this turn's worktree and return pass/fail, exit codes, and a bounded output tail. Runs sequentially; omit `names` to run all checks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "names": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Check names from check_list (default: all)"
+                    },
+                    "wait": {
+                        "type": "boolean",
+                        "description": "Wait for results (default true). When false, returns queued run ids immediately."
+                    }
+                }
+            }
+        }),
+    ]
+}
+
+const CHECK_TAIL_FAILED_BYTES: usize = 6_000;
+const CHECK_TAIL_PASSED_BYTES: usize = 1_200;
+
+fn compact_check_run(run: &args0_core::checks::CheckRun) -> Value {
+    let tail_budget = if run.status == args0_core::checks::CheckStatus::Passed {
+        CHECK_TAIL_PASSED_BYTES
+    } else {
+        CHECK_TAIL_FAILED_BYTES
+    };
+    let mut val = json!({
+        "run_id": run.id,
+        "name": run.name,
+        "status": run.status,
+        "exit_code": run.exit_code,
+        "duration_ms": run.duration_ms,
+        "tree_sha": run.tree_sha,
+    });
+    if let Some(m) = val.as_object_mut() {
+        if let Some(err) = &run.error {
+            m.insert("error".into(), Value::String(err.clone()));
+        }
+        if !run.output.is_empty() {
+            m.insert(
+                "output_tail".into(),
+                Value::String(args0_core::checks::tail_text(&run.output, tail_budget)),
+            );
+        }
+    }
+    val
+}
+
+fn compact_checks_view(view: &crate::checks::WorktreeChecksView) -> Value {
+    let checks: Vec<Value> = view
+        .checks
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.spec.name,
+                "cmd": c.spec.cmd,
+                "description": c.spec.description,
+                "required": c.spec.required,
+                "state": c.state,
+                "last_status": c.latest.as_ref().map(|r| r.status),
+                "last_exit_code": c.latest.as_ref().and_then(|r| r.exit_code),
+                "last_duration_ms": c.latest.as_ref().and_then(|r| r.duration_ms),
+            })
+        })
+        .collect();
+    json!({
+        "worktree": view.worktree,
+        "tree_sha": view.tree_sha,
+        "checks": checks,
+        "summary": view.summary,
+    })
 }
 
 pub fn execute_hub_tool<'a>(
@@ -1323,6 +1416,88 @@ pub fn execute_hub_tool<'a>(
                     "answers": answers,
                 }))
             }
+        }
+        "check_list" | "check_run" => {
+            if remote_node.is_some() {
+                return Err(format!(
+                    "`{tool_name}` is not available for turns on remote runner `{}`; checks execute on the hub",
+                    turn.target_node
+                ));
+            }
+            if state.config_snapshot().checks.is_empty() {
+                return Err("no [[checks]] are configured in .args0/config.toml".into());
+            }
+            if tool_name == "check_list" {
+                let view = crate::checks::worktree_checks_view(
+                    state,
+                    &turn.worktree_slug,
+                    &turn.worktree_path,
+                )
+                .await;
+                return Ok(compact_checks_view(&view));
+            }
+
+            let names: Vec<String> = match args.get("names") {
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect(),
+                Some(Value::String(one)) => vec![one.clone()],
+                _ => Vec::new(),
+            };
+            let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(true);
+            let specs = crate::checks::resolve_specs(state, &names).map_err(|e| e.to_string())?;
+            let enqueued = crate::checks::enqueue_checks(
+                state,
+                &turn.worktree_slug,
+                turn.worktree_path.clone(),
+                specs,
+                &format!("@{}", session_role.name),
+            )
+            .map_err(|e| e.to_string())?;
+            // Turn cancellation cancels only runs this call created (never runs reused from
+            // another caller), and applies whether or not we wait for results.
+            let owned: Vec<String> = enqueued
+                .iter()
+                .filter(|e| e.created)
+                .map(|e| e.run.id.clone())
+                .collect();
+            crate::checks::cancel_owned_on_turn_cancel(state, owned, turn.cancel_rx.clone());
+            let runs: Vec<args0_core::checks::CheckRun> =
+                enqueued.into_iter().map(|e| e.run).collect();
+            if !wait {
+                return Ok(json!({
+                    "queued": runs.iter().map(compact_check_run).collect::<Vec<_>>(),
+                }));
+            }
+
+            let mut cancel_rx = turn.cancel_rx.clone();
+            let mut results = Vec::with_capacity(runs.len());
+            for run in &runs {
+                tokio::select! {
+                    done = crate::checks::await_run(state, &run.id) => {
+                        results.push(done.unwrap_or_else(|| run.clone()));
+                    }
+                    _ = crate::checks::wait_for_cancel(&mut cancel_rx) => {
+                        return Err("turn cancelled; checks started by this call were cancelled".into());
+                    }
+                }
+            }
+            let view = crate::checks::worktree_checks_view(
+                state,
+                &turn.worktree_slug,
+                &turn.worktree_path,
+            )
+            .await;
+            let all_passed = results
+                .iter()
+                .all(|r| r.status == args0_core::checks::CheckStatus::Passed);
+            Ok(json!({
+                "all_passed": all_passed,
+                "results": results.iter().map(compact_check_run).collect::<Vec<_>>(),
+                "summary": view.summary,
+            }))
         }
         "delegate_to_role" => {
             let obj = args

@@ -1,3 +1,4 @@
+use crate::checks::{validate_checks, CheckSpec};
 use crate::models::{
     AcpProvider, DelegationPolicy, GitPolicy, McpTransport, Role, RoleClass, SessionMode,
     TokenUsage, VerdictSchema, WorkspaceProfile, WorktreeScope,
@@ -46,6 +47,9 @@ pub struct ProjectConfig {
     pub delegation: DelegationConfig,
     #[serde(default)]
     pub mcp: McpBridgeConfig,
+    /// Deterministic verification commands (`[[checks]]`) runnable per worktree.
+    #[serde(default)]
+    pub checks: Vec<CheckSpec>,
     /// Optional per-role override of `AcpConfig::auto_approve_permissions`.
     #[serde(default)]
     pub runners: Vec<RunnerNodeConfig>,
@@ -105,11 +109,40 @@ pub struct WorktreeHydrationConfig {
 pub struct RepoDevDetection {
     pub stacks: Vec<String>,
     pub worktree: WorktreeHydrationConfig,
+    #[serde(default)]
+    pub checks: Vec<CheckSpec>,
+}
+
+/// Returns the package-manager-specific command for an npm script, honoring lockfiles.
+fn node_script_cmd(pkg_dir: &Path, script: &str) -> String {
+    if pkg_dir.join("pnpm-lock.yaml").is_file() {
+        format!("pnpm run {script}")
+    } else if pkg_dir.join("yarn.lock").is_file() {
+        format!("yarn run {script}")
+    } else if pkg_dir.join("bun.lockb").is_file() || pkg_dir.join("bun.lock").is_file() {
+        format!("bun run {script}")
+    } else {
+        format!("npm run {script}")
+    }
+}
+
+fn package_json_scripts(pkg: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(pkg) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    val.get("scripts")
+        .and_then(|s| s.as_object())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
 }
 
 pub fn detect_repo_dev_defaults(project_root: &Path) -> RepoDevDetection {
     let mut stacks = Vec::new();
     let mut worktree = WorktreeHydrationConfig::default();
+    let mut checks: Vec<CheckSpec> = Vec::new();
 
     if project_root.join("Cargo.toml").is_file() {
         stacks.push("Rust (Cargo)".into());
@@ -117,6 +150,9 @@ pub fn detect_repo_dev_defaults(project_root: &Path) -> RepoDevDetection {
             "CARGO_TARGET_DIR".into(),
             "${DATA_DIR}/cache/cargo-target".into(),
         );
+        let mut spec = CheckSpec::new("cargo-test", "cargo test --workspace");
+        spec.timeout_secs = Some(1800);
+        checks.push(spec);
     }
 
     for prefix in ["", "web", "frontend", "client", "app", "ui"] {
@@ -142,11 +178,29 @@ pub fn detect_repo_dev_defaults(project_root: &Path) -> RepoDevDetection {
             if !worktree.symlink_paths.contains(&nm_rel) {
                 worktree.symlink_paths.push(nm_rel);
             }
+            let pkg_dir = pkg.parent().unwrap_or(project_root);
+            let scripts = package_json_scripts(&pkg);
+            let check_prefix = if prefix.is_empty() { "node" } else { prefix };
+            for script in ["build", "test"] {
+                if !scripts.iter().any(|s| s == script) {
+                    continue;
+                }
+                let name = format!("{check_prefix}-{script}");
+                if checks.iter().any(|c| c.name == name) {
+                    continue;
+                }
+                let mut spec = CheckSpec::new(name, node_script_cmd(pkg_dir, script));
+                if !prefix.is_empty() {
+                    spec.cwd = Some(prefix.to_string());
+                }
+                checks.push(spec);
+            }
         }
     }
 
     if project_root.join("go.mod").is_file() {
         stacks.push("Go".into());
+        checks.push(CheckSpec::new("go-test", "go test ./..."));
     }
 
     if project_root.join("pyproject.toml").is_file()
@@ -160,7 +214,11 @@ pub fn detect_repo_dev_defaults(project_root: &Path) -> RepoDevDetection {
         }
     }
 
-    RepoDevDetection { stacks, worktree }
+    RepoDevDetection {
+        stacks,
+        worktree,
+        checks,
+    }
 }
 
 pub fn expand_worktree_env(
@@ -567,18 +625,35 @@ pub fn validate_runner_id(id: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-pub fn verify_runner_token(expected: Option<&str>, provided: Option<&str>) -> bool {
-    let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
-    };
-    let prov = provided.map(str::trim).unwrap_or("");
-    let exp_hash = Sha256::digest(exp.as_bytes());
-    let prov_hash = Sha256::digest(prov.as_bytes());
+fn ct_token_eq(expected: &str, provided: &str) -> bool {
+    let exp_hash = Sha256::digest(expected.as_bytes());
+    let prov_hash = Sha256::digest(provided.as_bytes());
     let mut diff = 0u8;
     for (a, b) in exp_hash.iter().zip(prov_hash.iter()) {
         diff |= a ^ b;
     }
     diff == 0
+}
+
+pub fn verify_runner_token(expected: Option<&str>, provided: Option<&str>) -> bool {
+    let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let prov = provided.map(str::trim).unwrap_or("");
+    ct_token_eq(exp, prov)
+}
+
+/// Constant-time token verification that always fails closed when either the
+/// expected server token or the caller-provided token is empty.
+pub fn verify_api_token(expected: &str, provided: Option<&str>) -> bool {
+    let exp = expected.trim();
+    let Some(prov) = provided.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if exp.is_empty() {
+        return false;
+    }
+    ct_token_eq(exp, prov)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -775,7 +850,7 @@ pub fn default_dev_roles() -> Vec<Role> {
             can_delegate: true,
             auto_approve_permissions: None,
             runner_node: None,
-            standing_discipline: "Implement clean, idiomatic changes in the shared thread worktree. Write or update tests, run build/test checks before finishing, never relax tests or assertions, and never commit or push directly to main.".into(),
+            standing_discipline: "Implement clean, idiomatic changes in the shared thread worktree. Write or update tests, run build/test checks before finishing (use the `check_run` tool when [[checks]] are configured), never relax tests or assertions, and never commit or push directly to main.".into(),
         },
         Role {
             name: "Planner".into(),
@@ -817,7 +892,7 @@ pub fn default_dev_roles() -> Vec<Role> {
             can_delegate: false,
             auto_approve_permissions: None,
             runner_node: None,
-            standing_discipline: "Act as a cold, independent senior code reviewer in the isolated scratch snapshot. Inspect referenced specs and diffs, run tests/checks when possible, check correctness, security, edge cases, and test coverage, and end with a structured code-review verdict.".into(),
+            standing_discipline: "Act as a cold, independent senior code reviewer in the isolated scratch snapshot. Inspect referenced specs and diffs, run tests and configured checks (`check_list` / `check_run`) when possible, check correctness, security, edge cases, and test coverage, and end with a structured code-review verdict.".into(),
         },
     ]
 }
@@ -847,6 +922,7 @@ impl ProjectConfig {
             backup: BackupConfig::default(),
             delegation: DelegationConfig::default(),
             mcp: McpBridgeConfig::default(),
+            checks: Vec::new(),
             runners: Vec::new(),
             roles: default_roles(),
         }
@@ -886,6 +962,9 @@ impl ProjectConfig {
                 self.allowed_paths = Vec::new();
                 self.ignore_paths = default_dev_ignore_paths();
                 self.worktree = detected.worktree;
+                if self.checks.is_empty() {
+                    self.checks = detected.checks;
+                }
                 self.kernel.enabled = false;
                 self.artifacts.enabled = false;
                 self.roles = default_dev_roles();
@@ -902,6 +981,8 @@ impl ProjectConfig {
             .with_context(|| format!("failed reading {}", cfg_path.display()))?;
         let parsed: Self = toml::from_str(&raw)
             .with_context(|| format!("failed parsing {}", cfg_path.display()))?;
+        validate_checks(&parsed.checks)
+            .with_context(|| format!("invalid [[checks]] in {}", cfg_path.display()))?;
         Ok(parsed)
     }
 
@@ -912,6 +993,14 @@ impl ProjectConfig {
         let serialized = toml::to_string_pretty(self)?;
         std::fs::write(&cfg_path, serialized)?;
         Ok(cfg_path)
+    }
+
+    pub fn find_check(&self, name: &str) -> Option<&CheckSpec> {
+        let wanted = name.trim();
+        self.checks
+            .iter()
+            .find(|c| c.name == wanted)
+            .or_else(|| self.checks.iter().find(|c| c.name.eq_ignore_ascii_case(wanted)))
     }
 
     pub fn effective_verify_role(&self) -> String {
@@ -1335,7 +1424,71 @@ worktree_scope = "thread"
         assert_eq!(parsed.profile, Some(WorkspaceProfile::Dev));
         assert_eq!(parsed.worktree, dev_cfg.worktree);
         assert!(!parsed.artifacts.enabled);
+        // `web/package.json` without scripts yields no node checks; Cargo yields cargo-test.
+        assert_eq!(
+            dev_cfg.checks.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["cargo-test"]
+        );
+        assert_eq!(parsed.checks, dev_cfg.checks);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_node_script_checks_and_roundtrips_checks_table() {
+        let root = std::env::temp_dir().join(format!("args0-cfg-chk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::write(
+            root.join("web/package.json"),
+            r#"{"scripts":{"build":"vite build","test":"vitest","dev":"vite"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("web/pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(root.join("go.mod"), "module x\n").unwrap();
+
+        let detected = detect_repo_dev_defaults(&root);
+        let names: Vec<&str> = detected.checks.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["web-build", "web-test", "go-test"]);
+        assert_eq!(detected.checks[0].cmd, "pnpm run build");
+        assert_eq!(detected.checks[0].cwd.as_deref(), Some("web"));
+        assert!(validate_checks(&detected.checks).is_ok());
+
+        // Existing custom checks survive a profile re-apply.
+        let mut cfg = ProjectConfig::default_for_project(&root);
+        cfg.checks = vec![CheckSpec::new("custom", "make check")];
+        cfg.apply_profile(&root, WorkspaceProfile::Dev, true);
+        assert_eq!(cfg.checks.len(), 1);
+        assert_eq!(cfg.find_check("CUSTOM").map(|c| c.cmd.as_str()), Some("make check"));
+        assert!(cfg.find_check("missing").is_none());
+
+        // `[[checks]]` tables serialize after scalar fields and reload through load_or_default.
+        cfg.save(&root).unwrap();
+        let raw = std::fs::read_to_string(root.join(".args0/config.toml")).unwrap();
+        assert!(raw.contains("[[checks]]"));
+        let loaded = ProjectConfig::load_or_default(&root).unwrap();
+        assert_eq!(loaded.checks, cfg.checks);
+
+        // Invalid checks are rejected at load time with a clear error.
+        std::fs::write(
+            root.join(".args0/config.toml"),
+            format!("{raw}\n[[checks]]\nname = \"custom\"\ncmd = \"dup\"\n"),
+        )
+        .unwrap();
+        let err = ProjectConfig::load_or_default(&root).unwrap_err();
+        assert!(format!("{err:#}").contains("duplicate check name"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_api_token_fails_closed() {
+        assert!(verify_api_token("secret-token", Some("secret-token")));
+        assert!(verify_api_token("  secret-token  ", Some(" secret-token\n")));
+        assert!(!verify_api_token("secret-token", Some("wrong-token")));
+        assert!(!verify_api_token("secret-token", Some("")));
+        assert!(!verify_api_token("secret-token", Some("   ")));
+        assert!(!verify_api_token("secret-token", None));
+        assert!(!verify_api_token("", Some("")));
+        assert!(!verify_api_token("   ", Some("anything")));
     }
 }
