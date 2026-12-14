@@ -452,6 +452,9 @@ pub struct HubServices {
     pub backups: Arc<BackupManager>,
     pub runners: Arc<RunnerManager>,
     pub checks: Arc<CheckManager>,
+    pub thread_queue: Arc<crate::thread_queue::ThreadQueue>,
+    /// Cancels requested for runs that haven't registered in `active_runs` yet.
+    pub pending_cancels: Arc<Mutex<std::collections::HashSet<String>>>,
     pub services: Arc<ServiceManager>,
     pub api_token: Arc<String>,
     pub allowed_origins: Arc<Vec<String>>,
@@ -483,6 +486,8 @@ impl HubServices {
             backups: Arc::clone(&self.backups),
             runners: Arc::clone(&self.runners),
             checks: Arc::clone(&self.checks),
+            thread_queue: Arc::clone(&self.thread_queue),
+            pending_cancels: Arc::clone(&self.pending_cancels),
             services: Arc::clone(&self.services),
             api_token: Arc::clone(&self.api_token),
             allowed_origins: Arc::clone(&self.allowed_origins),
@@ -523,6 +528,9 @@ pub struct AppState {
     pub backups: Arc<BackupManager>,
     pub runners: Arc<RunnerManager>,
     pub checks: Arc<CheckManager>,
+    pub thread_queue: Arc<crate::thread_queue::ThreadQueue>,
+    /// Cancels requested for runs that haven't registered in `active_runs` yet.
+    pub pending_cancels: Arc<Mutex<std::collections::HashSet<String>>>,
     pub services: Arc<ServiceManager>,
     pub api_token: Arc<String>,
     pub allowed_origins: Arc<Vec<String>>,
@@ -621,6 +629,8 @@ impl AppState {
             backups: Arc::new(BackupManager::new()),
             runners,
             checks: Arc::new(CheckManager::new()),
+            thread_queue: Arc::new(crate::thread_queue::ThreadQueue::default()),
+            pending_cancels: Arc::new(Mutex::new(std::collections::HashSet::new())),
             services,
             api_token: Arc::clone(&api_token),
             allowed_origins: Arc::clone(&allowed_origins),
@@ -648,6 +658,8 @@ impl AppState {
             backups: Arc::clone(&state.backups),
             runners: Arc::clone(&state.runners),
             checks: Arc::clone(&state.checks),
+            thread_queue: Arc::clone(&state.thread_queue),
+            pending_cancels: Arc::clone(&state.pending_cancels),
             services: Arc::clone(&state.services),
             api_token,
             allowed_origins,
@@ -759,16 +771,35 @@ impl AppState {
             .count()
     }
 
-    pub fn cancel_active_run(&self, run_id: &str) {
-        let cancel_tx = self
-            .active_runs
-            .lock()
-            .unwrap()
-            .get(run_id)
-            .map(|r| r.cancel_tx.clone());
-        if let Some(tx) = cancel_tx {
-            let _ = tx.send(true);
+    /// Cancels a run, or, if it hasn't registered yet (e.g. a delegated child still waiting
+    /// for its worktree lock), records the cancel so the run stops as soon as it registers.
+    pub fn cancel_run_or_defer(&self, run_id: &str) {
+        let runs = self.active_runs.lock().unwrap();
+        match runs.get(run_id) {
+            Some(run) => {
+                run.cancel_tx.send_replace(true);
+            }
+            None => {
+                self.pending_cancels.lock().unwrap().insert(run_id.to_string());
+            }
         }
+    }
+
+    /// Registers a run. Returns true if it was cancelled before it registered; its
+    /// `cancel_tx` is then already set and the caller should stop before starting the agent.
+    pub fn register_active_run(&self, run_id: &str, run: ActiveRunState) -> bool {
+        let mut runs = self.active_runs.lock().unwrap();
+        let cancelled = self.pending_cancels.lock().unwrap().remove(run_id);
+        if cancelled {
+            run.cancel_tx.send_replace(true);
+        }
+        runs.insert(run_id.to_string(), run);
+        cancelled
+    }
+
+    /// Drops a deferred cancel for a run that is finishing without ever registering.
+    pub fn forget_pending_cancel(&self, run_id: &str) {
+        self.pending_cancels.lock().unwrap().remove(run_id);
     }
 
     pub fn has_active_run_in_worktree(&self, slug: &str) -> bool {

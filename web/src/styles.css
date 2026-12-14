@@ -131,7 +131,8 @@ body,
 
 .brand-logo {
   display: inline-flex;
-  align-items: baseline;
+  align-items: center;
+  gap: 0.3em;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-weight: 800;
   letter-spacing: -0.02em;
@@ -159,6 +160,18 @@ body,
 
 .brand-logo-btn:hover {
   background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.brand-mark {
+  width: 1.15em;
+  height: 1.15em;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.brand-text {
+  display: inline-flex;
+  align-items: baseline;
 }
 
 .brand-ident {
@@ -1545,8 +1558,54 @@ button.danger-btn {
   font-size: 12px;
 }
 
+.side-thread-item.waiting {
+  border-color: color-mix(in srgb, var(--warn) 55%, var(--border));
+}
+
+.side-thread-item.waiting.active {
+  border-color: var(--accent);
+}
+
+.thread-select-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.thread-waiting-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--warn);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--warn-text);
+  cursor: help;
+}
+
+.thread-waiting-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+  animation: pulse 1.3s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thread-waiting-dot {
+    animation: none;
+  }
+}
+
 .thread-title {
   font-weight: 600;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3739,6 +3798,13 @@ button.danger-btn {
   padding: 2px;
 }
 
+.thread-group-add-form {
+  padding: 6px;
+  border: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--border));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+
 .review-file-bar {
   display: flex;
   align-items: center;
@@ -5273,4 +5339,92 @@ button.danger-btn {
   font-size: 11.5px;
   line-height: 1.45;
   resize: vertical;
+}
+
+/* Queued user messages (per-thread FIFO, shown above the composer) */
+.queued-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+  flex-shrink: 0;
+  max-height: 30vh;
+  overflow-y: auto;
+}
+
+.queued-hdr {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.queued-title {
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.queued-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border: 1px dashed color-mix(in srgb, var(--accent) 40%, var(--border));
+  border-radius: 6px;
+  background: var(--bg);
+  font-size: 12px;
+}
+
+.queued-pos {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.queued-content {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.queued-edit {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 6px;
+  font: inherit;
+  font-size: 12px;
+  resize: vertical;
+}
+
+.queued-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.queued-mode {
+  padding: 1px 7px;
+  font-size: 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+}
+
+.queued-mode.steer {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  color: var(--accent);
+}
+
+.mid-turn-pill {
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
 }

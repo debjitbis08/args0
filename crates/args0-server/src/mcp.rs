@@ -14,7 +14,7 @@ use args0_store::artifacts::LinkMode;
 use args0_store::db::SearchFilter;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -285,6 +285,13 @@ async fn handle_mcp_http(
                 jsonrpc_error(req_id, -32602, "tools/call missing tool `name`")
             } else {
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                // Queued user messages delivered with this result (hub-local turns only;
+                // remote turns fold them in on the hub side of the proxy).
+                let mut mid_turn_notice: Option<String> = None;
+                let mut delivery: Option<crate::dispatch::MidTurnDelivery> = None;
+                // The tool's own result, sent instead if the delivery is no longer live
+                // when the response goes out.
+                let mut plain_result: Option<std::result::Result<Value, String>> = None;
                 let call_result = match &hub.mode {
                     McpBridgeMode::RemoteRunner => {
                         if !is_tool_allowed_for_role(
@@ -325,7 +332,7 @@ async fn handle_mcp_http(
                         let turn_opt = session.turn_ctx.lock().unwrap().clone();
                         match turn_opt {
                             Some(turn) => {
-                                execute_hub_tool(
+                                let res = execute_hub_tool(
                                     &app_state,
                                     &session.role,
                                     &session.conversation_id,
@@ -335,36 +342,141 @@ async fn handle_mcp_http(
                                     tool_name,
                                     args,
                                 )
-                                .await
+                                .await;
+                                delivery = crate::dispatch::claim_mid_turn_messages(
+                                    &app_state,
+                                    &session.conversation_id,
+                                    &session.role,
+                                    &turn.run_id,
+                                    tool_name,
+                                );
+                                match &delivery {
+                                    Some(d) if crate::dispatch::is_inbox_tool(tool_name) => {
+                                        plain_result = Some(res);
+                                        Ok(d.inbox_value())
+                                    }
+                                    Some(d) => {
+                                        mid_turn_notice = Some(d.notice());
+                                        plain_result = Some(res.clone());
+                                        res
+                                    }
+                                    None => res,
+                                }
                             }
                             None => Err("No active turn context bound to MCP session".into()),
                         }
                     }
                 };
 
-                let mcp_payload = match call_result {
-                    Ok(val) => json!({
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
-                        }],
-                        "isError": false
-                    }),
-                    Err(err_msg) => json!({
-                        "content": [{
-                            "type": "text",
-                            "text": err_msg
-                        }],
-                        "isError": true
-                    }),
-                };
-                jsonrpc_ok(req_id, mcp_payload)
+                let reply = jsonrpc_ok(req_id.clone(), tool_call_payload(call_result, mid_turn_notice));
+                if let (Some(d), Some(plain)) = (delivery, plain_result) {
+                    let fallback = jsonrpc_ok(req_id, tool_call_payload(plain, None));
+                    return delivery_ack_response(&reply, &fallback, d);
+                }
+                reply
             }
         }
         other => jsonrpc_error(req_id, -32601, &format!("Method `{other}` not found")),
     };
 
     (StatusCode::OK, Json(response)).into_response()
+}
+
+/// MCP `tools/call` result: the tool's text, plus an optional mid-turn user message block.
+fn tool_call_payload(result: std::result::Result<Value, String>, notice: Option<String>) -> Value {
+    let mut payload = match result {
+        Ok(val) => json!({
+            "content": [{
+                "type": "text",
+                "text": serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+            }],
+            "isError": false
+        }),
+        Err(err_msg) => json!({
+            "content": [{ "type": "text", "text": err_msg }],
+            "isError": true
+        }),
+    };
+    if let Some(notice) = notice {
+        if let Some(content) = payload.get_mut("content").and_then(Value::as_array_mut) {
+            content.push(json!({ "type": "text", "text": notice }));
+        }
+    }
+    payload
+}
+
+/// JSON response carrying a mid-turn delivery, with explicit delivery semantics:
+///
+/// - When the HTTP stack asks for the body, the claim is checked. If it is no longer live
+///   (its run ended, or the thread was deleted, and the messages were requeued or
+///   discarded), `fallback`, the plain tool result, is sent instead, so a requeued message
+///   is never also handed to the old turn.
+/// - The claim is confirmed (and the delivery recorded) only when the HTTP stack has taken
+///   the complete body and polls for its end.
+/// - If the body is dropped before that (client gone, request dropped, write failed), the
+///   messages go back to the queue in their original order.
+///
+/// What isn't observable through the body API: a socket error *after* the HTTP stack has
+/// accepted the whole body. That case counts as delivered.
+pub(crate) fn delivery_ack_response(
+    reply: &Value,
+    fallback: &Value,
+    delivery: crate::dispatch::MidTurnDelivery,
+) -> Response {
+    let body = DeliveryAckBody {
+        with_delivery: Some(bytes::Bytes::from(reply.to_string())),
+        fallback: Some(bytes::Bytes::from(fallback.to_string())),
+        delivery: Some(delivery),
+        sent: false,
+    };
+    let mut resp = Response::new(axum::body::Body::new(body));
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    resp
+}
+
+struct DeliveryAckBody {
+    with_delivery: Option<bytes::Bytes>,
+    fallback: Option<bytes::Bytes>,
+    delivery: Option<crate::dispatch::MidTurnDelivery>,
+    sent: bool,
+}
+
+impl http_body::Body for DeliveryAckBody {
+    type Data = bytes::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        if !self.sent {
+            self.sent = true;
+            let live = self.delivery.as_ref().is_some_and(|d| d.begin_transmit());
+            let data = if live {
+                self.with_delivery.take()
+            } else {
+                // Invalidated before sending: never transmit the requeued/cleared messages.
+                self.delivery = None;
+                self.fallback.take()
+            };
+            self.with_delivery = None;
+            self.fallback = None;
+            return std::task::Poll::Ready(data.map(|d| Ok(http_body::Frame::data(d))));
+        }
+        // The whole body was taken: delivery is final.
+        if let Some(delivery) = self.delivery.take() {
+            delivery.confirm();
+        }
+        std::task::Poll::Ready(None)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        // Not ended until the final poll, so the confirmation step always runs.
+        self.sent && self.delivery.is_none()
+    }
 }
 
 fn jsonrpc_ok(id: Option<Value>, result: Value) -> Value {
@@ -404,6 +516,7 @@ pub fn is_tool_allowed_for_role(
         "ledger_record" => role.can_record,
         "artifact_list" | "artifact_verify" | "artifact_link" => artifacts_enabled,
         "ask_user" => true,
+        "check_user_messages" => true,
         // Availability additionally depends on hub `[[checks]]` config (see `hub_has_checks`).
         "check_list" | "check_run" => true,
         // Availability additionally depends on hub `[[services]]` config.
@@ -583,6 +696,11 @@ pub fn list_tools_for_role(
         }));
     }
     tools.push(json!({
+        "name": "check_user_messages",
+        "description": "Pick up messages the user sent while you are working (they are also attached to other args0 tool results automatically). Call it between major steps of a long task; returns an empty list when there is nothing new.",
+        "inputSchema": { "type": "object", "properties": {} }
+    }));
+    tools.push(json!({
         "name": "ask_user",
         "description": "Ask the human user an interactive blocking question with clickable options and optional custom text.",
         "inputSchema": {
@@ -619,7 +737,7 @@ pub fn list_tools_for_role(
     if role.can_delegate {
         tools.push(json!({
             "name": "delegate_to_role",
-            "description": "Delegate a scoped sub-task with explicit #ID references to another @Role (e.g. @Runner or cold @Referee).",
+            "description": "Delegate a scoped sub-task with explicit #ID references to another @Role (e.g. @Runner or cold @Referee). Queues the child run and returns immediately (status \"queued\") unless await_result is true; awaiting long runs can exceed the MCP tool-call timeout.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -628,7 +746,7 @@ pub fn list_tools_for_role(
                     "refs": { "type": "array", "items": { "type": "integer" } },
                     "mode": { "type": "string", "enum": ["fresh", "continue"] },
                     "runner_node": { "type": "string" },
-                    "await_result": { "type": "boolean" },
+                    "await_result": { "type": "boolean", "description": "Block until the child run finishes and return its result (default false)." },
                     "reason": { "type": "string" }
                 },
                 "required": ["target_role", "instruction"]
@@ -1406,6 +1524,9 @@ pub fn execute_hub_tool<'a>(
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
+        // Messages are claimed by the caller (`claim_mid_turn_messages`, shared by every
+        // delivery path) and replace this empty result when there are any.
+        "check_user_messages" => Ok(json!({ "messages": [], "note": "No new user messages." })),
         "ask_user" => {
             if !args.is_object() {
                 return Err("ask_user arguments must be a JSON object".to_string());
@@ -1620,7 +1741,7 @@ pub fn execute_hub_tool<'a>(
             let obj = args
                 .as_object()
                 .ok_or_else(|| "delegate_to_role arguments must be a JSON object".to_string())?;
-            let proposal = delegation_proposal_from_object(obj, true)
+            let proposal = delegation_proposal_from_object(obj, false)
                 .ok_or_else(|| "delegate_to_role requires `target_role` and `instruction`".to_string())?;
             crate::delegation::request_mcp_delegation(
                 state,

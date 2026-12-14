@@ -481,7 +481,7 @@ pub async fn execute_validated_delegation(
             None
         };
 
-        let mut child_fut = crate::dispatch::run_role_dispatch_with_provenance(
+        let child_fut = crate::dispatch::run_role_dispatch_with_provenance(
             state.clone(),
             conversation_id.to_string(),
             child_inv.id,
@@ -494,26 +494,37 @@ pub async fn execute_validated_delegation(
             Some(child_run_id.clone()),
         );
 
-        let child_msg = if let Some(mut parent_cancel) = cancel_rx {
-            let mut cancel_forwarded = false;
-            loop {
-                tokio::select! {
-                    msg = &mut child_fut => break msg,
-                    changed = parent_cancel.changed(), if !cancel_forwarded => {
-                        if changed.is_err() || *parent_cancel.borrow() {
-                            cancel_forwarded = true;
-                            state.cancel_active_run(&child_run_id);
-                        }
-                    }
+        // The child runs on its own task so that dropping this future (e.g. the MCP HTTP
+        // client timing out and disconnecting) never aborts it mid-turn. Cancel forwarding
+        // and the worktree-lock resume live in that task too, so they still happen.
+        let (result_tx, result_rx) = oneshot::channel();
+        let cancel_state = state.clone();
+        let cancel_run_id = child_run_id.clone();
+        let detached_state = state.clone();
+        let detached_parent = validated.child_provenance.parent_run_id.clone();
+        let detached_inv_id = child_inv.id;
+        tokio::spawn(async move {
+            let msg = drive_child_with_parent_cancel(child_fut, cancel_rx, move || {
+                cancel_state.cancel_run_or_defer(&cancel_run_id)
+            })
+            .await;
+            if let Some(yg) = yield_guard {
+                yg.resume().await;
+            }
+            if let Err(Some(msg)) = result_tx.send(msg) {
+                // Nobody is awaiting any more: link the result like a queued delegation.
+                if let Some(parent_rid) = detached_parent {
+                    link_detached_child_result(&detached_state, &msg, &parent_rid, detached_inv_id);
                 }
             }
-        } else {
-            child_fut.await
-        };
+        });
 
-        if let Some(yg) = yield_guard {
-            yg.resume().await;
-        }
+        let child_msg = result_rx.await.map_err(|_| {
+            anyhow::anyhow!(
+                "Delegated run task for @{} ended unexpectedly",
+                validated.target_role.name
+            )
+        })?;
 
         let child_wt_matches = child_msg
             .as_ref()
@@ -546,17 +557,27 @@ pub async fn execute_validated_delegation(
 
         if let Some(ref parent_run_id) = validated.child_provenance.parent_run_id {
             if validated.child_provenance.delegated_by_message_id.is_none() {
-                let mut runs = state.active_runs.lock().unwrap();
-                if let Some(run) = runs.get_mut(parent_run_id) {
-                    run.child_message_ids.push(msg.id);
-                    run.delegations.push(json!({
-                        "target_role": validated.target_role.name,
-                        "invocation_id": child_inv.id,
-                        "child_message_id": msg.id,
-                        "status": "completed",
-                        "delegation_depth": validated.child_provenance.delegation_depth,
-                        "cold_reviewer_enforced": validated.cold_reviewer_enforced,
-                    }));
+                let parent_active = {
+                    let mut runs = state.active_runs.lock().unwrap();
+                    if let Some(run) = runs.get_mut(parent_run_id) {
+                        run.child_message_ids.push(msg.id);
+                        run.delegations.push(json!({
+                            "target_role": validated.target_role.name,
+                            "invocation_id": child_inv.id,
+                            "child_message_id": msg.id,
+                            "status": "completed",
+                            "delegation_depth": validated.child_provenance.delegation_depth,
+                            "cold_reviewer_enforced": validated.cold_reviewer_enforced,
+                        }));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                // The parent turn ended while we waited (e.g. its MCP call timed out):
+                // link the result to the parent's persisted message instead.
+                if !parent_active {
+                    link_detached_child_result(state, &msg, parent_run_id, child_inv.id);
                 }
             }
         }
@@ -605,50 +626,24 @@ pub async fn execute_validated_delegation(
     let inv_id = child_inv.id;
     let parent_run_for_patch = validated.child_provenance.parent_run_id.clone();
 
+    // Created before spawning so the thread stays busy (for the user-message queue) from now on.
+    let child_fut = crate::dispatch::run_role_dispatch_with_provenance(
+        st.clone(),
+        conv,
+        inv_id,
+        role,
+        instr,
+        refs,
+        Some(eff_mode),
+        runner_ov,
+        child_prov,
+        Some(child_run_id),
+    );
     tokio::spawn(async move {
-        let child_res = crate::dispatch::run_role_dispatch_with_provenance(
-            st.clone(),
-            conv,
-            inv_id,
-            role,
-            instr,
-            refs,
-            Some(eff_mode),
-            runner_ov,
-            child_prov,
-            Some(child_run_id),
-        )
-        .await;
+        let child_res = child_fut.await;
 
         if let (Some(child_msg), Some(parent_rid)) = (child_res, parent_run_for_patch) {
-            // If the parent finished before this background child finished, read the parent's
-            // persisted message ID via invocation or active_runs.
-            let already_linked = child_msg.delegated_by_message_id.is_some();
-            if !already_linked {
-                let parent_still_active = {
-                    let mut runs = st.active_runs.lock().unwrap();
-                    if let Some(run) = runs.get_mut(&parent_rid) {
-                        run.child_message_ids.push(child_msg.id);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if !parent_still_active {
-                    if let Ok(Some(inv_loaded)) = st.store.get_message(inv_id) {
-                        if let Some(parent_mid) = inv_loaded.delegated_by_message_id {
-                            if let Ok(Some(patched)) =
-                                st.store.update_delegated_by_message(child_msg.id, parent_mid)
-                            {
-                                st.broadcast_json(&json!({
-                                    "type": "message_updated",
-                                    "message": patched,
-                                }));
-                            }
-                        }
-                    }
-                }
-            }
+            link_detached_child_result(&st, &child_msg, &parent_rid, inv_id);
         }
     });
 
@@ -659,6 +654,83 @@ pub async fn execute_validated_delegation(
         "delegation_depth": validated.child_provenance.delegation_depth,
         "cold_reviewer_enforced": validated.cold_reviewer_enforced,
     }))
+}
+
+/// Polls a delegated child run while forwarding an explicit parent cancellation to it.
+///
+/// Only `cancel_tx.send(true)` counts as a cancel. The parent's sender is also dropped
+/// when its turn ends normally (its `ActiveRunState` is removed); that closes the channel,
+/// and we then simply stop watching instead of cancelling the child.
+pub(crate) async fn drive_child_with_parent_cancel<F, C>(
+    child_fut: F,
+    parent_cancel: Option<watch::Receiver<bool>>,
+    cancel_child: C,
+) -> F::Output
+where
+    F: std::future::Future,
+    C: FnOnce(),
+{
+    let Some(mut parent_cancel) = parent_cancel else {
+        return child_fut.await;
+    };
+    tokio::pin!(child_fut);
+    let mut cancel_child = Some(cancel_child);
+    // Cancelled before we started watching (no change notification would follow).
+    if *parent_cancel.borrow_and_update() {
+        if let Some(f) = cancel_child.take() {
+            f();
+        }
+    }
+    loop {
+        tokio::select! {
+            out = &mut child_fut => return out,
+            changed = parent_cancel.changed(), if cancel_child.is_some() => {
+                match changed {
+                    Ok(()) if *parent_cancel.borrow() => {
+                        if let Some(f) = cancel_child.take() {
+                            f();
+                        }
+                    }
+                    Ok(()) => {}
+                    // Sender dropped: parent finished normally. Stop watching; don't cancel.
+                    Err(_) => {
+                        cancel_child = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Links a child result to its parent when no caller is awaiting it any more: either to
+/// the still-running parent turn, or to the parent's persisted message if it has finished.
+fn link_detached_child_result(st: &AppState, child_msg: &Message, parent_rid: &str, inv_id: i64) {
+    if child_msg.delegated_by_message_id.is_some() {
+        return;
+    }
+    let parent_still_active = {
+        let mut runs = st.active_runs.lock().unwrap();
+        if let Some(run) = runs.get_mut(parent_rid) {
+            run.child_message_ids.push(child_msg.id);
+            true
+        } else {
+            false
+        }
+    };
+    if parent_still_active {
+        return;
+    }
+    if let Ok(Some(inv_loaded)) = st.store.get_message(inv_id) {
+        if let Some(parent_mid) = inv_loaded.delegated_by_message_id {
+            if let Ok(Some(patched)) = st.store.update_delegated_by_message(child_msg.id, parent_mid)
+            {
+                st.broadcast_json(&json!({
+                    "type": "message_updated",
+                    "message": patched,
+                }));
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -754,7 +826,10 @@ pub fn handle_turn_end_delegations(
         let st = state.clone();
         let conv = conversation_id.to_string();
         let parent_id = parent_msg.id;
+        // Keep the thread busy across the spawn so queued user messages wait for the child.
+        let busy = crate::dispatch::ThreadBusyGuard::enter(state, conversation_id);
         tokio::spawn(async move {
+            let _busy = busy;
             if let Err(err) =
                 execute_validated_delegation(&st, &conv, validated, "turn_end_block", None).await
             {

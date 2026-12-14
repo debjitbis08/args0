@@ -111,8 +111,9 @@ fn build_mcp_workbench_instruction(role: &Role, opts: PacketAssembleOptions) -> 
     if role.can_delegate {
         capabilities.push("Role Delegation (`delegate_to_role`)".into());
     }
+    capabilities.push("User inbox (`check_user_messages`)".into());
     format!(
-        "\n\n## Workbench Tools (MCP)\nAvailable tools for @{}: {}.",
+        "\n\n## Workbench Tools (MCP)\nAvailable tools for @{}: {}.\nMessages the user sends while you work are delivered inside args0 tool results as `[args0 user message]` blocks; treat them as updated instructions. During long tasks, call `check_user_messages` between major steps.",
         role.name,
         capabilities.join("; ")
     )

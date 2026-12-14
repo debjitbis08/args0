@@ -8,6 +8,7 @@ mod mcp;
 mod runner;
 mod services;
 mod state;
+mod thread_queue;
 mod web_assets;
 
 use anyhow::{bail, Context, Result};
@@ -8539,6 +8540,1610 @@ for raw in sys.stdin:
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries2, vec!["api.token"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- P0-A: delegated child runs survive parent exit / MCP disconnect ----
+
+    #[tokio::test]
+    async fn child_run_not_cancelled_when_parent_cancel_sender_drops() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let child = async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            "child done"
+        };
+        let flag = Arc::clone(&cancelled);
+        let drive = tokio::spawn(async move {
+            delegation::drive_child_with_parent_cancel(child, Some(rx), move || {
+                flag.store(true, Ordering::SeqCst)
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // The parent's turn ended normally: its ActiveRunState (and cancel_tx) is dropped.
+        drop(tx);
+        assert_eq!(drive.await.unwrap(), "child done");
+        assert!(!cancelled.load(Ordering::SeqCst), "sender drop must not cancel the child");
+    }
+
+    #[tokio::test]
+    async fn child_run_cancelled_on_explicit_parent_cancel() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let seen = Arc::clone(&cancelled);
+        // The "child" finishes as soon as it observes the forwarded cancel.
+        let child = async move {
+            while !seen.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            "child cancelled"
+        };
+        let flag = Arc::clone(&cancelled);
+        let drive = tokio::spawn(async move {
+            delegation::drive_child_with_parent_cancel(child, Some(rx), move || {
+                flag.store(true, Ordering::SeqCst)
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send(true).unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(2), drive)
+            .await
+            .expect("explicit cancel was not forwarded")
+            .unwrap();
+        assert_eq!(out, "child cancelled");
+        assert!(cancelled.load(Ordering::SeqCst));
+
+        // A cancel that happened before the child started watching is forwarded too.
+        let (tx2, rx2) = tokio::sync::watch::channel(true);
+        let hit = Arc::new(AtomicBool::new(false));
+        let hit2 = Arc::clone(&hit);
+        delegation::drive_child_with_parent_cancel(async {}, Some(rx2), move || {
+            hit2.store(true, Ordering::SeqCst)
+        })
+        .await;
+        assert!(hit.load(Ordering::SeqCst));
+        drop(tx2);
+    }
+
+    #[tokio::test]
+    async fn awaited_child_survives_mcp_timeout_and_parent_turn_end() {
+        let root = std::env::temp_dir().join(format!("args0-del-detach-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("README.md"), "# detach\n").unwrap();
+        for args in [
+            vec!["init"],
+            vec!["checkout", "-B", "main"],
+            vec!["config", "user.email", "test@args0.dev"],
+            vec!["config", "user.name", "args0-test"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            StdCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .output()
+                .unwrap();
+        }
+
+        // Parent: awaits the delegation with a 1s HTTP timeout (standing in for an ACP
+        // client's MCP tool-call timeout), gives up, and ends its turn normally.
+        let prop_script = root.join("detach_prop.py");
+        std::fs::write(
+            &prop_script,
+            r#"import json, sys, urllib.request
+mcp_endpoint = None
+mcp_token = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif m == "session/new":
+        srv = msg["params"]["mcpServers"][0]
+        args = srv["args"]
+        mcp_endpoint = args[args.index("--endpoint") + 1]
+        mcp_token = {e["name"]: e["value"] for e in srv["env"]}["ARGS0_MCP_TOKEN"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"detach-p"}}) + "\n")
+    elif m == "session/prompt":
+        req = urllib.request.Request(
+            mcp_endpoint,
+            data=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"delegate_to_role",
+                "arguments":{"target_role":"Runner","instruction":"Slow child work","await_result":True}}}).encode("utf-8"),
+            headers={"Content-Type":"application/json","Authorization":f"Bearer {mcp_token}"},
+            method="POST",
+        )
+        outcome = "completed"
+        try:
+            urllib.request.urlopen(req, timeout=1).read()
+        except Exception:
+            outcome = "timed out"
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"detach-p","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"parent " + outcome}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let run_script = root.join("detach_run.py");
+        std::fs::write(
+            &run_script,
+            r#"import json, os, select, sys, time
+cwd = None
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif m == "session/new":
+        cwd = msg["params"]["cwd"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"detach-r"}}) + "\n")
+    elif m == "session/prompt":
+        # Work for 3s, but stop early (like a real agent) if args0 sends session/cancel.
+        deadline = time.time() + 3
+        cancelled = False
+        while time.time() < deadline:
+            ready, _, _ = select.select([sys.stdin], [], [], max(0, deadline - time.time()))
+            if ready and "session/cancel" in sys.stdin.readline():
+                cancelled = True
+                break
+        if cancelled:
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"cancelled"}}) + "\n")
+            sys.stdout.flush()
+            continue
+        with open(os.path.join(cwd, "child.txt"), "w") as f:
+            f.write("written by slow child\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"detach-r","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Slow child finished"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.mcp.enabled = true;
+        cfg.delegation.policy = args0_core::models::DelegationPolicy::Auto;
+        cfg.acp.auto_approve_permissions = true;
+        cfg.acp.agy = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![prop_script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.acp.codex = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![run_script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+
+        let proposer = state.config_snapshot().roles[0].clone();
+        let inv = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Proposer"),
+                "@Proposer delegate slow work",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        let prop_msg = tokio::time::timeout(
+            Duration::from_secs(15),
+            dispatch::run_role_dispatch(
+                state.clone(),
+                "main".into(),
+                inv.id,
+                proposer,
+                "@Proposer delegate slow work".into(),
+                vec![],
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("parent turn hung")
+        .unwrap();
+        assert!(
+            prop_msg.content.contains("parent timed out"),
+            "parent should give up on the awaited call first: {}",
+            prop_msg.content
+        );
+
+        // The parent is gone (cancel_tx dropped, MCP request abandoned); the child must
+        // still run to completion rather than being cancelled or aborted.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let runner_res = loop {
+            let msgs = state.store.list_messages(Some("main"), 50).unwrap();
+            if let Some(m) = msgs
+                .into_iter()
+                .find(|m| m.kind == MessageKind::Result && m.role.as_deref() == Some("Runner"))
+            {
+                break m;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "detached child never produced a result"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(runner_res.content, "Slow child finished");
+        assert!(!runner_res.content.contains("[Cancelled]"));
+        let wt_path = state.worktrees.resolve_worktree_path("thread-main").unwrap();
+        assert!(wt_path.join("child.txt").exists());
+
+        // The child released the shared worktree lock.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while state.worktree_locks.is_locked("thread-main") {
+            assert!(tokio::time::Instant::now() < deadline, "worktree lock leaked");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(state.active_runs.lock().unwrap().is_empty());
+
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- P0-B: stale upstream session (404 NOT_FOUND) recovery ----
+
+    #[test]
+    fn detects_stale_session_not_found() {
+        use dispatch::is_stale_session_not_found as stale;
+        let upstream = "⚠ NOT_FOUND (code 404): Requested entity was not found.";
+        assert!(stale(None, upstream));
+        assert!(stale(Some(upstream), ""));
+        assert!(stale(Some("ACP error: code 404"), "partial text"));
+        assert!(stale(Some("requested entity was not found"), ""));
+        assert!(!stale(None, ""));
+        assert!(!stale(Some("rate limited (429)"), ""));
+        assert!(!stale(None, "Fixed the bug; tests pass."));
+        // A long, real answer that merely discusses 404s is not a stale session.
+        let long = format!("{} {}", "Handled the endpoint's NOT_FOUND / 404 path.", "x".repeat(800));
+        assert!(!stale(None, &long));
+        // Short, legitimate answers that mention a 404 are not provider errors.
+        for ok in [
+            "The endpoint correctly returns status code 404 for a missing record.",
+            "Fixed: GET /items/9 now returns NOT_FOUND (404) instead of 500.",
+            "404 handling is done; NOT_FOUND is returned for missing ids.",
+            "Error handling: a 404 now maps to NOT_FOUND.",
+        ] {
+            assert!(!stale(None, ok), "{ok}");
+        }
+        assert!(stale(None, "Error: NOT_FOUND (code 404): Requested entity was not found."));
+        assert!(stale(None, "Requested entity was not found."));
+        assert!(stale(None, "  ⚠️ NOT_FOUND (code 404): Requested entity was not found  \n"));
+        // Anything beyond the bare provider error never matches (review #163).
+        for ok in [
+            "`NOT_FOUND` is the correct enum value for missing records.",
+            "NOT_FOUND\nbut then\nI kept going\nand fixed it",
+            "NOT_FOUND is returned for missing ids now.",
+            "Requested entity was not found is what users see; kept it.",
+            "**NOT_FOUND (code 404): Requested entity was not found.**",
+        ] {
+            assert!(!stale(None, ok), "{ok}");
+            assert!(dispatch::turn_made_progress(ok, 0), "{ok}");
+        }
+
+        assert!(!dispatch::turn_made_progress("", 0));
+        assert!(!dispatch::turn_made_progress(upstream, 0));
+        assert!(dispatch::turn_made_progress("", 1));
+        assert!(dispatch::turn_made_progress("Working on it", 0));
+    }
+
+    #[test]
+    fn stale_session_action_retries_once_only_for_resumed_sessions() {
+        use dispatch::{stale_session_action as act, StaleSessionAction as A, StaleSessionCheck};
+        let base = StaleSessionCheck {
+            stale: true,
+            continue_mode: true,
+            session_was_fresh: false,
+            already_retried: false,
+            made_progress: false,
+            cancelled: false,
+        };
+        assert_eq!(act(base), A::Retry);
+        assert_eq!(act(StaleSessionCheck { stale: false, ..base }), A::None);
+        assert_eq!(act(StaleSessionCheck { already_retried: true, ..base }), A::Hint);
+        assert_eq!(act(StaleSessionCheck { session_was_fresh: true, ..base }), A::Hint);
+        assert_eq!(act(StaleSessionCheck { made_progress: true, ..base }), A::Evict);
+        assert_eq!(act(StaleSessionCheck { cancelled: true, ..base }), A::Evict);
+        assert_eq!(act(StaleSessionCheck { continue_mode: false, ..base }), A::Evict);
+    }
+
+    #[tokio::test]
+    async fn stale_session_404_evicts_and_retries_once_on_fresh_session() {
+        let root = std::env::temp_dir().join(format!("args0-stale-404-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        let mock_state = root.join("mock_state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&mock_state).unwrap();
+        run_git(&repo, &["init"]);
+        std::fs::write(repo.join("README.md"), "# stale\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(
+            &repo,
+            &["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "init"],
+        );
+
+        // Each process answers its 2nd prompt (the resumed session) with the upstream 404;
+        // with `always404` present every prompt fails. Session ids count processes.
+        let mock_script = root.join("stale_acp.py");
+        std::fs::write(
+            &mock_script,
+            r#"import json, os, sys
+state_dir = os.environ["MOCK_STATE"]
+sid = None
+prompts = 0
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        emit({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif m == "session/new":
+        counter = os.path.join(state_dir, "sessions")
+        n = int(open(counter).read()) + 1 if os.path.exists(counter) else 1
+        open(counter, "w").write(str(n))
+        sid = f"s-{n}"
+        emit({"jsonrpc":"2.0","id":rid,"result":{"sessionId":sid}})
+    elif m == "session/prompt":
+        prompts += 1
+        if os.path.exists(os.path.join(state_dir, "always404")) or prompts == 2:
+            text = "⚠ NOT_FOUND (code 404): Requested entity was not found."
+        else:
+            text = f"ok from {sid}"
+        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}})
+        emit({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+    elif rid is not None:
+        # e.g. session/set_model for the role's configured model
+        emit({"jsonrpc":"2.0","id":rid,"result":{}})
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.acp.agy = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![mock_script.to_string_lossy().into_owned()],
+            env: HashMap::from([(
+                "MOCK_STATE".to_string(),
+                mock_state.to_string_lossy().into_owned(),
+            )]),
+        };
+        cfg.roles = vec![Role {
+            name: "Proposer".into(),
+            provider: AcpProvider::Agy,
+            model: Some("gone-model".into()),
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            role_class: RoleClass::Worker,
+            default_mode: SessionMode::Continue,
+            git_policy: GitPolicy::ReviewGated,
+            worktree_scope: None,
+            kernel_access: false,
+            want_verdict: false,
+            verdict_schema: None,
+            can_record: false,
+            can_search_records: false,
+            can_delegate: false,
+            auto_approve_permissions: Some(true),
+            runner_node: None,
+            standing_discipline: "Be concise.".into(),
+        }];
+        cfg.mcp.enabled = false;
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let mut state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        state.agents_dir = root.join("agents");
+        let role = state.config_snapshot().roles[0].clone();
+
+        let turn = |text: &'static str| {
+            let state = state.clone();
+            let role = role.clone();
+            async move {
+                let inv = state
+                    .store
+                    .insert_message(
+                        "main",
+                        MessageKind::Invocation,
+                        Some("Proposer"),
+                        text,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        &HashMap::new(),
+                    )
+                    .unwrap();
+                let m = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    dispatch::run_role_dispatch(
+                        state.clone(),
+                        "main".into(),
+                        inv.id,
+                        role,
+                        text.into(),
+                        vec![],
+                        None,
+                        None,
+                    ),
+                )
+                .await
+                .expect("turn hung")
+                .unwrap();
+                m
+            }
+        };
+        let sessions_spawned =
+            || std::fs::read_to_string(mock_state.join("sessions")).unwrap_or_default();
+
+        let first = turn("@Proposer first").await;
+        assert_eq!(first.content, "ok from s-1");
+        assert_eq!(sessions_spawned(), "1");
+
+        // The pooled session answers 404: it is evicted and the turn retried once on a
+        // freshly spawned session, transparently.
+        let second = turn("@Proposer second").await;
+        assert_eq!(second.content, "ok from s-2");
+        assert_eq!(sessions_spawned(), "2");
+        let saved = state.store.get_agent_session("main", "Proposer").unwrap().unwrap();
+        assert_eq!(saved.acp_session_id, "s-2");
+
+        // When the fresh session also returns 404, the result carries an actionable hint
+        // and the broken session is neither pooled nor persisted.
+        std::fs::write(mock_state.join("always404"), "").unwrap();
+        let third = turn("@Proposer third").await;
+        assert_eq!(sessions_spawned(), "3", "exactly one retry");
+        assert!(third.content.contains("NOT_FOUND (code 404)"), "{}", third.content);
+        assert!(
+            third.content.contains("even on a fresh ACP session")
+                && third.content.contains("gone-model"),
+            "{}",
+            third.content
+        );
+        assert!(state.store.get_agent_session("main", "Proposer").unwrap().is_none());
+
+        // The next turn starts a new session instead of reusing the dead one.
+        std::fs::remove_file(mock_state.join("always404")).unwrap();
+        let fourth = turn("@Proposer fourth").await;
+        assert_eq!(fourth.content, "ok from s-4");
+
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- Per-thread FIFO queue for user messages sent while a turn is running ----
+
+    #[tokio::test]
+    async fn user_messages_sent_while_busy_run_in_fifo_order_with_edit_and_cancel() {
+        let root = std::env::temp_dir().join(format!("args0-thread-queue-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init"]);
+        std::fs::write(repo.join("README.md"), "# queue\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(
+            &repo,
+            &["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "init"],
+        );
+
+        let mock_script = root.join("slow_acp.py");
+        std::fs::write(
+            &mock_script,
+            r#"import json, sys, time
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        emit({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif m == "session/new":
+        emit({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"q-sess"}})
+    elif m == "session/prompt":
+        time.sleep(0.5)
+        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"q-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}})
+        emit({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+    elif rid is not None:
+        emit({"jsonrpc":"2.0","id":rid,"result":{}})
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.mcp.enabled = false;
+        cfg.acp.agy = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![mock_script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.roles = vec![Role {
+            name: "Proposer".into(),
+            provider: AcpProvider::Agy,
+            model: None,
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            role_class: RoleClass::Worker,
+            default_mode: SessionMode::Continue,
+            git_policy: GitPolicy::ReviewGated,
+            worktree_scope: None,
+            kernel_access: false,
+            want_verdict: false,
+            verdict_schema: None,
+            can_record: false,
+            can_search_records: false,
+            can_delegate: false,
+            auto_approve_permissions: Some(true),
+            runner_node: None,
+            standing_discipline: "Be concise.".into(),
+        }];
+        cfg.default_role = "Proposer".into();
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let mut state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        state.agents_dir = root.join("agents");
+        let mut rx = state.tx.subscribe();
+
+        let submit = |text: &str| {
+            dispatch::submit_user_dispatch(
+                state.clone(),
+                "main".into(),
+                text.into(),
+                None,
+                None,
+                None,
+                true,
+            )
+        };
+        let invocations = || {
+            let mut msgs = state.store.list_messages(Some("main"), 100).unwrap();
+            msgs.sort_by_key(|m| m.id);
+            msgs
+        };
+
+        // The first message runs immediately; the rest arrive while it is busy.
+        submit("@Proposer first");
+        submit("@Proposer second");
+        submit("@Proposer third");
+        submit("@Proposer fourth");
+        let queued: Vec<String> =
+            state.thread_queue.list("main").1.into_iter().map(|q| q.content).collect();
+        assert_eq!(queued, ["@Proposer second", "@Proposer third", "@Proposer fourth"]);
+        // Queued messages are not persisted until they run.
+        let persisted: Vec<String> = invocations()
+            .into_iter()
+            .filter(|m| m.kind == MessageKind::Invocation)
+            .map(|m| m.content)
+            .collect();
+        assert_eq!(persisted, ["@Proposer first"]);
+
+        let mut saw_queue_event = false;
+        while let Ok(raw) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            if v["type"] == "queue_updated" && v["conversation_id"] == "main" {
+                saw_queue_event = true;
+            }
+        }
+        assert!(saw_queue_event, "queue changes must be broadcast");
+
+        // Edit and cancel while waiting.
+        let ids: Vec<String> = state.thread_queue.list("main").1.into_iter().map(|q| q.id).collect();
+        assert_eq!(
+            state.thread_queue.update(&ids[1], "@Proposer third (edited)".into()),
+            Some("main".to_string())
+        );
+        assert!(state.thread_queue.remove(&ids[0]).is_some());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let results = invocations()
+                .into_iter()
+                .filter(|m| m.kind == MessageKind::Result)
+                .count();
+            if results >= 3 && !state.thread_queue.is_busy("main") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "queue did not drain");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // Strictly serialized and in order: each queued message was only persisted (i.e.
+        // dispatched) after the previous turn's result.
+        let timeline: Vec<(MessageKind, String)> = invocations()
+            .into_iter()
+            .filter(|m| matches!(m.kind, MessageKind::Invocation | MessageKind::Result))
+            .map(|m| (m.kind, m.content))
+            .collect();
+        assert_eq!(
+            timeline,
+            vec![
+                (MessageKind::Invocation, "@Proposer first".to_string()),
+                (MessageKind::Result, "done".to_string()),
+                (MessageKind::Invocation, "@Proposer third (edited)".to_string()),
+                (MessageKind::Result, "done".to_string()),
+                (MessageKind::Invocation, "@Proposer fourth".to_string()),
+                (MessageKind::Result, "done".to_string()),
+            ]
+        );
+        assert!(state.thread_queue.snapshot().1.is_empty());
+
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- Mid-turn delivery of queued user messages (steering a running turn) ----
+
+    #[test]
+    fn mid_turn_injection_rules() {
+        use dispatch::mid_turn_injection as inj;
+        use thread_queue::{Injection, QueuedMessage};
+        let m = |content: &str| QueuedMessage {
+            id: "x".into(),
+            conversation_id: "t".into(),
+            content: content.into(),
+            explicit_roles: None,
+            mode: None,
+            runner_node: None,
+            queued_at: 0,
+            deliver_mid_turn: true,
+            seq: 0,
+        };
+        assert_eq!(inj(&m("@Coder also fix X"), "Coder", "Planner"), Injection::Deliver);
+        assert_eq!(inj(&m("@coder lowercase"), "Coder", "Planner"), Injection::Deliver);
+        // No role token: goes to the default role.
+        assert_eq!(inj(&m("plain text"), "Coder", "Coder"), Injection::Deliver);
+        assert_eq!(inj(&m("plain text"), "Coder", "Planner"), Injection::Skip);
+        assert_eq!(inj(&m("@Reviewer look"), "Coder", "Planner"), Injection::Skip);
+        // Addressed to the running role but must run as its own turn.
+        assert_eq!(inj(&m("@Coder and @Reviewer both"), "Coder", "Planner"), Injection::Block);
+        let mut fresh = m("@Coder redo");
+        fresh.mode = Some(SessionMode::Fresh);
+        assert_eq!(inj(&fresh, "Coder", "Planner"), Injection::Block);
+        let mut cont = m("@Coder continue");
+        cont.mode = Some(SessionMode::Continue);
+        assert_eq!(inj(&cont, "Coder", "Planner"), Injection::Deliver);
+        let mut remote = m("@Coder remote");
+        remote.runner_node = Some("gpu".into());
+        assert_eq!(inj(&remote, "Coder", "Planner"), Injection::Block);
+        let mut off = m("@Coder later");
+        off.deliver_mid_turn = false;
+        assert_eq!(inj(&off, "Coder", "Planner"), Injection::Block);
+        let mut explicit = m("Regarding #3: yes");
+        explicit.explicit_roles = Some(vec!["@Coder".into()]);
+        assert_eq!(inj(&explicit, "Coder", "Planner"), Injection::Deliver);
+    }
+
+    #[tokio::test]
+    async fn queued_messages_are_delivered_mid_turn_via_tool_results() {
+        let root = std::env::temp_dir().join(format!("args0-mid-turn-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        let sync = root.join("sync");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&sync).unwrap();
+        run_git(&repo, &["init"]);
+        std::fs::write(repo.join("README.md"), "# steer\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(
+            &repo,
+            &["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "init"],
+        );
+
+        // Turn 1 waits for `ready`, calls ledger_search, signals `after_tool`, waits for
+        // `go`, then calls check_user_messages. Later turns just call ledger_search. Each
+        // turn replies with what the tools returned.
+        let script = root.join("steer_acp.py");
+        std::fs::write(
+            &script,
+            r#"import json, os, sys, time, urllib.request
+sync = os.environ["SYNC_DIR"]
+endpoint = token = None
+prompts = 0
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def wait_for(name):
+    deadline = time.time() + 20
+    while not os.path.exists(os.path.join(sync, name)):
+        if time.time() > deadline:
+            raise SystemExit("timed out waiting for " + name)
+        time.sleep(0.02)
+def call(rpc_id, name, args):
+    req = urllib.request.Request(endpoint, data=json.dumps({"jsonrpc":"2.0","id":rpc_id,"method":"tools/call","params":{"name":name,"arguments":args}}).encode(),
+        headers={"Content-Type":"application/json","Authorization":f"Bearer {token}"}, method="POST")
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode())["result"]
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        emit({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif m == "session/new":
+        srv = msg["params"]["mcpServers"][0]
+        endpoint = srv["args"][srv["args"].index("--endpoint") + 1]
+        token = {e["name"]: e["value"] for e in srv["env"]}["ARGS0_MCP_TOKEN"]
+        emit({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"steer"}})
+    elif m == "session/prompt":
+        prompts += 1
+        out = {"turn": prompts}
+        if prompts == 1:
+            wait_for("ready")
+        res = call(1, "ledger_search", {"query": "anything"})
+        out["blocks"] = [c["text"] for c in res["content"]]
+        if prompts == 1:
+            open(os.path.join(sync, "after_tool"), "w").close()
+            wait_for("go")
+            inbox = call(2, "check_user_messages", {})
+            out["inbox"] = json.loads(inbox["content"][0]["text"])["messages"]
+        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"steer","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":json.dumps(out)}}}})
+        emit({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+    elif rid is not None:
+        emit({"jsonrpc":"2.0","id":rid,"result":{}})
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.mcp.enabled = true;
+        cfg.acp.auto_approve_permissions = true;
+        cfg.acp.agy = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: HashMap::from([("SYNC_DIR".to_string(), sync.to_string_lossy().into_owned())]),
+        };
+        cfg.roles = vec![Role {
+            name: "Proposer".into(),
+            provider: AcpProvider::Agy,
+            model: None,
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            role_class: RoleClass::Worker,
+            default_mode: SessionMode::Continue,
+            git_policy: GitPolicy::ReviewGated,
+            worktree_scope: None,
+            kernel_access: false,
+            want_verdict: false,
+            verdict_schema: None,
+            can_record: false,
+            can_search_records: true,
+            can_delegate: false,
+            auto_approve_permissions: Some(true),
+            runner_node: None,
+            standing_discipline: "Be concise.".into(),
+        }];
+        cfg.default_role = "Proposer".into();
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let mut state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        state.agents_dir = root.join("agents");
+
+        let submit = |text: &str, deliver: bool| {
+            dispatch::submit_user_dispatch(
+                state.clone(),
+                "main".into(),
+                text.into(),
+                None,
+                None,
+                None,
+                deliver,
+            )
+        };
+        let wait_file = |name: &str| {
+            let path = sync.join(name);
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+                while !path.exists() {
+                    assert!(tokio::time::Instant::now() < deadline, "agent never reached {path:?}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+
+        submit("@Proposer first", true);
+        submit("@Proposer also handle the empty input case", true);
+        std::fs::write(sync.join("ready"), "").unwrap();
+        wait_file("after_tool").await;
+        // Arrives between two tool calls: picked up by check_user_messages.
+        submit("@Proposer and keep the public API unchanged", true);
+        // Opted out of mid-turn delivery: must run as its own next turn.
+        submit("@Proposer later: write the changelog", false);
+        std::fs::write(sync.join("go"), "").unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let msgs = loop {
+            let mut msgs = state.store.list_messages(Some("main"), 100).unwrap();
+            msgs.sort_by_key(|m| m.id);
+            let results = msgs.iter().filter(|m| m.kind == MessageKind::Result).count();
+            if results >= 2 && !state.thread_queue.is_busy("main") {
+                break msgs;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "turns did not finish");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+
+        let results: Vec<Value> = msgs
+            .iter()
+            .filter(|m| m.kind == MessageKind::Result)
+            .map(|m| serde_json::from_str(&m.content).unwrap())
+            .collect();
+        // Turn 1: the first message rode along with the ledger_search result as an extra
+        // block; the second was returned by check_user_messages.
+        let blocks = results[0]["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        let notice = blocks[1].as_str().unwrap();
+        assert!(notice.starts_with("[args0 user message]"), "{notice}");
+        assert!(notice.contains("@Proposer also handle the empty input case"));
+        assert!(!notice.contains("changelog"));
+        assert_eq!(
+            results[0]["inbox"],
+            serde_json::json!(["@Proposer and keep the public API unchanged"])
+        );
+        // Turn 2 is the opted-out message; nothing left to deliver.
+        assert_eq!(results[1]["turn"], 2);
+        assert_eq!(results[1]["blocks"].as_array().unwrap().len(), 1);
+
+        // Thread history: delivered messages are recorded as notes inside turn 1, and only
+        // the opted-out message became its own invocation.
+        let timeline: Vec<(MessageKind, String, Option<String>)> = msgs
+            .iter()
+            .filter(|m| m.kind != MessageKind::Result)
+            .map(|m| {
+                (
+                    m.kind.clone(),
+                    m.content.clone(),
+                    m.meta.get("delivered_via").and_then(Value::as_str).map(String::from),
+                )
+            })
+            .collect();
+        assert_eq!(
+            timeline,
+            vec![
+                (MessageKind::Invocation, "@Proposer first".into(), None),
+                (
+                    MessageKind::Note,
+                    "@Proposer also handle the empty input case".into(),
+                    Some("ledger_search".into())
+                ),
+                (
+                    MessageKind::Note,
+                    "@Proposer and keep the public API unchanged".into(),
+                    Some("check_user_messages".into())
+                ),
+                (MessageKind::Invocation, "@Proposer later: write the changelog".into(), None),
+            ]
+        );
+        let first_result_id = msgs.iter().find(|m| m.kind == MessageKind::Result).unwrap().id;
+        assert!(msgs
+            .iter()
+            .filter(|m| m.kind == MessageKind::Note)
+            .all(|n| n.id < first_result_id && n.meta["delivered_to_role"] == "Proposer"));
+        assert!(state.thread_queue.snapshot().1.is_empty());
+
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- Review #157 regressions ----
+
+    fn test_state(root: &std::path::Path) -> AppState {
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init"]);
+        std::fs::write(repo.join("README.md"), "# t\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(
+            &repo,
+            &["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "init"],
+        );
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.default_role = "Coder".into();
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let mut state = AppState::new(repo, cfg, store, blobs, worktrees);
+        state.agents_dir = root.join("agents");
+        state
+    }
+
+    fn fake_run(state: &AppState, run_id: &str, role: &str, cold: bool) -> tokio::sync::watch::Sender<bool> {
+        let view: state::ActiveRunView = serde_json::from_value(serde_json::json!({
+            "run_id": run_id, "conversation_id": "main", "invocation_id": 1, "role": role,
+            "provider": "agy", "session_mode": "continue", "worktree": "thread-main",
+            "status": "running", "text": "", "thinking": "", "tool_calls": [],
+            "cold_reviewer_enforced": cold, "started_at": 0
+        }))
+        .unwrap();
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        let ret = tx.clone();
+        assert!(!state.register_active_run(
+            run_id,
+            state::ActiveRunState {
+                view,
+                cancel_tx: tx,
+                qa_interactions: Vec::new(),
+                delegations: Vec::new(),
+                child_message_ids: Vec::new(),
+                before_tree: None,
+            },
+        ));
+        ret
+    }
+
+    fn coder_role() -> Role {
+        let mut r = ProjectConfig::default_for_project(std::path::Path::new("/tmp")).roles[0].clone();
+        r.name = "Coder".into();
+        r.can_search_records = true;
+        r
+    }
+
+    fn queue_one(state: &AppState, content: &str) {
+        // The thread is busy (a fake run is in flight), so this only queues.
+        state.thread_queue.enter("main");
+        dispatch::submit_user_dispatch(state.clone(), "main".into(), content.into(), None, None, None, true);
+    }
+
+    fn mid_turn_notes(state: &AppState) -> Vec<args0_core::models::Message> {
+        state
+            .store
+            .list_messages(Some("main"), 100)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.meta.get("mid_turn_delivery") == Some(&Value::Bool(true)))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn mid_turn_delivery_is_only_final_once_confirmed() {
+        let root = std::env::temp_dir().join(format!("args0-mtd-ack-{}", Uuid::new_v4()));
+        let state = test_state(&root);
+        let coder = coder_role();
+        let _run = fake_run(&state, "run-1", "Coder", false);
+        queue_one(&state, "@Coder first");
+        queue_one(&state, "@Coder second");
+
+        // Claimed but never sent (dropped): back at the front of the queue, nothing recorded.
+        let d = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-1", "ledger_search").unwrap();
+        assert!(state.thread_queue.list("main").1.is_empty());
+        assert!(d.notice().contains("ledger_get"));
+        drop(d);
+        let left: Vec<String> = state.thread_queue.list("main").1.into_iter().map(|m| m.content).collect();
+        assert_eq!(left, ["@Coder first", "@Coder second"]);
+        assert!(mid_turn_notes(&state).is_empty());
+
+        // The HTTP body confirms only when it is actually handed out.
+        let d = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-1", "ledger_search").unwrap();
+        let resp = mcp::delivery_ack_response(&serde_json::json!({"ok": 1}), &serde_json::json!({"plain": 1}), d);
+        drop(resp); // client gone before the body was sent
+        assert_eq!(state.thread_queue.list("main").1.len(), 2);
+        assert!(mid_turn_notes(&state).is_empty());
+
+        let d = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-1", "check_user_messages").unwrap();
+        let resp = mcp::delivery_ack_response(&serde_json::json!({"ok": 1}), &serde_json::json!({"plain": 1}), d);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], br#"{"ok":1}"#);
+        assert!(state.thread_queue.list("main").1.is_empty());
+        let notes = mid_turn_notes(&state);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].content, "@Coder first");
+        assert_eq!(notes[0].meta["delivered_via"], "check_user_messages");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_delivery_is_requeued_when_its_run_ends() {
+        let root = std::env::temp_dir().join(format!("args0-mtd-end-{}", Uuid::new_v4()));
+        let state = test_state(&root);
+        let coder = coder_role();
+        let _run = fake_run(&state, "run-1", "Coder", false);
+        queue_one(&state, "@Coder late");
+
+        let d = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-1", "ledger_search").unwrap();
+        // The run ends (e.g. it was cancelled) before the result went out.
+        let removed = state.active_runs.lock().unwrap().remove("run-1");
+        assert!(removed.is_some());
+        for r in state.thread_queue.release_run_claims("run-1") {
+            assert_eq!(r.conversation_id.as_deref(), Some("main"));
+        }
+        assert_eq!(state.thread_queue.list("main").1.len(), 1);
+        // A late confirmation (late HTTP body / remote callback) records nothing.
+        d.confirm();
+        assert!(mid_turn_notes(&state).is_empty());
+        assert_eq!(state.thread_queue.list("main").1.len(), 1);
+        // And a run that has ended can't claim at all.
+        assert!(dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-1", "x").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn mid_turn_delivery_refuses_cancelled_ambiguous_and_cold_runs() {
+        let root = std::env::temp_dir().join(format!("args0-mtd-guard-{}", Uuid::new_v4()));
+        let state = test_state(&root);
+        let coder = coder_role();
+        let run1 = fake_run(&state, "run-1", "Coder", false);
+        queue_one(&state, "@Coder steer");
+
+        // Cancelled run: nothing claimed, including via check_user_messages.
+        run1.send_replace(true);
+        assert!(dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-1", "check_user_messages").is_none());
+        run1.send_replace(false);
+
+        // Two concurrent @Coder runs (e.g. a delegated child): ambiguous, stays queued.
+        let _run2 = fake_run(&state, "run-2", "coder", false);
+        assert!(dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-1", "x").is_none());
+        state.active_runs.lock().unwrap().remove("run-2");
+
+        // Cold reviewer runs never receive mid-turn messages.
+        state.active_runs.lock().unwrap().remove("run-1");
+        let _cold = fake_run(&state, "run-cold", "Coder", true);
+        assert!(dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-cold", "x").is_none());
+        assert_eq!(state.thread_queue.list("main").1.len(), 1);
+
+        // No `ledger_get` hint for roles that can't use it.
+        state.active_runs.lock().unwrap().remove("run-cold");
+        let _run3 = fake_run(&state, "run-3", "Coder", false);
+        let mut no_ledger = coder.clone();
+        no_ledger.can_search_records = false;
+        let d = dispatch::claim_mid_turn_messages(&state, "main", &no_ledger, "run-3", "x").unwrap();
+        assert!(!d.notice().contains("ledger_get"));
+        d.confirm();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cancel_before_child_registers_stops_it_before_the_agent_starts() {
+        let root = std::env::temp_dir().join(format!("args0-precancel-{}", Uuid::new_v4()));
+        let mut state = test_state(&root);
+        let marker = root.join("prompted");
+        let script = root.join("never_prompt.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m, rid = msg.get("method"), msg.get("id")
+    if m == "session/prompt":
+        open({marker:?}, "w").close()
+    if rid is not None:
+        res = {{"protocolVersion": 1, "agentCapabilities": {{}}}} if m == "initialize" else ({{"sessionId": "s"}} if m == "session/new" else {{"stopReason": "end_turn"}})
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": res}}) + "\n")
+        sys.stdout.flush()
+"#,
+                marker = marker.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        {
+            let mut cfg = state.config.write().unwrap();
+            cfg.mcp.enabled = false;
+            cfg.acp.agy = AcpCommandSpec {
+                program: "python3".into(),
+                args: vec![script.to_string_lossy().into_owned()],
+                env: HashMap::new(),
+            };
+        }
+        state.agents_dir = root.join("agents");
+        let mut role = state.config_snapshot().roles[0].clone();
+        role.provider = AcpProvider::Agy;
+        role.model = None;
+
+        // The parent is cancelled while the child is still waiting to start (not yet in
+        // active_runs): the cancel must be kept, not lost.
+        state.cancel_run_or_defer("child-run");
+        let inv = state
+            .store
+            .insert_message("main", MessageKind::Invocation, Some(&role.name), "child work", &[], None, None, None, &HashMap::new())
+            .unwrap();
+        let msg = tokio::time::timeout(
+            Duration::from_secs(15),
+            dispatch::run_role_dispatch_with_provenance(
+                state.clone(),
+                "main".into(),
+                inv.id,
+                role,
+                "child work".into(),
+                vec![],
+                None,
+                None,
+                args0_core::interaction::DelegationProvenance::default(),
+                Some("child-run".into()),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(msg.content.starts_with("[Cancelled]"), "{}", msg.content);
+        assert!(!marker.exists(), "the agent must never be prompted");
+        assert!(state.active_runs.lock().unwrap().is_empty());
+        assert!(state.pending_cancels.lock().unwrap().is_empty());
+
+        // A deferred cancel for a run that never starts doesn't leak.
+        state.cancel_run_or_defer("ghost");
+        state.forget_pending_cancel("ghost");
+        assert!(state.pending_cancels.lock().unwrap().is_empty());
+
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn parent_finalization_links_children_that_finished_in_between() {
+        let root = std::env::temp_dir().join(format!("args0-reconcile-{}", Uuid::new_v4()));
+        let state = test_state(&root);
+        let mut meta = HashMap::new();
+        meta.insert("parent_run_id".to_string(), Value::String("parent-run".into()));
+        // Child result persisted after the parent left active_runs, before it was saved.
+        let child = state
+            .store
+            .insert_message("main", MessageKind::Result, Some("Coder"), "child done", &[], None, None, None, &meta)
+            .unwrap();
+        let unrelated = state
+            .store
+            .insert_message("main", MessageKind::Result, Some("Coder"), "other", &[], None, None, None, &HashMap::new())
+            .unwrap();
+        // A busy thread: the child is far outside any "recent N messages" window.
+        for i in 0..600 {
+            state
+                .store
+                .insert_message("main", MessageKind::Note, None, &format!("filler {i}"), &[], None, None, None, &HashMap::new())
+                .unwrap();
+        }
+        let parent = state
+            .store
+            .insert_message("main", MessageKind::Result, Some("Planner"), "parent done", &[], None, None, None, &HashMap::new())
+            .unwrap();
+        dispatch::reconcile_child_links(&state, "main", "parent-run", parent.id);
+        let child = state.store.get_message(child.id).unwrap().unwrap();
+        assert_eq!(child.delegated_by_message_id, Some(parent.id));
+        let unrelated = state.store.get_message(unrelated.id).unwrap().unwrap();
+        assert_eq!(unrelated.delegated_by_message_id, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- Review #163 regressions ----
+
+    fn queued_contents(state: &AppState) -> Vec<String> {
+        state.thread_queue.list("main").1.into_iter().map(|m| m.content).collect()
+    }
+
+    fn end_run(state: &AppState, run_id: &str) {
+        // What `remove_active_run` does when a turn finishes.
+        state.active_runs.lock().unwrap().remove(run_id);
+        state.thread_queue.release_run_claims(run_id);
+    }
+
+    #[tokio::test]
+    async fn late_http_body_never_carries_a_requeued_message() {
+        let root = std::env::temp_dir().join(format!("args0-r163-late-{}", Uuid::new_v4()));
+        let state = test_state(&root);
+        let coder = coder_role();
+        let _run = fake_run(&state, "run-1", "Coder", false);
+        queue_one(&state, "@Coder late");
+
+        let d = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-1", "ledger_search").unwrap();
+        let resp = mcp::delivery_ack_response(
+            &serde_json::json!({"with": d.notice()}),
+            &serde_json::json!({"plain": true}),
+            d,
+        );
+        // The run ends before the HTTP stack gets to the body.
+        end_run(&state, "run-1");
+        assert_eq!(queued_contents(&state), ["@Coder late"]);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(text, r#"{"plain":true}"#, "a requeued message must not be sent");
+        assert_eq!(queued_contents(&state), ["@Coder late"]);
+        assert!(mid_turn_notes(&state).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn transport_failure_after_body_started_requeues() {
+        use http_body::Body as _;
+        let root = std::env::temp_dir().join(format!("args0-r163-partial-{}", Uuid::new_v4()));
+        let state = test_state(&root);
+        let coder = coder_role();
+        let _run = fake_run(&state, "run-1", "Coder", false);
+        queue_one(&state, "@Coder partial");
+
+        let d = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-1", "x").unwrap();
+        let resp = mcp::delivery_ack_response(&serde_json::json!({"with": 1}), &serde_json::json!({"plain": 1}), d);
+        let mut body = Box::pin(resp.into_body());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        // The data frame is taken, but the stack never comes back for the end of the body
+        // (the write failed and the connection was dropped).
+        match body.as_mut().poll_frame(&mut cx) {
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                assert_eq!(frame.into_data().unwrap(), &br#"{"with":1}"#[..]);
+            }
+            other => panic!("unexpected poll result: {other:?}"),
+        }
+        assert!(mid_turn_notes(&state).is_empty(), "not confirmed before the body completes");
+        drop(body);
+        assert_eq!(queued_contents(&state), ["@Coder partial"]);
+        assert!(mid_turn_notes(&state).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn released_deliveries_keep_fifo_order_and_runs_hold_one_claim() {
+        let root = std::env::temp_dir().join(format!("args0-r163-fifo-{}", Uuid::new_v4()));
+        let state = test_state(&root);
+        let coder = coder_role();
+        let mut reviewer = coder.clone();
+        reviewer.name = "Reviewer".into();
+        let _c = fake_run(&state, "run-coder", "Coder", false);
+        let _r = fake_run(&state, "run-rev", "Reviewer", false);
+        queue_one(&state, "@Coder first");
+        queue_one(&state, "@Reviewer second");
+        queue_one(&state, "@Coder third");
+
+        let dc = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-coder", "x").unwrap();
+        let dr = dispatch::claim_mid_turn_messages(&state, "main", &reviewer, "run-rev", "x").unwrap();
+        assert!(queued_contents(&state).is_empty());
+        // Dropped in admission order (the case that used to come back reversed)...
+        drop(dc);
+        drop(dr);
+        assert_eq!(queued_contents(&state), ["@Coder first", "@Reviewer second", "@Coder third"]);
+
+        // ...and a run can't open a second claim that would overtake its first.
+        let first = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-coder", "x").unwrap();
+        queue_one(&state, "@Coder fourth");
+        assert!(dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-coder", "x").is_none());
+        drop(first);
+        assert_eq!(
+            queued_contents(&state),
+            ["@Coder first", "@Reviewer second", "@Coder third", "@Coder fourth"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_thread_drops_outstanding_deliveries() {
+        let root = std::env::temp_dir().join(format!("args0-r163-clear-{}", Uuid::new_v4()));
+        let state = test_state(&root);
+        let coder = coder_role();
+        let _run = fake_run(&state, "run-1", "Coder", false);
+        queue_one(&state, "@Coder cleared");
+
+        let d = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-1", "x").unwrap();
+        let resp = mcp::delivery_ack_response(&serde_json::json!({"with": 1}), &serde_json::json!({"plain": 1}), d);
+        assert!(state.thread_queue.clear("main"));
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], br#"{"plain":1}"#);
+        end_run(&state, "run-1");
+        assert!(queued_contents(&state).is_empty(), "cleared messages must not come back");
+        assert!(mid_turn_notes(&state).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn remote_reply_sends_only_live_deliveries_and_settles_on_write_result() {
+        let root = std::env::temp_dir().join(format!("args0-r163-remote-{}", Uuid::new_v4()));
+        let state = test_state(&root);
+        let coder = coder_role();
+        let _run = fake_run(&state, "run-1", "Coder", false);
+        queue_one(&state, "@Coder remote one");
+
+        // Live at write time, write succeeds: notice included and recorded.
+        let d = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-1", "ledger_search");
+        let reply = dispatch::remote_tool_reply("ledger_search", Ok(serde_json::json!({"hits": 0})), d);
+        let (value, delivery) = reply.into_sendable();
+        assert!(value["ok"]["args0_user_message"].as_str().unwrap().contains("@Coder remote one"));
+        delivery.unwrap().settle(true);
+        assert_eq!(mid_turn_notes(&state).len(), 1);
+
+        // Write fails: requeued, nothing recorded.
+        queue_one(&state, "@Coder remote two");
+        let d = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-1", "x");
+        let (_, delivery) = dispatch::remote_tool_reply("x", Err("boom".into()), d).into_sendable();
+        delivery.unwrap().settle(false);
+        assert_eq!(queued_contents(&state), ["@Coder remote two"]);
+        assert_eq!(mid_turn_notes(&state).len(), 1);
+
+        // Released (run ended) while waiting for the writer: the plain result is sent.
+        let d = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-1", "check_user_messages");
+        let reply = dispatch::remote_tool_reply("check_user_messages", Ok(serde_json::json!({"messages": []})), d);
+        assert!(reply.value.to_string().contains("@Coder remote two"));
+        end_run(&state, "run-1");
+        let (value, delivery) = reply.into_sendable();
+        assert!(delivery.is_none());
+        assert_eq!(value, serde_json::json!({"ok": {"messages": []}}));
+        assert_eq!(queued_contents(&state), ["@Coder remote two"]);
+        assert_eq!(mid_turn_notes(&state).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- Review #169 regressions: the run ends while a delivery is being transmitted ----
+
+    #[tokio::test]
+    async fn run_ending_mid_http_body_leaves_the_delivery_to_the_transport() {
+        use http_body::Body as _;
+        let root = std::env::temp_dir().join(format!("args0-r169-http-{}", Uuid::new_v4()));
+        let state = test_state(&root);
+        let coder = coder_role();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let _run = fake_run(&state, "run-1", "Coder", false);
+
+        // Body completes after the run ended: delivered exactly once.
+        queue_one(&state, "@Coder partial");
+        let d = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-1", "x").unwrap();
+        let resp = mcp::delivery_ack_response(&serde_json::json!({"with": 1}), &serde_json::json!({"plain": 1}), d);
+        let mut body = Box::pin(resp.into_body());
+        match body.as_mut().poll_frame(&mut cx) {
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                assert_eq!(frame.into_data().unwrap(), &br#"{"with":1}"#[..]);
+            }
+            other => panic!("unexpected poll result: {other:?}"),
+        }
+        end_run(&state, "run-1");
+        assert!(queued_contents(&state).is_empty(), "the run ending must not requeue a message being sent");
+        assert!(matches!(body.as_mut().poll_frame(&mut cx), std::task::Poll::Ready(None)));
+        assert!(body.is_end_stream());
+        drop(body);
+        assert!(queued_contents(&state).is_empty(), "sent message must not stay queued");
+        assert_eq!(mid_turn_notes(&state).len(), 1);
+
+        // Body abandoned after the run ended: requeued exactly once, nothing recorded.
+        let _run2 = fake_run(&state, "run-2", "Coder", false);
+        queue_one(&state, "@Coder abandoned");
+        let d = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-2", "x").unwrap();
+        let resp = mcp::delivery_ack_response(&serde_json::json!({"with": 2}), &serde_json::json!({"plain": 2}), d);
+        let mut body = Box::pin(resp.into_body());
+        assert!(matches!(body.as_mut().poll_frame(&mut cx), std::task::Poll::Ready(Some(Ok(_)))));
+        end_run(&state, "run-2");
+        assert!(queued_contents(&state).is_empty());
+        drop(body);
+        assert_eq!(queued_contents(&state), ["@Coder abandoned"]);
+        assert_eq!(mid_turn_notes(&state).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn run_ending_during_remote_write_leaves_the_delivery_to_the_transport() {
+        let root = std::env::temp_dir().join(format!("args0-r169-remote-{}", Uuid::new_v4()));
+        let state = test_state(&root);
+        let coder = coder_role();
+
+        // Write succeeds after the run ended: delivered exactly once.
+        let _run = fake_run(&state, "run-1", "Coder", false);
+        queue_one(&state, "@Coder remote one");
+        let d = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-1", "x");
+        let (value, delivery) = dispatch::remote_tool_reply("x", Ok(serde_json::json!(1)), d).into_sendable();
+        assert!(value.to_string().contains("@Coder remote one"));
+        end_run(&state, "run-1"); // during `write_frame().await`
+        assert!(queued_contents(&state).is_empty());
+        delivery.unwrap().settle(true);
+        assert!(queued_contents(&state).is_empty(), "sent message must not stay queued");
+        assert_eq!(mid_turn_notes(&state).len(), 1);
+
+        // Write fails after the run ended: requeued exactly once, nothing recorded.
+        let _run2 = fake_run(&state, "run-2", "Coder", false);
+        queue_one(&state, "@Coder remote two");
+        let d = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-2", "x");
+        let (_, delivery) = dispatch::remote_tool_reply("x", Ok(serde_json::json!(2)), d).into_sendable();
+        end_run(&state, "run-2");
+        assert!(queued_contents(&state).is_empty());
+        delivery.unwrap().settle(false);
+        assert_eq!(queued_contents(&state), ["@Coder remote two"]);
+        assert_eq!(mid_turn_notes(&state).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- Review #175 regression: a transmission holds the thread after its turn ends ----
+
+    #[tokio::test]
+    async fn queued_messages_wait_for_a_transmission_outliving_its_turn() {
+        use http_body::Body as _;
+        let root = std::env::temp_dir().join(format!("args0-r175-{}", Uuid::new_v4()));
+        let state = test_state(&root);
+        let coder = coder_role();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let _run = fake_run(&state, "run-1", "Coder", false);
+        queue_one(&state, "@Coder A");
+        // B is queued as a next-turn message (mid-turn delivery off).
+        dispatch::submit_user_dispatch(state.clone(), "main".into(), "@Coder B".into(), None, None, None, false);
+
+        let d = dispatch::claim_mid_turn_messages(&state, "main", &coder, "run-1", "x").unwrap();
+        let resp = mcp::delivery_ack_response(&serde_json::json!({"with": 1}), &serde_json::json!({"plain": 1}), d);
+        let mut body = Box::pin(resp.into_body());
+        assert!(matches!(body.as_mut().poll_frame(&mut cx), std::task::Poll::Ready(Some(Ok(_)))));
+        end_run(&state, "run-1");
+        // The turn's busy count goes (what `ThreadBusyGuard` does when the turn ends).
+        assert!(state.thread_queue.exit("main").is_none(), "B must wait for A's transmission");
+        assert!(state.thread_queue.is_busy("main"));
+        assert_eq!(queued_contents(&state), ["@Coder B"]);
+
+        // (Settling here would dispatch a real turn; the queue tests cover both outcomes.)
+        assert!(state.thread_queue.clear("main"));
+        drop(body);
+        assert!(queued_contents(&state).is_empty());
+        assert!(!state.thread_queue.is_busy("main"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- Review #181 regressions: replacement runs must respect the transmission hold ----
+
+    fn start_run1_with_b_queued(
+        state: &AppState,
+        coder: &Role,
+    ) -> (dispatch::MidTurnDelivery, tokio::sync::watch::Sender<bool>) {
+        state.thread_queue.enter("main");
+        let run1 = fake_run(state, "run-1", "Coder", false);
+        dispatch::submit_user_dispatch(state.clone(), "main".into(), "@Coder A".into(), None, None, None, true);
+        let d_a = dispatch::claim_mid_turn_messages(state, "main", coder, "run-1", "x").unwrap();
+        dispatch::submit_user_dispatch(state.clone(), "main".into(), "@Coder B".into(), None, None, None, true);
+        (d_a, run1)
+    }
+
+    fn finish_run1_and_start_replacement(
+        state: &AppState,
+        coder: &Role,
+    ) -> tokio::sync::watch::Sender<bool> {
+        end_run(state, "run-1");
+        assert!(state.thread_queue.exit("main").is_none());
+        state.thread_queue.enter("main");
+        let run2 = fake_run(state, "run-2", "Coder", false);
+        assert!(dispatch::claim_mid_turn_messages(state, "main", coder, "run-2", "x").is_none());
+        assert_eq!(queued_contents(state), ["@Coder B"]);
+        run2
+    }
+
+    fn confirm_run2_and_finish(
+        state: &AppState,
+        coder: &Role,
+        expected_contents: &[&str],
+        expected_runs: &[&str],
+    ) {
+        let d_2 = dispatch::claim_mid_turn_messages(state, "main", coder, "run-2", "x").unwrap();
+        d_2.confirm();
+        let notes = mid_turn_notes(state);
+        let contents: Vec<&str> = notes.iter().map(|m| m.content.as_str()).collect();
+        let runs: Vec<&str> = notes
+            .iter()
+            .map(|m| m.meta["delivered_to_run"].as_str().unwrap())
+            .collect();
+        assert_eq!(contents, expected_contents);
+        assert_eq!(runs, expected_runs);
+        assert!(queued_contents(state).is_empty());
+        end_run(state, "run-2");
+        assert!(state.thread_queue.exit("main").is_none());
+        assert!(!state.thread_queue.is_busy("main"));
+    }
+
+    #[tokio::test]
+    async fn replacement_run_cannot_overtake_failed_transmission() {
+        use http_body::Body as _;
+        let root = std::env::temp_dir().join(format!("args0-r181-fail-{}", Uuid::new_v4()));
+        let coder = coder_role();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+
+        // HTTP transport: A begins transmitting, run-1 ends, replacement run-2 cannot claim B;
+        // once A's body fails, A returns ahead of B for run-2 to claim in FIFO order.
+        let state = test_state(&root.join("http"));
+        let (d_a, _run1) = start_run1_with_b_queued(&state, &coder);
+        let resp = mcp::delivery_ack_response(&serde_json::json!({"with": 1}), &serde_json::json!({"plain": 1}), d_a);
+        let mut body = Box::pin(resp.into_body());
+        assert!(matches!(body.as_mut().poll_frame(&mut cx), std::task::Poll::Ready(Some(Ok(_)))));
+        let _run2 = finish_run1_and_start_replacement(&state, &coder);
+
+        drop(body);
+        assert!(mid_turn_notes(&state).is_empty());
+        assert_eq!(queued_contents(&state), ["@Coder A", "@Coder B"]);
+        confirm_run2_and_finish(&state, &coder, &["@Coder A", "@Coder B"], &["run-2", "run-2"]);
+
+        // Remote transport: same sequence when the remote write fails.
+        let state = test_state(&root.join("remote"));
+        let (d_a, _run1) = start_run1_with_b_queued(&state, &coder);
+        let (value, delivery) = dispatch::remote_tool_reply("x", Ok(serde_json::json!(1)), Some(d_a)).into_sendable();
+        assert!(value.to_string().contains("@Coder A"));
+        let _run2 = finish_run1_and_start_replacement(&state, &coder);
+
+        delivery.unwrap().settle(false);
+        assert!(mid_turn_notes(&state).is_empty());
+        assert_eq!(queued_contents(&state), ["@Coder A", "@Coder B"]);
+        confirm_run2_and_finish(&state, &coder, &["@Coder A", "@Coder B"], &["run-2", "run-2"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn replacement_run_claims_after_earlier_transmission_succeeds() {
+        use http_body::Body as _;
+        let root = std::env::temp_dir().join(format!("args0-r181-ok-{}", Uuid::new_v4()));
+        let coder = coder_role();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+
+        // HTTP transport: once A's body finishes, A is recorded under run-1 and run-2 claims B.
+        let state = test_state(&root.join("http"));
+        let (d_a, _run1) = start_run1_with_b_queued(&state, &coder);
+        let resp = mcp::delivery_ack_response(&serde_json::json!({"with": 1}), &serde_json::json!({"plain": 1}), d_a);
+        let mut body = Box::pin(resp.into_body());
+        assert!(matches!(body.as_mut().poll_frame(&mut cx), std::task::Poll::Ready(Some(Ok(_)))));
+        let _run2 = finish_run1_and_start_replacement(&state, &coder);
+
+        assert!(matches!(body.as_mut().poll_frame(&mut cx), std::task::Poll::Ready(None)));
+        assert!(body.is_end_stream());
+        drop(body);
+        assert_eq!(mid_turn_notes(&state).len(), 1);
+        assert_eq!(mid_turn_notes(&state)[0].content, "@Coder A");
+        assert_eq!(mid_turn_notes(&state)[0].meta["delivered_to_run"], "run-1");
+        assert_eq!(queued_contents(&state), ["@Coder B"]);
+        confirm_run2_and_finish(&state, &coder, &["@Coder A", "@Coder B"], &["run-1", "run-2"]);
+
+        // Remote transport: same sequence when the remote write succeeds.
+        let state = test_state(&root.join("remote"));
+        let (d_a, _run1) = start_run1_with_b_queued(&state, &coder);
+        let (value, delivery) = dispatch::remote_tool_reply("x", Ok(serde_json::json!(1)), Some(d_a)).into_sendable();
+        assert!(value.to_string().contains("@Coder A"));
+        let _run2 = finish_run1_and_start_replacement(&state, &coder);
+
+        delivery.unwrap().settle(true);
+        assert_eq!(mid_turn_notes(&state).len(), 1);
+        assert_eq!(mid_turn_notes(&state)[0].content, "@Coder A");
+        assert_eq!(mid_turn_notes(&state)[0].meta["delivered_to_run"], "run-1");
+        assert_eq!(queued_contents(&state), ["@Coder B"]);
+        confirm_run2_and_finish(&state, &coder, &["@Coder A", "@Coder B"], &["run-1", "run-2"]);
 
         let _ = std::fs::remove_dir_all(&root);
     }

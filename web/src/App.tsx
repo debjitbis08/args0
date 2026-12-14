@@ -21,9 +21,16 @@ import RunCard from "./components/RunCard";
 import SettingsPanel, { type SettingsSection } from "./components/SettingsPanel";
 import VaultPanel from "./components/VaultPanel";
 import VerdictCard from "./components/VerdictCard";
+import QueuedMessages from "./components/QueuedMessages";
 import { resolveMessageDisplay } from "./utils/markdown";
 import { emitServerEvent } from "./utils/serverEvents";
 import { conversationOwningWorktree } from "./utils/worktreeOwner";
+import {
+  countPendingByThread,
+  describePendingCounts,
+  sumPendingCounts,
+  type ThreadPendingCounts,
+} from "./utils/threadPending";
 import {
   buildWsAuthMessage,
   getApiToken,
@@ -44,6 +51,7 @@ import {
   type Message,
   type MessageDiffResponse,
   type PendingDelegationView,
+  type QueuedMessageView,
   type PendingPermissionView,
   type PendingQuestionView,
   type ProjectProfileResponse,
@@ -159,6 +167,11 @@ export default function App() {
   const [newConvOpen, setNewConvOpen] = createSignal(false);
   const [newConvTitle, setNewConvTitle] = createSignal("");
   const [newConvGroup, setNewConvGroup] = createSignal("");
+  // Inline "add thread" form rendered inside a sidebar group (group name), or null.
+  const [addingThreadInGroup, setAddingThreadInGroup] = createSignal<
+    string | null
+  >(null);
+  const [groupThreadTitle, setGroupThreadTitle] = createSignal("");
   const [editingConvId, setEditingConvId] = createSignal<string | null>(null);
   const [editingConvTitle, setEditingConvTitle] = createSignal("");
   const [editingConvGroup, setEditingConvGroup] = createSignal("");
@@ -181,6 +194,26 @@ export default function App() {
   const [pendingDelegations, setPendingDelegations] = createSignal<
     PendingDelegationView[]
   >([]);
+  // User messages waiting in each thread's server-side FIFO queue.
+  const [queuedMessages, setQueuedMessages] = createSignal<QueuedMessageView[]>(
+    []
+  );
+  // Server queue revisions (global, monotonic): updates older than what we already applied
+  // for a thread are dropped, since broadcasts can arrive out of order.
+  let queueBaseRevision = 0;
+  const queueRevisions = new Map<string, number>();
+  const applyQueueSnapshot = (items: QueuedMessageView[], revision: unknown) => {
+    setQueuedMessages(items);
+    queueRevisions.clear();
+    queueBaseRevision = typeof revision === "number" ? revision : 0;
+  };
+  const pendingByThread = createMemo(() =>
+    countPendingByThread(
+      pendingPermissions(),
+      pendingQuestions(),
+      pendingDelegations()
+    )
+  );
   const [delegationConfig, setDelegationConfig] =
     createSignal<DelegationConfig | null>(null);
   const [mcpConfig, setMcpConfig] = createSignal<McpBridgeConfig | null>(null);
@@ -483,32 +516,94 @@ export default function App() {
     await refreshReviewData(true);
   };
 
-  const createConversation = async (e: Event) => {
-    e.preventDefault();
-    const title = newConvTitle().trim();
-    if (!title) return;
-    const group_name = newConvGroup().trim() || null;
+  /** Creates a thread, switches to it, and returns true on success. */
+  const createThread = async (
+    rawTitle: string,
+    rawGroup: string | null
+  ): Promise<boolean> => {
+    const title = rawTitle.trim();
+    if (!title) return false;
+    const group_name = rawGroup?.trim() || null;
     const res = await fetch("/api/conversations", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title, group_name }),
     });
-    if (res.ok) {
-      const created: Conversation = await res.json();
+    if (!res.ok) {
+      showNotice((await res.text()) || "Failed creating thread");
+      return false;
+    }
+    const created: Conversation = await res.json();
+    if (created.group_name && collapsedGroups()[created.group_name]) {
+      toggleGroupCollapsed(created.group_name);
+    }
+    setConversations((prev) =>
+      prev.some((c) => c.id === created.id) ? prev : [...prev, created]
+    );
+    await switchConversation(created.id);
+    selectWorkspaceTab("stream");
+    return true;
+  };
+
+  const createConversation = async (e: Event) => {
+    e.preventDefault();
+    if (await createThread(newConvTitle(), newConvGroup())) {
       setNewConvTitle("");
       setNewConvGroup("");
       setNewConvOpen(false);
-      if (created.group_name && collapsedGroups()[created.group_name]) {
-        toggleGroupCollapsed(created.group_name);
-      }
-      setConversations((prev) =>
-        prev.some((c) => c.id === created.id) ? prev : [...prev, created]
-      );
-      await switchConversation(created.id);
-      selectWorkspaceTab("stream");
-    } else {
-      showNotice((await res.text()) || "Failed creating thread");
     }
+  };
+
+  const openAddThreadInGroup = (name: string) => {
+    if (collapsedGroups()[name]) toggleGroupCollapsed(name);
+    if (addingThreadInGroup() !== name) setGroupThreadTitle("");
+    setAddingThreadInGroup(name);
+  };
+
+  const closeAddThreadInGroup = () => {
+    setAddingThreadInGroup(null);
+    setGroupThreadTitle("");
+  };
+
+  const createConversationInGroup = async (e: Event, name: string) => {
+    e.preventDefault();
+    if (await createThread(groupThreadTitle(), name)) {
+      closeAddThreadInGroup();
+    }
+  };
+
+  const renderPendingBadge = (
+    counts: ThreadPendingCounts | undefined,
+    extraClass = ""
+  ) => (
+    <Show when={counts && counts.total > 0 ? counts : undefined}>
+      {(c) => (
+        <span
+          class={`thread-waiting-badge ${extraClass}`}
+          title={describePendingCounts(c())}
+          aria-label={describePendingCounts(c())}
+        >
+          <span class="thread-waiting-dot" />
+          {c().total}
+        </span>
+      )}
+    </Show>
+  );
+
+  const activeThreadQueue = createMemo(() =>
+    queuedMessages().filter((q) => q.conversation_id === activeConversationId())
+  );
+  // Mirrors the server's queueing rule closely enough for the button label: a run in this
+  // thread, or messages already waiting ahead.
+  const activeThreadBusy = createMemo(
+    () =>
+      activeThreadQueue().length > 0 ||
+      activeRuns().some((r) => r.conversation_id === activeConversationId())
+  );
+
+  const pendingOptionSuffix = (cid: string) => {
+    const n = pendingByThread().get(cid)?.total ?? 0;
+    return n > 0 ? ` — ${n} waiting` : "";
   };
 
   const submitUpdateConversation = async (id: string) => {
@@ -721,6 +816,7 @@ export default function App() {
           setPendingPermissions(data.pending_permissions ?? []);
           setPendingQuestions(data.pending_questions ?? []);
           setPendingDelegations(data.pending_delegations ?? []);
+          applyQueueSnapshot(data.queued_messages ?? [], data.queue_revision);
           if (data.delegation_config) {
             setDelegationConfig(data.delegation_config);
           }
@@ -900,12 +996,36 @@ export default function App() {
           if (Array.isArray(data.pending_delegations)) {
             setPendingDelegations(data.pending_delegations);
           }
+          if (Array.isArray(data.queued_messages)) {
+            applyQueueSnapshot(data.queued_messages, data.queue_revision);
+          }
+          break;
+        case "queue_updated":
+          if (typeof data.conversation_id === "string") {
+            const conv: string = data.conversation_id;
+            if (typeof data.revision === "number") {
+              const seen = queueRevisions.get(conv) ?? queueBaseRevision;
+              if (data.revision < seen) break;
+              queueRevisions.set(conv, data.revision);
+            }
+            const items: QueuedMessageView[] = Array.isArray(data.queue)
+              ? data.queue
+              : [];
+            setQueuedMessages((prev) => [
+              ...prev.filter((q) => q.conversation_id !== conv),
+              ...items,
+            ]);
+          }
           break;
         case "run_started":
           if (data.run) {
             const run: ActiveRunView = data.run;
+            // A repeated run_started replaces the run's view (e.g. the server reset it to
+            // retry on a fresh ACP session after a stale-session 404).
             setActiveRuns((prev) =>
-              prev.some((r) => r.run_id === run.run_id) ? prev : [...prev, run]
+              prev.some((r) => r.run_id === run.run_id)
+                ? prev.map((r) => (r.run_id === run.run_id ? run : r))
+                : [...prev, run]
             );
             if (run.conversation_id === activeConversationId()) {
               scheduleScrollToBottom(false);
@@ -1553,7 +1673,9 @@ export default function App() {
 
   const askReferee = (promptText: string) => {
     setDraft(promptText);
-    setModeOverride("fresh");
+    // "auto" lets the backend apply the verify role's configured default_mode
+    // (cold-reviewer isolation is still enforced server-side for reviewer roles).
+    setModeOverride("auto");
     selectWorkspaceTab("stream");
   };
 
@@ -1759,7 +1881,7 @@ export default function App() {
     <div
       class={`side-thread-item ${
         activeConversationId() === c.id ? "active" : ""
-      }`}
+      } ${(pendingByThread().get(c.id)?.total ?? 0) > 0 ? "waiting" : ""}`}
     >
       <Show
         when={editingConvId() !== c.id}
@@ -1808,7 +1930,10 @@ export default function App() {
           }}
         >
           <span class="thread-title">{c.title}</span>
-          <span class="muted mono-small">#{c.id}</span>
+          <span class="thread-select-meta">
+            {renderPendingBadge(pendingByThread().get(c.id))}
+            <span class="muted mono-small">#{c.id}</span>
+          </span>
         </button>
         <div class="thread-item-btns">
           <button
@@ -2200,16 +2325,22 @@ export default function App() {
                             </span>
                             <span class="thread-group-name">{grp.name}</span>
                             <span class="pill muted">{grp.items.length}</span>
+                            {renderPendingBadge(
+                              sumPendingCounts(
+                                grp.items.map((c) => pendingByThread().get(c.id))
+                              )
+                            )}
                           </button>
                           <div class="thread-group-actions">
                             <button
                               type="button"
                               class="link-btn"
                               title={`New thread in ${grp.name}`}
-                              onClick={() => {
-                                setNewConvGroup(grp.name);
-                                setNewConvOpen(true);
-                              }}
+                              onClick={() =>
+                                addingThreadInGroup() === grp.name
+                                  ? closeAddThreadInGroup()
+                                  : openAddThreadInGroup(grp.name)
+                              }
                             >
                               +
                             </button>
@@ -2229,6 +2360,49 @@ export default function App() {
                       </Show>
                       <Show when={!collapsedGroups()[grp.name]}>
                         <div class="thread-group-items">
+                          <Show when={addingThreadInGroup() === grp.name}>
+                            <form
+                              class="thread-edit-form thread-group-add-form"
+                              onSubmit={(e) =>
+                                void createConversationInGroup(e, grp.name)
+                              }
+                            >
+                              <div class="thread-edit-row">
+                                <input
+                                  type="text"
+                                  placeholder={`New thread in ${grp.name}...`}
+                                  value={groupThreadTitle()}
+                                  ref={(el) =>
+                                    queueMicrotask(() => el.focus())
+                                  }
+                                  onInput={(e) =>
+                                    setGroupThreadTitle(e.currentTarget.value)
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Escape") {
+                                      e.preventDefault();
+                                      closeAddThreadInGroup();
+                                    }
+                                  }}
+                                />
+                                <button
+                                  type="submit"
+                                  class="primary compact-btn"
+                                  disabled={!groupThreadTitle().trim()}
+                                >
+                                  Add
+                                </button>
+                                <button
+                                  type="button"
+                                  class="compact-btn"
+                                  title="Cancel"
+                                  onClick={closeAddThreadInGroup}
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            </form>
+                          </Show>
                           <For each={grp.items}>{renderThreadItem}</For>
                         </div>
                       </Show>
@@ -2292,6 +2466,14 @@ export default function App() {
             <div class="thread-bar">
               <div class="thread-bar-left">
                 <span class="muted">Thread</span>
+                {renderPendingBadge(
+                  sumPendingCounts(
+                    [...pendingByThread()]
+                      .filter(([cid]) => cid !== activeConversationId())
+                      .map(([, counts]) => counts)
+                  ),
+                  "thread-bar-waiting"
+                )}
                 <select
                   class="inspector-select"
                   value={activeConversationId()}
@@ -2303,7 +2485,7 @@ export default function App() {
                       <For each={conversations()}>
                         {(c) => (
                           <option value={c.id}>
-                            {c.title} (#{c.id})
+                            {c.title} (#{c.id}){pendingOptionSuffix(c.id)}
                           </option>
                         )}
                       </For>
@@ -2312,7 +2494,7 @@ export default function App() {
                     <For each={groupedThreads().ungrouped}>
                       {(c) => (
                         <option value={c.id}>
-                          {c.title} (#{c.id})
+                          {c.title} (#{c.id}){pendingOptionSuffix(c.id)}
                         </option>
                       )}
                     </For>
@@ -2322,7 +2504,7 @@ export default function App() {
                           <For each={grp.items}>
                             {(c) => (
                               <option value={c.id}>
-                                {c.title} (#{c.id})
+                                {c.title} (#{c.id}){pendingOptionSuffix(c.id)}
                               </option>
                             )}
                           </For>
@@ -2523,6 +2705,23 @@ export default function App() {
                             #{m.id}
                           </button>
                           <span class="kind">{m.kind}</span>
+                          <Show
+                            when={
+                              m.meta?.mid_turn_delivery === true &&
+                              typeof m.meta?.delivered_to_role === "string"
+                                ? String(m.meta.delivered_to_role)
+                                : undefined
+                            }
+                          >
+                            {(r) => (
+                              <span
+                                class="pill mid-turn-pill"
+                                title={`Delivered into the running @${r()} turn via \`${String(m.meta?.delivered_via ?? "tool")}\``}
+                              >
+                                ↪ delivered mid-turn to @{r()}
+                              </span>
+                            )}
+                          </Show>
                           <Show when={m.role}>
                             <span class="role">@{m.role}</span>
                           </Show>
@@ -2955,6 +3154,21 @@ export default function App() {
               </Show>
             </div>
 
+            <QueuedMessages
+              items={activeThreadQueue()}
+              onUpdate={(id, content) =>
+                void sendWs({ type: "update_queued", id, content })
+              }
+              onCancel={(id) => void sendWs({ type: "cancel_queued", id })}
+              onSendNow={(id) => void sendWs({ type: "send_queued_now", id })}
+              onSetDelivery={(id, deliver) =>
+                void sendWs({
+                  type: "set_queued_delivery",
+                  id,
+                  deliver_mid_turn: deliver,
+                })
+              }
+            />
             <form
               class="composer"
               onSubmit={(e) => {
@@ -3040,8 +3254,16 @@ export default function App() {
                 >
                   Note
                 </button>
-                <button type="submit" class="primary">
-                  Dispatch
+                <button
+                  type="submit"
+                  class="primary"
+                  title={
+                    activeThreadBusy()
+                      ? "This thread is busy: the message is queued. If it is for the running role it is handed to the agent at its next args0 tool call; otherwise it runs when the current turn finishes."
+                      : undefined
+                  }
+                >
+                  {activeThreadBusy() ? "Queue" : "Dispatch"}
                 </button>
               </div>
             </form>
@@ -3068,7 +3290,8 @@ export default function App() {
                 }}
                 onAskRole={(promptText, mode) => {
                   setDraft(promptText);
-                  if (mode === "fresh") setModeOverride("fresh");
+                  // Review shortcuts pass "auto" so the role's configured default_mode applies.
+                  if (mode) setModeOverride(mode);
                   selectWorkspaceTab("stream");
                 }}
                 onOpenWorktreeInReview={openWorktreeInReview}

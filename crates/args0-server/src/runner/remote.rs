@@ -313,13 +313,22 @@ impl RemoteRunnerNode {
                             let w_arc = Arc::clone(&writer_arc);
                             let handler = Arc::clone(&mcp_handler);
                             tokio::spawn(async move {
-                                let result = handler(tool_name, arguments, worktree_path).await;
+                                let reply = handler(tool_name, arguments, worktree_path).await;
                                 let mut w = w_arc.lock().await;
-                                let _ = write_frame(
+                                // Decide with the writer held, right before writing, so a
+                                // delivery released meanwhile is never transmitted.
+                                let (result, delivery) = reply.into_sendable();
+                                let sent = write_frame(
                                     &mut *w,
                                     &HubStreamFrame::McpToolResult { call_id, result },
                                 )
                                 .await;
+                                if let Err(err) = &sent {
+                                    tracing::warn!(error = %err, "Failed sending MCP tool result to remote runner");
+                                }
+                                if let Some(d) = delivery {
+                                    d.settle(sent.is_ok());
+                                }
                             });
                         }
                         Some(Ok(Some(RunnerStreamFrame::Finished(outcome)))) => {

@@ -744,11 +744,9 @@ async fn execute_check(
         tokio::select! {
             status = child.wait() => break Outcome::Exited(status),
             _ = &mut deadline => break Outcome::TimedOut,
-            changed = cancel_rx.changed() => {
-                if changed.is_err() || *cancel_rx.borrow() {
-                    break Outcome::Cancelled;
-                }
-            }
+            // Only an explicit cancel stops the check. The sender lives in the manager's
+            // `active` entry until `finalize`, so a closed channel is not a cancel request.
+            _ = wait_for_cancel(&mut cancel_rx) => break Outcome::Cancelled,
             _ = ticker.tick() => flush_pending(state, &run, &pending),
         }
     };

@@ -1,6 +1,6 @@
 use crate::backup::BackupStatusView;
 use crate::delegation::{resolve_pending_delegation, DelegationProposalPatch};
-use crate::dispatch::{spawn_dispatch, spawn_dispatch_with_roles};
+use crate::dispatch::{broadcast_thread_queue, spawn_dispatch_with_roles, submit_user_dispatch};
 use crate::kernel::{
     record_cell_to_store, record_promote_to_store, CreateForkRequest, KernelExecRequest,
     KernelStartRequest, PromoteBindingsRequest, RecordCellRequest,
@@ -529,9 +529,32 @@ enum ClientEvent {
         mode: Option<SessionMode>,
         #[serde(default)]
         runner_node: Option<String>,
+        /// If the thread is busy, allow delivering this into the running turn of its role
+        /// at the next args0 tool call (default true).
+        #[serde(default)]
+        deliver_mid_turn: Option<bool>,
     },
     CancelRun {
         run_id: String,
+    },
+    /// Edit the text of a message waiting in a thread's queue.
+    UpdateQueued {
+        id: String,
+        content: String,
+    },
+    /// Drop a message from a thread's queue.
+    CancelQueued {
+        id: String,
+    },
+    /// Take a message out of the queue and dispatch it now, without waiting for the
+    /// thread to go idle (it still waits for the worktree/session locks).
+    SendQueuedNow {
+        id: String,
+    },
+    /// Allow or prevent delivering a queued message into a running turn.
+    SetQueuedDelivery {
+        id: String,
+        deliver_mid_turn: bool,
     },
     RespondPermission {
         request_id: String,
@@ -1952,6 +1975,9 @@ async fn delete_conversation_api(
 ) -> impl IntoResponse {
     match state.store.delete_conversation(&id) {
         Ok(true) => {
+            if state.thread_queue.clear(&id) {
+                broadcast_thread_queue(&state, &id);
+            }
             let cfg = state.config_snapshot();
             for r in &cfg.roles {
                 state.sessions.reset_session(&id, &r.name).await;
@@ -3061,12 +3087,15 @@ fn protected_snapshot_fields(state: &AppState) -> serde_json::Map<String, Value>
 }
 
 pub(crate) fn build_sync_pending_event(state: &AppState, checks_authorized: bool) -> Value {
+    let queue_snapshot = state.thread_queue.snapshot();
     let mut sync_msg = serde_json::json!({
         "type": "sync_pending",
         "active_runs": state.snapshot_active_runs(),
         "pending_permissions": state.snapshot_pending_permissions(),
         "pending_questions": state.snapshot_pending_questions(),
         "pending_delegations": state.snapshot_pending_delegations(),
+        "queued_messages": queue_snapshot.1,
+        "queue_revision": queue_snapshot.0,
     });
     if checks_authorized {
         if let Some(obj) = sync_msg.as_object_mut() {
@@ -3120,6 +3149,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, mut checks_author
     let cfg_path = state.project_root.join(".args0").join("config.toml");
     let config_exists = cfg_path.is_file();
     let detected = detect_repo_dev_defaults(&state.project_root);
+    let queue_snapshot = state.thread_queue.snapshot();
     let mut snapshot = serde_json::json!({
         "type": "snapshot",
         "project": cfg.project_name,
@@ -3145,6 +3175,8 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, mut checks_author
         "pending_permissions": state.snapshot_pending_permissions(),
         "pending_questions": state.snapshot_pending_questions(),
         "pending_delegations": state.snapshot_pending_delegations(),
+        "queued_messages": queue_snapshot.1,
+        "queue_revision": queue_snapshot.0,
         "delegation_config": cfg.delegation,
         "mcp_config": cfg.mcp,
         "kernel_running": kernel_running,
@@ -3271,8 +3303,51 @@ async fn handle_client_event(evt: ClientEvent, state: &AppState) {
             content,
             mode,
             runner_node,
+            deliver_mid_turn,
         } => {
-            spawn_dispatch(state.clone(), conversation_id, content, mode, runner_node);
+            submit_user_dispatch(
+                state.clone(),
+                conversation_id,
+                content,
+                None,
+                mode,
+                runner_node,
+                deliver_mid_turn.unwrap_or(true),
+            );
+        }
+        ClientEvent::SetQueuedDelivery {
+            id,
+            deliver_mid_turn,
+        } => {
+            if let Some(conv) = state.thread_queue.set_deliver_mid_turn(&id, deliver_mid_turn) {
+                broadcast_thread_queue(state, &conv);
+            }
+        }
+        ClientEvent::UpdateQueued { id, content } => {
+            let content = content.trim().to_string();
+            if !content.is_empty() {
+                if let Some(conv) = state.thread_queue.update(&id, content) {
+                    broadcast_thread_queue(state, &conv);
+                }
+            }
+        }
+        ClientEvent::CancelQueued { id } => {
+            if let Some(msg) = state.thread_queue.remove(&id) {
+                broadcast_thread_queue(state, &msg.conversation_id);
+            }
+        }
+        ClientEvent::SendQueuedNow { id } => {
+            if let Some(msg) = state.thread_queue.remove(&id) {
+                broadcast_thread_queue(state, &msg.conversation_id);
+                spawn_dispatch_with_roles(
+                    state.clone(),
+                    msg.conversation_id,
+                    msg.content,
+                    msg.explicit_roles,
+                    msg.mode,
+                    msg.runner_node,
+                );
+            }
         }
         ClientEvent::CancelRun { run_id } => {
             let cancel_tx = state
@@ -5348,13 +5423,14 @@ async fn answer_message_question_api(
             "@{target_role} Regarding #{id} (\"{}\"): {summary}",
             prompt.question
         );
-        spawn_dispatch_with_roles(
+        submit_user_dispatch(
             state.clone(),
             conv_id,
             reply_prompt,
             Some(vec![target_role]),
             None,
             None,
+            true,
         );
     }
 

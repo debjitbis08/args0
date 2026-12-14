@@ -1093,6 +1093,19 @@ export interface PendingDelegationView {
   created_at: number;
 }
 
+/** A user message waiting in a thread's FIFO queue until the thread's current turns finish. */
+export interface QueuedMessageView {
+  id: string;
+  conversation_id: string;
+  content: string;
+  explicit_roles?: string[];
+  mode?: SessionMode | null;
+  runner_node?: string | null;
+  queued_at: number;
+  /** May be delivered into a running turn of its role at that turn's next args0 tool call. */
+  deliver_mid_turn: boolean;
+}
+
 // ---------------------------------------------------------------------------
 // M7: Deterministic verification checks ([[checks]]) & inline review comments
 // ---------------------------------------------------------------------------

@@ -357,6 +357,7 @@ impl Store {
         conn.execute_batch(
             "
             CREATE INDEX IF NOT EXISTS idx_messages_delegated_by ON messages(delegated_by_message_id);
+            CREATE INDEX IF NOT EXISTS idx_messages_parent_run ON messages(parent_run_id);
             CREATE INDEX IF NOT EXISTS idx_token_ledger_chain ON token_ledger(chain_id);
             ",
         )?;
@@ -1277,6 +1278,25 @@ impl Store {
             params![meta_json, id],
         )?;
         Ok(Some(msg))
+    }
+
+    /// Ids of messages in a conversation produced under `parent_run_id` (a delegated child's
+    /// invocation or result) that aren't linked to a parent message yet.
+    pub fn list_unlinked_child_ids(
+        &self,
+        conversation_id: &str,
+        parent_run_id: &str,
+    ) -> Result<Vec<i64>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM messages
+             WHERE conversation_id = ?1 AND parent_run_id = ?2 AND delegated_by_message_id IS NULL
+             ORDER BY id",
+        )?;
+        let ids = stmt
+            .query_map(params![conversation_id, parent_run_id], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<i64>, _>>()?;
+        Ok(ids)
     }
 
     pub fn update_delegated_by_message(

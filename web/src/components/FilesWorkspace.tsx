@@ -1292,7 +1292,7 @@ export default function FilesWorkspace(props: {
                         onClick={() =>
                           props.onAskRole?.(
                             `@${props.verifyRole?.trim() || "Referee"} review \`${citeTarget()}\` `,
-                            "fresh"
+                            "auto"
                           )
                         }
                       >

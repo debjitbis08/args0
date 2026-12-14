@@ -1,6 +1,6 @@
 use crate::mcp::McpTurnContext;
 use crate::runner::protocol::{RunnerDispatchRequest, RunnerStreamEvent};
-use crate::runner::{McpToolCallback, PermissionCallback, QuestionCallback, RunnerNode};
+use crate::runner::{McpToolCallback, McpToolReply, PermissionCallback, QuestionCallback, RunnerNode};
 use crate::state::{
     ActiveRunState, ActiveRunView, AppState, LiveSessionEntry, PendingPermissionEntry,
     PendingPermissionView, PendingQuestionEntry, PendingQuestionView, ToolCallState,
@@ -86,6 +86,400 @@ impl Drop for PendingQuestionCleanup {
     }
 }
 
+/// Forgets a deferred cancel for a run that ends without registering (e.g. it failed
+/// while preparing its worktree).
+struct PendingCancelCleanup {
+    state: AppState,
+    run_id: String,
+}
+
+impl Drop for PendingCancelCleanup {
+    fn drop(&mut self) {
+        self.state.forget_pending_cancel(&self.run_id);
+    }
+}
+
+/// Holds one "turn in flight" count on a thread's [`crate::thread_queue::ThreadQueue`].
+/// When the last count for a thread drops, the next queued user message is dispatched.
+/// Take it synchronously *before* spawning a turn so the thread never looks idle between
+/// one turn ending and a turn it spawned starting.
+pub struct ThreadBusyGuard {
+    state: AppState,
+    conversation_id: String,
+}
+
+impl ThreadBusyGuard {
+    pub fn enter(state: &AppState, conversation_id: &str) -> Self {
+        state.thread_queue.enter(conversation_id);
+        Self {
+            state: state.clone(),
+            conversation_id: conversation_id.to_string(),
+        }
+    }
+
+    /// Wraps a busy count the queue already took (from `admit` / `exit`).
+    fn adopt(state: &AppState, conversation_id: &str) -> Self {
+        Self {
+            state: state.clone(),
+            conversation_id: conversation_id.to_string(),
+        }
+    }
+}
+
+impl Drop for ThreadBusyGuard {
+    fn drop(&mut self) {
+        let Some(next) = self.state.thread_queue.exit(&self.conversation_id) else {
+            return;
+        };
+        let guard = ThreadBusyGuard::adopt(&self.state, &self.conversation_id);
+        broadcast_thread_queue(&self.state, &self.conversation_id);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let st = self.state.clone();
+                handle.spawn(async move { dispatch_queued(st, next, guard) });
+            }
+            Err(_) => tracing::warn!(
+                conversation = %self.conversation_id,
+                "Dropping queued message: no async runtime to dispatch it"
+            ),
+        }
+    }
+}
+
+/// Broadcasts the current queued messages for one thread.
+/// The `revision` is read together with the items, so clients can drop updates that arrive
+/// out of order.
+pub fn broadcast_thread_queue(state: &AppState, conversation_id: &str) {
+    let (revision, queue) = state.thread_queue.list(conversation_id);
+    state.broadcast_json(&serde_json::json!({
+        "type": "queue_updated",
+        "conversation_id": conversation_id,
+        "revision": revision,
+        "queue": queue,
+    }));
+}
+
+/// Broadcasts and, if the thread had gone idle, dispatches after a claim was released.
+fn handle_released_claim(state: &AppState, released: crate::thread_queue::Released) {
+    let Some(conv) = released.conversation_id else {
+        return;
+    };
+    broadcast_thread_queue(state, &conv);
+    if let Some(next) = released.dispatch_now {
+        let guard = ThreadBusyGuard::adopt(state, &conv);
+        dispatch_queued(state.clone(), next, guard);
+    }
+}
+
+fn dispatch_queued(
+    state: AppState,
+    msg: crate::thread_queue::QueuedMessage,
+    reserved: ThreadBusyGuard,
+) {
+    spawn_dispatch_inner(
+        state,
+        msg.conversation_id,
+        msg.content,
+        msg.explicit_roles,
+        msg.mode,
+        msg.runner_node,
+        Some(reserved),
+    );
+}
+
+/// Entry point for user-originated messages: runs now if the thread is idle, otherwise
+/// queues the message (FIFO per thread) until every in-flight turn in the thread is done.
+/// Queued messages are not persisted until they are dispatched.
+pub fn submit_user_dispatch(
+    state: AppState,
+    conversation_id: String,
+    content: String,
+    explicit_roles: Option<Vec<String>>,
+    mode_override: Option<SessionMode>,
+    runner_override: Option<String>,
+    deliver_mid_turn: bool,
+) {
+    let msg = crate::thread_queue::QueuedMessage {
+        id: Uuid::new_v4().to_string(),
+        conversation_id: conversation_id.clone(),
+        content,
+        explicit_roles,
+        mode: mode_override,
+        runner_node: runner_override,
+        queued_at: Utc::now().timestamp_millis(),
+        deliver_mid_turn,
+        seq: 0, // assigned by `admit`
+    };
+    match state.thread_queue.admit(msg) {
+        Some(run_now) => {
+            let guard = ThreadBusyGuard::adopt(&state, &conversation_id);
+            dispatch_queued(state, run_now, guard);
+        }
+        None => broadcast_thread_queue(&state, &conversation_id),
+    }
+}
+
+/// Roles a queued message would be dispatched to (same rule as `spawn_dispatch_inner`).
+fn queued_target_roles(msg: &crate::thread_queue::QueuedMessage, default_role: &str) -> Vec<String> {
+    if let Some(roles) = msg.explicit_roles.as_ref().filter(|r| !r.is_empty()) {
+        return roles
+            .iter()
+            .map(|r| r.trim().trim_start_matches('@').trim().to_string())
+            .collect();
+    }
+    let parsed = parse_tokens(&msg.content);
+    if parsed.roles.is_empty() {
+        vec![default_role.to_string()]
+    } else {
+        parsed.roles
+    }
+}
+
+/// Whether a queued message can be delivered into a running turn of `running_role`.
+pub(crate) fn mid_turn_injection(
+    msg: &crate::thread_queue::QueuedMessage,
+    running_role: &str,
+    default_role: &str,
+) -> crate::thread_queue::Injection {
+    use crate::thread_queue::Injection;
+    let targets = queued_target_roles(msg, default_role);
+    if !targets.iter().any(|r| r.eq_ignore_ascii_case(running_role)) {
+        return Injection::Skip;
+    }
+    let overrides = msg.runner_node.is_some()
+        || msg.mode.as_ref().is_some_and(|m| *m != SessionMode::Continue);
+    if !msg.deliver_mid_turn || targets.len() > 1 || overrides {
+        return Injection::Block;
+    }
+    Injection::Deliver
+}
+
+/// Queued user messages claimed for delivery into a running turn. Dropping it without
+/// [`MidTurnDelivery::confirm`] (the tool result never went out, the request was dropped,
+/// the remote write failed) puts the messages back at the front of the queue.
+pub struct MidTurnDelivery {
+    state: AppState,
+    claim_id: u64,
+    messages: Vec<crate::thread_queue::QueuedMessage>,
+    role: String,
+    via_tool: String,
+    can_lookup_ids: bool,
+    settled: bool,
+}
+
+impl MidTurnDelivery {
+    /// Call right before sending: `true` hands the claim to the caller's transport (the run
+    /// ending can no longer requeue it; confirm or drop this to settle it), `false` means it
+    /// was released or cleared and the plain result must be sent instead.
+    pub fn begin_transmit(&self) -> bool {
+        self.state.thread_queue.begin_transmit(self.claim_id)
+    }
+
+    /// Text shown to the agent (appended to the tool result).
+    pub fn notice(&self) -> String {
+        format_mid_turn_notice(&self.messages, self.can_lookup_ids)
+    }
+
+    /// Result value for `check_user_messages`.
+    pub fn inbox_value(&self) -> Value {
+        serde_json::json!({
+            "messages": self.messages.iter().map(|m| m.content.clone()).collect::<Vec<_>>(),
+            "note": self.notice(),
+        })
+    }
+
+    /// Call once the tool result carrying the messages has been handed to the transport.
+    /// Records each message in the thread as a note delivered mid-turn.
+    pub fn confirm(mut self) {
+        self.settled = true;
+        let Some(crate::thread_queue::Confirmed { claim, dispatch_now }) =
+            self.state.thread_queue.confirm_claim(self.claim_id)
+        else {
+            // Released first (its run ended): the messages are queued again.
+            tracing::warn!(via = %self.via_tool, "Mid-turn delivery confirmed after its claim was released");
+            return;
+        };
+        for m in &claim.messages {
+            let parsed = parse_tokens(&m.content);
+            let mut meta = HashMap::new();
+            meta.insert("mid_turn_delivery".into(), Value::Bool(true));
+            meta.insert("delivered_to_role".into(), Value::String(self.role.clone()));
+            meta.insert("delivered_to_run".into(), Value::String(claim.run_id.clone()));
+            meta.insert("delivered_via".into(), Value::String(self.via_tool.clone()));
+            match self.state.store.insert_message(
+                &claim.conversation_id,
+                MessageKind::Note,
+                None,
+                &m.content,
+                &parsed.refs,
+                None,
+                None,
+                None,
+                &meta,
+            ) {
+                Ok(note) => self
+                    .state
+                    .broadcast_json(&serde_json::json!({ "type": "message", "message": note })),
+                Err(err) => tracing::error!(
+                    conversation = %claim.conversation_id,
+                    run = %claim.run_id,
+                    error = %err,
+                    "Delivered a user message mid-turn but failed to record it in the thread"
+                ),
+            }
+        }
+        tracing::info!(
+            conversation = %claim.conversation_id,
+            run = %claim.run_id,
+            count = claim.messages.len(),
+            via = %self.via_tool,
+            "Delivered queued user message(s) mid-turn"
+        );
+        // This claim may have been holding the thread after its run ended; resume draining.
+        handle_released_claim(
+            &self.state,
+            crate::thread_queue::Released {
+                conversation_id: Some(claim.conversation_id),
+                dispatch_now,
+            },
+        );
+    }
+}
+
+impl crate::runner::PendingDelivery for MidTurnDelivery {
+    fn begin_transmit(&self) -> bool {
+        MidTurnDelivery::begin_transmit(self)
+    }
+
+    fn settle(self: Box<Self>, sent: bool) {
+        if sent {
+            self.confirm();
+        }
+        // Otherwise dropping it requeues the messages.
+    }
+}
+
+/// Builds the remote-runner reply for a hub tool result, folding in a mid-turn delivery
+/// (remote runners render the whole value as the tool result, so this also works with
+/// runners that predate mid-turn delivery).
+pub(crate) fn remote_tool_reply(
+    tool_name: &str,
+    res: std::result::Result<Value, String>,
+    delivery: Option<MidTurnDelivery>,
+) -> McpToolReply {
+    let plain = |r: std::result::Result<Value, String>| match r {
+        Ok(val) => serde_json::json!({ "ok": val }),
+        Err(err) => serde_json::json!({ "error": err }),
+    };
+    let Some(d) = delivery else {
+        return McpToolReply::plain(plain(res));
+    };
+    let value = if is_inbox_tool(tool_name) {
+        serde_json::json!({ "ok": d.inbox_value() })
+    } else {
+        match &res {
+            Ok(val) => serde_json::json!({ "ok": {
+                "result": val,
+                "args0_user_message": d.notice(),
+            } }),
+            Err(err) => serde_json::json!({ "error": format!("{err}\n\n{}", d.notice()) }),
+        }
+    };
+    McpToolReply {
+        value,
+        fallback: Some(plain(res)),
+        delivery: Some(Box::new(d)),
+    }
+}
+
+impl Drop for MidTurnDelivery {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        tracing::warn!(via = %self.via_tool, "Mid-turn delivery not sent; returning message(s) to the queue");
+        let released = self.state.thread_queue.release_claim(self.claim_id);
+        handle_released_claim(&self.state, released);
+    }
+}
+
+/// Claims queued user messages for delivery into `run_id`, if that run can unambiguously
+/// receive them: it is active and not cancelled, it is the only active run of its role in
+/// the thread, and it isn't a cold-reviewer run (which only sees explicitly cited refs).
+/// Every delivery path (tool results, `check_user_messages`, local and remote) uses this.
+pub fn claim_mid_turn_messages(
+    state: &AppState,
+    conversation_id: &str,
+    role: &Role,
+    run_id: &str,
+    via_tool: &str,
+) -> Option<MidTurnDelivery> {
+    let default_role = state.config_snapshot().default_role;
+    // Held while claiming so the run can't end (and release its claims) in between.
+    let runs = state.active_runs.lock().unwrap();
+    let run = runs.get(run_id)?;
+    if *run.cancel_tx.borrow()
+        || run.view.cold_reviewer_enforced
+        || run.view.conversation_id != conversation_id
+    {
+        return None;
+    }
+    let same_role_runs = runs
+        .values()
+        .filter(|r| {
+            r.view.conversation_id == conversation_id && r.view.role.eq_ignore_ascii_case(&role.name)
+        })
+        .count();
+    if same_role_runs != 1 {
+        return None;
+    }
+    let (claim_id, messages) = state
+        .thread_queue
+        .claim_for_injection(conversation_id, run_id, |m| {
+            mid_turn_injection(m, &role.name, &default_role)
+        })?;
+    drop(runs);
+    broadcast_thread_queue(state, conversation_id);
+    Some(MidTurnDelivery {
+        state: state.clone(),
+        claim_id,
+        messages,
+        role: role.name.clone(),
+        via_tool: via_tool.to_string(),
+        can_lookup_ids: role.can_search_records,
+        settled: false,
+    })
+}
+
+/// The text an agent sees for messages delivered mid-turn.
+pub fn format_mid_turn_notice(
+    msgs: &[crate::thread_queue::QueuedMessage],
+    can_lookup_ids: bool,
+) -> String {
+    let (what, pronoun) = if msgs.len() == 1 {
+        ("a new message".to_string(), "it")
+    } else {
+        (format!("{} new messages", msgs.len()), "them")
+    };
+    let mut out = format!(
+        "[args0 user message] The user sent {what} while you were working. Treat {pronoun} as updated instructions from the user and take {pronoun} into account before continuing."
+    );
+    if can_lookup_ids {
+        out.push_str(" Look up any #IDs with `ledger_get`.");
+    }
+    for (i, m) in msgs.iter().enumerate() {
+        out.push_str(&format!("\n\n--- message {} ---\n{}", i + 1, m.content.trim()));
+    }
+    out
+}
+
+/// `check_user_messages` returns delivered messages as its own result; every other tool
+/// carries them as an extra notice.
+pub fn is_inbox_tool(tool_name: &str) -> bool {
+    tool_name == "check_user_messages"
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn spawn_dispatch(
     state: AppState,
     conversation_id: String,
@@ -103,6 +497,8 @@ pub fn spawn_dispatch(
     );
 }
 
+/// Dispatches immediately, bypassing the thread queue (turns still wait for the
+/// worktree / session locks). User messages should go through [`submit_user_dispatch`].
 pub fn spawn_dispatch_with_roles(
     state: AppState,
     conversation_id: String,
@@ -111,6 +507,29 @@ pub fn spawn_dispatch_with_roles(
     mode_override: Option<SessionMode>,
     runner_override: Option<String>,
 ) {
+    spawn_dispatch_inner(
+        state,
+        conversation_id,
+        content,
+        explicit_roles,
+        mode_override,
+        runner_override,
+        None,
+    );
+}
+
+/// `reserved` is the busy count a queued message was admitted with. It is released when
+/// this returns, after each role's turn has taken its own count.
+fn spawn_dispatch_inner(
+    state: AppState,
+    conversation_id: String,
+    content: String,
+    explicit_roles: Option<Vec<String>>,
+    mode_override: Option<SessionMode>,
+    runner_override: Option<String>,
+    reserved: Option<ThreadBusyGuard>,
+) {
+    let _reserved = reserved;
     let cfg = state.config_snapshot();
     let parsed = parse_tokens(&content);
     let mut explicit_target_roles: Vec<String> = Vec::new();
@@ -172,7 +591,9 @@ pub fn spawn_dispatch_with_roles(
             let mode = mode_override.clone();
             let runner = runner_override.clone();
             let inv_id = inv_msg.id;
+            let busy = ThreadBusyGuard::enter(&state, &conversation_id);
             tokio::spawn(async move {
+                let _busy = busy;
                 run_role_dispatch(st, conv, inv_id, role, text, refs, mode, runner).await;
             });
         } else {
@@ -243,7 +664,11 @@ pub fn run_role_dispatch_with_provenance(
     provenance: DelegationProvenance,
     run_id_override: Option<String>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Message>> + Send>> {
+    // Taken at call time (not first poll) so a caller that spawns this future keeps the
+    // thread busy without a gap.
+    let busy = ThreadBusyGuard::enter(&state, &conversation_id);
     Box::pin(async move {
+    let _busy = busy;
     let cfg = state.config_snapshot();
     let is_delegated = provenance.delegation_depth > 0;
     let cold_reviewer_enforced =
@@ -254,6 +679,10 @@ pub fn run_role_dispatch_with_provenance(
         mode_override.unwrap_or_else(|| role.default_mode.clone())
     };
     let run_id = run_id_override.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let _pending_cancel = PendingCancelCleanup {
+        state: state.clone(),
+        run_id: run_id.clone(),
+    };
     let effective_chain_id = provenance
         .chain_id
         .clone()
@@ -521,244 +950,381 @@ pub fn run_role_dispatch_with_provenance(
         started_at: Utc::now().timestamp(),
     };
 
-    {
-        let mut runs = state.active_runs.lock().unwrap();
-        runs.insert(
-            run_id.clone(),
-            ActiveRunState {
-                view: initial_view.clone(),
-                cancel_tx,
-                qa_interactions: Vec::new(),
-                delegations: Vec::new(),
-                child_message_ids: Vec::new(),
-                before_tree: before_tree.clone(),
-            },
-        );
-    }
+    let cancelled_before_start = state.register_active_run(
+        &run_id,
+        ActiveRunState {
+            view: initial_view.clone(),
+            cancel_tx,
+            qa_interactions: Vec::new(),
+            delegations: Vec::new(),
+            child_message_ids: Vec::new(),
+            before_tree: before_tree.clone(),
+        },
+    );
     state.broadcast_json(&serde_json::json!({
         "type": "run_started",
         "run": initial_view,
     }));
-
-    // Acquire live session (Continue) or spawn fresh session (with role-gated MCP servers).
-    let session_setup = acquire_or_spawn_session(
-        &state,
-        &cfg,
-        &conversation_id,
-        &role,
-        &content,
-        &effective_mode,
-        &spec,
-        &wt.path,
-        slot_guard.as_mut(),
-    )
-    .await;
-
-    let (
-        mut session,
-        include_system,
-        raw_prior_turns,
-        already_sent_refs,
-        live_cache_hash,
-        mcp_token,
-    ) = match session_setup {
-        Ok(res) => res,
-        Err(err) => {
-            remove_active_run(&state, &run_id);
-            if wt.ephemeral {
-                let closing = crate::services::close_worktree(&state, &wt.slug).await;
-                if closing.ready_for_removal(&wt.slug) {
-                    let _ = state.worktrees.cleanup_worktree(&wt.path).await;
-                }
+    if cancelled_before_start {
+        remove_active_run(&state, &run_id);
+        if wt.ephemeral {
+            let closing = crate::services::close_worktree(&state, &wt.slug).await;
+            if closing.ready_for_removal(&wt.slug) {
+                let _ = state.worktrees.cleanup_worktree(&wt.path).await;
             }
-            let msg = persist_failure_message(
-                &state,
-                &conversation_id,
-                invocation_id,
-                &role,
-                &effective_mode,
-                &run_id,
-                &wt.slug,
-                "local",
-                &refs,
-                &effective_provenance,
-                cold_reviewer_enforced,
-                format!("Failed starting ACP session for @{}: {err}", role.name),
-            );
-            state.broadcast_json(&serde_json::json!({
-                "type": "run_finished",
-                "run_id": run_id,
-                "message_id": msg.as_ref().map(|m| m.id),
-                "status": "error",
-            }));
-            return msg;
         }
-    };
-
-    if let Some(ref tok) = mcp_token {
-        state.mcp.update_turn_context(
-            tok,
-            McpTurnContext {
-                run_id: run_id.clone(),
-                invocation_id,
-                worktree_slug: wt.slug.clone(),
-                worktree_path: wt.path.clone(),
-                target_node: "local".into(),
-                provenance: effective_provenance.clone(),
-                cancel_rx: cancel_rx_mcp,
-            },
+        let msg = persist_failure_message(
+            &state,
+            &conversation_id,
+            invocation_id,
+            &role,
+            &effective_mode,
+            &run_id,
+            &wt.slug,
+            "local",
+            &refs,
+            &effective_provenance,
+            cold_reviewer_enforced,
+            CANCELLED_BEFORE_START.to_string(),
         );
+        state.broadcast_json(&serde_json::json!({
+            "type": "run_finished",
+            "run_id": run_id,
+            "message_id": msg.as_ref().map(|m| m.id),
+            "status": "cancelled",
+        }));
+        return msg;
     }
 
-    let prev_cache_hash = live_cache_hash.or_else(|| {
-        state
-            .store
-            .last_cache_prefix_hash(&conversation_id, &role.name)
-            .ok()
-            .flatten()
-    });
-
-    let repo_branch = state
-        .worktrees
-        .repo_status()
-        .await
-        .ok()
-        .and_then(|s| s.branch);
-    let wt_ctx = WorktreeContext {
-        slug: wt.slug.clone(),
-        scope: effective_scope,
-        git_policy: role.git_policy.clone(),
-        repo_branch,
-        snapshot_from_worktree: wt.snapshot_from_worktree.clone(),
-    };
-
-    // Assemble & optimize minimal #ID packet (including bounded referenced diffs & stepped window).
-    let (opt_packet, opt_report) = match assemble_and_optimize_packet(
-        &state,
-        &cfg,
-        &conversation_id,
-        &role,
-        &content,
-        &refs,
-        &effective_mode,
-        include_system,
-        raw_prior_turns,
-        already_sent_refs.clone(),
-        prev_cache_hash,
-        Some(&wt_ctx),
-        Some(&wt.path),
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            if let Some(ref tok) = mcp_token {
-                state.mcp.clear_turn_context(tok);
-                state.mcp.unregister_session(tok);
-            }
-            session.close_session().await;
-            let _ = session.shutdown().await;
-            remove_active_run(&state, &run_id);
-            if wt.ephemeral {
-                let closing = crate::services::close_worktree(&state, &wt.slug).await;
-                if closing.ready_for_removal(&wt.slug) {
-                    let _ = state.worktrees.cleanup_worktree(&wt.path).await;
-                }
-            }
-            let msg = persist_failure_message(
-                &state,
-                &conversation_id,
-                invocation_id,
-                &role,
-                &effective_mode,
-                &run_id,
-                &wt.slug,
-                "local",
-                &refs,
-                &effective_provenance,
-                cold_reviewer_enforced,
-                format!("Packet optimization failed: {err}"),
-            );
-            state.broadcast_json(&serde_json::json!({
-                "type": "run_finished",
-                "run_id": run_id,
-                "message_id": msg.as_ref().map(|m| m.id),
-                "status": "error",
-            }));
-            return msg;
-        }
-    };
-
-    let packet_blob = state.blobs.put(opt_packet.user_prompt.as_bytes()).ok();
-    let prompt_text = opt_packet.render_effective_prompt();
-    let auto_approve = role
-        .auto_approve_permissions
-        .unwrap_or(cfg.acp.auto_approve_permissions);
-
-    let run_id_evt = run_id.clone();
-    let state_evt = state.clone();
-    let run_id_perm = run_id.clone();
-    let conv_perm = conversation_id.clone();
-    let role_perm = role.name.clone();
-    let state_perm = state.clone();
-    let run_id_q = run_id.clone();
-    let conv_q = conversation_id.clone();
-    let role_q = role.name.clone();
-    let state_q = state.clone();
-
-    let prompt_result = session
-        .prompt_with_callbacks(
-            &prompt_text,
-            cancel_rx,
-            |evt| handle_acp_event(&state_evt, &run_id_evt, evt),
-            |req| {
-                let state_c = state_perm.clone();
-                let run_id_c = run_id_perm.clone();
-                let conv_c = conv_perm.clone();
-                let role_c = role_perm.clone();
-                async move {
-                    resolve_permission(
-                        &state_c,
-                        &run_id_c,
-                        &conv_c,
-                        &role_c,
-                        auto_approve,
-                        req,
-                    )
-                    .await
-                }
-            },
-            |q_prompt| {
-                let state_c = state_q.clone();
-                let run_id_c = run_id_q.clone();
-                let conv_c = conv_q.clone();
-                let role_c = role_q.clone();
-                let c_rx = cancel_rx_q.clone();
-                async move {
-                    resolve_question(
-                        &state_c,
-                        &run_id_c,
-                        &conv_c,
-                        &role_c,
-                        "acp_elicit",
-                        q_prompt,
-                        c_rx,
-                    )
-                    .await
-                }
-            },
+    // A Continue turn whose upstream session went stale (provider answers 404 NOT_FOUND) is
+    // evicted and retried once on a freshly spawned session; see `stale_session_action`.
+    let mut stale_retry_used = false;
+    let (
+        mut session,
+        already_sent_refs,
+        mcp_token,
+        opt_packet,
+        opt_report,
+        packet_blob,
+        prompt_result,
+        stale_hint,
+    ) = loop {
+        // Acquire live session (Continue) or spawn fresh session (with role-gated MCP servers).
+        let session_setup = acquire_or_spawn_session(
+            &state,
+            &cfg,
+            &conversation_id,
+            &role,
+            &content,
+            &effective_mode,
+            &spec,
+            &wt.path,
+            slot_guard.as_mut(),
         )
         .await;
 
-    if let Some(ref tok) = mcp_token {
-        state.mcp.clear_turn_context(tok);
-    }
+        let (
+            mut session,
+            include_system,
+            raw_prior_turns,
+            already_sent_refs,
+            live_cache_hash,
+            mcp_token,
+        ) = match session_setup {
+            Ok(res) => res,
+            Err(err) => {
+                remove_active_run(&state, &run_id);
+                if wt.ephemeral {
+                    let closing = crate::services::close_worktree(&state, &wt.slug).await;
+                    if closing.ready_for_removal(&wt.slug) {
+                        let _ = state.worktrees.cleanup_worktree(&wt.path).await;
+                    }
+                }
+                let msg = persist_failure_message(
+                    &state,
+                    &conversation_id,
+                    invocation_id,
+                    &role,
+                    &effective_mode,
+                    &run_id,
+                    &wt.slug,
+                    "local",
+                    &refs,
+                    &effective_provenance,
+                    cold_reviewer_enforced,
+                    format!("Failed starting ACP session for @{}: {err}", role.name),
+                );
+                state.broadcast_json(&serde_json::json!({
+                    "type": "run_finished",
+                    "run_id": run_id,
+                    "message_id": msg.as_ref().map(|m| m.id),
+                    "status": "error",
+                }));
+                return msg;
+            }
+        };
+
+        if let Some(ref tok) = mcp_token {
+            state.mcp.update_turn_context(
+                tok,
+                McpTurnContext {
+                    run_id: run_id.clone(),
+                    invocation_id,
+                    worktree_slug: wt.slug.clone(),
+                    worktree_path: wt.path.clone(),
+                    target_node: "local".into(),
+                    provenance: effective_provenance.clone(),
+                    cancel_rx: cancel_rx_mcp.clone(),
+                },
+            );
+        }
+
+        let prev_cache_hash = live_cache_hash.or_else(|| {
+            state
+                .store
+                .last_cache_prefix_hash(&conversation_id, &role.name)
+                .ok()
+                .flatten()
+        });
+
+        let repo_branch = state
+            .worktrees
+            .repo_status()
+            .await
+            .ok()
+            .and_then(|s| s.branch);
+        let wt_ctx = WorktreeContext {
+            slug: wt.slug.clone(),
+            scope: effective_scope,
+            git_policy: role.git_policy.clone(),
+            repo_branch,
+            snapshot_from_worktree: wt.snapshot_from_worktree.clone(),
+        };
+
+        // Assemble & optimize minimal #ID packet (including bounded referenced diffs & stepped window).
+        let (opt_packet, opt_report) = match assemble_and_optimize_packet(
+            &state,
+            &cfg,
+            &conversation_id,
+            &role,
+            &content,
+            &refs,
+            &effective_mode,
+            include_system,
+            raw_prior_turns,
+            already_sent_refs.clone(),
+            prev_cache_hash,
+            Some(&wt_ctx),
+            Some(&wt.path),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(ref tok) = mcp_token {
+                    state.mcp.clear_turn_context(tok);
+                    state.mcp.unregister_session(tok);
+                }
+                session.close_session().await;
+                let _ = session.shutdown().await;
+                remove_active_run(&state, &run_id);
+                if wt.ephemeral {
+                    let closing = crate::services::close_worktree(&state, &wt.slug).await;
+                    if closing.ready_for_removal(&wt.slug) {
+                        let _ = state.worktrees.cleanup_worktree(&wt.path).await;
+                    }
+                }
+                let msg = persist_failure_message(
+                    &state,
+                    &conversation_id,
+                    invocation_id,
+                    &role,
+                    &effective_mode,
+                    &run_id,
+                    &wt.slug,
+                    "local",
+                    &refs,
+                    &effective_provenance,
+                    cold_reviewer_enforced,
+                    format!("Packet optimization failed: {err}"),
+                );
+                state.broadcast_json(&serde_json::json!({
+                    "type": "run_finished",
+                    "run_id": run_id,
+                    "message_id": msg.as_ref().map(|m| m.id),
+                    "status": "error",
+                }));
+                return msg;
+            }
+        };
+
+        let packet_blob = state.blobs.put(opt_packet.user_prompt.as_bytes()).ok();
+        let prompt_text = opt_packet.render_effective_prompt();
+        let auto_approve = role
+            .auto_approve_permissions
+            .unwrap_or(cfg.acp.auto_approve_permissions);
+
+        let run_id_evt = run_id.clone();
+        let state_evt = state.clone();
+        let run_id_perm = run_id.clone();
+        let conv_perm = conversation_id.clone();
+        let role_perm = role.name.clone();
+        let state_perm = state.clone();
+        let run_id_q = run_id.clone();
+        let conv_q = conversation_id.clone();
+        let role_q = role.name.clone();
+        let state_q = state.clone();
+
+        let prompt_result = session
+            .prompt_with_callbacks(
+                &prompt_text,
+                cancel_rx.clone(),
+                |evt| handle_acp_event(&state_evt, &run_id_evt, evt),
+                |req| {
+                    let state_c = state_perm.clone();
+                    let run_id_c = run_id_perm.clone();
+                    let conv_c = conv_perm.clone();
+                    let role_c = role_perm.clone();
+                    async move {
+                        resolve_permission(
+                            &state_c,
+                            &run_id_c,
+                            &conv_c,
+                            &role_c,
+                            auto_approve,
+                            req,
+                        )
+                        .await
+                    }
+                },
+                |q_prompt| {
+                    let state_c = state_q.clone();
+                    let run_id_c = run_id_q.clone();
+                    let conv_c = conv_q.clone();
+                    let role_c = role_q.clone();
+                    let c_rx = cancel_rx_q.clone();
+                    async move {
+                        resolve_question(
+                            &state_c,
+                            &run_id_c,
+                            &conv_c,
+                            &role_c,
+                            "acp_elicit",
+                            q_prompt,
+                            c_rx,
+                        )
+                        .await
+                    }
+                },
+            )
+            .await;
+
+        if let Some(ref tok) = mcp_token {
+            state.mcp.clear_turn_context(tok);
+        }
+
+        let stale = match &prompt_result {
+            Ok(outcome) => {
+                outcome.stop_reason != "cancelled"
+                    && is_stale_session_not_found(None, &outcome.full_text)
+            }
+            Err(err) => is_stale_session_not_found(Some(&err.to_string()), ""),
+        };
+        let made_progress = {
+            let runs = state.active_runs.lock().unwrap();
+            runs.get(&run_id)
+                .is_some_and(|r| turn_made_progress(&r.view.text, r.view.tool_calls.len()))
+        };
+        let action = stale_session_action(StaleSessionCheck {
+            stale,
+            continue_mode: effective_mode == SessionMode::Continue,
+            session_was_fresh: include_system,
+            already_retried: stale_retry_used,
+            made_progress,
+            cancelled: *cancel_rx.borrow(),
+        });
+        match action {
+            StaleSessionAction::Retry => {
+                tracing::warn!(
+                    conversation = %conversation_id,
+                    role = %role.name,
+                    "Upstream returned 404 NOT_FOUND on a resumed ACP session; evicting it and retrying once on a fresh session"
+                );
+                if let Some(ref tok) = mcp_token {
+                    state.mcp.unregister_session(tok);
+                }
+                session.close_session().await;
+                let _ = session.shutdown().await;
+                let _ = state
+                    .store
+                    .delete_agent_session(&conversation_id, &role.name);
+                stale_retry_used = true;
+                let reset_view = {
+                    let mut runs = state.active_runs.lock().unwrap();
+                    runs.get_mut(&run_id).map(|r| {
+                        r.view.text.clear();
+                        r.view.thinking.clear();
+                        r.view.tool_calls.clear();
+                        r.view.clone()
+                    })
+                };
+                if let Some(view) = reset_view {
+                    state.broadcast_json(&serde_json::json!({
+                        "type": "run_started",
+                        "run": view,
+                    }));
+                }
+                continue;
+            }
+            StaleSessionAction::Hint => {
+                break (
+                    session,
+                    already_sent_refs,
+                    mcp_token,
+                    opt_packet,
+                    opt_report,
+                    packet_blob,
+                    prompt_result,
+                    Some(format!(
+                        "[args0] Upstream returned NOT_FOUND (404) even on a fresh ACP session. Check whether the model configured for @{} ({}) is still valid.",
+                        role.name,
+                        role.model.as_deref().unwrap_or("provider default")
+                    )),
+                );
+            }
+            StaleSessionAction::Evict | StaleSessionAction::None => {
+                break (
+                    session,
+                    already_sent_refs,
+                    mcp_token,
+                    opt_packet,
+                    opt_report,
+                    packet_blob,
+                    prompt_result,
+                    None,
+                );
+            }
+        }
+    };
+    // Never hand a session that just answered 404 NOT_FOUND back to the pool.
+    let evict_stale = stale_hint.is_some()
+        || match &prompt_result {
+            Ok(outcome) => {
+                outcome.stop_reason != "cancelled"
+                    && is_stale_session_not_found(None, &outcome.full_text)
+            }
+            Err(_) => false,
+        };
 
     // Session lifecycle cleanup.
     let (final_text, stop_reason, usage, error_str) = match prompt_result {
         Ok(outcome) => {
             let cancelled = outcome.stop_reason == "cancelled";
-            if effective_mode == SessionMode::Continue && !cancelled && session.is_alive() {
+            if effective_mode == SessionMode::Continue
+                && !cancelled
+                && !evict_stale
+                && session.is_alive()
+            {
                 if let Some(guard) = slot_guard.as_mut() {
                     let mut merged_refs = already_sent_refs;
                     for (id, fp) in &opt_packet.context.ref_fingerprints {
@@ -827,6 +1393,11 @@ pub fn run_role_dispatch_with_provenance(
             };
             (msg, "error".to_string(), None, Some(err.to_string()))
         }
+    };
+
+    let final_text = match stale_hint {
+        Some(hint) => format!("{}\n\n{hint}", final_text.trim_end()),
+        None => final_text,
     };
 
     let finished_state = remove_active_run(&state, &run_id);
@@ -1054,24 +1625,45 @@ async fn run_remote_dispatch(
         started_at: Utc::now().timestamp(),
     };
 
-    {
-        let mut runs = state.active_runs.lock().unwrap();
-        runs.insert(
-            run_id.to_string(),
-            ActiveRunState {
-                view: initial_view.clone(),
-                cancel_tx,
-                qa_interactions: Vec::new(),
-                delegations: Vec::new(),
-                child_message_ids: Vec::new(),
-                before_tree: None,
-            },
-        );
-    }
+    let cancelled_before_start = state.register_active_run(
+        run_id,
+        ActiveRunState {
+            view: initial_view.clone(),
+            cancel_tx,
+            qa_interactions: Vec::new(),
+            delegations: Vec::new(),
+            child_message_ids: Vec::new(),
+            before_tree: None,
+        },
+    );
     state.broadcast_json(&serde_json::json!({
         "type": "run_started",
         "run": initial_view,
     }));
+    if cancelled_before_start {
+        remove_active_run(state, run_id);
+        let msg = persist_failure_message(
+            state,
+            conversation_id,
+            invocation_id,
+            role,
+            effective_mode,
+            run_id,
+            wt_slug,
+            target_node,
+            refs,
+            provenance,
+            cold_reviewer_enforced,
+            CANCELLED_BEFORE_START.to_string(),
+        );
+        state.broadcast_json(&serde_json::json!({
+            "type": "run_finished",
+            "run_id": run_id,
+            "message_id": msg.as_ref().map(|m| m.id),
+            "status": "cancelled",
+        }));
+        return msg;
+    }
 
     let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<RunnerStreamEvent>();
     let state_evt = state.clone();
@@ -1140,7 +1732,7 @@ async fn run_remote_dispatch(
                 provenance: prov,
                 cancel_rx: crx,
             };
-            match crate::mcp::execute_hub_tool(
+            let res = crate::mcp::execute_hub_tool(
                 &s,
                 &role,
                 &cid,
@@ -1150,11 +1742,9 @@ async fn run_remote_dispatch(
                 &tool_name,
                 arguments,
             )
-            .await
-            {
-                Ok(val) => serde_json::json!({ "ok": val }),
-                Err(err) => serde_json::json!({ "error": err }),
-            }
+            .await;
+            let delivery = claim_mid_turn_messages(&s, &cid, &role, &turn.run_id, &tool_name);
+            remote_tool_reply(&tool_name, res, delivery)
         })
     });
 
@@ -1518,6 +2108,11 @@ fn finalize_turn_output(
                 }));
             }
         }
+        // A detached child that finished after this run left `active_runs` but before the
+        // patch above wasn't in `child_message_ids` and found no parent message to link to.
+        // Children's own linking reads the invocation patched above, so anything persisted
+        // from here on links itself; this sweep catches the ones persisted in between.
+        reconcile_child_links(state, conversation_id, run_id, msg.id);
 
         let usage_for_cost = usage.clone().unwrap_or(TokenUsage {
             input_tokens: 0,
@@ -1640,6 +2235,107 @@ fn finalize_turn_output(
 }
 
 #[allow(clippy::too_many_arguments)]
+const CANCELLED_BEFORE_START: &str =
+    "[Cancelled] The run was cancelled before it started (its parent run was cancelled).";
+
+
+/// Known provider renderings of the upstream "stale session / entity" error, compared
+/// case-insensitively after [`normalize_provider_error`].
+const STALE_SESSION_ERROR_TEXTS: &[&str] = &[
+    "not_found (code 404): requested entity was not found",
+    "not_found (404): requested entity was not found",
+    "not_found: requested entity was not found",
+    "404 not_found: requested entity was not found",
+    "requested entity was not found",
+    "not_found (code 404)",
+];
+
+/// Strips what providers put around the error text: a leading warning glyph, an `Error:`
+/// label, surrounding whitespace and a trailing period. Nothing else (no backticks or
+/// Markdown), so prose that merely mentions the error doesn't normalize into it.
+fn normalize_provider_error(text: &str) -> String {
+    let mut t = text.trim();
+    for glyph in ["⚠️", "⚠", "❌"] {
+        if let Some(rest) = t.strip_prefix(glyph) {
+            t = rest.trim_start();
+        }
+    }
+    let lower = t.to_ascii_lowercase();
+    let lower = ["[acp error]", "error:", "error"]
+        .iter()
+        .find_map(|p| lower.strip_prefix(p))
+        .map(str::trim_start)
+        .unwrap_or(&lower);
+    lower.trim_end().trim_end_matches('.').trim_end().to_string()
+}
+
+/// True when an upstream ACP failure is the stale/expired session or entity error
+/// (`NOT_FOUND`, `code 404`, "Requested entity was not found").
+///
+/// `error_str` is the prompt's JSON-RPC error, if any: a structured provider error, so a
+/// substring match is enough. `final_text` is what the agent streamed and is free-form, so
+/// it only counts when the *entire* output is one of the known provider error texts
+/// ([`STALE_SESSION_ERROR_TEXTS`]). Any answer that merely mentions a 404 never matches.
+pub(crate) fn is_stale_session_not_found(error_str: Option<&str>, final_text: &str) -> bool {
+    if let Some(err) = error_str {
+        let lower = err.to_ascii_lowercase();
+        if lower.contains("requested entity was not found")
+            || (err.contains("NOT_FOUND") && lower.contains("404"))
+            || lower.contains("code 404")
+        {
+            return true;
+        }
+    }
+    let normalized = normalize_provider_error(final_text);
+    STALE_SESSION_ERROR_TEXTS.contains(&normalized.as_str())
+}
+
+/// Whether a turn did anything a retry would duplicate: any tool call, or assistant text
+/// other than the bare upstream 404 error.
+pub(crate) fn turn_made_progress(view_text: &str, tool_calls: usize) -> bool {
+    if tool_calls > 0 {
+        return true;
+    }
+    let text = view_text.trim();
+    !text.is_empty() && !is_stale_session_not_found(None, text)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StaleSessionCheck {
+    pub stale: bool,
+    pub continue_mode: bool,
+    /// The session was newly created for this turn (not reused from the pool or reloaded).
+    pub session_was_fresh: bool,
+    pub already_retried: bool,
+    pub made_progress: bool,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StaleSessionAction {
+    /// Not a stale-session failure.
+    None,
+    /// Evict the resumed session and retry the turn once on a fresh one.
+    Retry,
+    /// Evict the session but keep the result (the turn already did work, or was cancelled).
+    Evict,
+    /// A fresh session also returned 404: keep the result and add an actionable hint.
+    Hint,
+}
+
+pub(crate) fn stale_session_action(c: StaleSessionCheck) -> StaleSessionAction {
+    if !c.stale {
+        return StaleSessionAction::None;
+    }
+    if c.session_was_fresh || c.already_retried {
+        return StaleSessionAction::Hint;
+    }
+    if c.continue_mode && !c.made_progress && !c.cancelled {
+        return StaleSessionAction::Retry;
+    }
+    StaleSessionAction::Evict
+}
+
 async fn acquire_or_spawn_session(
     state: &AppState,
     cfg: &ProjectConfig,
@@ -2112,8 +2808,48 @@ pub async fn resolve_question(
     resp
 }
 
+/// Links every message produced by a child of `parent_run_id` (its invocation or result)
+/// that isn't linked to a parent message yet. Queried directly, so thread length doesn't
+/// matter.
+pub(crate) fn reconcile_child_links(
+    state: &AppState,
+    conversation_id: &str,
+    parent_run_id: &str,
+    parent_msg_id: i64,
+) {
+    let ids = match state.store.list_unlinked_child_ids(conversation_id, parent_run_id) {
+        Ok(ids) => ids,
+        Err(err) => {
+            tracing::warn!(run = %parent_run_id, error = %err, "Failed listing unlinked child messages");
+            return;
+        }
+    };
+    for id in ids {
+        if id == parent_msg_id {
+            continue;
+        }
+        if let Ok(Some(patched)) = state.store.update_delegated_by_message(id, parent_msg_id) {
+            state.broadcast_json(&serde_json::json!({
+                "type": "message_updated",
+                "message": patched,
+            }));
+        }
+    }
+}
+
+/// Removes a finished run. Any mid-turn deliveries it claimed but never confirmed go back
+/// to the queue now, while the thread is still busy for this run.
 fn remove_active_run(state: &AppState, run_id: &str) -> Option<ActiveRunState> {
-    state.active_runs.lock().unwrap().remove(run_id)
+    let (removed, released) = {
+        let mut runs = state.active_runs.lock().unwrap();
+        let removed = runs.remove(run_id);
+        let released = state.thread_queue.release_run_claims(run_id);
+        (removed, released)
+    };
+    for r in released {
+        handle_released_claim(state, r);
+    }
+    removed
 }
 
 fn extract_diff_blob(

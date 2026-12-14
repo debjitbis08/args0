@@ -36,8 +36,50 @@ pub type QuestionCallback = Arc<
         + Sync,
 >;
 
+/// Mid-turn user messages carried in a remote MCP tool result.
+pub trait PendingDelivery: Send {
+    /// Called right before the result frame is written (with the writer held). `true` if
+    /// still deliverable, and from then on the transport owns it until `settle` (the run
+    /// ending won't requeue it); `false` if it was released or cleared: send the fallback.
+    fn begin_transmit(&self) -> bool;
+    /// Called after the write: confirms on success, requeues the messages on failure.
+    fn settle(self: Box<Self>, sent: bool);
+}
+
+/// A hub MCP tool result for a remote runner. If it carries a mid-turn delivery, `value`
+/// includes the messages and `fallback` is the plain tool result to send instead when the
+/// delivery is no longer live at write time.
+pub struct McpToolReply {
+    pub value: Value,
+    pub fallback: Option<Value>,
+    pub delivery: Option<Box<dyn PendingDelivery>>,
+}
+
+impl McpToolReply {
+    pub fn plain(value: Value) -> Self {
+        Self {
+            value,
+            fallback: None,
+            delivery: None,
+        }
+    }
+
+    /// Picks what to write *now* (call with the writer already held): the value with its
+    /// delivery if that is still live, otherwise the plain fallback. Returns the delivery
+    /// to settle after the write.
+    pub fn into_sendable(self) -> (Value, Option<Box<dyn PendingDelivery>>) {
+        match self.delivery {
+            Some(d) if d.begin_transmit() => (self.value, Some(d)),
+            Some(_) => (self.fallback.unwrap_or(self.value), None),
+            None => (self.value, None),
+        }
+    }
+}
+
 pub type McpToolCallback = Arc<
-    dyn Fn(String, Value, String) -> Pin<Box<dyn Future<Output = Value> + Send>> + Send + Sync,
+    dyn Fn(String, Value, String) -> Pin<Box<dyn Future<Output = McpToolReply> + Send>>
+        + Send
+        + Sync,
 >;
 
 /// Pluggable execution target (`local` hub or remote machine daemon over TCP/SSH/stdio).

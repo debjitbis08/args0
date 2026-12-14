@@ -1,0 +1,831 @@
+//! Per-thread FIFO queue for user messages sent while the thread is busy.
+//!
+//! A thread is "busy" while any turn in it is in flight: user turns, delegated child turns,
+//! and the gap between a parent finishing and its auto-delegated children starting (callers
+//! take a [`ThreadQueue::enter`] count synchronously before spawning). User messages that
+//! arrive while busy wait here, unpersisted, and are dispatched one at a time in order when
+//! the thread goes idle. Taking the next message and marking the thread busy again happen
+//! under one lock, so a newly arriving message can never overtake a queued one.
+//!
+//! Messages flagged `deliver_mid_turn` can instead be *claimed* by a running turn of the
+//! role they address ([`ThreadQueue::claim_for_injection`]) and handed to the agent inside
+//! its next args0 MCP tool result. A claim is only final once the caller confirms the result
+//! actually went out ([`ThreadQueue::confirm_claim`]); otherwise it is released and the
+//! messages return to the front of the queue ([`ThreadQueue::release_claim`]). Whatever is
+//! never delivered still runs as a normal turn.
+//!
+//! While a claim is being transmitted ([`ThreadQueue::begin_transmit`]) its thread is held:
+//! nothing is dispatched or claimed from its queue, even once every turn has ended, until the
+//! transport settles the claim. Success resumes draining; failure puts the messages back in
+//! admission order first. So an earlier message whose delivery fails is never overtaken by a
+//! later one.
+//!
+//! Every mutation bumps a global revision so clients can drop out-of-order updates.
+
+use args0_core::models::SessionMode;
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct QueuedMessage {
+    pub id: String,
+    pub conversation_id: String,
+    pub content: String,
+    /// Target roles fixed by the sender (e.g. a question reply), else parsed from `content`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explicit_roles: Option<Vec<String>>,
+    pub mode: Option<SessionMode>,
+    pub runner_node: Option<String>,
+    pub queued_at: i64,
+    /// May be delivered into a running turn of its target role at that turn's next args0
+    /// tool call, instead of waiting to run as its own turn.
+    pub deliver_mid_turn: bool,
+    /// Admission order, assigned by [`ThreadQueue::admit`]. The queue is always kept in this
+    /// order, including when released claims are merged back.
+    #[serde(skip)]
+    pub seq: u64,
+}
+
+/// How a queued message relates to a running turn that could receive it mid-turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Injection {
+    /// Deliver it into the running turn.
+    Deliver,
+    /// Not addressed to the running turn's role; leave it queued.
+    Skip,
+    /// Addressed to the running role but must run as its own turn (overrides, several
+    /// roles, or mid-turn delivery turned off). Later messages for the role wait behind it.
+    Block,
+}
+
+/// Messages handed to a running turn whose delivery isn't confirmed yet.
+#[derive(Clone, Debug)]
+pub struct Claim {
+    pub conversation_id: String,
+    pub run_id: String,
+    pub messages: Vec<QueuedMessage>,
+    /// Owned by a transport that has started sending it (see
+    /// [`ThreadQueue::begin_transmit`]); the run ending no longer releases it.
+    pub transmitting: bool,
+}
+
+/// A confirmed claim, and the next queued message if confirming it left the thread free to
+/// run one (taken with the thread marked busy for it, as with [`ThreadQueue::exit`]).
+#[derive(Debug)]
+pub struct Confirmed {
+    pub claim: Claim,
+    pub dispatch_now: Option<QueuedMessage>,
+}
+
+/// Result of releasing an unconfirmed claim.
+#[derive(Debug, Default)]
+pub struct Released {
+    pub conversation_id: Option<String>,
+    /// The thread was already free (no turn in flight and no other transmission held it),
+    /// so the oldest message was taken to run now (the thread is marked busy for it, as with
+    /// [`ThreadQueue::exit`]).
+    pub dispatch_now: Option<QueuedMessage>,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// In-flight turn count per conversation; absent means idle.
+    busy: HashMap<String, usize>,
+    queues: HashMap<String, VecDeque<QueuedMessage>>,
+    claims: HashMap<u64, Claim>,
+    next_claim: u64,
+    next_seq: u64,
+    revision: u64,
+}
+
+#[derive(Default)]
+pub struct ThreadQueue {
+    inner: Mutex<Inner>,
+}
+
+impl ThreadQueue {
+    /// Marks one more turn in flight for `conversation_id`.
+    pub fn enter(&self, conversation_id: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        *inner.busy.entry(conversation_id.to_string()).or_default() += 1;
+    }
+
+    /// Marks one turn finished. When that leaves the thread free (idle and not held by a
+    /// transmitting claim) and messages are queued, pops the oldest and returns it with the
+    /// thread already marked busy for it (the caller must dispatch it and release that count
+    /// when its turn ends). While held, settling the claim resumes draining instead.
+    pub fn exit(&self, conversation_id: &str) -> Option<QueuedMessage> {
+        let mut inner = self.inner.lock().unwrap();
+        match inner.busy.get_mut(conversation_id) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                return None;
+            }
+            Some(_) => {
+                inner.busy.remove(conversation_id);
+            }
+            None => {}
+        }
+        Self::take_next_if_free_locked(&mut inner, conversation_id)
+    }
+
+    /// Admits a user message. If the thread is free and nothing is queued ahead of it, it
+    /// runs now: returns it with the thread marked busy. Otherwise it is queued (`None`).
+    pub fn admit(&self, mut msg: QueuedMessage) -> Option<QueuedMessage> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.next_seq += 1;
+        msg.seq = inner.next_seq;
+        let conv = msg.conversation_id.clone();
+        inner.queues.entry(conv.clone()).or_default().push_back(msg);
+        inner.revision += 1;
+        Self::take_next_if_free_locked(&mut inner, &conv)
+    }
+
+    /// Whether a claim of this thread is being transmitted. Its outcome decides what runs
+    /// next (a failure puts earlier messages back at the front), so it holds the thread.
+    fn held_by_transmission(inner: &Inner, conversation_id: &str) -> bool {
+        inner
+            .claims
+            .values()
+            .any(|c| c.transmitting && c.conversation_id == conversation_id)
+    }
+
+    /// Takes the next message to run if no turn is in flight and no transmission holds the
+    /// thread; the check and the busy mark happen under the caller's lock.
+    fn take_next_if_free_locked(inner: &mut Inner, conversation_id: &str) -> Option<QueuedMessage> {
+        if inner.busy.contains_key(conversation_id) || Self::held_by_transmission(inner, conversation_id) {
+            return None;
+        }
+        Self::take_next_locked(inner, conversation_id)
+    }
+
+    fn take_next_locked(inner: &mut Inner, conversation_id: &str) -> Option<QueuedMessage> {
+        let queue = inner.queues.get_mut(conversation_id)?;
+        let next = queue.pop_front();
+        if queue.is_empty() {
+            inner.queues.remove(conversation_id);
+        }
+        if next.is_some() {
+            inner.busy.insert(conversation_id.to_string(), 1);
+            inner.revision += 1;
+        }
+        next
+    }
+
+    /// Replaces a queued message's text. Returns its conversation id, or `None` if it is
+    /// no longer queued (already dispatched, delivered or cancelled).
+    pub fn update(&self, id: &str, content: String) -> Option<String> {
+        self.mutate_queued(id, |m| m.content = content)
+    }
+
+    /// Turns mid-turn delivery on or off for a queued message. Returns its conversation id.
+    pub fn set_deliver_mid_turn(&self, id: &str, deliver: bool) -> Option<String> {
+        self.mutate_queued(id, |m| m.deliver_mid_turn = deliver)
+    }
+
+    fn mutate_queued(&self, id: &str, f: impl FnOnce(&mut QueuedMessage)) -> Option<String> {
+        let mut inner = self.inner.lock().unwrap();
+        let m = inner
+            .queues
+            .values_mut()
+            .find_map(|q| q.iter_mut().find(|m| m.id == id))?;
+        f(m);
+        let conv = m.conversation_id.clone();
+        inner.revision += 1;
+        Some(conv)
+    }
+
+    /// Removes a queued message (cancel, or "send now" which then dispatches it directly).
+    pub fn remove(&self, id: &str) -> Option<QueuedMessage> {
+        let mut inner = self.inner.lock().unwrap();
+        let conv = inner
+            .queues
+            .iter()
+            .find(|(_, q)| q.iter().any(|m| m.id == id))
+            .map(|(c, _)| c.clone())?;
+        let queue = inner.queues.get_mut(&conv)?;
+        let pos = queue.iter().position(|m| m.id == id)?;
+        let removed = queue.remove(pos);
+        if queue.is_empty() {
+            inner.queues.remove(&conv);
+        }
+        inner.revision += 1;
+        removed
+    }
+
+    /// Claims, in order, the leading queued messages `classify` marks [`Injection::Deliver`]
+    /// for `run_id`, skipping `Skip` messages and stopping at the first `Block` (so nothing
+    /// overtakes an earlier message for the same role). The messages leave the visible queue
+    /// until the claim is confirmed or released.
+    ///
+    /// Returns `None` while the thread is held by a transmitting claim, while `run_id` already
+    /// has an outstanding claim, or while another run in the same thread has an unconfirmed claim
+    /// carrying messages that `classify` does not mark [`Injection::Skip`]: a later claim could
+    /// otherwise be delivered ahead of messages that end up released back to the queue.
+    pub fn claim_for_injection(
+        &self,
+        conversation_id: &str,
+        run_id: &str,
+        mut classify: impl FnMut(&QueuedMessage) -> Injection,
+    ) -> Option<(u64, Vec<QueuedMessage>)> {
+        let mut inner = self.inner.lock().unwrap();
+        if Self::held_by_transmission(&inner, conversation_id)
+            || inner.claims.values().any(|c| {
+                c.run_id == run_id
+                    || (c.conversation_id == conversation_id
+                        && c.messages.iter().any(|m| classify(m) != Injection::Skip))
+            })
+        {
+            return None;
+        }
+        let queue = inner.queues.get_mut(conversation_id)?;
+        let mut taken = Vec::new();
+        let mut kept = VecDeque::with_capacity(queue.len());
+        let mut blocked = false;
+        for msg in queue.drain(..) {
+            if blocked {
+                kept.push_back(msg);
+                continue;
+            }
+            match classify(&msg) {
+                Injection::Deliver => taken.push(msg),
+                Injection::Skip => kept.push_back(msg),
+                Injection::Block => {
+                    blocked = true;
+                    kept.push_back(msg);
+                }
+            }
+        }
+        if kept.is_empty() {
+            inner.queues.remove(conversation_id);
+        } else {
+            *queue = kept;
+        }
+        if taken.is_empty() {
+            return None;
+        }
+        inner.next_claim += 1;
+        let id = inner.next_claim;
+        inner.claims.insert(
+            id,
+            Claim {
+                conversation_id: conversation_id.to_string(),
+                run_id: run_id.to_string(),
+                messages: taken.clone(),
+                transmitting: false,
+            },
+        );
+        inner.revision += 1;
+        Some((id, taken))
+    }
+
+    /// Whether a claim is still outstanding (not yet confirmed, released, or dropped by
+    /// [`ThreadQueue::clear`]). Transports use [`ThreadQueue::begin_transmit`] instead,
+    /// which checks this and takes ownership atomically.
+    #[cfg(test)]
+    pub fn claim_is_live(&self, claim_id: u64) -> bool {
+        self.inner.lock().unwrap().claims.contains_key(&claim_id)
+    }
+
+    /// Atomically checks that a claim is still live and hands it to the transport that is
+    /// about to send it. From then on only that transport settles it ([`confirm_claim`] on
+    /// success, [`release_claim`] on failure): [`release_run_claims`] skips it, so a run
+    /// ending mid-send can't requeue messages that are going out. [`clear`] still drops it.
+    /// `false` means the claim was already released or cleared and must not be sent.
+    ///
+    /// [`confirm_claim`]: ThreadQueue::confirm_claim
+    /// [`release_claim`]: ThreadQueue::release_claim
+    /// [`release_run_claims`]: ThreadQueue::release_run_claims
+    /// [`clear`]: ThreadQueue::clear
+    pub fn begin_transmit(&self, claim_id: u64) -> bool {
+        match self.inner.lock().unwrap().claims.get_mut(&claim_id) {
+            Some(claim) => {
+                claim.transmitting = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Finalizes a claim once its messages have gone out. `None` if it was already
+    /// released (its messages are queued again) or cleared. If the claim was holding an
+    /// otherwise free thread, the next queued message is taken to run now.
+    pub fn confirm_claim(&self, claim_id: u64) -> Option<Confirmed> {
+        let mut inner = self.inner.lock().unwrap();
+        let claim = inner.claims.remove(&claim_id)?;
+        let dispatch_now = Self::take_next_if_free_locked(&mut inner, &claim.conversation_id);
+        Some(Confirmed { claim, dispatch_now })
+    }
+
+    /// Returns an unconfirmed claim's messages to the front of their queue, in order.
+    pub fn release_claim(&self, claim_id: u64) -> Released {
+        let mut inner = self.inner.lock().unwrap();
+        match inner.claims.remove(&claim_id) {
+            Some(claim) => Self::requeue_locked(&mut inner, claim),
+            None => Released::default(),
+        }
+    }
+
+    /// Releases every unconfirmed claim of a run that hasn't started transmitting (call when
+    /// the run ends, before the thread's busy count for it is dropped). Transmitting claims
+    /// stay with their transport, which confirms or releases them when the send finishes.
+    pub fn release_run_claims(&self, run_id: &str) -> Vec<Released> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut ids: Vec<u64> = inner
+            .claims
+            .iter()
+            .filter(|(_, c)| c.run_id == run_id && !c.transmitting)
+            .map(|(id, _)| *id)
+            .collect();
+        // Newest first, so pushing each to the front leaves the oldest claim first.
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        let mut released = Vec::new();
+        for id in ids {
+            if let Some(claim) = inner.claims.remove(&id) {
+                released.push(Self::requeue_locked(&mut inner, claim));
+            }
+        }
+        released
+    }
+
+    /// Merges a claim's messages back into their queue by admission order, so releases in
+    /// any order (or around skipped messages for other roles) restore the original FIFO.
+    fn requeue_locked(inner: &mut Inner, claim: Claim) -> Released {
+        let conv = claim.conversation_id.clone();
+        let queue = inner.queues.entry(conv.clone()).or_default();
+        let mut merged: Vec<QueuedMessage> = queue.drain(..).chain(claim.messages).collect();
+        merged.sort_by_key(|m| m.seq);
+        queue.extend(merged);
+        inner.revision += 1;
+        let dispatch_now = Self::take_next_if_free_locked(inner, &conv);
+        Released {
+            conversation_id: Some(conv),
+            dispatch_now,
+        }
+    }
+
+    /// Drops every queued message for a conversation (e.g. when it is deleted), including
+    /// outstanding claims, so a later release can't bring them back and they are no longer
+    /// live to send.
+    pub fn clear(&self, conversation_id: &str) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let mut removed = inner.queues.remove(conversation_id).is_some();
+        let before = inner.claims.len();
+        inner.claims.retain(|_, c| c.conversation_id != conversation_id);
+        removed |= inner.claims.len() != before;
+        if removed {
+            inner.revision += 1;
+        }
+        removed
+    }
+
+    /// The thread's queued messages and the revision they were read at.
+    pub fn list(&self, conversation_id: &str) -> (u64, Vec<QueuedMessage>) {
+        let inner = self.inner.lock().unwrap();
+        let items = inner
+            .queues
+            .get(conversation_id)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default();
+        (inner.revision, items)
+    }
+
+    /// All queued messages (oldest first within each thread) and the current revision.
+    pub fn snapshot(&self) -> (u64, Vec<QueuedMessage>) {
+        let inner = self.inner.lock().unwrap();
+        let mut all: Vec<QueuedMessage> =
+            inner.queues.values().flat_map(|q| q.iter().cloned()).collect();
+        all.sort_by(|a, b| a.queued_at.cmp(&b.queued_at));
+        (inner.revision, all)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_busy(&self, conversation_id: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.busy.contains_key(conversation_id) || Self::held_by_transmission(&inner, conversation_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(id: &str, conv: &str) -> QueuedMessage {
+        QueuedMessage {
+            id: id.into(),
+            conversation_id: conv.into(),
+            content: format!("content {id}"),
+            explicit_roles: None,
+            mode: None,
+            runner_node: None,
+            queued_at: 0,
+            deliver_mid_turn: true,
+            seq: 0,
+        }
+    }
+
+    fn ids(q: &ThreadQueue, conv: &str) -> Vec<String> {
+        q.list(conv).1.into_iter().map(|m| m.id).collect()
+    }
+
+    #[test]
+    fn idle_thread_runs_immediately_busy_thread_queues() {
+        let q = ThreadQueue::default();
+        assert_eq!(q.admit(msg("a", "t1")).map(|m| m.id), Some("a".into()));
+        assert!(q.is_busy("t1"));
+        assert_eq!(q.admit(msg("b", "t1")), None);
+        // Other threads are independent.
+        assert_eq!(q.admit(msg("x", "t2")).map(|m| m.id), Some("x".into()));
+        assert_eq!(q.list("t1").1.len(), 1);
+    }
+
+    #[test]
+    fn drains_in_fifo_order_one_at_a_time() {
+        let q = ThreadQueue::default();
+        q.admit(msg("a", "t")).unwrap();
+        assert!(q.admit(msg("b", "t")).is_none());
+        assert!(q.admit(msg("c", "t")).is_none());
+
+        // "a" finishes: "b" is handed out and the thread stays busy for it.
+        assert_eq!(q.exit("t").map(|m| m.id), Some("b".into()));
+        assert!(q.is_busy("t"));
+        // A newly sent message can't jump ahead of "c".
+        assert!(q.admit(msg("d", "t")).is_none());
+        assert_eq!(q.exit("t").map(|m| m.id), Some("c".into()));
+        assert_eq!(q.exit("t").map(|m| m.id), Some("d".into()));
+        assert_eq!(q.exit("t"), None);
+        assert!(!q.is_busy("t"));
+        assert!(q.snapshot().1.is_empty());
+    }
+
+    #[test]
+    fn waits_for_every_in_flight_turn() {
+        let q = ThreadQueue::default();
+        q.admit(msg("a", "t")).unwrap();
+        q.enter("t"); // e.g. a delegated child of "a"
+        assert!(q.admit(msg("b", "t")).is_none());
+        assert_eq!(q.exit("t"), None, "child still running");
+        assert_eq!(q.exit("t").map(|m| m.id), Some("b".into()));
+    }
+
+    #[test]
+    fn update_remove_and_clear() {
+        let q = ThreadQueue::default();
+        q.admit(msg("a", "t")).unwrap();
+        q.admit(msg("b", "t"));
+        q.admit(msg("c", "t"));
+        assert_eq!(q.update("c", "edited".into()), Some("t".into()));
+        assert_eq!(q.update("missing", "x".into()), None);
+        assert_eq!(q.remove("b").map(|m| m.id), Some("b".into()));
+        assert_eq!(q.remove("b"), None);
+        let next = q.exit("t").unwrap();
+        assert_eq!((next.id.as_str(), next.content.as_str()), ("c", "edited"));
+
+        q.admit(msg("d", "t"));
+        assert!(q.clear("t"));
+        assert_eq!(q.exit("t"), None);
+        assert!(!q.is_busy("t"));
+    }
+
+    #[test]
+    fn claim_takes_in_order_skips_other_roles_and_stops_at_block() {
+        let q = ThreadQueue::default();
+        q.admit(msg("running", "t")).unwrap();
+        for id in ["coder1", "reviewer", "coder2", "coder-fresh", "coder3"] {
+            q.admit(msg(id, "t"));
+        }
+        let (claim, taken) = q
+            .claim_for_injection("t", "run-1", |m| match m.id.as_str() {
+                "reviewer" => Injection::Skip,
+                "coder-fresh" => Injection::Block,
+                _ => Injection::Deliver,
+            })
+            .unwrap();
+        let taken: Vec<_> = taken.iter().map(|m| m.id.as_str()).collect();
+        // coder3 must not overtake the blocked coder-fresh.
+        assert_eq!(taken, ["coder1", "coder2"]);
+        assert_eq!(ids(&q, "t"), ["reviewer", "coder-fresh", "coder3"]);
+        // Claiming never changes the busy count.
+        assert!(q.is_busy("t"));
+
+        let confirmed = q.confirm_claim(claim).unwrap();
+        assert_eq!(confirmed.claim.run_id, "run-1");
+        assert!(confirmed.dispatch_now.is_none(), "the thread is still busy");
+        assert!(q.confirm_claim(claim).is_none(), "confirm is one-shot");
+        assert!(q.claim_for_injection("t", "run-1", |_| Injection::Skip).is_none());
+        assert!(q.claim_for_injection("missing", "r", |_| Injection::Deliver).is_none());
+    }
+
+    #[test]
+    fn releases_in_any_order_restore_admission_order() {
+        let q = ThreadQueue::default();
+        q.admit(msg("running", "t")).unwrap();
+        for id in ["coder1", "reviewer1", "coder2", "reviewer2"] {
+            q.admit(msg(id, "t"));
+        }
+        let by_prefix = |p: &'static str| {
+            move |m: &QueuedMessage| {
+                if m.id.starts_with(p) { Injection::Deliver } else { Injection::Skip }
+            }
+        };
+        let (coder, _) = q.claim_for_injection("t", "run-coder", by_prefix("coder")).unwrap();
+        let (reviewer, _) = q.claim_for_injection("t", "run-rev", by_prefix("reviewer")).unwrap();
+        assert!(ids(&q, "t").is_empty());
+
+        // Released in reverse admission order: still restored oldest-first.
+        q.release_claim(reviewer);
+        assert_eq!(ids(&q, "t"), ["reviewer1", "reviewer2"]);
+        q.release_claim(coder);
+        assert_eq!(ids(&q, "t"), ["coder1", "reviewer1", "coder2", "reviewer2"]);
+        // Releasing an already-released or unknown claim is a no-op.
+        assert!(q.release_claim(coder).conversation_id.is_none());
+
+        // A new message admitted meanwhile stays behind the restored ones.
+        let (c, _) = q.claim_for_injection("t", "run-coder", by_prefix("coder")).unwrap();
+        q.admit(msg("coder3", "t"));
+        let rel = q.release_run_claims("run-coder");
+        assert_eq!(rel.len(), 1);
+        assert_eq!(ids(&q, "t"), ["coder1", "reviewer1", "coder2", "reviewer2", "coder3"]);
+        assert!(q.confirm_claim(c).is_none(), "a released claim can't be confirmed");
+    }
+
+    #[test]
+    fn one_outstanding_claim_per_run() {
+        let q = ThreadQueue::default();
+        q.admit(msg("running", "t")).unwrap();
+        q.admit(msg("a", "t"));
+        let (first, _) = q.claim_for_injection("t", "run", |_| Injection::Deliver).unwrap();
+        q.admit(msg("b", "t"));
+        // "b" can't be delivered ahead of "a" while "a" might still be released.
+        assert!(q.claim_for_injection("t", "run", |_| Injection::Deliver).is_none());
+        assert!(q.claim_is_live(first));
+        q.confirm_claim(first).unwrap();
+        assert!(!q.claim_is_live(first));
+        let (_, taken) = q.claim_for_injection("t", "run", |_| Injection::Deliver).unwrap();
+        assert_eq!(taken[0].id, "b");
+    }
+
+    #[test]
+    fn transmitting_claims_belong_to_their_transport() {
+        let q = ThreadQueue::default();
+        q.admit(msg("running", "t")).unwrap();
+        q.admit(msg("a", "t"));
+        let (claim, _) = q.claim_for_injection("t", "run", |_| Injection::Deliver).unwrap();
+        assert!(q.begin_transmit(claim));
+        // The run ending mid-send leaves the claim with the transport...
+        assert!(q.release_run_claims("run").is_empty());
+        assert!(ids(&q, "t").is_empty());
+        // ...which confirms it on success.
+        assert!(q.confirm_claim(claim).is_some());
+
+        // On failure the transport releases it, and the message is queued again.
+        q.admit(msg("b", "t"));
+        let (claim, _) = q.claim_for_injection("t", "run", |_| Injection::Deliver).unwrap();
+        assert!(q.begin_transmit(claim));
+        assert!(q.release_run_claims("run").is_empty());
+        assert!(q.release_claim(claim).conversation_id.is_some());
+        assert_eq!(ids(&q, "t"), ["b"]);
+
+        // A claim released before sending starts can't be handed to a transport.
+        let (claim, _) = q.claim_for_injection("t", "run", |_| Injection::Deliver).unwrap();
+        assert_eq!(q.release_run_claims("run").len(), 1);
+        assert!(!q.begin_transmit(claim));
+
+        // Deleting the thread still drops a transmitting claim.
+        let (claim, _) = q.claim_for_injection("t", "run", |_| Injection::Deliver).unwrap();
+        assert!(q.begin_transmit(claim));
+        assert!(q.clear("t"));
+        assert!(q.confirm_claim(claim).is_none());
+        assert!(ids(&q, "t").is_empty());
+    }
+
+    /// Review #175: A (mid-turn) and B (next turn) are queued; A is being transmitted when
+    /// the run ends and the thread's last busy count is released.
+    fn transmitting_a_when_the_turn_ends(q: &ThreadQueue) -> u64 {
+        q.admit(msg("running", "t")).unwrap();
+        q.admit(msg("a", "t"));
+        let mut b = msg("b", "t");
+        b.deliver_mid_turn = false;
+        q.admit(b);
+        let classify = |m: &QueuedMessage| if m.deliver_mid_turn { Injection::Deliver } else { Injection::Block };
+        let (claim, taken) = q.claim_for_injection("t", "run", classify).unwrap();
+        assert_eq!(taken[0].id, "a");
+        assert!(q.begin_transmit(claim));
+        assert!(q.release_run_claims("run").is_empty());
+        assert!(q.exit("t").is_none(), "B must not start while A's transmission is unsettled");
+        assert!(q.is_busy("t"), "held by the transmission");
+        assert!(q.admit(msg("c", "t")).is_none(), "new messages queue behind B");
+        assert_eq!(ids(&q, "t"), ["b", "c"]);
+        claim
+    }
+
+    #[test]
+    fn failed_transmission_runs_before_messages_queued_after_it() {
+        let q = ThreadQueue::default();
+        let claim = transmitting_a_when_the_turn_ends(&q);
+        let released = q.release_claim(claim);
+        assert_eq!(released.dispatch_now.unwrap().id, "a");
+        assert_eq!(ids(&q, "t"), ["b", "c"]);
+        assert!(q.exit("t").map(|m| m.id) == Some("b".into()));
+        assert!(q.exit("t").map(|m| m.id) == Some("c".into()));
+        assert!(q.exit("t").is_none());
+        assert!(!q.is_busy("t"));
+    }
+
+    #[test]
+    fn successful_transmission_resumes_draining() {
+        let q = ThreadQueue::default();
+        let claim = transmitting_a_when_the_turn_ends(&q);
+        let confirmed = q.confirm_claim(claim).unwrap();
+        assert_eq!(confirmed.claim.messages[0].id, "a");
+        assert_eq!(confirmed.dispatch_now.unwrap().id, "b");
+        assert_eq!(ids(&q, "t"), ["c"]);
+        assert!(q.exit("t").map(|m| m.id) == Some("c".into()));
+        assert!(q.exit("t").is_none());
+        assert!(!q.is_busy("t"));
+    }
+
+    #[test]
+    fn transmission_hold_is_per_thread_and_ends_when_cleared() {
+        let q = ThreadQueue::default();
+        let claim = transmitting_a_when_the_turn_ends(&q);
+        assert_eq!(q.admit(msg("other", "u")).unwrap().id, "other", "other threads aren't held");
+        assert!(q.clear("t"));
+        assert!(!q.is_busy("t"));
+        assert!(q.confirm_claim(claim).is_none());
+        assert_eq!(q.admit(msg("d", "t")).unwrap().id, "d");
+    }
+
+    /// Review #181: `run-1` begins transmitting A, then ends and a replacement `run-2` enters
+    /// the thread before A settles; `run-2` must not claim B while A is unsettled.
+    fn transmitting_a_before_replacement_run(q: &ThreadQueue) -> u64 {
+        q.admit(msg("running", "t")).unwrap();
+        q.admit(msg("a", "t"));
+        let (claim_a, taken) = q
+            .claim_for_injection("t", "run-1", |_| Injection::Deliver)
+            .unwrap();
+        assert_eq!(taken[0].id, "a");
+        q.admit(msg("b", "t"));
+        assert!(q.begin_transmit(claim_a));
+        assert!(q.release_run_claims("run-1").is_empty());
+        assert!(q.exit("t").is_none(), "held by A's transmission");
+
+        q.enter("t");
+        assert!(
+            q.claim_for_injection("t", "run-2", |_| Injection::Deliver)
+                .is_none(),
+            "replacement run must not claim B while A is transmitting"
+        );
+        assert_eq!(ids(q, "t"), ["b"]);
+        claim_a
+    }
+
+    #[test]
+    fn replacement_run_cannot_claim_while_earlier_transmission_is_unsettled() {
+        // Other threads remain free to claim mid-turn messages while "t" is held, and failed
+        // settlement while run-2 is active restores A ahead of B.
+        let q = ThreadQueue::default();
+        let claim_a = transmitting_a_before_replacement_run(&q);
+        q.admit(msg("u-running", "u")).unwrap();
+        q.admit(msg("u-a", "u"));
+        let (u_claim, u_taken) = q
+            .claim_for_injection("u", "run-u", |_| Injection::Deliver)
+            .unwrap();
+        assert_eq!(u_taken[0].id, "u-a");
+        assert!(q.confirm_claim(u_claim).unwrap().dispatch_now.is_none());
+        assert!(q.exit("u").is_none());
+        assert!(!q.is_busy("u"));
+
+        let released = q.release_claim(claim_a);
+        assert!(released.dispatch_now.is_none(), "run-2 still holds the thread busy");
+        assert_eq!(ids(&q, "t"), ["a", "b"]);
+        let (claim_2, taken) = q
+            .claim_for_injection("t", "run-2", |_| Injection::Deliver)
+            .unwrap();
+        let taken_ids: Vec<_> = taken.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(taken_ids, ["a", "b"]);
+        assert!(q.confirm_claim(claim_2).unwrap().dispatch_now.is_none());
+        assert!(q.exit("t").is_none());
+        assert!(!q.is_busy("t"));
+
+        // Successful settlement while run-2 is active lets run-2 claim B afterward.
+        let q = ThreadQueue::default();
+        let claim_a = transmitting_a_before_replacement_run(&q);
+        let confirmed = q.confirm_claim(claim_a).unwrap();
+        assert!(confirmed.dispatch_now.is_none(), "run-2 still holds the thread busy");
+        assert_eq!(ids(&q, "t"), ["b"]);
+        let (claim_2, taken) = q
+            .claim_for_injection("t", "run-2", |_| Injection::Deliver)
+            .unwrap();
+        let taken_ids: Vec<_> = taken.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(taken_ids, ["b"]);
+        assert!(q.confirm_claim(claim_2).unwrap().dispatch_now.is_none());
+        assert!(q.exit("t").is_none());
+        assert!(!q.is_busy("t"));
+
+        // Replacement run exits before failed settlement: A is dispatched first, then B.
+        let q = ThreadQueue::default();
+        let claim_a = transmitting_a_before_replacement_run(&q);
+        assert!(q.exit("t").is_none(), "B still waits for A's transmission");
+        assert!(q.is_busy("t"));
+        assert_eq!(q.release_claim(claim_a).dispatch_now.unwrap().id, "a");
+        assert_eq!(ids(&q, "t"), ["b"]);
+        assert_eq!(q.exit("t").unwrap().id, "b");
+        assert!(q.exit("t").is_none());
+        assert!(!q.is_busy("t"));
+
+        // Replacement run exits before successful settlement: B resumes draining immediately.
+        let q = ThreadQueue::default();
+        let claim_a = transmitting_a_before_replacement_run(&q);
+        assert!(q.exit("t").is_none(), "B still waits for A's transmission");
+        assert!(q.is_busy("t"));
+        assert_eq!(q.confirm_claim(claim_a).unwrap().dispatch_now.unwrap().id, "b");
+        assert!(ids(&q, "t").is_empty());
+        assert!(q.exit("t").is_none());
+        assert!(!q.is_busy("t"));
+    }
+
+    #[test]
+    fn another_run_cannot_overtake_unconfirmed_same_role_claim() {
+        let q = ThreadQueue::default();
+        q.admit(msg("running", "t")).unwrap();
+        q.admit(msg("coder1", "t"));
+        let by_prefix = |p: &'static str| {
+            move |m: &QueuedMessage| {
+                if m.id.starts_with(p) { Injection::Deliver } else { Injection::Skip }
+            }
+        };
+        let (claim_1, taken) = q
+            .claim_for_injection("t", "run-1", by_prefix("coder"))
+            .unwrap();
+        assert_eq!(taken[0].id, "coder1");
+        q.admit(msg("coder2", "t"));
+        q.admit(msg("reviewer1", "t"));
+
+        // A second coder run cannot claim coder2 ahead of run-1's unconfirmed coder1.
+        assert!(
+            q.claim_for_injection("t", "run-2", by_prefix("coder"))
+                .is_none()
+        );
+        // An unrelated role's claim is still allowed before transmission starts.
+        let (rev_claim, rev_taken) = q
+            .claim_for_injection("t", "run-rev", by_prefix("reviewer"))
+            .unwrap();
+        assert_eq!(rev_taken[0].id, "reviewer1");
+        assert!(q.confirm_claim(rev_claim).unwrap().dispatch_now.is_none());
+
+        assert!(q.release_claim(claim_1).dispatch_now.is_none());
+        let (claim_2, taken_2) = q
+            .claim_for_injection("t", "run-2", by_prefix("coder"))
+            .unwrap();
+        let taken_ids: Vec<_> = taken_2.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(taken_ids, ["coder1", "coder2"]);
+        assert!(q.confirm_claim(claim_2).unwrap().dispatch_now.is_none());
+        assert!(q.exit("t").is_none());
+        assert!(!q.is_busy("t"));
+    }
+
+    #[test]
+    fn clear_also_drops_outstanding_claims() {
+        let q = ThreadQueue::default();
+        q.admit(msg("running", "t")).unwrap();
+        q.admit(msg("a", "t"));
+        let (claim, _) = q.claim_for_injection("t", "run", |_| Injection::Deliver).unwrap();
+        assert!(q.clear("t"));
+        assert!(!q.claim_is_live(claim), "a cleared claim must not be sent");
+        assert!(q.release_claim(claim).conversation_id.is_none());
+        assert!(q.release_run_claims("run").is_empty());
+        assert!(ids(&q, "t").is_empty(), "cleared messages must not come back");
+    }
+
+    #[test]
+    fn release_after_thread_went_idle_dispatches_immediately() {
+        let q = ThreadQueue::default();
+        q.admit(msg("running", "t")).unwrap();
+        q.admit(msg("a", "t"));
+        let (claim, _) = q.claim_for_injection("t", "run", |_| Injection::Deliver).unwrap();
+        assert_eq!(q.exit("t"), None, "nothing visible left to drain");
+        assert!(!q.is_busy("t"));
+        let r = q.release_claim(claim);
+        assert_eq!(r.dispatch_now.map(|m| m.id), Some("a".into()));
+        assert!(q.is_busy("t"), "busy for the message being dispatched");
+    }
+
+    #[test]
+    fn every_mutation_advances_the_revision() {
+        let q = ThreadQueue::default();
+        let r0 = q.snapshot().0;
+        q.admit(msg("a", "t"));
+        let r1 = q.list("t").0;
+        q.admit(msg("b", "t"));
+        let r2 = q.list("t").0;
+        q.update("b", "x".into());
+        let r3 = q.list("t").0;
+        q.set_deliver_mid_turn("b", false);
+        let r4 = q.list("t").0;
+        q.remove("b");
+        let r5 = q.list("t").0;
+        assert!(r0 < r1 && r1 < r2 && r2 < r3 && r3 < r4 && r4 < r5);
+    }
+}

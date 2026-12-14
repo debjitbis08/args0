@@ -8,6 +8,7 @@ export default defineConfig({
     solid(),
     VitePWA({
       registerType: "autoUpdate",
+      includeAssets: ["favicon.svg"],
       manifest: {
         name: "args[0] Workbench",
         short_name: "args[0]",
@@ -16,6 +17,14 @@ export default defineConfig({
         background_color: "#1e1e2e",
         display: "standalone",
         start_url: "/",
+        icons: [
+          {
+            src: "/favicon.svg",
+            sizes: "any",
+            type: "image/svg+xml",
+            purpose: "any",
+          },
+        ],
       },
       workbox: {
         globIgnores: ["**/codemirror-*.js", "**/KaTeX_*.ttf", "**/KaTeX_*.woff"],
