@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import ChecksStrip from "./ChecksStrip";
+import ServicesPanel from "./ServicesPanel";
 import {
   fetchChecksReadiness,
   readinessKey,
@@ -1200,6 +1201,9 @@ export default function ReviewConsole(props: {
                   onFixFailure={props.onFixFindings}
                   onNotice={props.onNotice}
                 />
+
+                {/* Managed app preview services ([[services]]) */}
+                <ServicesPanel slug={st().slug} onNotice={props.onNotice} />
 
                 {/* Dirty files & policy checklist */}
                 <Show when={st().files.length > 0}>

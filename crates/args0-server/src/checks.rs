@@ -702,6 +702,8 @@ async fn execute_check(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Checks must not inherit workbench credentials either (SEC-3).
+    crate::services::scrub_inherited_credentials(&mut cmd, state, &env);
     #[cfg(unix)]
     cmd.process_group(0);
 
@@ -986,5 +988,65 @@ mod tests {
         assert!(out[0].contains(&format!("{} lines not streamed", MAX_PENDING_LINES + 40)));
         assert_eq!(out.last().unwrap(), &format!("l{}", MAX_PENDING_LINES + 49));
         assert!(p.take(10).is_empty());
+    }
+
+    #[tokio::test]
+    async fn checks_never_inherit_workbench_credentials() {
+        use args0_acp::worktree::WorktreeManager;
+        use args0_core::config::ProjectConfig;
+        use args0_store::blobs::BlobStore;
+        use args0_store::db::Store;
+
+        struct Cleanup {
+            root: PathBuf,
+            vars: Vec<String>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for name in &self.vars {
+                    std::env::remove_var(name);
+                }
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("args0-chk-{}", Uuid::new_v4().simple()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        let wt = data.join("worktrees").join("thread-a");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: /dev/null\n").unwrap();
+
+        let cfg = ProjectConfig::default_for_project(&repo);
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo, cfg, store, blobs, worktrees);
+
+        let suffix = Uuid::new_v4().simple().to_string()[..8].to_ascii_uppercase();
+        let by_name = format!("ARGS0_TEST_CHECK_CUSTOM_TOKEN_ENV_{suffix}");
+        let by_value = format!("ARGS0_TEST_CHECK_UNRELATED_NAME_{suffix}");
+        let _cleanup = Cleanup {
+            root,
+            vars: vec![by_name.clone(), by_value.clone()],
+        };
+
+        std::env::set_var(&by_name, "custom-env-secret");
+        std::env::set_var(&by_value, state.api_token());
+        state.services.add_credential_env_names([by_name.clone()]);
+
+        let spec = CheckSpec::new(
+            "envdump",
+            format!("echo \"a=${{{by_name}:-unset}}\"; echo \"b=${{{by_value}:-unset}}\""),
+        );
+        let enqueued = enqueue_checks(&state, "thread-a", wt, vec![spec], "user").unwrap();
+        assert_eq!(enqueued.len(), 1);
+        let done = await_run(&state, &enqueued[0].run.id).await.unwrap();
+        assert_eq!(done.status, CheckStatus::Passed, "{}", done.output);
+        let lines: Vec<&str> = done.output.lines().collect();
+        assert!(lines.contains(&"a=unset"), "{lines:?}");
+        assert!(lines.contains(&"b=unset"), "{lines:?}");
+        assert!(!done.output.contains(state.api_token()));
     }
 }

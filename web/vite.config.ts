@@ -1,6 +1,7 @@
 import { defineConfig } from "vite";
 import solid from "vite-plugin-solid";
 import { VitePWA } from "vite-plugin-pwa";
+import { NAVIGATE_FALLBACK_DENYLIST } from "./src/utils/pwaNavigation";
 
 export default defineConfig({
   plugins: [
@@ -18,6 +19,9 @@ export default defineConfig({
       },
       workbox: {
         globIgnores: ["**/codemirror-*.js", "**/KaTeX_*.ttf", "**/KaTeX_*.woff"],
+        // Never answer these navigations with the cached app shell: previews belong to the
+        // separate preview origin (SEC-7) and API/WS paths must reach the server.
+        navigateFallbackDenylist: NAVIGATE_FALLBACK_DENYLIST,
       },
     }),
   ],

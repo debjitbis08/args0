@@ -79,31 +79,35 @@ impl CheckSpec {
 
     /// Returns the normalized worktree-relative cwd (or `None` for the worktree root).
     pub fn safe_cwd(&self) -> Result<Option<String>> {
-        let Some(raw) = self.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(None);
-        };
-        let mut parts = Vec::new();
-        for comp in Path::new(raw).components() {
-            match comp {
-                Component::Normal(p) => {
-                    let s = p.to_string_lossy();
-                    if s == ".git" {
-                        bail!("check `{}` cwd must not touch .git", self.name);
-                    }
-                    parts.push(s.into_owned());
+        normalize_worktree_cwd("check", &self.name, self.cwd.as_deref())
+    }
+}
+
+/// Normalizes a configured worktree-relative working directory, rejecting absolute paths,
+/// `..` components, and anything touching `.git`. Returns `None` for the worktree root.
+/// `kind`/`name` only label error messages (e.g. `check` / `cargo-test`).
+pub fn normalize_worktree_cwd(kind: &str, name: &str, raw: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let mut parts = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(p) => {
+                let s = p.to_string_lossy();
+                if s == ".git" {
+                    bail!("{kind} `{name}` cwd must not touch .git");
                 }
-                Component::CurDir => {}
-                _ => bail!(
-                    "check `{}` cwd `{raw}` must be a relative path inside the worktree",
-                    self.name
-                ),
+                parts.push(s.into_owned());
             }
+            Component::CurDir => {}
+            _ => bail!("{kind} `{name}` cwd `{raw}` must be a relative path inside the worktree"),
         }
-        if parts.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(parts.join("/")))
-        }
+    }
+    if parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parts.join("/")))
     }
 }
 

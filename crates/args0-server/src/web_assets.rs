@@ -77,7 +77,12 @@ pub async fn serve_embedded(method: Method, uri: Uri) -> Response {
     };
 
     let raw = uri.path().trim_start_matches('/');
-    if raw == "api" || raw.starts_with("api/") || raw == "ws" || raw.starts_with("ws/") {
+    if raw == "api"
+        || raw.starts_with("api/")
+        || raw == "ws"
+        || raw.starts_with("ws/")
+        || args0_server::http_security::is_preview_path(raw)
+    {
         return StatusCode::NOT_FOUND.into_response();
     }
 

@@ -1,4 +1,5 @@
 use crate::checks::{validate_checks, CheckSpec};
+use crate::services::{validate_services, ServiceSpec};
 use crate::models::{
     AcpProvider, DelegationPolicy, GitPolicy, McpTransport, Role, RoleClass, SessionMode,
     TokenUsage, VerdictSchema, WorkspaceProfile, WorktreeScope,
@@ -50,6 +51,9 @@ pub struct ProjectConfig {
     /// Deterministic verification commands (`[[checks]]`) runnable per worktree.
     #[serde(default)]
     pub checks: Vec<CheckSpec>,
+    /// Long-running preview services (`[[services]]`) supervised per worktree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ServiceSpec>,
     /// Optional per-role override of `AcpConfig::auto_approve_permissions`.
     #[serde(default)]
     pub runners: Vec<RunnerNodeConfig>,
@@ -923,6 +927,7 @@ impl ProjectConfig {
             delegation: DelegationConfig::default(),
             mcp: McpBridgeConfig::default(),
             checks: Vec::new(),
+            services: Vec::new(),
             runners: Vec::new(),
             roles: default_roles(),
         }
@@ -983,6 +988,8 @@ impl ProjectConfig {
             .with_context(|| format!("failed parsing {}", cfg_path.display()))?;
         validate_checks(&parsed.checks)
             .with_context(|| format!("invalid [[checks]] in {}", cfg_path.display()))?;
+        validate_services(&parsed.services)
+            .with_context(|| format!("invalid [[services]] in {}", cfg_path.display()))?;
         Ok(parsed)
     }
 
@@ -1001,6 +1008,14 @@ impl ProjectConfig {
             .iter()
             .find(|c| c.name == wanted)
             .or_else(|| self.checks.iter().find(|c| c.name.eq_ignore_ascii_case(wanted)))
+    }
+
+    pub fn find_service(&self, name: &str) -> Option<&ServiceSpec> {
+        let wanted = name.trim();
+        self.services
+            .iter()
+            .find(|s| s.name == wanted)
+            .or_else(|| self.services.iter().find(|s| s.name.eq_ignore_ascii_case(wanted)))
     }
 
     pub fn effective_verify_role(&self) -> String {
@@ -1052,21 +1067,68 @@ fn args0_data_base() -> PathBuf {
 /// `~/.local/share/args0/projects/<name>-<short_sha256>/`
 /// Keeps multi-year SQLite state and blobs completely outside the Git repo.
 pub fn external_data_dir(project_root: &Path) -> PathBuf {
+    let (name, short_hash) = project_key_parts(project_root);
+    args0_data_base()
+        .join("projects")
+        .join(format!("{name}-{short_hash}"))
+}
+
+/// `(directory name, 12-hex sha256 of the canonical path)` identifying a project.
+fn project_key_parts(project_root: &Path) -> (String, String) {
     let canonical = project_root
         .canonicalize()
         .unwrap_or_else(|_| project_root.to_path_buf());
     let mut hasher = Sha256::new();
     hasher.update(canonical.to_string_lossy().as_bytes());
     let digest = hex::encode(hasher.finalize());
-    let short_hash = &digest[..12];
     let name = canonical
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("project");
+        .unwrap_or("project")
+        .to_string();
+    (name, digest[..12].to_string())
+}
 
-    args0_data_base()
-        .join("projects")
-        .join(format!("{name}-{short_hash}"))
+/// Maximum length of the human-readable prefix of a [`project_id`].
+const PROJECT_ID_NAME_MAX: usize = 48;
+
+/// Deterministic, URL-safe project identifier: `<sanitized_name>-<12-hex-sha256>`.
+///
+/// Uses the same name + canonical-path hash as [`external_data_dir`], so for any project whose
+/// directory name is already URL-safe (`[A-Za-z0-9._-]`) the id equals the data-directory key.
+/// Other characters are replaced with `-`, keeping the id safe as a single URL path segment
+/// (e.g. `/preview/{project_id}/...`) for a future multi-project daemon.
+pub fn project_id(project_root: &Path) -> String {
+    let (name, short_hash) = project_key_parts(project_root);
+    let mut clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(PROJECT_ID_NAME_MAX)
+        .collect();
+    // A leading dot would make `.`/`..`-like or hidden-looking segments; trim them.
+    while clean.starts_with('.') {
+        clean.remove(0);
+    }
+    if clean.is_empty() {
+        clean.push_str("project");
+    }
+    format!("{clean}-{short_hash}")
+}
+
+/// True when `raw` is shaped like a [`project_id`] (a single URL-safe path segment).
+pub fn is_valid_project_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= PROJECT_ID_NAME_MAX + 13
+        && !raw.starts_with('.')
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// Returns the shared global directory for installed ACP Registry agents:
@@ -1490,5 +1552,64 @@ worktree_scope = "thread"
         assert!(!verify_api_token("secret-token", None));
         assert!(!verify_api_token("", Some("")));
         assert!(!verify_api_token("   ", Some("anything")));
+    }
+
+    #[test]
+    fn project_id_is_deterministic_url_safe_and_matches_data_dir_key() {
+        let base = std::env::temp_dir().join(format!("args0-pid-{}", uuid::Uuid::new_v4()));
+        let plain = base.join("my-repo_1.x");
+        let weird = base.join("My Repo (copy)");
+        let dotted = base.join(".hidden");
+        for p in [&plain, &weird, &dotted] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let id = project_id(&plain);
+        assert_eq!(id, project_id(&plain));
+        assert!(is_valid_project_id(&id));
+        let dir_key = external_data_dir(&plain)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(id, dir_key);
+        let (prefix, hash) = id.rsplit_once('-').unwrap();
+        assert_eq!(prefix, "my-repo_1.x");
+        assert_eq!(hash.len(), 12);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let weird_id = project_id(&weird);
+        assert!(weird_id.starts_with("My-Repo--copy--"));
+        assert!(is_valid_project_id(&weird_id));
+        assert_ne!(weird_id, id);
+        let dotted_id = project_id(&dotted);
+        assert!(dotted_id.starts_with("hidden-"));
+        assert!(is_valid_project_id(&dotted_id));
+        for bad in ["", "..", "../x", "a/b", "a b", ".x"] {
+            assert!(!is_valid_project_id(bad), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn services_table_roundtrips_and_is_validated_on_load() {
+        let root = std::env::temp_dir().join(format!("args0-svc-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = ProjectConfig::default_for_project(&root);
+        let raw_empty = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!raw_empty.contains("services"));
+        let mut web = ServiceSpec::new("web", "pnpm dev --port $PORT");
+        web.cwd = Some("web".into());
+        cfg.services = vec![web];
+        cfg.save(&root).unwrap();
+        let loaded = ProjectConfig::load_or_default(&root).unwrap();
+        assert_eq!(loaded.services, cfg.services);
+        assert!(loaded.find_service("WEB").is_some());
+
+        let path = root.join(".args0/config.toml");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{raw}\n[[services]]\nname = \"all\"\ncmd = \"x\"\n")).unwrap();
+        let err = ProjectConfig::load_or_default(&root).unwrap_err();
+        assert!(format!("{err:#}").contains("[[services]]"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

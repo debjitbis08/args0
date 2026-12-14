@@ -1193,6 +1193,94 @@ export interface CheckUpdatedEvent {
   run: CheckRun;
 }
 
+// ---------------------------------------------------------------------------
+// M8: Managed app preview services ([[services]])
+// ---------------------------------------------------------------------------
+
+export interface ServiceSpec {
+  name: string;
+  cmd: string;
+  description?: string | null;
+  cwd?: string | null;
+  env?: Record<string, string>;
+  health_path?: string | null;
+  ready_timeout_secs?: number | null;
+  auto_start?: boolean;
+}
+
+export type ServiceStatus = "starting" | "ready" | "failed" | "stopped";
+
+export interface ServiceInstanceView {
+  project_id: string;
+  worktree: string;
+  name: string;
+  instance_id: string;
+  status: ServiceStatus;
+  cmd: string;
+  pid?: number | null;
+  local_port?: number | null;
+  /** Origin of the isolated preview listener (null when previews are disabled). */
+  preview_origin?: string | null;
+  preview_path: string;
+  /** Server-built preview URL; the only URL the UI may open. */
+  preview_url?: string | null;
+  health: string;
+  started_at: number;
+  ready_at?: number | null;
+  stopped_at?: number | null;
+  exit_code?: number | null;
+  error?: string | null;
+  triggered_by: string;
+}
+
+export interface ServiceView {
+  spec: ServiceSpec;
+  instance?: ServiceInstanceView | null;
+}
+
+export interface WorktreeServicesView {
+  project_id: string;
+  worktree: string;
+  preview_enabled: boolean;
+  preview_origin?: string | null;
+  services: ServiceView[];
+}
+
+export interface ServicesConfig {
+  project_id: string;
+  preview_enabled: boolean;
+  preview_origin?: string | null;
+  services: ServiceSpec[];
+  active: ServiceInstanceView[];
+}
+
+export interface ServiceLogChunk {
+  project_id: string;
+  worktree: string;
+  name: string;
+  instance_id?: string | null;
+  first_seq: number;
+  next_seq: number;
+  truncated: boolean;
+  lines: string[];
+}
+
+export interface ServiceUpdatedEvent {
+  type: "service_updated";
+  project_id: string;
+  instance: ServiceInstanceView;
+}
+
+export interface ServiceLogEvent {
+  type: "service_log";
+  project_id: string;
+  worktree: string;
+  name: string;
+  instance_id: string;
+  next_seq: number;
+  lines: string[];
+}
+
 export type DiffLineSide = "old" | "new";
 
 export interface ReviewComment {

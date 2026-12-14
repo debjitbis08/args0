@@ -572,81 +572,38 @@ enum ClientEvent {
 const X_ARGS0_TOKEN_HEADER: HeaderName = HeaderName::from_static("x-args0-token");
 
 fn parse_authority(raw: &str, default_port: u16) -> Option<(String, u16)> {
-    let authority = raw.trim();
-    if authority.is_empty()
-        || authority.chars().any(char::is_whitespace)
-        || authority.contains('/')
-        || authority.contains('?')
-        || authority.contains('#')
-        || authority.contains('@')
-    {
-        return None;
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let (host, after) = rest.split_once(']')?;
-        if host.is_empty() {
-            return None;
-        }
-        let port = if after.is_empty() {
-            default_port
-        } else {
-            let port_str = after.strip_prefix(':')?;
-            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let parsed: u16 = port_str.parse().ok()?;
-            if parsed == 0 {
-                return None;
-            }
-            parsed
-        };
-        return Some((format!("[{}]", host.to_ascii_lowercase()), port));
-    }
-
-    let (host, port) = match authority.split_once(':') {
-        Some((h, port_str)) => {
-            if h.is_empty()
-                || port_str.is_empty()
-                || port_str.contains(':')
-                || !port_str.bytes().all(|b| b.is_ascii_digit())
-            {
-                return None;
-            }
-            let parsed: u16 = port_str.parse().ok()?;
-            if parsed == 0 {
-                return None;
-            }
-            (h, parsed)
-        }
-        None => (authority, default_port),
-    };
-    if host.is_empty() {
-        return None;
-    }
-    Some((host.to_ascii_lowercase(), port))
+    args0_server::http_security::parse_http_authority(raw, default_port)
 }
 
 fn parse_origin(raw: &str) -> Option<(String, String, u16)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
-        return None;
-    }
-    let (scheme_raw, authority) = trimmed.split_once("://")?;
-    let scheme = scheme_raw.to_ascii_lowercase();
-    let default_port = match scheme.as_str() {
-        "http" => 80,
-        "https" => 443,
-        _ => return None,
-    };
-    let (host, port) = parse_authority(authority, default_port)?;
-    Some((scheme, host, port))
+    args0_server::http_security::parse_http_origin(raw).map(|o| (o.scheme, o.host, o.port))
+}
+
+/// True when two origins are the same scheme/host/port (browser-canonicalized).
+pub(crate) fn origins_equivalent(a: &str, b: &str) -> bool {
+    args0_server::http_security::origins_equivalent(a, b)
+}
+
+/// Effective port of an origin (default ports applied), if it parses.
+pub(crate) fn origin_port(raw: &str) -> Option<u16> {
+    args0_server::http_security::origin_port(raw)
+}
+
+/// Canonical `scheme://host[:port]` representation of a configured HTTP(S) origin.
+pub(crate) fn canonical_origin(raw: &str) -> Option<String> {
+    args0_server::http_security::canonical_http_origin(raw)
+}
+
+/// True for a bare `http(s)://host[:port]` origin (no path, query, fragment or userinfo).
+#[cfg(test)]
+pub(crate) fn is_plain_http_origin(raw: &str) -> bool {
+    args0_server::http_security::parse_http_origin(raw).is_some()
 }
 
 fn origin_matches_allowed(origin_raw: &str, allowed: &[String]) -> Option<String> {
-    let parsed_origin = parse_origin(origin_raw)?;
+    let parsed_origin = args0_server::http_security::parse_http_origin(origin_raw)?;
     for entry in allowed {
-        let candidate = entry.trim().trim_end_matches('/');
-        if let Some(parsed_allowed) = parse_origin(candidate) {
+        if let Some(parsed_allowed) = args0_server::http_security::parse_http_origin_config(entry) {
             if parsed_allowed == parsed_origin {
                 return Some(origin_raw.trim().to_string());
             }
@@ -820,6 +777,38 @@ pub fn router(state: AppState) -> Router {
             require_api_auth,
         ));
 
+    // M8: managed preview services. Control plane only — the preview proxy itself is served
+    // exclusively on the separate preview listener (SEC-7), never on this router.
+    let services_router = Router::new()
+        .route(
+            "/api/services",
+            get(get_services_config_api).put(update_services_config_api),
+        )
+        .route(
+            "/api/worktrees/{slug}/services",
+            get(get_worktree_services_api),
+        )
+        .route(
+            "/api/worktrees/{slug}/services/{name}/start",
+            post(start_worktree_service_api),
+        )
+        .route(
+            "/api/worktrees/{slug}/services/{name}/stop",
+            post(stop_worktree_service_api),
+        )
+        .route(
+            "/api/worktrees/{slug}/services/{name}/restart",
+            post(restart_worktree_service_api),
+        )
+        .route(
+            "/api/worktrees/{slug}/services/{name}/logs",
+            get(worktree_service_logs_api),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_api_auth,
+        ));
+
     Router::new()
         .route("/api/health", get(health))
         .route(
@@ -951,6 +940,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/ws", get(ws_handler))
         .merge(checks_router)
+        .merge(services_router)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             enforce_trusted_origin,
@@ -1980,8 +1970,10 @@ async fn delete_conversation_api(
                                 .store
                                 .delete_agent_sessions_for_worktree_path(&wt_path.to_string_lossy());
                         }
-                        let _closing = crate::checks::forget_worktree(&state, &thread_slug).await;
-                        if state.worktrees.remove_worktree(&thread_slug, true).await.is_ok() {
+                        let closing = crate::services::close_worktree(&state, &thread_slug).await;
+                        if closing.ready_for_removal(&thread_slug)
+                            && state.worktrees.remove_worktree(&thread_slug, true).await.is_ok()
+                        {
                             state.broadcast_json(&serde_json::json!({
                                 "type": "worktrees_updated",
                             }));
@@ -2703,8 +2695,9 @@ async fn promote_worktree_api(
                         .store
                         .delete_agent_sessions_for_worktree_path(&wt_path.to_string_lossy());
                 }
-                let _closing = crate::checks::forget_worktree(&state, &slug).await;
-                if state
+                let closing = crate::services::close_worktree(&state, &slug).await;
+                if closing.ready_for_removal(&slug)
+                    && state
                     .worktrees
                     .remove_worktree(&slug, req.delete_branch)
                     .await
@@ -2918,7 +2911,14 @@ async fn delete_worktree_api(
             .store
             .delete_agent_sessions_for_worktree_path(&wt_path.to_string_lossy());
     }
-    let _closing = crate::checks::forget_worktree(&state, &slug).await;
+    let closing = crate::services::close_worktree(&state, &slug).await;
+    if let Err(err) = closing.services_stopped() {
+        return (
+            StatusCode::CONFLICT,
+            format!("CONFLICT: worktree `{slug}` was not removed because its services could not be stopped: {err}"),
+        )
+            .into_response();
+    }
     match state
         .worktrees
         .remove_worktree(&slug, query.delete_branch)
@@ -3014,7 +3014,11 @@ impl<'de> Deserialize<'de> for EventTypeEnvelope {
     }
 }
 
-fn is_protected_check_event(raw: &str) -> bool {
+/// Event-type prefixes only delivered to WebSocket clients that proved the API token
+/// (checks expose command output; services expose logs, ports and preview URLs).
+const PROTECTED_EVENT_PREFIXES: &[&str] = &["check_", "checks_", "service_", "services_"];
+
+fn is_protected_event(raw: &str) -> bool {
     let Ok(envelope) = serde_json::from_str::<EventTypeEnvelope>(raw) else {
         // Fail closed on non-JSON, non-object, duplicate `type`, missing `type`,
         // null `type`, or non-string `type` payloads.
@@ -3024,12 +3028,36 @@ fn is_protected_check_event(raw: &str) -> bool {
     if event_type.is_empty() || event_type.trim() != event_type {
         return true;
     }
-    event_type
-        .get(..6)
-        .is_some_and(|p| p.eq_ignore_ascii_case("check_"))
-        || event_type
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("checks_"))
+    PROTECTED_EVENT_PREFIXES.iter().any(|prefix| {
+        event_type
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    })
+}
+
+/// Snapshot fields only sent to authenticated WebSocket clients.
+fn protected_snapshot_fields(state: &AppState) -> serde_json::Map<String, Value> {
+    let cfg = state.config_snapshot();
+    let mut out = serde_json::Map::new();
+    out.insert("checks_config".into(), serde_json::json!(cfg.checks));
+    out.insert(
+        "active_checks".into(),
+        serde_json::json!(state.checks.active_runs(None)),
+    );
+    out.insert("services_config".into(), serde_json::json!(cfg.services));
+    out.insert(
+        "active_services".into(),
+        serde_json::json!(state.services.instances(None, true)),
+    );
+    out.insert(
+        "services_project_id".into(),
+        Value::String(state.services.project_id().to_string()),
+    );
+    out.insert(
+        "preview_origin".into(),
+        serde_json::json!(state.services.preview_origin()),
+    );
+    out
 }
 
 pub(crate) fn build_sync_pending_event(state: &AppState, checks_authorized: bool) -> Value {
@@ -3045,6 +3073,10 @@ pub(crate) fn build_sync_pending_event(state: &AppState, checks_authorized: bool
             obj.insert(
                 "active_checks".to_string(),
                 serde_json::json!(state.checks.active_runs(None)),
+            );
+            obj.insert(
+                "active_services".to_string(),
+                serde_json::json!(state.services.instances(None, true)),
             );
         }
     }
@@ -3125,11 +3157,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, mut checks_author
     });
     if checks_authorized {
         if let Some(obj) = snapshot.as_object_mut() {
-            obj.insert("checks_config".to_string(), serde_json::json!(cfg.checks));
-            obj.insert(
-                "active_checks".to_string(),
-                serde_json::json!(state.checks.active_runs(None)),
-            );
+            obj.extend(protected_snapshot_fields(&state));
         }
     }
     if socket
@@ -3145,7 +3173,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, mut checks_author
             recv = rx.recv() => {
                 match recv {
                     Ok(broadcast_msg) => {
-                        if !checks_authorized && is_protected_check_event(&broadcast_msg) {
+                        if !checks_authorized && is_protected_event(&broadcast_msg) {
                             continue;
                         }
                         if socket.send(WsMessage::Text(broadcast_msg.into())).await.is_err() {
@@ -3178,13 +3206,14 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, mut checks_author
                                 );
                                 checks_authorized = ok;
                                 let reply = if ok {
-                                    let cfg = state.config_snapshot();
-                                    serde_json::json!({
+                                    let mut reply = serde_json::json!({
                                         "type": "checks_auth",
                                         "authorized": true,
-                                        "checks_config": cfg.checks,
-                                        "active_checks": state.checks.active_runs(None),
-                                    })
+                                    });
+                                    if let Some(obj) = reply.as_object_mut() {
+                                        obj.extend(protected_snapshot_fields(&state));
+                                    }
+                                    reply
                                 } else {
                                     serde_json::json!({
                                         "type": "checks_auth",
@@ -5577,6 +5606,189 @@ async fn cancel_check_run_api(
     }
 }
 
+// ---------------------------------------------------------------------------
+// M8: Managed preview services (`[[services]]`)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct ServicesConfigUpdate {
+    services: Vec<args0_core::services::ServiceSpec>,
+}
+
+#[derive(Serialize)]
+struct ServicesConfigResponse {
+    project_id: String,
+    preview_enabled: bool,
+    preview_origin: Option<String>,
+    services: Vec<args0_core::services::ServiceSpec>,
+    active: Vec<args0_core::services::ServiceInstanceView>,
+}
+
+#[derive(Deserialize, Default)]
+struct ServiceLogsQuery {
+    #[serde(default)]
+    since: Option<u64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Default number of log lines returned when no `limit` is given.
+const DEFAULT_SERVICE_LOG_LINES: usize = 500;
+
+fn services_config_response(state: &AppState) -> ServicesConfigResponse {
+    let preview_origin = state.services.preview_origin();
+    ServicesConfigResponse {
+        project_id: state.services.project_id().to_string(),
+        preview_enabled: preview_origin.is_some(),
+        preview_origin,
+        services: state.config_snapshot().services,
+        active: state.services.instances(None, true),
+    }
+}
+
+async fn get_services_config_api(State(state): State<AppState>) -> Json<ServicesConfigResponse> {
+    Json(services_config_response(&state))
+}
+
+async fn update_services_config_api(
+    State(state): State<AppState>,
+    Json(req): Json<ServicesConfigUpdate>,
+) -> impl IntoResponse {
+    if let Err(err) = args0_core::services::validate_services(&req.services) {
+        return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+    }
+    // Persist first and publish in memory only on success (same contract as `[[checks]]`).
+    {
+        let mut guard = state.config.write().unwrap();
+        let mut next = guard.clone();
+        next.services = req.services;
+        if let Err(err) = next.save(&state.project_root) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed saving config.toml: {err}"),
+            )
+                .into_response();
+        }
+        *guard = next;
+    }
+    crate::services::stop_unconfigured(&state);
+    let resp = services_config_response(&state);
+    state.broadcast_json(&serde_json::json!({
+        "type": "services_config_updated",
+        "project_id": resp.project_id,
+        "services": resp.services,
+    }));
+    Json(resp).into_response()
+}
+
+async fn get_worktree_services_api(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> impl IntoResponse {
+    let slug = slug.trim().to_string();
+    if let Err(err) = state.worktrees.resolve_worktree_path(&slug) {
+        return worktree_lookup_error(err);
+    }
+    Json(crate::services::worktree_services_view(&state, &slug)).into_response()
+}
+
+fn resolve_service_request(
+    state: &AppState,
+    slug: &str,
+    name: &str,
+) -> Result<(PathBuf, args0_core::services::ServiceSpec), Response> {
+    let wt_path = state
+        .worktrees
+        .resolve_worktree_path(slug)
+        .map_err(worktree_lookup_error)?;
+    let cfg = state.config_snapshot();
+    let spec = cfg.find_service(name).cloned().ok_or_else(|| {
+        let known: Vec<&str> = cfg.services.iter().map(|s| s.name.as_str()).collect();
+        (
+            StatusCode::NOT_FOUND,
+            if known.is_empty() {
+                "no [[services]] are configured in .args0/config.toml".to_string()
+            } else {
+                format!("unknown service `{name}` (configured: {})", known.join(", "))
+            },
+        )
+            .into_response()
+    })?;
+    Ok((wt_path, spec))
+}
+
+async fn start_worktree_service_api(
+    State(state): State<AppState>,
+    Path((slug, name)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let slug = slug.trim().to_string();
+    let (wt_path, spec) = match resolve_service_request(&state, &slug, &name) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match crate::services::start_service(&state, &slug, wt_path, &spec, "user") {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => (StatusCode::CONFLICT, err.to_string()).into_response(),
+    }
+}
+
+async fn stop_worktree_service_api(
+    State(state): State<AppState>,
+    Path((slug, name)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let slug = slug.trim().to_string();
+    let canonical = state
+        .config_snapshot()
+        .find_service(&name)
+        .map(|s| s.name.clone())
+        .unwrap_or(name);
+    match crate::services::stop_service(&state, &slug, &canonical).await {
+        Some(view) => Json(view).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            format!("service `{canonical}` is not running in worktree `{slug}`"),
+        )
+            .into_response(),
+    }
+}
+
+async fn restart_worktree_service_api(
+    State(state): State<AppState>,
+    Path((slug, name)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let slug = slug.trim().to_string();
+    let (wt_path, spec) = match resolve_service_request(&state, &slug, &name) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match crate::services::restart_service(&state, &slug, wt_path, &spec.name, "user").await {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => (StatusCode::CONFLICT, err.to_string()).into_response(),
+    }
+}
+
+async fn worktree_service_logs_api(
+    State(state): State<AppState>,
+    Path((slug, name)): Path<(String, String)>,
+    Query(query): Query<ServiceLogsQuery>,
+) -> impl IntoResponse {
+    let slug = slug.trim().to_string();
+    let canonical = state
+        .config_snapshot()
+        .find_service(&name)
+        .map(|s| s.name.clone())
+        .unwrap_or(name);
+    let limit = query.limit.unwrap_or(DEFAULT_SERVICE_LOG_LINES);
+    match state.services.logs(&slug, &canonical, query.since, limit) {
+        Some(chunk) => Json(chunk).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            format!("service `{canonical}` has not been started in worktree `{slug}`"),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5617,38 +5829,66 @@ mod tests {
 
         headers.insert(header::HOST, HeaderValue::from_static("[::1]:7420"));
         assert!(origin_is_same_host("http://[::1]:7420", &headers));
+        assert!(origin_is_same_host("http://[0:0:0:0:0:0:0:1]:7420", &headers));
+        headers.insert(
+            header::HOST,
+            HeaderValue::from_static("[0:0:0:0:0:0:0:1]:7420"),
+        );
+        assert!(origin_is_same_host("http://[::1]:7420", &headers));
+        headers.insert(header::HOST, HeaderValue::from_static("127.1:7420"));
+        assert!(origin_is_same_host("http://127.0.0.1:7420", &headers));
 
-        let allowed = vec!["https://trusted.example:8443/".to_string()];
+        let allowed = vec![
+            "https://trusted.example:8443/".to_string(),
+            "http://[0:0:0:0:0:0:0:1]:8443".to_string(),
+            "http://127.1:8080".to_string(),
+        ];
         assert_eq!(
             origin_matches_allowed("https://TRUSTED.example:8443", &allowed).as_deref(),
             Some("https://TRUSTED.example:8443")
         );
+        assert_eq!(
+            origin_matches_allowed("http://[::1]:8443", &allowed).as_deref(),
+            Some("http://[::1]:8443")
+        );
+        assert_eq!(
+            origin_matches_allowed("http://127.0.0.1:8080", &allowed).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
         assert!(origin_matches_allowed("http://trusted.example:8443", &allowed).is_none());
         assert!(origin_matches_allowed("https://trusted.example", &allowed).is_none());
+        assert!(is_plain_http_origin("http://[::1]:7420"));
+        assert!(!is_plain_http_origin("http://[::1]:7420/"));
     }
 
     #[test]
     fn protected_check_event_classification() {
-        assert!(is_protected_check_event(r#"{"type":"check_log","lines":["hi"]}"#));
-        assert!(is_protected_check_event(r#"{"type":"check_updated","run":{}}"#));
-        assert!(is_protected_check_event(r#"{"type":"checks_config_updated","checks":[]}"#));
-        assert!(is_protected_check_event(r#"{"type":"CHECK_LOG","lines":["hi"]}"#));
-        assert!(is_protected_check_event(r#"{"type":"\u0063heck_log"}"#));
-        assert!(is_protected_check_event("not json"));
-        assert!(is_protected_check_event("[]"));
-        assert!(is_protected_check_event(r#"["message"]"#));
-        assert!(is_protected_check_event(r#"["worktrees_updated"]"#));
-        assert!(is_protected_check_event(r#""message""#));
-        assert!(is_protected_check_event(r#"{"active_checks":[]}"#));
-        assert!(is_protected_check_event(r#"{"type":null,"lines":["sample"]}"#));
-        assert!(is_protected_check_event(r#"{"type":"","lines":["sample"]}"#));
-        assert!(is_protected_check_event(r#"{"type":"   "}"#));
-        assert!(is_protected_check_event(r#"{"type":" message"}"#));
-        assert!(is_protected_check_event(r#"{"type":123}"#));
-        assert!(is_protected_check_event(r#"{"type":"check_log","type":"message"}"#));
-        assert!(is_protected_check_event(r#"{"\u0074ype":"check_log","type":"message"}"#));
-        assert!(!is_protected_check_event(r#"{"type":"message","message":{}}"#));
-        assert!(!is_protected_check_event(r#"{"type":"worktrees_updated"}"#));
-        assert!(!is_protected_check_event(r#"{"type":"run_delta","text":"ok"}"#));
+        assert!(is_protected_event(r#"{"type":"check_log","lines":["hi"]}"#));
+        assert!(is_protected_event(r#"{"type":"check_updated","run":{}}"#));
+        assert!(is_protected_event(r#"{"type":"checks_config_updated","checks":[]}"#));
+        assert!(is_protected_event(r#"{"type":"service_updated","instance":{}}"#));
+        assert!(is_protected_event(r#"{"type":"service_log","lines":["hi"]}"#));
+        assert!(is_protected_event(r#"{"type":"services_config_updated","services":[]}"#));
+        assert!(is_protected_event(r#"{"type":"SERVICE_LOG","lines":["hi"]}"#));
+        assert!(is_protected_event(r#"{"type":"\u0073ervice_log"}"#));
+        assert!(!is_protected_event(r#"{"type":"serviced"}"#));
+        assert!(is_protected_event(r#"{"type":"CHECK_LOG","lines":["hi"]}"#));
+        assert!(is_protected_event(r#"{"type":"\u0063heck_log"}"#));
+        assert!(is_protected_event("not json"));
+        assert!(is_protected_event("[]"));
+        assert!(is_protected_event(r#"["message"]"#));
+        assert!(is_protected_event(r#"["worktrees_updated"]"#));
+        assert!(is_protected_event(r#""message""#));
+        assert!(is_protected_event(r#"{"active_checks":[]}"#));
+        assert!(is_protected_event(r#"{"type":null,"lines":["sample"]}"#));
+        assert!(is_protected_event(r#"{"type":"","lines":["sample"]}"#));
+        assert!(is_protected_event(r#"{"type":"   "}"#));
+        assert!(is_protected_event(r#"{"type":" message"}"#));
+        assert!(is_protected_event(r#"{"type":123}"#));
+        assert!(is_protected_event(r#"{"type":"check_log","type":"message"}"#));
+        assert!(is_protected_event(r#"{"\u0074ype":"check_log","type":"message"}"#));
+        assert!(!is_protected_event(r#"{"type":"message","message":{}}"#));
+        assert!(!is_protected_event(r#"{"type":"worktrees_updated"}"#));
+        assert!(!is_protected_event(r#"{"type":"run_delta","text":"ok"}"#));
     }
 }

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "args0_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "args0"
 path = "src/main.rs"
@@ -17,6 +21,9 @@ args0-store.workspace = true
 axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

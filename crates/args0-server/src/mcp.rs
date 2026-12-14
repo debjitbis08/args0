@@ -264,11 +264,14 @@ async fn handle_mcp_http(
                 session.kernel_enabled,
                 session.artifacts_enabled,
             );
-            if hub
-                .upgrade_hub_state()
-                .is_some_and(|st| !st.config_snapshot().checks.is_empty())
-            {
-                tools.extend(check_tool_specs());
+            if let Some(st) = hub.upgrade_hub_state() {
+                let cfg = st.config_snapshot();
+                if !cfg.checks.is_empty() {
+                    tools.extend(check_tool_specs());
+                }
+                if !cfg.services.is_empty() {
+                    tools.extend(service_tool_specs());
+                }
             }
             jsonrpc_ok(req_id, json!({ "tools": tools }))
         }
@@ -403,6 +406,8 @@ pub fn is_tool_allowed_for_role(
         "ask_user" => true,
         // Availability additionally depends on hub `[[checks]]` config (see `hub_has_checks`).
         "check_list" | "check_run" => true,
+        // Availability additionally depends on hub `[[services]]` config.
+        "service_status" | "service_logs" => true,
         "delegate_to_role" => role.can_delegate,
         _ => false,
     }
@@ -661,6 +666,52 @@ pub fn check_tool_specs() -> Vec<Value> {
             }
         }),
     ]
+}
+
+/// MCP tool definitions for `[[services]]` (listed only when services are configured).
+/// Read-only: agents can inspect services in their worktree but never start/stop them.
+pub fn service_tool_specs() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "service_status",
+            "description": "List the project's configured app preview services ([[services]]) and their status (starting/ready/failed/stopped) in this turn's worktree.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "service_logs",
+            "description": "Return a bounded tail of a running or recently stopped service's combined stdout/stderr (ANSI-stripped) in this turn's worktree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Service name from service_status" },
+                    "lines": {
+                        "type": "integer",
+                        "description": "Number of trailing lines (default 100, max 400)"
+                    }
+                },
+                "required": ["name"]
+            }
+        }),
+    ]
+}
+
+/// Default / maximum log lines returned to agents, plus a byte cap on the joined tail.
+const SERVICE_LOG_DEFAULT_LINES: usize = 100;
+const SERVICE_LOG_MAX_LINES: usize = 400;
+const SERVICE_LOG_MAX_BYTES: usize = 8_000;
+
+fn compact_service_instance(v: &args0_core::services::ServiceInstanceView) -> Value {
+    json!({
+        "status": v.status,
+        "local_port": v.local_port,
+        "preview_url": v.preview_url,
+        "health": v.health,
+        "started_at": v.started_at,
+        "ready_at": v.ready_at,
+        "stopped_at": v.stopped_at,
+        "exit_code": v.exit_code,
+        "error": v.error,
+    })
 }
 
 const CHECK_TAIL_FAILED_BYTES: usize = 6_000;
@@ -1497,6 +1548,72 @@ pub fn execute_hub_tool<'a>(
                 "all_passed": all_passed,
                 "results": results.iter().map(compact_check_run).collect::<Vec<_>>(),
                 "summary": view.summary,
+            }))
+        }
+        "service_status" | "service_logs" => {
+            if remote_node.is_some() {
+                return Err(format!(
+                    "`{tool_name}` is not available for turns on remote runner `{}`; services execute on the hub",
+                    turn.target_node
+                ));
+            }
+            let cfg = state.config_snapshot();
+            if cfg.services.is_empty() {
+                return Err("no [[services]] are configured in .args0/config.toml".into());
+            }
+            if tool_name == "service_status" {
+                let view = crate::services::worktree_services_view(state, &turn.worktree_slug);
+                let services: Vec<Value> = view
+                    .services
+                    .iter()
+                    .map(|sv| {
+                        json!({
+                            "name": sv.spec.name,
+                            "cmd": sv.spec.cmd,
+                            "description": sv.spec.description,
+                            "instance": sv.instance.as_ref().map(compact_service_instance),
+                        })
+                    })
+                    .collect();
+                return Ok(json!({
+                    "worktree": view.worktree,
+                    "preview_enabled": view.preview_enabled,
+                    "services": services,
+                }));
+            }
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "service_logs requires `name`".to_string())?;
+            let spec = cfg
+                .find_service(name)
+                .ok_or_else(|| format!("unknown service `{name}`"))?;
+            let lines = args
+                .get("lines")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(SERVICE_LOG_DEFAULT_LINES)
+                .clamp(1, SERVICE_LOG_MAX_LINES);
+            let chunk = state
+                .services
+                .logs(&turn.worktree_slug, &spec.name, None, lines)
+                .ok_or_else(|| {
+                    format!(
+                        "service `{}` has not been started in worktree `{}`",
+                        spec.name, turn.worktree_slug
+                    )
+                })?;
+            let instance = state
+                .services
+                .instance_view(&turn.worktree_slug, &spec.name);
+            let text = chunk.lines.join("\n");
+            Ok(json!({
+                "name": spec.name,
+                "instance": instance.as_ref().map(compact_service_instance),
+                "truncated": chunk.truncated || text.len() > SERVICE_LOG_MAX_BYTES,
+                "log_tail": args0_core::checks::tail_text(&text, SERVICE_LOG_MAX_BYTES),
             }))
         }
         "delegate_to_role" => {

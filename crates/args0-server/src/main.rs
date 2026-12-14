@@ -6,6 +6,7 @@ mod dispatch;
 mod kernel;
 mod mcp;
 mod runner;
+mod services;
 mod state;
 mod web_assets;
 
@@ -82,6 +83,17 @@ enum Commands {
         auth_token_env: Option<String>,
         #[arg(long = "allow-origin")]
         allow_origins: Vec<String>,
+        /// Listen address of the origin-isolated app preview proxy (SEC-7). Must differ from
+        /// `--bind`; `none` (or an empty value) disables previews.
+        #[arg(long, default_value = "127.0.0.1:7422")]
+        preview_bind: String,
+        /// Disable the app preview proxy (same as `--preview-bind none`).
+        #[arg(long)]
+        no_preview: bool,
+        /// Externally reachable preview origin (e.g. a Tailscale or self-hosted reverse proxy
+        /// in front of `--preview-bind`), used to build preview URLs. Origin only, no path.
+        #[arg(long)]
+        preview_base_url: Option<String>,
     },
     /// Create, list, verify, or restore hot, zstd-compressed SQLite backup snapshots.
     Backup {
@@ -323,8 +335,21 @@ async fn main() -> Result<()> {
             auth_token,
             auth_token_env,
             allow_origins,
+            preview_bind,
+            no_preview,
+            preview_base_url,
         } => {
-            run_server(project, bind, web_dist, auth_token, auth_token_env, allow_origins).await?;
+            let preview = PreviewOptions::from_cli(&preview_bind, no_preview, preview_base_url)?;
+            run_server(
+                project,
+                bind,
+                web_dist,
+                auth_token,
+                auth_token_env,
+                allow_origins,
+                preview,
+            )
+            .await?;
         }
     }
 
@@ -601,9 +626,16 @@ fn resolve_or_create_server_api_token(
 fn resolve_allowed_origins(cli_origins: Vec<String>) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_norm = |raw: &str| {
-        let norm = raw.trim().trim_end_matches('/');
-        if !norm.is_empty() && !out.iter().any(|existing| existing == norm) {
-            out.push(norm.to_string());
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(norm) = api::canonical_origin(trimmed) else {
+            warn!(origin = %trimmed, "ignoring invalid --allow-origin/ARGS0_ALLOWED_ORIGINS entry");
+            return;
+        };
+        if !out.iter().any(|existing| existing == &norm) {
+            out.push(norm);
         }
     };
     for origin in cli_origins {
@@ -617,6 +649,79 @@ fn resolve_allowed_origins(cli_origins: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Preview proxy settings for `args0 serve` (SEC-7).
+struct PreviewOptions {
+    /// `None` disables the preview listener.
+    bind: Option<SocketAddr>,
+    /// Normalized external origin override (`scheme://host[:port]`).
+    base_url: Option<String>,
+}
+
+impl PreviewOptions {
+    fn from_cli(bind: &str, disabled: bool, base_url: Option<String>) -> Result<Self> {
+        let raw = bind.trim();
+        let bind = if disabled || raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Some(
+                raw.parse::<SocketAddr>()
+                    .with_context(|| format!("invalid --preview-bind `{raw}`"))?,
+            )
+        };
+        let base_url = match base_url.map(|s| s.trim().to_string()) {
+            Some(url) if !url.is_empty() => {
+                let Some(canonical) = api::canonical_origin(&url) else {
+                    bail!(
+                        "--preview-base-url must be an http(s) origin without path, query or credentials (got `{url}`)"
+                    );
+                };
+                Some(canonical)
+            }
+            _ => None,
+        };
+        Ok(Self { bind, base_url })
+    }
+}
+
+/// Origin browsers use to reach a local listener (unspecified binds map to loopback).
+fn local_origin(addr: SocketAddr) -> String {
+    let ip = if addr.ip().is_unspecified() {
+        match addr {
+            SocketAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            SocketAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        }
+    } else {
+        addr.ip()
+    };
+    let raw = format!("http://{}", SocketAddr::new(ip, addr.port()));
+    api::canonical_origin(&raw).unwrap_or(raw)
+}
+
+/// Resolves on Ctrl-C or SIGTERM.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term => {}
+    }
+}
+
+/// Upper bound for draining HTTP connections after a shutdown signal.
+const SERVER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn run_server(
     project_root: PathBuf,
     bind: SocketAddr,
@@ -624,14 +729,71 @@ async fn run_server(
     auth_token: Option<String>,
     auth_token_env: Option<String>,
     allow_origins: Vec<String>,
+    preview: PreviewOptions,
 ) -> Result<()> {
     let project_root = project_root.canonicalize().unwrap_or(project_root);
     let config = ProjectConfig::load_or_default(&project_root)?;
     let data_dir = external_data_dir(&project_root);
+    if let Some(pb) = preview.bind {
+        if pb.port() == bind.port()
+            && (pb.ip() == bind.ip() || pb.ip().is_unspecified() || bind.ip().is_unspecified())
+        {
+            bail!(
+                "--preview-bind ({pb}) must use a different port than --bind ({bind}): previews must be served on a separate origin (SEC-7)"
+            );
+        }
+    }
     let listener = tokio::net::TcpListener::bind(bind).await?;
+    let preview_listener = match preview.bind {
+        Some(addr) => Some(
+            tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("failed binding preview listener on {addr} (use --preview-bind or --no-preview)"))?,
+        ),
+        None => None,
+    };
+    let workbench_origin = local_origin(listener.local_addr()?);
+    let preview_origin = match &preview_listener {
+        Some(l) => Some(
+            preview
+                .base_url
+                .clone()
+                .unwrap_or_else(|| local_origin(l.local_addr().unwrap_or(bind))),
+        ),
+        None => None,
+    };
+    if let Some(ref po) = preview_origin {
+        if api::origins_equivalent(po, &workbench_origin) {
+            bail!("the preview origin ({po}) must differ from the workbench origin (SEC-7)");
+        }
+    }
+    let credential_env_names: Vec<String> = auth_token_env
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     let (api_token, token_file) =
         resolve_or_create_server_api_token(&data_dir, auth_token, auth_token_env)?;
-    let allowed_origins = resolve_allowed_origins(allow_origins);
+    let mut allowed_origins = resolve_allowed_origins(allow_origins);
+    if let Some(ref po) = preview_origin {
+        // SEC-7: preview origins run untrusted app code and must never be trusted workbench
+        // CORS origins, even if configured by mistake. That covers the advertised origin
+        // (`--preview-base-url`) *and* every origin that reaches the preview listener
+        // directly: any http(s) origin on the listener's port (127.0.0.1, localhost, a LAN
+        // or tailnet name, ...).
+        let listener_port = preview_listener
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.port());
+        allowed_origins.retain(|o| {
+            let excluded = api::origins_equivalent(o, po)
+                || listener_port.is_some_and(|p| api::origin_port(o) == Some(p));
+            if excluded {
+                warn!(origin = %o, "ignoring --allow-origin/ARGS0_ALLOWED_ORIGINS entry that targets the preview origin");
+            }
+            !excluded
+        });
+    }
     let store = Store::open(data_dir.join("state.db"))?;
     if config.profile == Some(WorkspaceProfile::Dev) {
         if let Ok(Some(main_conv)) = store.get_conversation("main") {
@@ -682,13 +844,74 @@ async fn run_server(
         Ok(n) => info!(count = n, "Marked interrupted check runs as errors"),
         Err(err) => tracing::warn!(error = %err, "failed recovering interrupted check runs"),
     }
+    state.services.set_preview_origin(preview_origin.clone());
+    state.services.add_credential_env_names(credential_env_names);
     let _backup_scheduler = state.backups.spawn_scheduler(state.clone(), None);
     spawn_startup_catalog_probe(state.clone());
-    let app = attach_web_ui(api::router(state), web_dist)?;
+    let app = attach_web_ui(api::router(state.clone()), web_dist)?.layer(
+        axum::middleware::from_fn(args0_server::http_security::workbench_headers_layer),
+    );
 
-    info!("Listening on http://{bind}");
-    axum::serve(listener, app).await?;
-    Ok(())
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let wait_shutdown = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        info!("Shutdown requested; stopping services");
+        let _ = shutdown_tx.send(true);
+    });
+
+    info!("Listening on {workbench_origin} (bind {bind})");
+    let workbench = async {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(wait_shutdown(shutdown_rx.clone()))
+            .await
+    };
+    let preview_server = async {
+        match preview_listener {
+            Some(l) => {
+                info!(
+                    preview_origin = preview_origin.as_deref().unwrap_or_default(),
+                    bind = %l.local_addr().map(|a| a.to_string()).unwrap_or_default(),
+                    "Serving origin-isolated app previews"
+                );
+                let resolver: Arc<dyn args0_server::preview::PreviewTargetResolver> =
+                    state.services.clone();
+                axum::serve(
+                    l,
+                    args0_server::preview::preview_router(resolver, preview_origin.clone()),
+                )
+                    .with_graceful_shutdown(wait_shutdown(shutdown_rx.clone()))
+                    .await
+            }
+            None => {
+                info!("App preview proxy disabled");
+                Ok(())
+            }
+        }
+    };
+    let servers = async { tokio::join!(workbench, preview_server) };
+    let drain_deadline = async {
+        wait_shutdown(shutdown_rx.clone()).await;
+        tokio::time::sleep(SERVER_DRAIN_TIMEOUT).await;
+    };
+    let mut result = Ok(());
+    tokio::select! {
+        (wb, pv) = servers => {
+            if let Err(err) = wb.and(pv) {
+                result = Err(err.into());
+            }
+        }
+        _ = drain_deadline => warn!("Timed out draining HTTP connections; forcing shutdown"),
+    }
+    // Reap every supervised service process group before exiting.
+    state.services.shutdown_all().await;
+    result
 }
 
 fn resolve_cli_cas(project: &PathBuf) -> Result<(ProjectConfig, PathBuf, ArtifactCas)> {

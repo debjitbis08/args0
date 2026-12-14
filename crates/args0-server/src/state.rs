@@ -3,13 +3,16 @@ use crate::checks::CheckManager;
 use crate::kernel::KernelManager;
 use crate::mcp::McpBridgeHub;
 use crate::runner::RunnerManager;
+use crate::services::ServiceManager;
 use args0_acp::client::{
     binary_exists, probe_availability, resolve_effective_command, AcpAvailability, AcpSession,
     PermissionDecision, PermissionOption, ProviderCatalog,
 };
 use args0_acp::registry::{RegistryIndex, DEFAULT_REGISTRY_URL};
 use args0_acp::worktree::WorktreeManager;
-use args0_core::config::{expand_tilde, external_data_dir, global_agents_dir, ProjectConfig};
+use args0_core::config::{
+    expand_tilde, external_data_dir, global_agents_dir, project_id, ProjectConfig,
+};
 use args0_core::interaction::{
     DelegationProposal, DelegationProvenance, QaInteractionRecord, QuestionPrompt, QuestionResponse,
 };
@@ -449,6 +452,7 @@ pub struct HubServices {
     pub backups: Arc<BackupManager>,
     pub runners: Arc<RunnerManager>,
     pub checks: Arc<CheckManager>,
+    pub services: Arc<ServiceManager>,
     pub api_token: Arc<String>,
     pub allowed_origins: Arc<Vec<String>>,
     pub mcp_weak: Weak<McpBridgeHub>,
@@ -479,6 +483,7 @@ impl HubServices {
             backups: Arc::clone(&self.backups),
             runners: Arc::clone(&self.runners),
             checks: Arc::clone(&self.checks),
+            services: Arc::clone(&self.services),
             api_token: Arc::clone(&self.api_token),
             allowed_origins: Arc::clone(&self.allowed_origins),
             mcp,
@@ -518,6 +523,7 @@ pub struct AppState {
     pub backups: Arc<BackupManager>,
     pub runners: Arc<RunnerManager>,
     pub checks: Arc<CheckManager>,
+    pub services: Arc<ServiceManager>,
     pub api_token: Arc<String>,
     pub allowed_origins: Arc<Vec<String>>,
     pub mcp: Arc<McpBridgeHub>,
@@ -592,6 +598,7 @@ impl AppState {
         let worktree_locks = Arc::new(WorktreeLockPool::default());
         let api_token = Arc::new(api_token);
         let allowed_origins = Arc::new(allowed_origins);
+        let services = Arc::new(ServiceManager::new(project_id(&project_root)));
         let state = Self {
             project_root,
             data_dir,
@@ -614,6 +621,7 @@ impl AppState {
             backups: Arc::new(BackupManager::new()),
             runners,
             checks: Arc::new(CheckManager::new()),
+            services,
             api_token: Arc::clone(&api_token),
             allowed_origins: Arc::clone(&allowed_origins),
             mcp,
@@ -640,6 +648,7 @@ impl AppState {
             backups: Arc::clone(&state.backups),
             runners: Arc::clone(&state.runners),
             checks: Arc::clone(&state.checks),
+            services: Arc::clone(&state.services),
             api_token,
             allowed_origins,
             mcp_weak: Arc::downgrade(&state.mcp),
