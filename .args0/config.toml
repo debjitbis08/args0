@@ -12,6 +12,7 @@ ignore_paths = [
     ".env.*",
     "*.log",
 ]
+checks = []
 runners = []
 
 [worktree]
@@ -150,6 +151,24 @@ want_verdict = false
 can_record = true
 can_search_records = true
 can_delegate = true
-standing_discipline = ""
+standing_discipline = "Implement clean, idiomatic changes in the shared thread worktree. Write or update tests, run build/test checks before finishing, never relax tests or assertions, and never commit or push directly to main."
+
+[roles.acp_config]
+
+[[roles]]
+name = "LightCoder"
+provider = "agy"
+model = "gemini-4-hydrogen"
+thinking_level = "medium"
+agent_mode = "auto"
+role_class = "worker"
+default_mode = "continue"
+git_policy = "review-gated"
+kernel_access = false
+want_verdict = false
+can_record = true
+can_search_records = true
+can_delegate = false
+standing_discipline = "Implement clean, idiomatic changes in the shared thread worktree. Write or update tests, run build/test checks before finishing, never relax tests or assertions, and never commit or push directly to main."
 
 [roles.acp_config]
