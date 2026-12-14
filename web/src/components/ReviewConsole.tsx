@@ -1,9 +1,10 @@
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
-import DiffViewer from "./DiffViewer";
+import DiffViewer, { type FetchedFileDiff } from "./DiffViewer";
 import ReportViewer from "./ReportViewer";
 import VerdictCard, { VerdictBadge } from "./VerdictCard";
 import type {
   CommitResult,
+  DiffFileStat,
   DiffSummaryItem,
   FileContentResponse,
   FileEntry,
@@ -12,6 +13,7 @@ import type {
   PromoteResult,
   SyncResult,
   SyncStrategy,
+  WorktreeFileDiffResponse,
   WorktreeInfo,
   WorktreeStatusResponse,
 } from "../types";
@@ -30,6 +32,11 @@ export default function ReviewConsole(props: {
   navToken?: number;
   verifyRole?: string;
   onSelectDiff: (messageId: number) => void;
+  onFetchMessageFileDiff?: (
+    messageId: number,
+    path: string,
+    full?: boolean
+  ) => Promise<FetchedFileDiff | null>;
   onRefresh: () => void;
   onAskReferee: (prompt: string) => void;
   onCiteId: (id: number) => void;
@@ -49,7 +56,10 @@ export default function ReviewConsole(props: {
   const [wtDiffKind, setWtDiffKind] = createSignal<"uncommitted" | "committed">(
     "uncommitted"
   );
+  const WT_FILES_PAGE_SIZE = 100;
   const [checkedFiles, setCheckedFiles] = createSignal<string[]>([]);
+  const [wtFileFilter, setWtFileFilter] = createSignal("");
+  const [wtFilesLimit, setWtFilesLimit] = createSignal(WT_FILES_PAGE_SIZE);
   const [commitMsg, setCommitMsg] = createSignal("");
   const [branchInput, setBranchInput] = createSignal("");
   const [allowOutside, setAllowOutside] = createSignal(false);
@@ -101,6 +111,8 @@ export default function ReviewConsole(props: {
     resetActionConfirmations();
     setSquashMerge(false);
     setRemoveAfterMerge(false);
+    setWtFileFilter("");
+    setWtFilesLimit(WT_FILES_PAGE_SIZE);
     try {
       const res = await fetch(
         `/api/worktrees/${encodeURIComponent(slug)}/status`
@@ -218,6 +230,78 @@ export default function ReviewConsole(props: {
       void loadFiles(fileSource(), fileDir(), fileSearch());
     }
   });
+
+  const checkedFileSet = createMemo(() => new Set(checkedFiles()));
+
+  const filteredWtFiles = createMemo(() => {
+    const list = wtStatus()?.files ?? [];
+    const q = wtFileFilter().trim().toLowerCase();
+    if (!q) return list;
+    return list.filter((f) => f.path.toLowerCase().includes(q));
+  });
+
+  const paginatedWtFiles = createMemo(() =>
+    filteredWtFiles().slice(0, wtFilesLimit())
+  );
+
+  createEffect(() => {
+    wtFileFilter();
+    setWtFilesLimit(WT_FILES_PAGE_SIZE);
+  });
+
+  const fetchWorktreeFileDiff = async (
+    slug: string,
+    path: string,
+    kind: "uncommitted" | "committed",
+    full = false
+  ): Promise<FetchedFileDiff | null> => {
+    const params = new URLSearchParams({ path, kind });
+    if (full) params.set("full", "1");
+    const res = await fetch(
+      `/api/worktrees/${encodeURIComponent(slug)}/diff?${params.toString()}`
+    );
+    if (!res.ok) {
+      throw new Error((await res.text()) || `HTTP ${res.status}`);
+    }
+    const data: WorktreeFileDiffResponse = await res.json();
+    return {
+      unified_diff: data.unified_diff,
+      truncated: data.truncated,
+      total_bytes: data.total_bytes,
+    };
+  };
+
+  const nonIgnoredWtDiffFiles = (st: WorktreeStatusResponse): DiffFileStat[] =>
+    st.files
+      .filter((f) => f.policy !== "ignored")
+      .map((f) => ({
+        path: f.path,
+        additions: f.additions,
+        deletions: f.deletions,
+        binary: f.binary,
+      }));
+
+  const hasUncommittedDiff = (st: WorktreeStatusResponse): boolean =>
+    st.unified_diff.trim().length > 0 ||
+    Boolean(st.unified_diff_truncated) ||
+    st.files.some((f) => f.policy !== "ignored");
+
+  const hasCommittedDiff = (st: WorktreeStatusResponse): boolean =>
+    st.committed_diff.trim().length > 0 ||
+    Boolean(st.committed_diff_truncated) ||
+    (st.committed_files?.length ?? 0) > 0;
+
+  const activeWtDiffKind = (
+    st: WorktreeStatusResponse
+  ): "uncommitted" | "committed" => {
+    if (wtDiffKind() === "committed" && hasCommittedDiff(st)) {
+      return "committed";
+    }
+    if (hasUncommittedDiff(st)) {
+      return "uncommitted";
+    }
+    return "committed";
+  };
 
   const selectedHasOutsideAllowed = createMemo(() => {
     const st = wtStatus();
@@ -635,9 +719,23 @@ export default function ReviewConsole(props: {
               >
                 {(d) => (
                   <DiffViewer
+                    diffKey={`review-msg-${d().message_id}`}
                     unifiedDiff={d().unified_diff}
                     files={d().files}
+                    ignoredPaths={d().ignored_paths}
+                    truncated={d().truncated}
+                    totalBytes={d().total_bytes}
                     onOpenFile={(path) => jumpToFile(path, d().worktree)}
+                    onFetchFileDiff={
+                      props.onFetchMessageFileDiff
+                        ? (path, full) =>
+                            props.onFetchMessageFileDiff!(
+                              d().message_id,
+                              path,
+                              full
+                            )
+                        : undefined
+                    }
                   />
                 )}
               </Show>
@@ -828,11 +926,21 @@ export default function ReviewConsole(props: {
                       </div>
                     </div>
 
+                    <Show when={st().files.length > 50}>
+                      <input
+                        type="search"
+                        class="diff-filter-input"
+                        placeholder={`Filter ${st().files.length} changed files...`}
+                        value={wtFileFilter()}
+                        onInput={(e) => setWtFileFilter(e.currentTarget.value)}
+                      />
+                    </Show>
+
                     <div class="wt-file-list">
-                      <For each={st().files}>
+                      <For each={paginatedWtFiles()}>
                         {(f) => {
                           const isIgnored = f.policy === "ignored";
-                          const isChecked = () => checkedFiles().includes(f.path);
+                          const isChecked = () => checkedFileSet().has(f.path);
                           return (
                             <div class="wt-file-row">
                               <label class="wt-file-label">
@@ -866,6 +974,29 @@ export default function ReviewConsole(props: {
                         }}
                       </For>
                     </div>
+
+                    <Show when={filteredWtFiles().length > paginatedWtFiles().length}>
+                      <div class="diff-more-bar">
+                        <span class="muted">
+                          Showing {paginatedWtFiles().length} of{" "}
+                          {filteredWtFiles().length} changed files
+                        </span>
+                        <button
+                          type="button"
+                          class="compact-btn"
+                          onClick={() =>
+                            setWtFilesLimit((n) => n + WT_FILES_PAGE_SIZE)
+                          }
+                        >
+                          Show{" "}
+                          {Math.min(
+                            WT_FILES_PAGE_SIZE,
+                            filteredWtFiles().length - paginatedWtFiles().length
+                          )}{" "}
+                          more
+                        </button>
+                      </div>
+                    </Show>
 
                     <Show when={selectedHasOutsideAllowed()}>
                       <label class="checkbox-row">
@@ -906,6 +1037,29 @@ export default function ReviewConsole(props: {
                         )}
                       </For>
                     </div>
+
+                    <Show when={filteredWtFiles().length > paginatedWtFiles().length}>
+                      <div class="diff-more-bar">
+                        <span class="muted">
+                          Showing {paginatedWtFiles().length} of{" "}
+                          {filteredWtFiles().length} changed files
+                        </span>
+                        <button
+                          type="button"
+                          class="compact-btn"
+                          onClick={() =>
+                            setWtFilesLimit((n) => n + WT_FILES_PAGE_SIZE)
+                          }
+                        >
+                          Show{" "}
+                          {Math.min(
+                            WT_FILES_PAGE_SIZE,
+                            filteredWtFiles().length - paginatedWtFiles().length
+                          )}{" "}
+                          more
+                        </button>
+                      </div>
+                    </Show>
                   </div>
                 </Show>
 
@@ -1247,21 +1401,19 @@ export default function ReviewConsole(props: {
 
                 {/* Cumulative Diff Viewer */}
                 <Show
-                  when={
-                    st().unified_diff.trim() || st().committed_diff.trim()
-                  }
+                  when={hasUncommittedDiff(st()) || hasCommittedDiff(st())}
                 >
                   <div class="wt-diff-box">
                     <Show
-                      when={
-                        st().unified_diff.trim() && st().committed_diff.trim()
-                      }
+                      when={hasUncommittedDiff(st()) && hasCommittedDiff(st())}
                     >
                       <div class="diff-mode-toggle">
                         <button
                           type="button"
                           class={`compact-btn ${
-                            wtDiffKind() === "uncommitted" ? "primary" : ""
+                            activeWtDiffKind(st()) === "uncommitted"
+                              ? "primary"
+                              : ""
                           }`}
                           onClick={() => setWtDiffKind("uncommitted")}
                         >
@@ -1270,7 +1422,9 @@ export default function ReviewConsole(props: {
                         <button
                           type="button"
                           class={`compact-btn ${
-                            wtDiffKind() === "committed" ? "primary" : ""
+                            activeWtDiffKind(st()) === "committed"
+                              ? "primary"
+                              : ""
                           }`}
                           onClick={() => setWtDiffKind("committed")}
                         >
@@ -1280,12 +1434,36 @@ export default function ReviewConsole(props: {
                     </Show>
 
                     <DiffViewer
+                      diffKey={`wt-${st().slug}-${activeWtDiffKind(st())}-${st().head_short ?? ""}-${st().dirty_files}-${st().ahead_of_repo_head}`}
                       unifiedDiff={
-                        wtDiffKind() === "committed" && st().committed_diff.trim()
+                        activeWtDiffKind(st()) === "committed"
                           ? st().committed_diff
-                          : st().unified_diff || st().committed_diff
+                          : st().unified_diff
+                      }
+                      files={
+                        activeWtDiffKind(st()) === "committed"
+                          ? st().committed_files
+                          : nonIgnoredWtDiffFiles(st())
+                      }
+                      truncated={
+                        activeWtDiffKind(st()) === "committed"
+                          ? st().committed_diff_truncated
+                          : st().unified_diff_truncated
+                      }
+                      totalBytes={
+                        activeWtDiffKind(st()) === "committed"
+                          ? st().committed_diff_total_bytes
+                          : st().unified_diff_total_bytes
                       }
                       onOpenFile={(path) => jumpToFile(path, st().slug)}
+                      onFetchFileDiff={(path, full) =>
+                        fetchWorktreeFileDiff(
+                          st().slug,
+                          path,
+                          activeWtDiffKind(st()),
+                          full
+                        )
+                      }
                     />
                   </div>
                 </Show>

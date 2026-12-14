@@ -849,12 +849,21 @@ pub fn delete_entry(
 }
 
 pub fn git_status_map(root: &Path) -> GitFileStatusResponse {
-    let output = match std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["status", "--porcelain=v1", "-uall"])
-        .output()
-    {
+    git_status_map_with_excludes(root, None)
+}
+
+pub fn git_status_map_with_excludes(
+    root: &Path,
+    excludes_file: Option<&Path>,
+) -> GitFileStatusResponse {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(root);
+    if let Some(path) = excludes_file {
+        let mut opt = std::ffi::OsString::from("core.excludesFile=");
+        opt.push(path.as_os_str());
+        cmd.arg("-c").arg(opt);
+    }
+    let output = match cmd.args(["status", "--porcelain=v1", "-uall"]).output() {
         Ok(o) => o,
         Err(_) => return GitFileStatusResponse::default(),
     };

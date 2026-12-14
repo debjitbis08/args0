@@ -682,7 +682,13 @@ where
             match state.worktrees.snapshot_tree(&wt.path).await {
                 Ok(to_tree) => state
                     .worktrees
-                    .diff_trees(&wt.path, from_tree, &to_tree, wt.base_commit.clone())
+                    .diff_trees_filtered(
+                        &wt.path,
+                        from_tree,
+                        &to_tree,
+                        wt.base_commit.clone(),
+                        &state.config.ignore_paths,
+                    )
                     .await
                     .ok(),
                 Err(_) => None,

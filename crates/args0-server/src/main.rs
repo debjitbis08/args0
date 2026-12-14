@@ -5629,4 +5629,305 @@ for raw in sys.stdin:
         server_task.abort();
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn diff_endpoints_bound_large_blobs_report_ignored_paths_and_serve_per_file() {
+        let root = std::env::temp_dir().join(format!("args0-diff-api-test-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join(".gitignore"), "runs/\n").unwrap();
+        std::fs::write(repo.join("src/small.rs"), "pub fn s() -> i32 { 1 }\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let cfg = ProjectConfig::default_for_project(&repo);
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+
+        let small_sec = "diff --git a/src/small.rs b/src/small.rs\n--- a/src/small.rs\n+++ b/src/small.rs\n@@ -1 +1 @@\n-pub fn s() -> i32 { 1 }\n+pub fn s() -> i32 { 2 }\n";
+        let big_body = (0..120)
+            .map(|i| format!("+let line_{i} = \"{}\";", "x".repeat(48)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let run_sec = format!(
+            "diff --git a/runs/exp1/huge.log b/runs/exp1/huge.log\nnew file mode 100644\n--- /dev/null\n+++ b/runs/exp1/huge.log\n@@ -0,0 +1,120 @@\n{big_body}\n"
+        );
+        let big_sec = format!(
+            "diff --git a/src/big.rs b/src/big.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/big.rs\n@@ -0,0 +1,120 @@\n{big_body}\n"
+        );
+        let full_blob = format!("{run_sec}{small_sec}{big_sec}");
+        let blob_hash = state.blobs.put(full_blob.as_bytes()).unwrap();
+
+        let files_meta = serde_json::json!([
+            { "path": "runs/exp1/huge.log", "additions": 120, "deletions": 0, "binary": false },
+            { "path": "src/small.rs", "additions": 1, "deletions": 1, "binary": false },
+            { "path": "src/big.rs", "additions": 120, "deletions": 0, "binary": false },
+        ]);
+        let mut meta = HashMap::new();
+        meta.insert("worktree".into(), Value::String("thread-main".into()));
+        meta.insert("diff_files".into(), files_meta);
+        meta.insert("diff_additions".into(), Value::from(241));
+        meta.insert("diff_deletions".into(), Value::from(1));
+        let msg = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Runner"),
+                "Done",
+                &[],
+                None,
+                Some(&blob_hash),
+                None,
+                &meta,
+            )
+            .unwrap();
+
+        let wt = state
+            .worktrees
+            .prepare_worktree("thread-main", &args0_core::models::GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+        std::fs::write(wt.path.join("src/small.rs"), "pub fn s() -> i32 { 9 }\n").unwrap();
+        std::fs::write(wt.path.join("src/untracked.rs"), "pub fn u() {}\n").unwrap();
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Bounded response keeps small.rs inline, reports ignored_paths, and omits huge files.
+        let (code, bounded_body) =
+            http_get(addr, &format!("/api/messages/{}/diff?max_bytes=2000", msg.id)).await;
+        assert_eq!(code, 200);
+        let bounded: Value = serde_json::from_str(&bounded_body).unwrap();
+        assert_eq!(bounded["truncated"], true);
+        assert_eq!(bounded["total_bytes"], full_blob.len());
+        assert_eq!(bounded["ignored_paths"], serde_json::json!(["runs/exp1/huge.log"]));
+        let inline_diff = bounded["unified_diff"].as_str().unwrap();
+        assert!(inline_diff.contains("src/small.rs"));
+        assert!(!inline_diff.contains("runs/exp1/huge.log"));
+        assert!(!inline_diff.contains("src/big.rs"));
+
+        // 2. Per-file fetch retrieves big.rs cleanly.
+        let (code, file_body) = http_get(
+            addr,
+            &format!("/api/messages/{}/diff?path=src/big.rs", msg.id),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let file_json: Value = serde_json::from_str(&file_body).unwrap();
+        assert_eq!(file_json["truncated"], false);
+        assert!(file_json["unified_diff"].as_str().unwrap().contains("src/big.rs"));
+
+        // 3. Per-file fetch with max_bytes caps the single file diff.
+        let (code, capped_body) = http_get(
+            addr,
+            &format!(
+                "/api/messages/{}/diff?path=runs/exp1/huge.log&max_bytes=512",
+                msg.id
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let capped_json: Value = serde_json::from_str(&capped_body).unwrap();
+        assert_eq!(capped_json["truncated"], true);
+        assert!(capped_json["unified_diff"].as_str().unwrap().len() <= 512);
+
+        // 4. Full=true returns entire diff blob.
+        let (code, full_body) =
+            http_get(addr, &format!("/api/messages/{}/diff?full=true", msg.id)).await;
+        assert_eq!(code, 200);
+        let full_json: Value = serde_json::from_str(&full_body).unwrap();
+        assert_eq!(full_json["truncated"], false);
+        assert_eq!(full_json["unified_diff"].as_str().unwrap().len(), full_blob.len());
+
+        // 5. Worktree per-file diff endpoint serves modified and untracked files.
+        let (code, wt_mod_body) = http_get(
+            addr,
+            "/api/worktrees/thread-main/diff?path=src/small.rs",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let wt_mod: Value = serde_json::from_str(&wt_mod_body).unwrap();
+        assert!(wt_mod["unified_diff"].as_str().unwrap().contains("9"));
+
+        let (code, wt_new_body) = http_get(
+            addr,
+            "/api/worktrees/thread-main/diff?path=src/untracked.rs",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let wt_new: Value = serde_json::from_str(&wt_new_body).unwrap();
+        assert!(wt_new["unified_diff"].as_str().unwrap().contains("pub fn u()"));
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn turn_dispatch_ignores_gitignored_runs_directory_from_uncommitted_repo_gitignore() {
+        let root = std::env::temp_dir().join(format!("args0-dispatch-runs-ign-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        // Write `runs/` to repo/.gitignore uncommitted.
+        std::fs::write(repo.join(".gitignore"), "runs/\n").unwrap();
+
+        let agent_script = root.join("mock_agent.py");
+        std::fs::write(
+            &agent_script,
+            r#"import json, os, sys
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"s1"}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        os.makedirs(os.path.join(os.getcwd(), "runs/exp1"), exist_ok=True)
+        with open(os.path.join(os.getcwd(), "runs/exp1/events.jsonl"), "w") as f:
+            f.write('{"step":1}\n')
+        with open(os.path.join(os.getcwd(), "src/lib.rs"), "w") as f:
+            f.write("pub fn v() -> i32 { 7 }\n")
+        sys.stdout.write(json.dumps({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Updated lib.rs"}}}
+        }) + "\n")
+        sys.stdout.flush()
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.acp.agy = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![agent_script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.roles = vec![Role {
+            name: "Proposer".into(),
+            provider: AcpProvider::Agy,
+            model: None,
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            role_class: RoleClass::Worker,
+            default_mode: SessionMode::Fresh,
+            git_policy: GitPolicy::ReviewGated,
+            worktree_scope: None,
+            kernel_access: false,
+            want_verdict: false,
+            can_record: false,
+            can_search_records: false,
+            can_delegate: false,
+            auto_approve_permissions: Some(true),
+            runner_node: None,
+            standing_discipline: "Be concise.".into(),
+        }];
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let mut state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        state.agents_dir = root.join("agents");
+
+        let inv = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Proposer"),
+                "@Proposer run",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let role = state.config_snapshot().roles[0].clone();
+        let res_msg = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv.id,
+            role,
+            "@Proposer run".into(),
+            vec![],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(res_msg.diff_blob.is_some());
+        let diff_files = res_msg.meta["diff_files"].as_array().unwrap();
+        assert_eq!(diff_files.len(), 1);
+        assert_eq!(diff_files[0]["path"], "src/lib.rs");
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (code, body) =
+            http_get(addr, &format!("/api/messages/{}/diff", res_msg.id)).await;
+        assert_eq!(code, 200);
+        let diff_json: Value = serde_json::from_str(&body).unwrap();
+        let ud = diff_json["unified_diff"].as_str().unwrap();
+        assert!(ud.contains("src/lib.rs"));
+        assert!(!ud.contains("runs/exp1/events.jsonl"));
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

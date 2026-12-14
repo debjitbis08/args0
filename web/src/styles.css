@@ -860,10 +860,71 @@ button.danger-btn {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 8px 10px;
+  gap: 8px;
+  padding: 6px 10px;
   background: var(--surface-alt);
-  cursor: pointer;
   font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 12px;
+}
+
+.diff-file-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 2px 0;
+  text-align: left;
+  cursor: pointer;
+}
+
+.diff-chevron {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.diff-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.diff-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-alt);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.diff-more-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-alt);
+  font-size: 12px;
+}
+
+.diff-file-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px;
   font-size: 12px;
 }
 
@@ -1560,7 +1621,11 @@ button.danger-btn {
   gap: 4px;
   padding: 0 6px;
   border-right: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
-  overflow-x: auto;
+}
+
+.diff-split-cell .diff-code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .diff-split-cell.add {

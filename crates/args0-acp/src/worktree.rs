@@ -2,12 +2,40 @@ use anyhow::{bail, Context, Result};
 use args0_core::models::GitPolicy;
 use args0_core::policy::{classify_path, normalize_rel_path, PathPolicyStatus};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use uuid::Uuid;
 
 const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+pub const DEFAULT_MAX_DIFF_BYTES: usize = 512 * 1024;
+pub const DEFAULT_MAX_SINGLE_FILE_DIFF_BYTES: usize = 128 * 1024;
+
+/// RAII guard for a temporary `core.excludesFile` created outside the worktree.
+pub struct TempExcludesFile(PathBuf);
+
+impl TempExcludesFile {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempExcludesFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TruncatedDiff {
+    pub unified_diff: String,
+    pub truncated: bool,
+    pub total_bytes: usize,
+    pub omitted_files: usize,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiffFileStat {
@@ -94,6 +122,10 @@ pub struct WorktreeStatusDetail {
     pub dirty_files: usize,
     pub files: Vec<WorktreeFileStatus>,
     pub unified_diff: String,
+    #[serde(default)]
+    pub unified_diff_truncated: bool,
+    #[serde(default)]
+    pub unified_diff_total_bytes: usize,
     pub total_additions: u64,
     pub total_deletions: u64,
     pub ahead_of_repo_head: usize,
@@ -104,6 +136,12 @@ pub struct WorktreeStatusDetail {
     #[serde(default)]
     pub ahead_commits: Vec<CommitSummary>,
     pub committed_diff: String,
+    #[serde(default)]
+    pub committed_diff_truncated: bool,
+    #[serde(default)]
+    pub committed_diff_total_bytes: usize,
+    #[serde(default)]
+    pub committed_files: Vec<DiffFileStat>,
     pub repo_status: RepoStatusInfo,
 }
 
@@ -187,6 +225,179 @@ impl WorktreeManager {
 
     pub fn repo_root(&self) -> &Path {
         &self.repo_root
+    }
+
+    fn abs_worktrees_dir(&self) -> Result<PathBuf> {
+        if self.worktrees_dir.is_absolute() {
+            Ok(self.worktrees_dir.clone())
+        } else {
+            Ok(std::env::current_dir()?.join(&self.worktrees_dir))
+        }
+    }
+
+    async fn repo_git_toplevel(&self) -> PathBuf {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo_root)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .await;
+        if let Ok(o) = out {
+            if o.status.success() {
+                let raw = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if !raw.is_empty() {
+                    return PathBuf::from(raw);
+                }
+            }
+        }
+        self.repo_root.clone()
+    }
+
+    /// Builds a temporary `core.excludesFile` combining existing global excludes with
+    /// the target repo's `.gitignore` (and `.git/info/exclude` for `workspace-repo`)
+    /// whenever a worktree lacks those up-to-date ignore rules.
+    pub async fn extra_excludes_file(&self, worktree_path: &Path) -> Option<TempExcludesFile> {
+        if worktree_path == self.repo_root {
+            return None;
+        }
+        if let (Ok(a), Ok(b)) = (worktree_path.canonicalize(), self.repo_root.canonicalize()) {
+            if a == b {
+                return None;
+            }
+        }
+
+        let toplevel = self.repo_git_toplevel().await;
+        if let (Ok(a), Ok(b)) = (worktree_path.canonicalize(), toplevel.canonicalize()) {
+            if a == b {
+                return None;
+            }
+        }
+
+        let repo_gitignore = std::fs::read(toplevel.join(".gitignore"))
+            .ok()
+            .filter(|b| !b.is_empty());
+        let is_workspace_repo = worktree_path.file_name() == Some(OsStr::new("workspace-repo"));
+        let repo_info_exclude = if is_workspace_repo {
+            std::fs::read(toplevel.join(".git/info/exclude"))
+                .ok()
+                .filter(|b| !b.is_empty())
+        } else {
+            None
+        };
+        let wt_gitignore = std::fs::read(worktree_path.join(".gitignore")).ok();
+
+        if repo_info_exclude.is_none()
+            && (repo_gitignore.is_none() || wt_gitignore.as_deref() == repo_gitignore.as_deref())
+        {
+            return None;
+        }
+
+        let existing_global = resolve_existing_global_excludes(worktree_path).await;
+        let mut combined = Vec::new();
+        for chunk in [
+            existing_global.as_deref(),
+            repo_gitignore.as_deref(),
+            repo_info_exclude.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if chunk.is_empty() {
+                continue;
+            }
+            if !combined.is_empty() && !combined.ends_with(b"\n") {
+                combined.push(b'\n');
+            }
+            combined.extend_from_slice(chunk);
+        }
+        if combined.is_empty() {
+            return None;
+        }
+        if !combined.ends_with(b"\n") {
+            combined.push(b'\n');
+        }
+
+        let abs_wt_dir = self.abs_worktrees_dir().ok()?;
+        std::fs::create_dir_all(&abs_wt_dir).ok()?;
+        let tmp_excludes = abs_wt_dir.join(format!(".tmp-excludes-{}", Uuid::new_v4()));
+        std::fs::write(&tmp_excludes, &combined).ok()?;
+        Some(TempExcludesFile(tmp_excludes))
+    }
+
+    pub async fn porcelain_status_in(&self, dir: &Path) -> Result<Vec<(String, String)>> {
+        let excludes = self.extra_excludes_file(dir).await;
+        porcelain_status_with_excludes(dir, excludes.as_ref().map(|e| e.path())).await
+    }
+
+    /// Returns the subset of `paths` ignored by the target repo's `.gitignore`/exclude rules.
+    pub async fn check_ignored_paths(&self, paths: &[String]) -> HashSet<String> {
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in paths {
+            let norm = normalize_rel_path(raw);
+            if norm.is_empty()
+                || norm.contains('\0')
+                || Path::new(&norm).components().any(|c| {
+                    matches!(
+                        c,
+                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    )
+                })
+            {
+                continue;
+            }
+            if seen.insert(norm.clone()) {
+                unique.push(norm);
+            }
+        }
+        if unique.is_empty() {
+            return HashSet::new();
+        }
+
+        let toplevel = self.repo_git_toplevel().await;
+        let Ok(mut child) = Command::new("git")
+            .arg("-C")
+            .arg(&toplevel)
+            .args(["check-ignore", "--no-index", "--stdin", "-z"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return HashSet::new();
+        };
+
+        let mut payload = Vec::new();
+        for p in &unique {
+            payload.extend_from_slice(p.as_bytes());
+            payload.push(0);
+        }
+
+        let stdin = child.stdin.take();
+        let write_task = tokio::spawn(async move {
+            if let Some(mut s) = stdin {
+                let _ = s.write_all(&payload).await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let out_res = child.wait_with_output().await;
+        let _ = write_task.await;
+
+        let Ok(output) = out_res else {
+            return HashSet::new();
+        };
+        if output.status.code() != Some(0) {
+            return HashSet::new();
+        }
+
+        output
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|chunk| !chunk.is_empty())
+            .map(|chunk| normalize_rel_path(&String::from_utf8_lossy(chunk)))
+            .filter(|s| !s.is_empty())
+            .collect()
     }
 
     pub fn resolve_worktree_path(&self, slug: &str) -> Result<PathBuf> {
@@ -541,14 +752,16 @@ impl WorktreeManager {
     /// respecting `.gitignore`) using an isolated temporary `GIT_INDEX_FILE` so `.git/index`
     /// and `HEAD` remain completely untouched.
     pub async fn snapshot_tree(&self, worktree_path: &Path) -> Result<String> {
-        std::fs::create_dir_all(&self.worktrees_dir)?;
-        let tmp_idx = self.worktrees_dir.join(format!(".tmp-idx-{}", Uuid::new_v4()));
+        let abs_wt_dir = self.abs_worktrees_dir()?;
+        std::fs::create_dir_all(&abs_wt_dir)?;
+        let tmp_idx = abs_wt_dir.join(format!(".tmp-idx-{}", Uuid::new_v4()));
         let res = self.snapshot_tree_inner(worktree_path, &tmp_idx).await;
         let _ = std::fs::remove_file(&tmp_idx);
         res
     }
 
     async fn snapshot_tree_inner(&self, worktree_path: &Path, tmp_idx: &Path) -> Result<String> {
+        let excludes = self.extra_excludes_file(worktree_path).await;
         let has_head = Command::new("git")
             .arg("-C")
             .arg(worktree_path)
@@ -575,9 +788,10 @@ impl WorktreeManager {
             }
         }
 
-        let add = Command::new("git")
-            .arg("-C")
-            .arg(worktree_path)
+        let mut add_cmd = Command::new("git");
+        add_cmd.arg("-C").arg(worktree_path);
+        apply_excludes_arg(&mut add_cmd, excludes.as_ref().map(|e| e.path()));
+        let add = add_cmd
             .env("GIT_INDEX_FILE", tmp_idx)
             .args(["add", "-A"])
             .output()
@@ -607,6 +821,58 @@ impl WorktreeManager {
         Ok(String::from_utf8_lossy(&write_tree.stdout).trim().to_string())
     }
 
+    async fn diff_numstat_trees(
+        &self,
+        worktree_path: &Path,
+        from_tree: &str,
+        to_tree: &str,
+    ) -> Result<(Vec<DiffFileStat>, u64, u64)> {
+        let numstat_out = Command::new("git")
+            .arg("-C")
+            .arg(worktree_path)
+            .args(["diff", "--numstat", "-z", "--no-ext-diff", from_tree, to_tree])
+            .output()
+            .await
+            .context("failed running git diff --numstat")?;
+        if !numstat_out.status.success() {
+            anyhow::bail!(
+                "git diff --numstat failed: {}",
+                String::from_utf8_lossy(&numstat_out.stderr)
+            );
+        }
+        Ok(parse_numstat_z(&numstat_out.stdout))
+    }
+
+    async fn diff_patch_trees(
+        &self,
+        worktree_path: &Path,
+        from_tree: &str,
+        to_tree: &str,
+        only_paths: Option<&[String]>,
+    ) -> Result<String> {
+        let mut cmd = Command::new("git");
+        if only_paths.is_some() {
+            cmd.arg("--literal-pathspecs");
+        }
+        cmd.arg("-C")
+            .arg(worktree_path)
+            .args(["diff", "--no-color", "--no-ext-diff", from_tree, to_tree]);
+        if let Some(paths) = only_paths {
+            cmd.arg("--");
+            for p in paths {
+                cmd.arg(p);
+            }
+        }
+        let diff_out = cmd.output().await.context("failed running git diff")?;
+        if !diff_out.status.success() {
+            anyhow::bail!(
+                "git diff failed: {}",
+                String::from_utf8_lossy(&diff_out.stderr)
+            );
+        }
+        Ok(String::from_utf8_lossy(&diff_out.stdout).into_owned())
+    }
+
     /// Computes a structured per-turn diff between two snapshots `from_tree` and `to_tree`.
     pub async fn diff_trees(
         &self,
@@ -626,62 +892,101 @@ impl WorktreeManager {
             });
         }
 
-        let diff_out = Command::new("git")
-            .arg("-C")
-            .arg(worktree_path)
-            .args(["diff", "--no-color", "--no-ext-diff", from_tree, to_tree])
-            .output()
-            .await
-            .context("failed running git diff")?;
-        if !diff_out.status.success() {
-            anyhow::bail!(
-                "git diff failed: {}",
-                String::from_utf8_lossy(&diff_out.stderr)
-            );
-        }
-        let unified_diff = String::from_utf8_lossy(&diff_out.stdout).into_owned();
-
-        let numstat_out = Command::new("git")
-            .arg("-C")
-            .arg(worktree_path)
-            .args(["diff", "--numstat", "--no-ext-diff", from_tree, to_tree])
-            .output()
-            .await
-            .context("failed running git diff --numstat")?;
-        let numstat_raw = String::from_utf8_lossy(&numstat_out.stdout);
-
-        let mut files = Vec::new();
-        let mut total_additions = 0u64;
-        let mut total_deletions = 0u64;
-        for line in numstat_raw.lines() {
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() < 3 {
-                continue;
-            }
-            let binary = parts[0] == "-" || parts[1] == "-";
-            let additions = if binary {
-                0
-            } else {
-                parts[0].parse::<u64>().unwrap_or(0)
-            };
-            let deletions = if binary {
-                0
-            } else {
-                parts[1].parse::<u64>().unwrap_or(0)
-            };
-            total_additions += additions;
-            total_deletions += deletions;
-            files.push(DiffFileStat {
-                path: parts[2..].join("\t"),
-                additions,
-                deletions,
-                binary,
-            });
-        }
+        let unified_diff = self
+            .diff_patch_trees(worktree_path, from_tree, to_tree, None)
+            .await?;
+        let (files, total_additions, total_deletions) = self
+            .diff_numstat_trees(worktree_path, from_tree, to_tree)
+            .await?;
 
         Ok(TurnDiff {
             unified_diff,
             files,
+            total_additions,
+            total_deletions,
+            worktree_path: worktree_path.to_path_buf(),
+            base_commit,
+        })
+    }
+
+    /// Computes a per-turn diff excluding both `ignore_paths` and `.gitignore`-matched paths.
+    pub async fn diff_trees_filtered(
+        &self,
+        worktree_path: &Path,
+        from_tree: &str,
+        to_tree: &str,
+        base_commit: Option<String>,
+        ignore_paths: &[String],
+    ) -> Result<TurnDiff> {
+        if from_tree == to_tree {
+            return Ok(TurnDiff {
+                unified_diff: String::new(),
+                files: Vec::new(),
+                total_additions: 0,
+                total_deletions: 0,
+                worktree_path: worktree_path.to_path_buf(),
+                base_commit,
+            });
+        }
+
+        let (all_files, _, _) = self
+            .diff_numstat_trees(worktree_path, from_tree, to_tree)
+            .await?;
+        if all_files.is_empty() {
+            return Ok(TurnDiff {
+                unified_diff: String::new(),
+                files: Vec::new(),
+                total_additions: 0,
+                total_deletions: 0,
+                worktree_path: worktree_path.to_path_buf(),
+                base_commit,
+            });
+        }
+
+        let all_paths: Vec<String> = all_files.iter().map(|f| f.path.clone()).collect();
+        let mut excluded = self.check_ignored_paths(&all_paths).await;
+        for p in &all_paths {
+            if classify_path(p, &[], ignore_paths) == PathPolicyStatus::Ignored {
+                excluded.insert(p.clone());
+            }
+        }
+
+        let kept_files: Vec<DiffFileStat> = all_files
+            .into_iter()
+            .filter(|f| !excluded.contains(&f.path))
+            .collect();
+        if kept_files.is_empty() {
+            return Ok(TurnDiff {
+                unified_diff: String::new(),
+                files: Vec::new(),
+                total_additions: 0,
+                total_deletions: 0,
+                worktree_path: worktree_path.to_path_buf(),
+                base_commit,
+            });
+        }
+
+        let total_additions: u64 = kept_files.iter().map(|f| f.additions).sum();
+        let total_deletions: u64 = kept_files.iter().map(|f| f.deletions).sum();
+
+        let unified_diff = if !excluded.is_empty() && kept_files.len() <= 500 {
+            let kept_paths: Vec<String> = kept_files.iter().map(|f| f.path.clone()).collect();
+            self.diff_patch_trees(worktree_path, from_tree, to_tree, Some(&kept_paths))
+                .await?
+        } else {
+            let raw = self
+                .diff_patch_trees(worktree_path, from_tree, to_tree, None)
+                .await?;
+            if excluded.is_empty() {
+                raw
+            } else {
+                filter_unified_diff(&raw, &excluded)
+            }
+        };
+
+        Ok(TurnDiff {
+            unified_diff,
+            files: kept_files,
             total_additions,
             total_deletions,
             worktree_path: worktree_path.to_path_buf(),
@@ -740,7 +1045,8 @@ impl WorktreeManager {
             let branch = git_branch_in(&path).await;
             let is_detached = branch.as_deref() == Some("HEAD");
 
-            let dirty_files = porcelain_status(&path)
+            let dirty_files = self
+                .porcelain_status_in(&path)
                 .await
                 .map(|v| v.len())
                 .unwrap_or(0);
@@ -787,7 +1093,7 @@ impl WorktreeManager {
         let is_detached = branch.as_deref() == Some("HEAD");
         let head = head_commit_in(&self.repo_root).await;
         let head_short = head.as_deref().map(|h| h.chars().take(8).collect());
-        let dirty_files = porcelain_status(&self.repo_root)
+        let dirty_files = porcelain_status_with_excludes(&self.repo_root, None)
             .await
             .map(|v| v.len())
             .unwrap_or(0);
@@ -823,6 +1129,8 @@ impl WorktreeManager {
                 dirty_files: 0,
                 files: Vec::new(),
                 unified_diff: String::new(),
+                unified_diff_truncated: false,
+                unified_diff_total_bytes: 0,
                 total_additions: 0,
                 total_deletions: 0,
                 ahead_of_repo_head: 0,
@@ -830,6 +1138,9 @@ impl WorktreeManager {
                 can_fast_forward: false,
                 ahead_commits: Vec::new(),
                 committed_diff: String::new(),
+                committed_diff_truncated: false,
+                committed_diff_total_bytes: 0,
+                committed_files: Vec::new(),
                 repo_status,
             });
         }
@@ -838,27 +1149,70 @@ impl WorktreeManager {
         let is_detached = branch.as_deref() == Some("HEAD");
         let head = head_commit_in(&wt_path).await;
         let head_short = head.as_deref().map(|h| h.chars().take(8).collect());
-        let status_entries = porcelain_status(&wt_path).await?;
+        let status_entries = self.porcelain_status_in(&wt_path).await?;
 
-        let (unified_diff, stat_map, total_additions, total_deletions) = if !status_entries.is_empty()
-        {
+        let mut ignored_set = HashSet::new();
+        for (_, rel_path) in &status_entries {
+            let norm = normalize_rel_path(rel_path);
+            if classify_path(&norm, allowed_paths, ignore_paths) == PathPolicyStatus::Ignored {
+                ignored_set.insert(norm);
+            }
+        }
+
+        let (
+            unified_diff,
+            unified_diff_truncated,
+            unified_diff_total_bytes,
+            stat_map,
+            total_additions,
+            total_deletions,
+        ) = if !status_entries.is_empty() {
             let cur_tree = self.snapshot_tree(&wt_path).await?;
             let base_ref = head.as_deref().unwrap_or(EMPTY_TREE_SHA);
-            let turn_diff = self
-                .diff_trees(&wt_path, base_ref, &cur_tree, head.clone())
-                .await?;
+            let (numstat_files, total_additions, total_deletions) =
+                self.diff_numstat_trees(&wt_path, base_ref, &cur_tree).await?;
+
             let mut map = HashMap::new();
-            for f in turn_diff.files {
-                map.insert(normalize_rel_path(&f.path), f);
+            let mut kept_paths = Vec::new();
+            for f in numstat_files {
+                if !ignored_set.contains(&f.path) {
+                    kept_paths.push(f.path.clone());
+                }
+                map.insert(f.path.clone(), f);
             }
+
+            let raw_diff = if kept_paths.is_empty() {
+                String::new()
+            } else if !ignored_set.is_empty() && kept_paths.len() <= 500 {
+                self.diff_patch_trees(&wt_path, base_ref, &cur_tree, Some(&kept_paths))
+                    .await?
+            } else {
+                let raw = self
+                    .diff_patch_trees(&wt_path, base_ref, &cur_tree, None)
+                    .await?;
+                if ignored_set.is_empty() {
+                    raw
+                } else {
+                    filter_unified_diff(&raw, &ignored_set)
+                }
+            };
+
+            let trunc = truncate_unified_diff(
+                &raw_diff,
+                DEFAULT_MAX_DIFF_BYTES,
+                DEFAULT_MAX_SINGLE_FILE_DIFF_BYTES,
+                None,
+            );
             (
-                turn_diff.unified_diff,
+                trunc.unified_diff,
+                trunc.truncated,
+                trunc.total_bytes,
                 map,
-                turn_diff.total_additions,
-                turn_diff.total_deletions,
+                total_additions,
+                total_deletions,
             )
         } else {
-            (String::new(), HashMap::new(), 0, 0)
+            (String::new(), false, 0, HashMap::new(), 0, 0)
         };
 
         let mut files = Vec::with_capacity(status_entries.len());
@@ -879,6 +1233,9 @@ impl WorktreeManager {
         let mut behind_repo_head = 0usize;
         let mut ahead_commits = Vec::new();
         let mut committed_diff = String::new();
+        let mut committed_diff_truncated = false;
+        let mut committed_diff_total_bytes = 0usize;
+        let mut committed_files = Vec::new();
         if slug != "workspace-repo" {
             if let (Some(ref repo_head), Some(ref wt_head)) = (&repo_status.head, &head) {
                 if repo_head != wt_head {
@@ -886,6 +1243,23 @@ impl WorktreeManager {
                     behind_repo_head = behind;
                     ahead_of_repo_head = ahead;
                     if ahead_of_repo_head > 0 {
+                        if let Ok(num_out) = Command::new("git")
+                            .arg("-C")
+                            .arg(&wt_path)
+                            .args([
+                                "diff",
+                                "--numstat",
+                                "-z",
+                                "--no-ext-diff",
+                                &format!("{repo_head}...HEAD"),
+                            ])
+                            .output()
+                            .await
+                        {
+                            if num_out.status.success() {
+                                committed_files = parse_numstat_z(&num_out.stdout).0;
+                            }
+                        }
                         if let Ok(diff_out) = Command::new("git")
                             .arg("-C")
                             .arg(&wt_path)
@@ -899,8 +1273,17 @@ impl WorktreeManager {
                             .await
                         {
                             if diff_out.status.success() {
-                                committed_diff =
+                                let raw_committed =
                                     String::from_utf8_lossy(&diff_out.stdout).into_owned();
+                                let trunc = truncate_unified_diff(
+                                    &raw_committed,
+                                    DEFAULT_MAX_DIFF_BYTES,
+                                    DEFAULT_MAX_SINGLE_FILE_DIFF_BYTES,
+                                    None,
+                                );
+                                committed_diff = trunc.unified_diff;
+                                committed_diff_truncated = trunc.truncated;
+                                committed_diff_total_bytes = trunc.total_bytes;
                             }
                         }
                         ahead_commits = list_ahead_commits(&wt_path, repo_head, 50).await;
@@ -925,6 +1308,8 @@ impl WorktreeManager {
             dirty_files: files.len(),
             files,
             unified_diff,
+            unified_diff_truncated,
+            unified_diff_total_bytes,
             total_additions,
             total_deletions,
             ahead_of_repo_head,
@@ -932,8 +1317,121 @@ impl WorktreeManager {
             can_fast_forward,
             ahead_commits,
             committed_diff,
+            committed_diff_truncated,
+            committed_diff_total_bytes,
+            committed_files,
             repo_status,
         })
+    }
+
+    /// Fetches a single file's uncommitted or committed unified diff inside a worktree.
+    pub async fn worktree_file_diff(
+        &self,
+        slug: &str,
+        rel_path: &str,
+        committed: bool,
+        max_bytes: Option<usize>,
+    ) -> Result<(String, bool, usize)> {
+        let wt_path = self.resolve_worktree_path(slug)?;
+        if !wt_path.join(".git").exists() {
+            bail!("worktree `{slug}` is not a git repository");
+        }
+        let norm = normalize_rel_path(rel_path);
+        if norm.is_empty()
+            || norm.contains('\0')
+            || Path::new(&norm).components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            bail!("invalid relative path `{rel_path}`");
+        }
+
+        let mut raw = String::new();
+        if committed {
+            if slug == "workspace-repo" {
+                return Ok((String::new(), false, 0));
+            }
+            let Some(repo_head) = self.head_commit().await else {
+                bail!("target repository has no HEAD commit");
+            };
+            let diff_out = Command::new("git")
+                .arg("--literal-pathspecs")
+                .arg("-C")
+                .arg(&wt_path)
+                .args([
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    &format!("{repo_head}...HEAD"),
+                    "--",
+                    &norm,
+                ])
+                .output()
+                .await
+                .context("failed running git diff for committed file")?;
+            if !diff_out.status.success() {
+                bail!(
+                    "git diff failed: {}",
+                    String::from_utf8_lossy(&diff_out.stderr).trim()
+                );
+            }
+            raw = String::from_utf8_lossy(&diff_out.stdout).into_owned();
+        } else {
+            if let Some(head) = head_commit_in(&wt_path).await {
+                let diff_out = Command::new("git")
+                    .arg("--literal-pathspecs")
+                    .arg("-C")
+                    .arg(&wt_path)
+                    .args(["diff", "--no-color", "--no-ext-diff", &head, "--", &norm])
+                    .output()
+                    .await
+                    .context("failed running git diff for worktree file")?;
+                if diff_out.status.success() {
+                    raw = String::from_utf8_lossy(&diff_out.stdout).into_owned();
+                }
+            }
+            if raw.is_empty() {
+                let candidate = wt_path.join(&norm);
+                if candidate.is_file() {
+                    if let (Ok(canon_wt), Ok(canon_file)) =
+                        (wt_path.canonicalize(), candidate.canonicalize())
+                    {
+                        if canon_file.starts_with(&canon_wt) {
+                            let no_idx = Command::new("git")
+                                .arg("-C")
+                                .arg(&wt_path)
+                                .args([
+                                    "diff",
+                                    "--no-color",
+                                    "--no-ext-diff",
+                                    "--no-index",
+                                    "--",
+                                    "/dev/null",
+                                    &norm,
+                                ])
+                                .output()
+                                .await
+                                .context("failed running git diff --no-index")?;
+                            if matches!(no_idx.status.code(), Some(0) | Some(1)) {
+                                raw = String::from_utf8_lossy(&no_idx.stdout).into_owned();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let total_bytes = raw.len();
+        if let Some(limit) = max_bytes {
+            if raw.len() > limit {
+                let sliced = truncate_utf8_at_line(&raw, limit).to_string();
+                return Ok((sliced, true, total_bytes));
+            }
+        }
+        Ok((raw, false, total_bytes))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -956,8 +1454,10 @@ impl WorktreeManager {
             bail!("worktree `{slug}` is not a git repository");
         }
 
+        let excludes = self.extra_excludes_file(&wt_path).await;
         let approved_files = validate_and_select_files(
             &wt_path,
+            excludes.as_ref().map(|e| e.path()),
             selected_files,
             allowed_paths,
             ignore_paths,
@@ -1039,9 +1539,12 @@ impl WorktreeManager {
             bail!("worktree `{slug}` is not a git repository");
         }
 
+        let excludes = self.extra_excludes_file(&wt_path).await;
+        let excludes_path = excludes.as_ref().map(|e| e.path());
+
         match mode {
             PromoteMode::Branch => {
-                let status_entries = porcelain_status(&wt_path).await?;
+                let status_entries = porcelain_status_with_excludes(&wt_path, excludes_path).await?;
                 let has_eligible_dirty = status_entries.iter().any(|(_, p)| {
                     classify_path(p, allowed_paths, ignore_paths) != PathPolicyStatus::Ignored
                 });
@@ -1128,7 +1631,7 @@ impl WorktreeManager {
                 let repo_branch = repo.branch.context("missing target repository branch")?;
                 let repo_head = repo.head.context("missing target repository HEAD")?;
 
-                let status_entries = porcelain_status(&wt_path).await?;
+                let status_entries = porcelain_status_with_excludes(&wt_path, excludes_path).await?;
                 let has_eligible_dirty = status_entries.iter().any(|(_, p)| {
                     classify_path(p, allowed_paths, ignore_paths) != PathPolicyStatus::Ignored
                 });
@@ -1143,6 +1646,7 @@ impl WorktreeManager {
                     };
                     let approved = validate_and_select_files(
                         &wt_path,
+                        excludes_path,
                         selected_files,
                         allowed_paths,
                         ignore_paths,
@@ -1321,7 +1825,8 @@ impl WorktreeManager {
                 let (synced_to_head, sync_warning) = if new_head == wt_head {
                     (true, None)
                 } else {
-                    sync_worktree_head_after_promote(&wt_path, &wt_head, &new_head).await
+                    sync_worktree_head_after_promote(&wt_path, &wt_head, &new_head, excludes_path)
+                        .await
                 };
                 let commit_short = new_head.chars().take(8).collect();
                 Ok(PromoteResult {
@@ -1374,7 +1879,7 @@ impl WorktreeManager {
             });
         }
 
-        let status_entries = porcelain_status(&wt_path).await?;
+        let status_entries = self.porcelain_status_in(&wt_path).await?;
         let has_tracked_dirty = status_entries.iter().any(|(st, _)| st != "??");
         let wt_branch = git_branch_in(&wt_path).await;
         let is_detached = wt_branch.as_deref() == Some("HEAD");
@@ -1630,10 +2135,14 @@ async fn git_branch_in(dir: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-async fn porcelain_status(dir: &Path) -> Result<Vec<(String, String)>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+async fn porcelain_status_with_excludes(
+    dir: &Path,
+    excludes_file: Option<&Path>,
+) -> Result<Vec<(String, String)>> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir);
+    apply_excludes_arg(&mut cmd, excludes_file);
+    let output = cmd
         .args(["status", "--porcelain", "-uall", "-z"])
         .output()
         .await
@@ -1673,12 +2182,13 @@ async fn porcelain_status(dir: &Path) -> Result<Vec<(String, String)>> {
 
 async fn validate_and_select_files(
     wt_path: &Path,
+    excludes_file: Option<&Path>,
     selected_files: &[String],
     allowed_paths: &[String],
     ignore_paths: &[String],
     allow_outside_allowed: bool,
 ) -> Result<Vec<String>> {
-    let dirty = porcelain_status(wt_path).await?;
+    let dirty = porcelain_status_with_excludes(wt_path, excludes_file).await?;
     if dirty.is_empty() {
         bail!("worktree has no uncommitted changes");
     }
@@ -1950,8 +2460,11 @@ async fn sync_worktree_head_after_promote(
     wt_path: &Path,
     old_wt_head: &str,
     new_repo_head: &str,
+    excludes_file: Option<&Path>,
 ) -> (bool, Option<String>) {
-    let status_entries = porcelain_status(wt_path).await.unwrap_or_default();
+    let status_entries = porcelain_status_with_excludes(wt_path, excludes_file)
+        .await
+        .unwrap_or_default();
     let has_tracked_dirty = status_entries.iter().any(|(st, _)| st != "??");
     let is_detached = git_branch_in(wt_path).await.as_deref() == Some("HEAD");
 
@@ -2114,6 +2627,468 @@ pub fn sanitize_slug(slug: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+fn apply_excludes_arg(cmd: &mut Command, excludes_file: Option<&Path>) {
+    if let Some(path) = excludes_file {
+        let mut opt = OsString::from("core.excludesFile=");
+        opt.push(path.as_os_str());
+        cmd.arg("-c").arg(opt);
+    }
+}
+
+async fn resolve_existing_global_excludes(dir: &Path) -> Option<Vec<u8>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["config", "--path", "--get", "core.excludesFile"])
+        .output()
+        .await;
+    if let Ok(o) = out {
+        if o.status.success() {
+            let raw = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if !raw.is_empty() {
+                return std::fs::read(Path::new(&raw)).ok();
+            }
+        }
+    }
+    let default_path = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(|xdg| PathBuf::from(xdg).join("git/ignore"))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".config/git/ignore"))
+        });
+    default_path.and_then(|p| std::fs::read(p).ok())
+}
+
+fn parse_numstat_z(raw: &[u8]) -> (Vec<DiffFileStat>, u64, u64) {
+    let chunks: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
+    let mut files = Vec::new();
+    let mut total_additions = 0u64;
+    let mut total_deletions = 0u64;
+    let mut i = 0;
+    while i < chunks.len() {
+        let chunk = chunks[i];
+        if chunk.is_empty() {
+            i += 1;
+            continue;
+        }
+        let line = String::from_utf8_lossy(chunk);
+        let mut parts = line.splitn(3, '\t');
+        let (Some(add_s), Some(del_s), Some(path_part)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            i += 1;
+            continue;
+        };
+        let path = if path_part.is_empty() {
+            if i + 2 < chunks.len() {
+                let new_p = String::from_utf8_lossy(chunks[i + 2]);
+                i += 3;
+                normalize_rel_path(&new_p)
+            } else {
+                i += 1;
+                continue;
+            }
+        } else {
+            i += 1;
+            normalize_rel_path(path_part)
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let binary = add_s == "-" || del_s == "-";
+        let additions = if binary {
+            0
+        } else {
+            add_s.parse::<u64>().unwrap_or(0)
+        };
+        let deletions = if binary {
+            0
+        } else {
+            del_s.parse::<u64>().unwrap_or(0)
+        };
+        total_additions += additions;
+        total_deletions += deletions;
+        files.push(DiffFileStat {
+            path,
+            additions,
+            deletions,
+            binary,
+        });
+    }
+    (files, total_additions, total_deletions)
+}
+
+fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches('\r');
+    if !(trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2) {
+        return trimmed.to_string();
+    }
+    let inner = &trimmed.as_bytes()[1..trimmed.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] == b'\\' && i + 1 < inner.len() {
+            let next = inner[i + 1];
+            match next {
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                b'a' => {
+                    out.push(0x07);
+                    i += 2;
+                }
+                b'b' => {
+                    out.push(0x08);
+                    i += 2;
+                }
+                b'f' => {
+                    out.push(0x0c);
+                    i += 2;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'v' => {
+                    out.push(0x0b);
+                    i += 2;
+                }
+                b'0'..=b'7' => {
+                    let mut val = (next - b'0') as u16;
+                    let mut adv = 2;
+                    for k in 2..=3 {
+                        if i + k < inner.len() && (b'0'..=b'7').contains(&inner[i + k]) {
+                            val = val * 8 + (inner[i + k] - b'0') as u16;
+                            adv += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push((val & 0xff) as u8);
+                    i += adv;
+                }
+                other => {
+                    out.push(other);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(inner[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_git_header_path(raw: &str, prefix: &str) -> Option<String> {
+    let trimmed = raw.trim_end_matches('\r');
+    if trimmed == "/dev/null" {
+        return None;
+    }
+    let clean = if trimmed.starts_with('"') {
+        unquote_git_path(trimmed)
+    } else {
+        // Unquoted diff header lines append a trailing tab when the path contains spaces.
+        trimmed.trim_end_matches('\t').to_string()
+    };
+    let stripped = clean.strip_prefix(prefix).unwrap_or(&clean);
+    let norm = normalize_rel_path(stripped);
+    if norm.is_empty() {
+        None
+    } else {
+        Some(norm)
+    }
+}
+
+fn split_two_git_args(rest: &str) -> Option<(String, String)> {
+    let bytes = rest.as_bytes();
+    let mut idx = 0usize;
+    let mut args = Vec::with_capacity(2);
+    while idx < bytes.len() && args.len() < 2 {
+        while idx < bytes.len() && bytes[idx] == b' ' {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            break;
+        }
+        if bytes[idx] == b'"' {
+            let start = idx;
+            idx += 1;
+            while idx < bytes.len() {
+                if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+                    idx += 2;
+                } else if bytes[idx] == b'"' {
+                    idx += 1;
+                    break;
+                } else {
+                    idx += 1;
+                }
+            }
+            args.push(unquote_git_path(&rest[start..idx]));
+        } else if args.is_empty() {
+            return None;
+        }
+    }
+    if args.len() == 2 {
+        Some((args.remove(0), args.remove(0)))
+    } else {
+        None
+    }
+}
+
+fn parse_diff_git_header_target(rest: &str) -> Option<String> {
+    let trimmed = rest.trim_end_matches('\r');
+    if trimmed.starts_with('"') || trimmed.ends_with('"') {
+        if let Some((_, b_side)) = split_two_git_args(trimmed) {
+            let clean = b_side.strip_prefix("b/").unwrap_or(&b_side);
+            let norm = normalize_rel_path(clean);
+            if !norm.is_empty() {
+                return Some(norm);
+            }
+        }
+    }
+    if let Some(after_a) = trimmed.strip_prefix("a/") {
+        if let Some((left, right)) = after_a.rsplit_once(" b/") {
+            if left == right {
+                let norm = normalize_rel_path(right);
+                return if norm.is_empty() { None } else { Some(norm) };
+            }
+        }
+        if let Some((_, right)) = trimmed.rsplit_once(" b/") {
+            let norm = normalize_rel_path(right);
+            return if norm.is_empty() { None } else { Some(norm) };
+        }
+    }
+    None
+}
+
+pub fn extract_section_path(section: &str) -> Option<String> {
+    let mut fallback_del: Option<String> = None;
+    let mut fallback_rename: Option<String> = None;
+    let mut fallback_binary: Option<String> = None;
+    let mut fallback_git: Option<String> = None;
+
+    for line in section.lines() {
+        if line.starts_with("@@") {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            if let Some(p) = parse_git_header_path(rest, "b/") {
+                return Some(p);
+            }
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            if fallback_del.is_none() {
+                fallback_del = parse_git_header_path(rest, "a/");
+            }
+        } else if let Some(rest) = line.strip_prefix("rename to ") {
+            if fallback_rename.is_none() {
+                let norm = normalize_rel_path(&unquote_git_path(rest.trim_end_matches('\r')));
+                if !norm.is_empty() {
+                    fallback_rename = Some(norm);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("Binary files ") {
+            if fallback_binary.is_none() {
+                if let Some(inner) = rest.trim_end_matches('\r').strip_suffix(" differ") {
+                    if let Some((left, right)) = inner.split_once(" and ") {
+                        fallback_binary = parse_git_header_path(right, "b/")
+                            .or_else(|| parse_git_header_path(left, "a/"));
+                    }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("diff --git ") {
+            if fallback_git.is_none() {
+                fallback_git = parse_diff_git_header_target(rest);
+            }
+        }
+    }
+
+    fallback_del
+        .or(fallback_rename)
+        .or(fallback_binary)
+        .or(fallback_git)
+}
+
+fn split_unified_diff_sections(unified_diff: &str) -> Vec<(Option<String>, &str)> {
+    if unified_diff.is_empty() {
+        return Vec::new();
+    }
+    let mut starts = Vec::new();
+    if unified_diff.starts_with("diff --git ") {
+        starts.push(0);
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = unified_diff[search_from..].find("\ndiff --git ") {
+        let sec_start = search_from + rel + 1;
+        starts.push(sec_start);
+        search_from = sec_start + "diff --git ".len();
+    }
+    if starts.is_empty() {
+        return vec![(extract_section_path(unified_diff), unified_diff)];
+    }
+
+    let mut sections = Vec::with_capacity(starts.len());
+    if starts[0] > 0 {
+        let preamble = &unified_diff[..starts[0]];
+        if !preamble.trim().is_empty() {
+            sections.push((extract_section_path(preamble), preamble));
+        }
+    }
+    for (idx, &start) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).copied().unwrap_or(unified_diff.len());
+        let slice = &unified_diff[start..end];
+        if !slice.is_empty() {
+            sections.push((extract_section_path(slice), slice));
+        }
+    }
+    sections
+}
+
+pub fn filter_unified_diff(unified_diff: &str, excluded: &HashSet<String>) -> String {
+    if excluded.is_empty() || unified_diff.is_empty() {
+        return unified_diff.to_string();
+    }
+    let mut out = String::new();
+    for (path_opt, sec) in split_unified_diff_sections(unified_diff) {
+        if path_opt.as_ref().is_some_and(|p| excluded.contains(p)) {
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(sec);
+    }
+    out
+}
+
+fn truncate_utf8_at_line(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &s[..end];
+    if let Some(nl) = prefix.rfind('\n') {
+        &s[..=nl]
+    } else {
+        prefix
+    }
+}
+
+pub fn truncate_unified_diff(
+    unified_diff: &str,
+    max_bytes: usize,
+    max_single_file_bytes: usize,
+    deprioritized: Option<&HashSet<String>>,
+) -> TruncatedDiff {
+    let total_bytes = unified_diff.len();
+    if total_bytes <= max_bytes {
+        return TruncatedDiff {
+            unified_diff: unified_diff.to_string(),
+            truncated: false,
+            total_bytes,
+            omitted_files: 0,
+        };
+    }
+
+    let sections = split_unified_diff_sections(unified_diff);
+    let has_git_headers = sections
+        .iter()
+        .any(|(_, s)| s.starts_with("diff --git "));
+    if !has_git_headers {
+        let sliced = truncate_utf8_at_line(unified_diff, max_bytes);
+        return TruncatedDiff {
+            unified_diff: sliced.to_string(),
+            truncated: true,
+            total_bytes,
+            omitted_files: 1,
+        };
+    }
+
+    let mut out = String::new();
+    let mut omitted_files = 0usize;
+    for (path_opt, sec) in sections {
+        if deprioritized.is_some_and(|set| path_opt.as_ref().is_some_and(|p| set.contains(p))) {
+            omitted_files += 1;
+            continue;
+        }
+        let sep_len = if !out.is_empty() && !out.ends_with('\n') {
+            1
+        } else {
+            0
+        };
+        if sec.len() <= max_single_file_bytes && out.len() + sep_len + sec.len() <= max_bytes {
+            if sep_len == 1 {
+                out.push('\n');
+            }
+            out.push_str(sec);
+        } else {
+            omitted_files += 1;
+        }
+    }
+
+    TruncatedDiff {
+        unified_diff: out,
+        truncated: true,
+        total_bytes,
+        omitted_files,
+    }
+}
+
+pub fn extract_diff_paths(unified_diff: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (path_opt, _) in split_unified_diff_sections(unified_diff) {
+        if let Some(p) = path_opt {
+            if seen.insert(p.clone()) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+pub fn extract_file_diff(
+    unified_diff: &str,
+    target_path: &str,
+    max_bytes: Option<usize>,
+) -> Option<(String, bool, usize)> {
+    let target = normalize_rel_path(target_path);
+    if target.is_empty() {
+        return None;
+    }
+    for (path_opt, sec) in split_unified_diff_sections(unified_diff) {
+        if path_opt.as_deref() == Some(target.as_str()) {
+            let total_bytes = sec.len();
+            if let Some(limit) = max_bytes {
+                if sec.len() > limit {
+                    let sliced = truncate_utf8_at_line(sec, limit).to_string();
+                    return Some((sliced, true, total_bytes));
+                }
+            }
+            return Some((sec.to_string(), false, total_bytes));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2744,6 +3719,271 @@ mod tests {
             .status()
             .unwrap();
         assert!(!branch_check.success());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn uncommitted_and_newer_gitignore_propagates_to_worktrees_and_workspace_repo() {
+        let root = std::env::temp_dir().join(format!("args0-wt-gitignore-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let worktrees = root.join("worktrees");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join("src/lib.rs"), "pub fn x() -> i32 { 1 }\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let mgr = WorktreeManager::new(&repo, &worktrees);
+        let wt = mgr
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+        let ws = mgr
+            .prepare_worktree("unused", &GitPolicy::WorkspaceRepo)
+            .await
+            .unwrap();
+
+        // Add `runs/` to repo/.gitignore WITHOUT committing yet.
+        std::fs::write(repo.join(".gitignore"), "runs/\n").unwrap();
+
+        let t0 = mgr.snapshot_tree(&wt.path).await.unwrap();
+        std::fs::create_dir_all(wt.path.join("runs/exp1")).unwrap();
+        std::fs::write(wt.path.join("runs/exp1/log.txt"), "huge run log\n").unwrap();
+        std::fs::write(wt.path.join("src/lib.rs"), "pub fn x() -> i32 { 2 }\n").unwrap();
+        let t1 = mgr.snapshot_tree(&wt.path).await.unwrap();
+
+        let diff = mgr
+            .diff_trees(&wt.path, &t0, &t1, wt.base_commit.clone())
+            .await
+            .unwrap();
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.files[0].path, "src/lib.rs");
+        assert!(!diff.unified_diff.contains("runs/exp1/log.txt"));
+
+        let listed = mgr.list_worktrees().await.unwrap();
+        let tm_info = listed.iter().find(|w| w.slug == "thread-main").unwrap();
+        assert_eq!(tm_info.dirty_files, 1);
+
+        let st = mgr
+            .worktree_status("thread-main", &["src/**".into()], &[])
+            .await
+            .unwrap();
+        assert_eq!(st.dirty_files, 1);
+        assert_eq!(st.files[0].path, "src/lib.rs");
+        assert!(!st.unified_diff.contains("runs/exp1/log.txt"));
+
+        // WorkspaceRepo also honors repo/.gitignore.
+        std::fs::create_dir_all(ws.path.join("runs/exp2")).unwrap();
+        std::fs::write(ws.path.join("runs/exp2/trace.json"), "{}\n").unwrap();
+        std::fs::create_dir_all(ws.path.join("src")).unwrap();
+        std::fs::write(ws.path.join("src/notes.txt"), "kept\n").unwrap();
+        let ws_st = mgr
+            .worktree_status("workspace-repo", &["src/**".into()], &[])
+            .await
+            .unwrap();
+        assert_eq!(ws_st.dirty_files, 1);
+        assert_eq!(ws_st.files[0].path, "src/notes.txt");
+
+        // Commit a newer ignore rule on main after worktree branched.
+        std::fs::write(repo.join(".gitignore"), "runs/\nartifacts_tmp/\n").unwrap();
+        run_git(&repo, &["add", ".gitignore"]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "ignore artifacts_tmp",
+            ],
+        );
+        std::fs::create_dir_all(wt.path.join("artifacts_tmp")).unwrap();
+        std::fs::write(wt.path.join("artifacts_tmp/out.bin"), "ignored").unwrap();
+        let st2 = mgr
+            .worktree_status("thread-main", &["src/**".into()], &[])
+            .await
+            .unwrap();
+        assert_eq!(st2.dirty_files, 1);
+        assert_eq!(st2.files[0].path, "src/lib.rs");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn diff_trees_filtered_excludes_ignore_paths_and_tracked_gitignored_files() {
+        let root = std::env::temp_dir().join(format!("args0-wt-filtered-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let worktrees = root.join("worktrees");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("runs")).unwrap();
+
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(repo.join("runs/old.txt"), "tracked legacy\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        // Now add `runs/` to `.gitignore` in target repo even though `runs/old.txt` was tracked.
+        std::fs::write(repo.join(".gitignore"), "runs/\n").unwrap();
+
+        let mgr = WorktreeManager::new(&repo, &worktrees);
+        let wt = mgr
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+        let t0 = mgr.snapshot_tree(&wt.path).await.unwrap();
+
+        std::fs::write(wt.path.join("runs/old.txt"), "modified tracked run file\n").unwrap();
+        std::fs::write(wt.path.join("model.pt"), "weights\n").unwrap();
+        std::fs::write(wt.path.join("src/main.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+
+        let t1 = mgr.snapshot_tree(&wt.path).await.unwrap();
+        let diff = mgr
+            .diff_trees_filtered(
+                &wt.path,
+                &t0,
+                &t1,
+                wt.base_commit.clone(),
+                &["*.pt".to_string()],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.files[0].path, "src/main.rs");
+        assert!(diff.unified_diff.contains("src/main.rs"));
+        assert!(!diff.unified_diff.contains("runs/old.txt"));
+        assert!(!diff.unified_diff.contains("model.pt"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn truncates_and_extracts_unified_diffs_cleanly() {
+        let small = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        let small_res = truncate_unified_diff(small, 4096, 1024, None);
+        assert!(!small_res.truncated);
+        assert_eq!(small_res.omitted_files, 0);
+        assert_eq!(small_res.unified_diff, small);
+
+        let huge_line = "+x".repeat(400);
+        let big_run = format!(
+            "diff --git a/runs/exp/log.txt b/runs/exp/log.txt\nnew file mode 100644\n--- /dev/null\n+++ b/runs/exp/log.txt\n@@ -0,0 +1,20 @@\n{}\n",
+            vec![huge_line.as_str(); 5].join("\n")
+        );
+        let big_code = format!(
+            "diff --git a/src/big.rs b/src/big.rs\n--- a/src/big.rs\n+++ b/src/big.rs\n@@ -1 +1,5 @@\n{}\n",
+            vec![huge_line.as_str(); 5].join("\n")
+        );
+        let deleted_file = "diff --git a/src/deleted.rs b/src/deleted.rs\ndeleted file mode 100644\n--- a/src/deleted.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n";
+        let combined = format!("{big_run}{small}{big_code}{deleted_file}");
+
+        let mut deprio = HashSet::new();
+        deprio.insert("runs/exp/log.txt".to_string());
+        let trunc = truncate_unified_diff(&combined, 1024, 512, Some(&deprio));
+        assert!(trunc.truncated);
+        assert_eq!(trunc.omitted_files, 2);
+        assert!(trunc.unified_diff.contains("src/a.rs"));
+        assert!(trunc.unified_diff.contains("src/deleted.rs"));
+        assert!(!trunc.unified_diff.contains("runs/exp/log.txt"));
+        assert!(!trunc.unified_diff.contains("src/big.rs"));
+
+        let (extracted_del, del_trunc, _) =
+            extract_file_diff(&combined, "src/deleted.rs", None).unwrap();
+        assert!(!del_trunc);
+        assert!(extracted_del.contains("-old"));
+
+        let (extracted_big, big_trunc, big_total) =
+            extract_file_diff(&combined, "src/big.rs", Some(400)).unwrap();
+        assert!(big_trunc);
+        assert_eq!(big_total, big_code.len());
+        assert!(extracted_big.len() <= 400);
+        assert!(extracted_big.ends_with('\n'));
+    }
+
+    #[tokio::test]
+    async fn worktree_file_diff_handles_modified_and_untracked_files() {
+        let root = std::env::temp_dir().join(format!("args0-wt-file-diff-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let worktrees = root.join("worktrees");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let mgr = WorktreeManager::new(&repo, &worktrees);
+        let _wt = mgr
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+        let wt_path = mgr.resolve_worktree_path("thread-main").unwrap();
+
+        std::fs::write(wt_path.join("src/lib.rs"), "pub fn v() -> i32 { 42 }\n").unwrap();
+        std::fs::write(wt_path.join("src/new_mod.rs"), "pub fn added() {}\n").unwrap();
+
+        let (tracked_diff, tracked_trunc, _) = mgr
+            .worktree_file_diff("thread-main", "src/lib.rs", false, None)
+            .await
+            .unwrap();
+        assert!(!tracked_trunc);
+        assert!(tracked_diff.contains("42"));
+
+        let (untracked_diff, untracked_trunc, total) = mgr
+            .worktree_file_diff("thread-main", "src/new_mod.rs", false, None)
+            .await
+            .unwrap();
+        assert!(!untracked_trunc);
+        assert!(untracked_diff.contains("pub fn added()"));
+
+        let (capped_diff, capped_trunc, capped_total) = mgr
+            .worktree_file_diff("thread-main", "src/new_mod.rs", false, Some(64))
+            .await
+            .unwrap();
+        assert!(capped_trunc);
+        assert_eq!(capped_total, total);
+        assert!(capped_diff.len() <= 64);
 
         let _ = std::fs::remove_dir_all(&root);
     }

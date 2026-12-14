@@ -378,6 +378,8 @@ export interface WorktreeStatusResponse {
   dirty_files: number;
   files: WorktreeFileStatus[];
   unified_diff: string;
+  unified_diff_truncated?: boolean;
+  unified_diff_total_bytes?: number;
   total_additions: number;
   total_deletions: number;
   ahead_of_repo_head: number;
@@ -385,6 +387,9 @@ export interface WorktreeStatusResponse {
   can_fast_forward: boolean;
   ahead_commits: CommitSummary[];
   committed_diff: string;
+  committed_diff_truncated?: boolean;
+  committed_diff_total_bytes?: number;
+  committed_files?: DiffFileStat[];
   repo_status: RepoStatusInfo;
   diff_message_ids: number[];
   verdicts: Message[];
@@ -436,6 +441,17 @@ export interface MessageDiffResponse {
   additions: number;
   deletions: number;
   unified_diff: string;
+  truncated?: boolean;
+  total_bytes?: number;
+  omitted_files?: number;
+  ignored_paths?: string[];
+}
+
+export interface WorktreeFileDiffResponse {
+  path: string;
+  unified_diff: string;
+  truncated: boolean;
+  total_bytes: number;
 }
 
 export interface WorktreeInfo {

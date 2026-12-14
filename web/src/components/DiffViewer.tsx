@@ -1,5 +1,11 @@
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type { DiffFileStat } from "../types";
+
+export interface FetchedFileDiff {
+  unified_diff: string;
+  truncated?: boolean;
+  total_bytes?: number;
+}
 
 interface ParsedDiffLine {
   kind: "meta" | "hunk" | "ctx" | "add" | "del";
@@ -19,16 +25,354 @@ interface SplitDiffRow {
   newKind: "ctx" | "add" | "empty";
 }
 
-interface DiffSection {
-  id: string;
+interface IndexedDiffSection {
   path: string;
   additions: number;
   deletions: number;
-  parsedLines: ParsedDiffLine[];
-  splitRows: SplitDiffRow[];
+  binary: boolean;
+  start: number;
+  end: number;
+  rawLen: number;
+  hasInlineDiff: boolean;
 }
 
-function parseHunkHeader(line: string): { oldStart: number; newStart: number } | null {
+const FILES_PAGE_SIZE = 50;
+const FILES_MORE_STEP = 200;
+const LINES_INITIAL_LIMIT = 400;
+const LINES_MORE_STEP = 2000;
+const MAX_DISPLAY_LINE_CHARS = 4000;
+const AUTO_EXPAND_MAX_TOTAL_CHARS = 100_000;
+const AUTO_EXPAND_MAX_FILE_CHARS = 40_000;
+const AUTO_EXPAND_MAX_FILE_CHANGES = 400;
+const FALLBACK_STAT_SCAN_MAX_CHARS = 256 * 1024;
+const MAX_EXPAND_ALL_FILES = 15;
+const MAX_TOC_FILES = 12;
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
+
+function normalizeRelPath(path: string): string {
+  return path
+    .replace(/\\/g, "/")
+    .trim()
+    .replace(/^(\.\/)+/, "")
+    .replace(/^\/+/, "");
+}
+
+function unquoteGitPath(raw: string): string {
+  const trimmed = raw.replace(/\r$/, "");
+  if (!(trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2)) {
+    return trimmed;
+  }
+  const inner = trimmed.slice(1, -1);
+  const bytes: number[] = [];
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === "\\" && i + 1 < inner.length) {
+      const next = inner[i + 1];
+      if (next === "\\") {
+        bytes.push(0x5c);
+        i += 1;
+        continue;
+      }
+      if (next === '"') {
+        bytes.push(0x22);
+        i += 1;
+        continue;
+      }
+      if (next === "a") {
+        bytes.push(0x07);
+        i += 1;
+        continue;
+      }
+      if (next === "b") {
+        bytes.push(0x08);
+        i += 1;
+        continue;
+      }
+      if (next === "f") {
+        bytes.push(0x0c);
+        i += 1;
+        continue;
+      }
+      if (next === "n") {
+        bytes.push(0x0a);
+        i += 1;
+        continue;
+      }
+      if (next === "r") {
+        bytes.push(0x0d);
+        i += 1;
+        continue;
+      }
+      if (next === "t") {
+        bytes.push(0x09);
+        i += 1;
+        continue;
+      }
+      if (next === "v") {
+        bytes.push(0x0b);
+        i += 1;
+        continue;
+      }
+      if (next >= "0" && next <= "7") {
+        let val = next.charCodeAt(0) - 48;
+        let adv = 1;
+        for (let k = 2; k <= 3; k++) {
+          const d = inner[i + k];
+          if (d !== undefined && d >= "0" && d <= "7") {
+            val = val * 8 + (d.charCodeAt(0) - 48);
+            adv += 1;
+          } else {
+            break;
+          }
+        }
+        bytes.push(val & 0xff);
+        i += adv;
+        continue;
+      }
+      bytes.push(next.charCodeAt(0) & 0xff);
+      i += 1;
+    } else {
+      const encoded = utf8Encoder.encode(ch);
+      for (const b of encoded) bytes.push(b);
+    }
+  }
+  return utf8Decoder.decode(new Uint8Array(bytes));
+}
+
+function parseGitHeaderPath(raw: string, prefix: string): string | null {
+  const trimmed = raw.replace(/\r$/, "");
+  if (trimmed === "/dev/null") return null;
+  const clean = trimmed.startsWith('"')
+    ? unquoteGitPath(trimmed)
+    : trimmed.replace(/\t+$/, "");
+  const stripped = clean.startsWith(prefix) ? clean.slice(prefix.length) : clean;
+  const norm = normalizeRelPath(stripped);
+  return norm || null;
+}
+
+function splitTwoGitArgs(rest: string): [string, string] | null {
+  let idx = 0;
+  const args: string[] = [];
+  while (idx < rest.length && args.length < 2) {
+    while (idx < rest.length && rest[idx] === " ") idx += 1;
+    if (idx >= rest.length) break;
+    if (rest[idx] === '"') {
+      const start = idx;
+      idx += 1;
+      while (idx < rest.length) {
+        if (rest[idx] === "\\" && idx + 1 < rest.length) {
+          idx += 2;
+        } else if (rest[idx] === '"') {
+          idx += 1;
+          break;
+        } else {
+          idx += 1;
+        }
+      }
+      args.push(unquoteGitPath(rest.slice(start, idx)));
+    } else {
+      return null;
+    }
+  }
+  return args.length === 2 ? [args[0], args[1]] : null;
+}
+
+function parseDiffGitHeaderTarget(rest: string): string | null {
+  const trimmed = rest.replace(/\r$/, "");
+  if (trimmed.startsWith('"') || trimmed.endsWith('"')) {
+    const pair = splitTwoGitArgs(trimmed);
+    if (pair) {
+      const bSide = pair[1].startsWith("b/") ? pair[1].slice(2) : pair[1];
+      const norm = normalizeRelPath(bSide);
+      if (norm) return norm;
+    }
+  }
+  if (trimmed.startsWith("a/")) {
+    const afterA = trimmed.slice(2);
+    const sepIdx = afterA.lastIndexOf(" b/");
+    if (sepIdx >= 0) {
+      const left = afterA.slice(0, sepIdx);
+      const right = afterA.slice(sepIdx + 3);
+      if (left === right) {
+        return normalizeRelPath(right) || null;
+      }
+    }
+    const anySep = trimmed.lastIndexOf(" b/");
+    if (anySep >= 0) {
+      return normalizeRelPath(trimmed.slice(anySep + 3)) || null;
+    }
+  }
+  return null;
+}
+
+function extractSectionPath(
+  source: string,
+  start: number,
+  end: number
+): string | null {
+  let pos = start;
+  let linesScanned = 0;
+  let fallbackDel: string | null = null;
+  let fallbackRename: string | null = null;
+  let fallbackBinary: string | null = null;
+  let fallbackGit: string | null = null;
+
+  while (pos < end && linesScanned < 32) {
+    const nl = source.indexOf("\n", pos);
+    const lineEnd = nl === -1 || nl > end ? end : nl;
+    const line = source.slice(pos, lineEnd).replace(/\r$/, "");
+    pos = nl === -1 || nl >= end ? end : nl + 1;
+    linesScanned += 1;
+
+    if (line.startsWith("@@")) break;
+    if (line.startsWith("+++ ")) {
+      const p = parseGitHeaderPath(line.slice(4), "b/");
+      if (p) return p;
+    } else if (line.startsWith("--- ") && !fallbackDel) {
+      fallbackDel = parseGitHeaderPath(line.slice(4), "a/");
+    } else if (line.startsWith("rename to ") && !fallbackRename) {
+      const norm = normalizeRelPath(unquoteGitPath(line.slice(10)));
+      if (norm) fallbackRename = norm;
+    } else if (line.startsWith("Binary files ") && !fallbackBinary) {
+      const rest = line.slice(13);
+      if (rest.endsWith(" differ")) {
+        const inner = rest.slice(0, -7);
+        const andIdx = inner.indexOf(" and ");
+        if (andIdx >= 0) {
+          const left = inner.slice(0, andIdx);
+          const right = inner.slice(andIdx + 5);
+          fallbackBinary =
+            parseGitHeaderPath(right, "b/") ?? parseGitHeaderPath(left, "a/");
+        }
+      }
+    } else if (line.startsWith("diff --git ") && !fallbackGit) {
+      fallbackGit = parseDiffGitHeaderTarget(line.slice(11));
+    }
+  }
+
+  return fallbackDel ?? fallbackRename ?? fallbackBinary ?? fallbackGit;
+}
+
+function scanSectionStats(
+  source: string,
+  start: number,
+  end: number
+): { additions: number; deletions: number } {
+  let additions = 0;
+  let deletions = 0;
+  let pos = start;
+  while (pos < end) {
+    const nl = source.indexOf("\n", pos);
+    const lineEnd = nl === -1 || nl > end ? end : nl;
+    if (lineEnd > pos) {
+      const first = source[pos];
+      if (first === "+") {
+        if (!source.startsWith("+++", pos)) additions += 1;
+      } else if (first === "-") {
+        if (!source.startsWith("---", pos)) deletions += 1;
+      }
+    }
+    if (nl === -1 || nl >= end) break;
+    pos = nl + 1;
+  }
+  return { additions, deletions };
+}
+
+function indexDiffSections(
+  unifiedDiff: string,
+  fileStats?: DiffFileStat[]
+): IndexedDiffSection[] {
+  const statMap = new Map<string, DiffFileStat>();
+  for (const s of fileStats ?? []) {
+    const norm = normalizeRelPath(s.path);
+    if (norm) statMap.set(norm, { ...s, path: norm });
+  }
+
+  const out: IndexedDiffSection[] = [];
+  const seenPaths = new Set<string>();
+
+  if (unifiedDiff.length > 0) {
+    const starts: number[] = [];
+    if (unifiedDiff.startsWith("diff --git ")) {
+      starts.push(0);
+    }
+    let searchFrom = 0;
+    while (searchFrom < unifiedDiff.length) {
+      const idx = unifiedDiff.indexOf("\ndiff --git ", searchFrom);
+      if (idx === -1) break;
+      const secStart = idx + 1;
+      starts.push(secStart);
+      searchFrom = secStart + 11;
+    }
+
+    const slices: Array<[number, number]> = [];
+    if (starts.length === 0) {
+      slices.push([0, unifiedDiff.length]);
+    } else {
+      if (starts[0] > 0 && unifiedDiff.slice(0, starts[0]).trim().length > 0) {
+        slices.push([0, starts[0]]);
+      }
+      for (let i = 0; i < starts.length; i++) {
+        const s = starts[i];
+        const e = i + 1 < starts.length ? starts[i + 1] : unifiedDiff.length;
+        if (e > s) slices.push([s, e]);
+      }
+    }
+
+    for (const [start, end] of slices) {
+      if (unifiedDiff.slice(start, Math.min(end, start + 64)).trim().length === 0 &&
+          unifiedDiff.slice(start, end).trim().length === 0) {
+        continue;
+      }
+      const path = extractSectionPath(unifiedDiff, start, end) ?? "patch";
+      seenPaths.add(path);
+      const stat = statMap.get(path);
+      let additions = stat?.additions ?? 0;
+      let deletions = stat?.deletions ?? 0;
+      const binary = stat?.binary ?? false;
+      const rawLen = end - start;
+      if (!stat && rawLen <= FALLBACK_STAT_SCAN_MAX_CHARS) {
+        const scanned = scanSectionStats(unifiedDiff, start, end);
+        additions = scanned.additions;
+        deletions = scanned.deletions;
+      }
+      out.push({
+        path,
+        additions,
+        deletions,
+        binary,
+        start,
+        end,
+        rawLen,
+        hasInlineDiff: true,
+      });
+    }
+  }
+
+  for (const s of fileStats ?? []) {
+    const norm = normalizeRelPath(s.path);
+    if (!norm || seenPaths.has(norm)) continue;
+    seenPaths.add(norm);
+    out.push({
+      path: norm,
+      additions: s.additions,
+      deletions: s.deletions,
+      binary: s.binary,
+      start: 0,
+      end: 0,
+      rawLen: 0,
+      hasInlineDiff: false,
+    });
+  }
+
+  return out;
+}
+
+function parseHunkHeader(
+  line: string
+): { oldStart: number; newStart: number } | null {
   const match = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
   if (!match) return null;
   return {
@@ -134,7 +478,6 @@ function buildSplitRows(parsed: ParsedDiffLine[]): SplitDiffRow[] {
       continue;
     }
 
-    // Group contiguous `-` followed by contiguous `+` lines side-by-side.
     const dels: ParsedDiffLine[] = [];
     while (i < parsed.length && parsed[i].kind === "del") {
       dels.push(parsed[i]);
@@ -165,93 +508,382 @@ function buildSplitRows(parsed: ParsedDiffLine[]): SplitDiffRow[] {
   return rows;
 }
 
-function parseSections(
-  unifiedDiff: string,
-  fileStats?: DiffFileStat[]
-): DiffSection[] {
-  const rawLines = unifiedDiff.split("\n");
-  const chunks: string[][] = [];
-  let current: string[] = [];
+function clipDisplayLine(text: string): string {
+  if (text.length <= MAX_DISPLAY_LINE_CHARS) return text;
+  const omitted = text.length - MAX_DISPLAY_LINE_CHARS;
+  return `${text.slice(0, MAX_DISPLAY_LINE_CHARS)} … (+${omitted.toLocaleString()} chars)`;
+}
 
-  for (const line of rawLines) {
-    if (line.startsWith("diff --git ") && current.length > 0) {
-      chunks.push(current);
-      current = [line];
-    } else {
-      current.push(line);
-    }
-  }
-  if (current.length > 0) {
-    chunks.push(current);
-  }
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
-  const statMap = new Map<string, DiffFileStat>();
-  for (const s of fileStats ?? []) {
-    statMap.set(s.path, s);
-  }
+function DiffFileBody(props: {
+  rawDiff: string;
+  mode: "unified" | "split";
+  loading: boolean;
+  error?: string;
+  serverTruncated?: boolean;
+  totalBytes?: number;
+  canFetchFull: boolean;
+  onFetchFull: () => void;
+  onRetry?: () => void;
+}) {
+  const [lineLimit, setLineLimit] = createSignal(LINES_INITIAL_LIMIT);
 
-  return chunks
-    .filter((lines) => lines.some((l) => l.length > 0))
-    .map((lines, idx) => {
-      let path = "patch";
-      for (const l of lines) {
-        if (l.startsWith("+++ b/")) {
-          path = l.slice(6);
-          break;
+  createEffect(() => {
+    props.rawDiff;
+    setLineLimit(LINES_INITIAL_LIMIT);
+  });
+
+  const parsedLines = createMemo(() => {
+    if (!props.rawDiff) return [];
+    return annotateLines(props.rawDiff.split("\n"));
+  });
+
+  const splitRows = createMemo(() => {
+    if (props.mode !== "split") return [];
+    return buildSplitRows(parsedLines());
+  });
+
+  const totalCount = () =>
+    props.mode === "split" ? splitRows().length : parsedLines().length;
+
+  const remainingCount = () => Math.max(0, totalCount() - lineLimit());
+
+  return (
+    <Show
+      when={!props.loading}
+      fallback={<div class="diff-file-state muted">Loading file diff...</div>}
+    >
+      <Show
+        when={!props.error}
+        fallback={
+          <div class="diff-file-state">
+            <span class="warn-text">{props.error}</span>
+            <Show when={props.onRetry}>
+              <button
+                type="button"
+                class="compact-btn"
+                onClick={() => props.onRetry?.()}
+              >
+                Retry
+              </button>
+            </Show>
+          </div>
         }
-        if (l.startsWith("diff --git ")) {
-          const match = l.match(/^diff --git a\/.+ b\/(.+)$/);
-          if (match) {
-            path = match[1];
+      >
+        <Show
+          when={props.rawDiff.length > 0}
+          fallback={
+            <div class="diff-file-state muted">
+              No inline diff text recorded for this file.
+            </div>
           }
-        }
-      }
-      const stat = statMap.get(path);
-      let additions = stat?.additions ?? 0;
-      let deletions = stat?.deletions ?? 0;
-      if (!stat) {
-        for (const l of lines) {
-          if (l.startsWith("+") && !l.startsWith("+++")) additions += 1;
-          else if (l.startsWith("-") && !l.startsWith("---")) deletions += 1;
-        }
-      }
-      const parsedLines = annotateLines(lines);
-      return {
-        id: `diff-sec-${idx}`,
-        path,
-        additions,
-        deletions,
-        parsedLines,
-        splitRows: buildSplitRows(parsedLines),
-      };
-    });
+        >
+          <Show
+            when={props.mode === "split"}
+            fallback={
+              <div class="diff-lines">
+                <For each={parsedLines().slice(0, lineLimit())}>
+                  {(line) => (
+                    <div class={`diff-line-row ${line.kind}`}>
+                      <span class="diff-gutter">{line.oldLine ?? ""}</span>
+                      <span class="diff-gutter">{line.newLine ?? ""}</span>
+                      <span class="diff-code">
+                        {line.text ? clipDisplayLine(line.text) : " "}
+                      </span>
+                    </div>
+                  )}
+                </For>
+              </div>
+            }
+          >
+            <div class="diff-split-table">
+              <For each={splitRows().slice(0, lineLimit())}>
+                {(row) => (
+                  <Show
+                    when={row.kind === "pair"}
+                    fallback={
+                      <div class={`diff-split-banner ${row.kind}`}>
+                        {row.metaText ? clipDisplayLine(row.metaText) : ""}
+                      </div>
+                    }
+                  >
+                    <div class="diff-split-row">
+                      <div class={`diff-split-cell ${row.oldKind}`}>
+                        <span class="diff-gutter">{row.oldLine ?? ""}</span>
+                        <span class="diff-code">
+                          {row.oldText ? clipDisplayLine(row.oldText) : " "}
+                        </span>
+                      </div>
+                      <div class={`diff-split-cell ${row.newKind}`}>
+                        <span class="diff-gutter">{row.newLine ?? ""}</span>
+                        <span class="diff-code">
+                          {row.newText ? clipDisplayLine(row.newText) : " "}
+                        </span>
+                      </div>
+                    </div>
+                  </Show>
+                )}
+              </For>
+            </div>
+          </Show>
+
+          <Show when={remainingCount() > 0 || (props.serverTruncated && props.canFetchFull)}>
+            <div class="diff-more-bar">
+              <Show when={remainingCount() > 0}>
+                <span class="muted">
+                  Showing {Math.min(lineLimit(), totalCount()).toLocaleString()} of{" "}
+                  {totalCount().toLocaleString()} lines
+                </span>
+                <button
+                  type="button"
+                  class="compact-btn"
+                  onClick={() =>
+                    setLineLimit((n) => n + LINES_INITIAL_LIMIT)
+                  }
+                >
+                  Show +{Math.min(LINES_INITIAL_LIMIT, remainingCount())} lines
+                </button>
+                <Show when={remainingCount() > LINES_INITIAL_LIMIT}>
+                  <button
+                    type="button"
+                    class="compact-btn"
+                    onClick={() =>
+                      setLineLimit((n) => n + LINES_MORE_STEP)
+                    }
+                  >
+                    {remainingCount() <= LINES_MORE_STEP
+                      ? `Show all (${remainingCount().toLocaleString()} more)`
+                      : `Show +${LINES_MORE_STEP.toLocaleString()} lines`}
+                  </button>
+                </Show>
+              </Show>
+              <Show when={props.serverTruncated && props.canFetchFull}>
+                <button
+                  type="button"
+                  class="compact-btn primary"
+                  onClick={() => props.onFetchFull()}
+                >
+                  Load full file diff ({formatBytes(props.totalBytes)})
+                </button>
+              </Show>
+            </div>
+          </Show>
+        </Show>
+      </Show>
+    </Show>
+  );
 }
 
 export default function DiffViewer(props: {
   unifiedDiff: string;
   files?: DiffFileStat[];
+  ignoredPaths?: string[];
+  truncated?: boolean;
+  totalBytes?: number;
+  compact?: boolean;
+  diffKey?: string;
   onOpenFile?: (path: string) => void;
+  onFetchFileDiff?: (
+    path: string,
+    full?: boolean
+  ) => Promise<FetchedFileDiff | null>;
 }) {
   const [mode, setMode] = createSignal<"unified" | "split">("unified");
   const [filter, setFilter] = createSignal("");
+  const [showIgnored, setShowIgnored] = createSignal(false);
+  const [fileLimit, setFileLimit] = createSignal(FILES_PAGE_SIZE);
+  const [expandedPaths, setExpandedPaths] = createSignal<Record<string, boolean>>({});
+  const [fetchedDiffs, setFetchedDiffs] = createSignal<Record<string, FetchedFileDiff>>({});
+  const [loadingPaths, setLoadingPaths] = createSignal<Record<string, boolean>>({});
+  const [fetchErrors, setFetchErrors] = createSignal<Record<string, string>>({});
+
+  let fetchGen = 0;
+  let rootEl: HTMLDivElement | undefined;
 
   const sections = createMemo(() =>
-    parseSections(props.unifiedDiff, props.files)
+    indexDiffSections(props.unifiedDiff, props.files)
   );
+
+  const ignoredSet = createMemo(
+    () => new Set((props.ignoredPaths ?? []).map(normalizeRelPath))
+  );
+
+  const ignoredCount = createMemo(() => {
+    const ig = ignoredSet();
+    if (ig.size === 0) return 0;
+    let count = 0;
+    for (const sec of sections()) {
+      if (ig.has(sec.path)) count += 1;
+    }
+    return count;
+  });
+
+  const activeSections = createMemo(() => {
+    const ig = ignoredSet();
+    if (showIgnored() || ig.size === 0) return sections();
+    return sections().filter((s) => !ig.has(s.path));
+  });
 
   const visibleSections = createMemo(() => {
     const q = filter().trim().toLowerCase();
-    if (!q) return sections();
-    return sections().filter((s) => s.path.toLowerCase().includes(q));
+    const list = activeSections();
+    if (!q) return list;
+    return list.filter((s) => s.path.toLowerCase().includes(q));
   });
 
-  const scrollToSection = (id: string) => {
-    const el = document.getElementById(id);
-    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+  const paginatedSections = createMemo(() =>
+    visibleSections().slice(0, fileLimit())
+  );
+
+  const anyExpanded = createMemo(() =>
+    Object.values(expandedPaths()).some(Boolean)
+  );
+
+  // Reset per-diff UI state & caches whenever the displayed diff changes.
+  createEffect(() => {
+    const _key = props.diffKey;
+    const secs = sections();
+    const ig = ignoredSet();
+    const maxAutoFiles = props.compact ? 3 : 5;
+    const inlineChars = props.unifiedDiff.length;
+
+    fetchGen += 1;
+    setShowIgnored(false);
+    setFilter("");
+    setFileLimit(FILES_PAGE_SIZE);
+    setFetchedDiffs({});
+    setLoadingPaths({});
+    setFetchErrors({});
+
+    const nonIgnored = secs.filter((s) => !ig.has(s.path));
+    const initialExpanded: Record<string, boolean> = {};
+    if (
+      nonIgnored.length > 0 &&
+      nonIgnored.length <= maxAutoFiles &&
+      inlineChars <= AUTO_EXPAND_MAX_TOTAL_CHARS
+    ) {
+      for (const s of nonIgnored) {
+        if (
+          s.hasInlineDiff &&
+          s.rawLen <= AUTO_EXPAND_MAX_FILE_CHARS &&
+          s.additions + s.deletions <= AUTO_EXPAND_MAX_FILE_CHANGES
+        ) {
+          initialExpanded[s.path] = true;
+        }
+      }
+    }
+    setExpandedPaths(initialExpanded);
+  });
+
+  createEffect(() => {
+    filter();
+    setFileLimit(FILES_PAGE_SIZE);
+  });
+
+  const loadFileDiff = async (path: string, full = false) => {
+    if (!props.onFetchFileDiff) return;
+    const gen = fetchGen;
+    setLoadingPaths((prev) => ({ ...prev, [path]: true }));
+    setFetchErrors((prev) => {
+      if (!(path in prev)) return prev;
+      const next = { ...prev };
+      delete next[path];
+      return next;
+    });
+    try {
+      const res = await props.onFetchFileDiff(path, full);
+      if (gen !== fetchGen) return;
+      if (res) {
+        setFetchedDiffs((prev) => ({ ...prev, [path]: res }));
+      } else {
+        setFetchErrors((prev) => ({
+          ...prev,
+          [path]: "No diff details available for this file.",
+        }));
+      }
+    } catch (err) {
+      if (gen !== fetchGen) return;
+      setFetchErrors((prev) => ({
+        ...prev,
+        [path]: String(err),
+      }));
+    } finally {
+      if (gen === fetchGen) {
+        setLoadingPaths((prev) => {
+          if (!(path in prev)) return prev;
+          const next = { ...prev };
+          delete next[path];
+          return next;
+        });
+      }
+    }
   };
 
+  const toggleSection = (sec: IndexedDiffSection) => {
+    const currentlyOpen = Boolean(expandedPaths()[sec.path]);
+    const nextOpen = !currentlyOpen;
+    setExpandedPaths((prev) => ({ ...prev, [sec.path]: nextOpen }));
+    if (
+      nextOpen &&
+      !sec.hasInlineDiff &&
+      !fetchedDiffs()[sec.path] &&
+      !loadingPaths()[sec.path] &&
+      props.onFetchFileDiff
+    ) {
+      void loadFileDiff(sec.path, false);
+    }
+  };
+
+  const expandAllVisible = () => {
+    const list = visibleSections();
+    if (list.length > MAX_EXPAND_ALL_FILES) return;
+    const next: Record<string, boolean> = { ...expandedPaths() };
+    for (const sec of list) {
+      next[sec.path] = true;
+      if (
+        !sec.hasInlineDiff &&
+        !fetchedDiffs()[sec.path] &&
+        !loadingPaths()[sec.path] &&
+        props.onFetchFileDiff
+      ) {
+        void loadFileDiff(sec.path, false);
+      }
+    }
+    setExpandedPaths(next);
+  };
+
+  const openAndScrollToSection = (sec: IndexedDiffSection, idx: number) => {
+    setExpandedPaths((prev) => ({ ...prev, [sec.path]: true }));
+    if (
+      !sec.hasInlineDiff &&
+      !fetchedDiffs()[sec.path] &&
+      !loadingPaths()[sec.path] &&
+      props.onFetchFileDiff
+    ) {
+      void loadFileDiff(sec.path, false);
+    }
+    if (idx >= fileLimit()) {
+      setFileLimit(idx + FILES_PAGE_SIZE);
+    }
+    requestAnimationFrame(() => {
+      const el = rootEl?.querySelector(`[data-diff-idx="${idx}"]`);
+      if (el instanceof HTMLElement) {
+        el.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
+  };
+
+  const remainingFiles = () =>
+    Math.max(0, visibleSections().length - paginatedSections().length);
+
   return (
-    <div class="diff-viewer">
+    <div class="diff-viewer" ref={rootEl}>
       <Show when={sections().length > 0}>
         <div class="diff-toolbar">
           <div class="diff-mode-toggle">
@@ -269,26 +901,82 @@ export default function DiffViewer(props: {
             >
               Split
             </button>
+            <Show when={anyExpanded()}>
+              <button
+                type="button"
+                class="compact-btn"
+                onClick={() => setExpandedPaths({})}
+              >
+                Collapse all
+              </button>
+            </Show>
+            <Show
+              when={
+                visibleSections().length > 0 &&
+                visibleSections().length <= MAX_EXPAND_ALL_FILES
+              }
+            >
+              <button
+                type="button"
+                class="compact-btn"
+                onClick={expandAllVisible}
+              >
+                Expand all
+              </button>
+            </Show>
           </div>
-          <Show when={sections().length > 1}>
+          <Show when={activeSections().length > 1 || filter().trim().length > 0}>
             <input
               type="search"
               class="diff-filter-input"
-              placeholder={`Filter ${sections().length} files...`}
+              placeholder={`Filter ${activeSections().length} files...`}
               value={filter()}
               onInput={(e) => setFilter(e.currentTarget.value)}
             />
           </Show>
         </div>
 
-        <Show when={sections().length > 1}>
+        <Show when={ignoredCount() > 0}>
+          <div class="diff-banner">
+            <span>
+              {ignoredCount()} gitignored/ignored file
+              {ignoredCount() === 1 ? "" : "s"}{" "}
+              {showIgnored() ? "shown" : "hidden"}
+            </span>
+            <button
+              type="button"
+              class="compact-btn"
+              onClick={() => setShowIgnored((v) => !v)}
+            >
+              {showIgnored() ? "Hide ignored" : "Show ignored"}
+            </button>
+          </div>
+        </Show>
+
+        <Show when={props.truncated}>
+          <div class="diff-banner">
+            <span>
+              Large diff ({formatBytes(props.totalBytes)},{" "}
+              {sections().length.toLocaleString()} files) — truncated inline for
+              responsiveness. Expand any file to load its diff on demand.
+            </span>
+          </div>
+        </Show>
+
+        <Show
+          when={
+            !props.compact &&
+            visibleSections().length > 1 &&
+            visibleSections().length <= MAX_TOC_FILES
+          }
+        >
           <div class="diff-toc">
             <For each={visibleSections()}>
-              {(sec) => (
+              {(sec, idx) => (
                 <button
                   type="button"
                   class="chip-btn"
-                  onClick={() => scrollToSection(sec.id)}
+                  onClick={() => openAndScrollToSection(sec, idx())}
                 >
                   <span>{sec.path}</span>
                   <span class="stat-add">+{sec.additions}</span>
@@ -302,83 +990,109 @@ export default function DiffViewer(props: {
 
       <Show
         when={visibleSections().length > 0}
-        fallback={<p class="muted">No diff hunks recorded.</p>}
+        fallback={
+          <Show
+            when={ignoredCount() > 0 && !showIgnored() && !filter().trim()}
+            fallback={<p class="muted">No diff hunks recorded.</p>}
+          >
+            <p class="muted">
+              All {ignoredCount()} changed file
+              {ignoredCount() === 1 ? "" : "s"} match ignore rules. Click
+              "Show ignored" above to inspect them.
+            </p>
+          </Show>
+        }
       >
-        <For each={visibleSections()}>
-          {(sec) => (
-            <details open class="diff-file" id={sec.id}>
-              <summary class="diff-file-hdr">
-                <span class="diff-path">{sec.path}</span>
-                <span class="diff-hdr-right">
-                  <Show when={props.onOpenFile}>
-                    <button
-                      type="button"
-                      class="compact-btn"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        props.onOpenFile?.(sec.path);
-                      }}
-                    >
-                      Open File
-                    </button>
-                  </Show>
-                  <span class="diff-stats">
-                    <span class="stat-add">+{sec.additions}</span>{" "}
-                    <span class="stat-del">-{sec.deletions}</span>
-                  </span>
-                </span>
-              </summary>
+        <For each={paginatedSections()}>
+          {(sec, idx) => {
+            const isExpanded = () => Boolean(expandedPaths()[sec.path]);
+            const fetched = () => fetchedDiffs()[sec.path];
+            const rawDiff = () => {
+              const f = fetched();
+              if (f) return f.unified_diff;
+              if (!sec.hasInlineDiff) return "";
+              return props.unifiedDiff.slice(sec.start, sec.end);
+            };
 
-              <Show
-                when={mode() === "split"}
-                fallback={
-                  <div class="diff-lines">
-                    <For each={sec.parsedLines}>
-                      {(line) => (
-                        <div class={`diff-line-row ${line.kind}`}>
-                          <span class="diff-gutter">
-                            {line.oldLine ?? ""}
-                          </span>
-                          <span class="diff-gutter">
-                            {line.newLine ?? ""}
-                          </span>
-                          <span class="diff-code">{line.text || " "}</span>
-                        </div>
-                      )}
-                    </For>
-                  </div>
-                }
-              >
-                <div class="diff-split-table">
-                  <For each={sec.splitRows}>
-                    {(row) => (
-                      <Show
-                        when={row.kind === "pair"}
-                        fallback={
-                          <div class={`diff-split-banner ${row.kind}`}>
-                            {row.metaText}
-                          </div>
-                        }
+            return (
+              <div class="diff-file" data-diff-idx={idx()}>
+                <div class="diff-file-hdr">
+                  <button
+                    type="button"
+                    class="diff-file-toggle"
+                    aria-expanded={isExpanded()}
+                    onClick={() => toggleSection(sec)}
+                  >
+                    <span class="diff-chevron">
+                      {isExpanded() ? "▾" : "▸"}
+                    </span>
+                    <span class="diff-path" title={sec.path}>
+                      {sec.path}
+                    </span>
+                  </button>
+                  <span class="diff-hdr-right">
+                    <Show when={props.onOpenFile}>
+                      <button
+                        type="button"
+                        class="compact-btn"
+                        onClick={() => props.onOpenFile?.(sec.path)}
                       >
-                        <div class="diff-split-row">
-                          <div class={`diff-split-cell ${row.oldKind}`}>
-                            <span class="diff-gutter">{row.oldLine ?? ""}</span>
-                            <span class="diff-code">{row.oldText || " "}</span>
-                          </div>
-                          <div class={`diff-split-cell ${row.newKind}`}>
-                            <span class="diff-gutter">{row.newLine ?? ""}</span>
-                            <span class="diff-code">{row.newText || " "}</span>
-                          </div>
-                        </div>
-                      </Show>
-                    )}
-                  </For>
+                        Open File
+                      </button>
+                    </Show>
+                    <span class="diff-stats">
+                      <span class="stat-add">+{sec.additions}</span>{" "}
+                      <span class="stat-del">-{sec.deletions}</span>
+                    </span>
+                  </span>
                 </div>
-              </Show>
-            </details>
-          )}
+
+                <Show when={isExpanded()}>
+                  <DiffFileBody
+                    rawDiff={rawDiff()}
+                    mode={mode()}
+                    loading={Boolean(loadingPaths()[sec.path])}
+                    error={fetchErrors()[sec.path]}
+                    serverTruncated={Boolean(fetched()?.truncated)}
+                    totalBytes={fetched()?.total_bytes}
+                    canFetchFull={Boolean(props.onFetchFileDiff)}
+                    onFetchFull={() => void loadFileDiff(sec.path, true)}
+                    onRetry={
+                      props.onFetchFileDiff
+                        ? () => void loadFileDiff(sec.path, false)
+                        : undefined
+                    }
+                  />
+                </Show>
+              </div>
+            );
+          }}
         </For>
+
+        <Show when={remainingFiles() > 0}>
+          <div class="diff-more-bar">
+            <span class="muted">
+              Showing {paginatedSections().length.toLocaleString()} of{" "}
+              {visibleSections().length.toLocaleString()} files
+            </span>
+            <button
+              type="button"
+              class="compact-btn"
+              onClick={() => setFileLimit((n) => n + FILES_PAGE_SIZE)}
+            >
+              Show {Math.min(FILES_PAGE_SIZE, remainingFiles())} more
+            </button>
+            <Show when={remainingFiles() > FILES_PAGE_SIZE}>
+              <button
+                type="button"
+                class="compact-btn"
+                onClick={() => setFileLimit((n) => n + FILES_MORE_STEP)}
+              >
+                Show {Math.min(FILES_MORE_STEP, remainingFiles())} more
+              </button>
+            </Show>
+          </div>
+        </Show>
       </Show>
     </div>
   );

@@ -9,7 +9,7 @@ import {
 } from "solid-js";
 import BrandLogo from "./components/BrandLogo";
 import DelegationCard from "./components/DelegationCard";
-import DiffViewer from "./components/DiffViewer";
+import DiffViewer, { type FetchedFileDiff } from "./components/DiffViewer";
 import FilesWorkspace from "./components/FilesWorkspace";
 import KernelPanel from "./components/KernelPanel";
 import LedgerPanel, { type LedgerPromoteDraft } from "./components/LedgerPanel";
@@ -152,6 +152,10 @@ export default function App() {
   const [pinnedToBottom, setPinnedToBottom] = createSignal(true);
   const [hasUnreadBelow, setHasUnreadBelow] = createSignal(false);
   const [inspectorOpen, setInspectorOpen] = createSignal(true);
+  const [isWideDesktop, setIsWideDesktop] = createSignal(
+    typeof window !== "undefined" &&
+      window.matchMedia("(min-width: 1280px)").matches
+  );
   const [diffList, setDiffList] = createSignal<DiffSummaryItem[]>([]);
   const [worktrees, setWorktrees] = createSignal<WorktreeInfo[]>([]);
   const [selectedDiffId, setSelectedDiffId] = createSignal<number | null>(null);
@@ -293,7 +297,12 @@ export default function App() {
     if (diffsRes.ok) {
       const items: DiffSummaryItem[] = await diffsRes.json();
       setDiffList(items);
-      if (autoSelectFirst && items.length > 0 && selectedDiffId() === null) {
+      if (
+        autoSelectFirst &&
+        items.length > 0 &&
+        selectedDiffId() === null &&
+        (showRightInspector() || tab() === "review")
+      ) {
         void openDiff(items[0].id);
       }
     }
@@ -485,6 +494,27 @@ export default function App() {
     }
   };
 
+  const fetchMessageFileDiff = async (
+    messageId: number,
+    path: string,
+    full = false
+  ): Promise<FetchedFileDiff | null> => {
+    const params = new URLSearchParams({ path });
+    if (full) params.set("full", "1");
+    const res = await fetch(
+      `/api/messages/${encodeURIComponent(messageId)}/diff?${params.toString()}`
+    );
+    if (!res.ok) {
+      throw new Error((await res.text()) || `HTTP ${res.status}`);
+    }
+    const data: MessageDiffResponse = await res.json();
+    return {
+      unified_diff: data.unified_diff,
+      truncated: data.truncated,
+      total_bytes: data.total_bytes,
+    };
+  };
+
   const upsertCatalog = (cat: ProviderCatalog) => {
     setCatalogs((prev) => {
       const idx = prev.findIndex((c) => c.provider === cat.provider);
@@ -640,7 +670,10 @@ export default function App() {
             }
             if (msg.diff_blob) {
               void refreshReviewData(false).then(() => {
-                if (selectedDiffId() === null) {
+                if (
+                  selectedDiffId() === null &&
+                  (showRightInspector() || tab() === "review")
+                ) {
                   void openDiff(msg.id);
                 }
               });
@@ -874,7 +907,16 @@ export default function App() {
     };
   };
 
-  onMount(connect);
+  onMount(() => {
+    connect();
+    if (typeof window !== "undefined") {
+      const mql = window.matchMedia("(min-width: 1280px)");
+      setIsWideDesktop(mql.matches);
+      const onChange = (e: MediaQueryListEvent) => setIsWideDesktop(e.matches);
+      mql.addEventListener("change", onChange);
+      onCleanup(() => mql.removeEventListener("change", onChange));
+    }
+  });
   onCleanup(() => {
     cancelPendingScroll();
     ws?.close();
@@ -883,6 +925,16 @@ export default function App() {
   createEffect(() => {
     if (tab() === "review") {
       void refreshReviewData(true);
+    }
+  });
+
+  createEffect(() => {
+    if (
+      (showRightInspector() || tab() === "review") &&
+      selectedDiffId() === null &&
+      diffList().length > 0
+    ) {
+      void openDiff(diffList()[0].id);
     }
   });
 
@@ -1193,10 +1245,7 @@ export default function App() {
   };
 
   const inspectMessageDiff = (messageId: number) => {
-    const isWideDesktop =
-      typeof window !== "undefined" &&
-      window.matchMedia("(min-width: 1280px)").matches;
-    if (tab() === "stream" && isWideDesktop && inspectorOpen()) {
+    if (tab() === "stream" && isWideDesktop() && inspectorOpen()) {
       void refreshReviewData(false).then(() => openDiff(messageId));
       return;
     }
@@ -1285,7 +1334,8 @@ export default function App() {
     return Array.isArray(val) ? (val as ToolCallState[]) : [];
   };
 
-  const showRightInspector = () => tab() === "stream" && inspectorOpen();
+  const showRightInspector = () =>
+    tab() === "stream" && inspectorOpen() && isWideDesktop();
 
   const renderThreadItem = (c: Conversation) => (
     <div
@@ -2507,6 +2557,7 @@ export default function App() {
               navToken={reviewNavToken()}
               verifyRole={resolvedVerifyRole()}
               onSelectDiff={(id) => void openDiff(id)}
+              onFetchMessageFileDiff={fetchMessageFileDiff}
               onRefresh={() => void refreshReviewData(false)}
               onAskReferee={askReferee}
               onCiteId={(id) => {
@@ -2640,9 +2691,17 @@ export default function App() {
                 >
                   {(d) => (
                     <DiffViewer
+                      diffKey={`inspector-msg-${d().message_id}`}
                       unifiedDiff={d().unified_diff}
                       files={d().files}
+                      ignoredPaths={d().ignored_paths}
+                      truncated={d().truncated}
+                      totalBytes={d().total_bytes}
+                      compact={true}
                       onOpenFile={(path) => openFileInWorkspace(path, d().worktree)}
+                      onFetchFileDiff={(path, full) =>
+                        fetchMessageFileDiff(d().message_id, path, full)
+                      }
                     />
                   )}
                 </Show>

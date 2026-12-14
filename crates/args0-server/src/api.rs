@@ -13,17 +13,20 @@ use args0_acp::client::{
     AcpAvailability, PermissionDecision, ProviderCatalog,
 };
 use args0_acp::files::{
-    create_entry, delete_entry, git_status_map, list_files_with_options, read_file_preview,
-    read_file_raw, rename_entry, resolve_safe_path, write_file_content, FileContentResponse,
-    FileEntry, FileListResponse, FileMutationError, FileSaveResponse, GitFileStatusResponse,
+    create_entry, delete_entry, git_status_map_with_excludes, list_files_with_options,
+    read_file_preview, read_file_raw, rename_entry, resolve_safe_path, write_file_content,
+    FileContentResponse, FileEntry, FileListResponse, FileMutationError, FileSaveResponse,
+    GitFileStatusResponse,
 };
 use args0_acp::registry::{
     agent_supported_on_platform, fetch_registry, has_cached_install, install_registry_agent,
     registry_id_to_provider_key, RegistryAgent, RegistryAgentView, RegistryIndex,
 };
 use args0_acp::worktree::{
-    thread_worktree_slug, CommitResult, DiffFileStat, PromoteMode, PromoteOptions, PromoteResult,
-    SyncResult, SyncStrategy, WorktreeInfo, WorktreeStatusDetail,
+    extract_diff_paths, extract_file_diff, thread_worktree_slug, truncate_unified_diff,
+    CommitResult, DiffFileStat, PromoteMode, PromoteOptions, PromoteResult, SyncResult,
+    SyncStrategy, WorktreeInfo, WorktreeStatusDetail, DEFAULT_MAX_DIFF_BYTES,
+    DEFAULT_MAX_SINGLE_FILE_DIFF_BYTES,
 };
 use args0_core::config::{
     external_data_dir, validate_runner_id, AcpCommandSpec, AcpConfig, DelegationConfig,
@@ -42,6 +45,7 @@ use args0_core::optimizer::{
 };
 use args0_core::packet::{assemble_packet_with_diffs, ContextPacket, PacketContextMeta};
 use args0_core::parser::parse_tokens;
+use args0_core::policy::{classify_path, normalize_rel_path, PathPolicyStatus};
 use args0_store::artifacts::{ArtifactSummary, LinkMode};
 use args0_store::backup::{
     delete_backup_file, list_backups, validate_backup_filename, verify_backup_file, BackupSnapshot,
@@ -436,6 +440,35 @@ struct DiscardWorktreeRequest {
     reset_to_repo_head: bool,
 }
 
+#[derive(Deserialize, Default)]
+struct MessageDiffQuery {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    full: bool,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct WorktreeDiffQuery {
+    path: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    full: bool,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct WorktreeFileDiffResponse {
+    path: String,
+    unified_diff: String,
+    truncated: bool,
+    total_bytes: usize,
+}
+
 #[derive(Serialize)]
 pub struct MessageDiffResponse {
     pub message_id: i64,
@@ -448,6 +481,14 @@ pub struct MessageDiffResponse {
     pub additions: u64,
     pub deletions: u64,
     pub unified_diff: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub total_bytes: usize,
+    #[serde(default)]
+    pub omitted_files: usize,
+    #[serde(default)]
+    pub ignored_paths: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -541,6 +582,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/worktrees", get(list_worktrees))
         .route("/api/worktrees/{slug}", delete(delete_worktree_api))
         .route("/api/worktrees/{slug}/status", get(get_worktree_status))
+        .route("/api/worktrees/{slug}/diff", get(get_worktree_file_diff))
         .route("/api/worktrees/{slug}/commit", post(commit_worktree_api))
         .route("/api/worktrees/{slug}/promote", post(promote_worktree_api))
         .route("/api/worktrees/{slug}/sync", post(sync_worktree_api))
@@ -1322,7 +1364,11 @@ async fn list_diffs(
     Json(items)
 }
 
-async fn get_message_diff(State(state): State<AppState>, Path(id): Path<i64>) -> impl IntoResponse {
+async fn get_message_diff(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<MessageDiffQuery>,
+) -> impl IntoResponse {
     let Ok(Some(msg)) = state.store.get_message(id) else {
         return (StatusCode::NOT_FOUND, "message not found").into_response();
     };
@@ -1332,8 +1378,86 @@ async fn get_message_diff(State(state): State<AppState>, Path(id): Path<i64>) ->
     let Ok(bytes) = state.blobs.get(diff_blob) else {
         return (StatusCode::NOT_FOUND, "diff blob missing").into_response();
     };
-    let unified_diff = String::from_utf8_lossy(&bytes).into_owned();
+    let full_diff = String::from_utf8_lossy(&bytes).into_owned();
     let (worktree, base_commit, files, additions, deletions) = extract_diff_meta(&msg);
+
+    if let Some(ref target) = query.path {
+        let max_bytes = if query.full {
+            None
+        } else {
+            Some(query.max_bytes.unwrap_or(DEFAULT_MAX_DIFF_BYTES))
+        };
+        let Some((unified_diff, truncated, total_bytes)) =
+            extract_file_diff(&full_diff, target, max_bytes)
+        else {
+            return (StatusCode::NOT_FOUND, "file diff not found in message diff").into_response();
+        };
+        return Json(MessageDiffResponse {
+            message_id: msg.id,
+            role: msg.role,
+            created_at: msg.created_at,
+            diff_blob: diff_blob.clone(),
+            worktree,
+            base_commit,
+            files,
+            additions,
+            deletions,
+            unified_diff,
+            truncated,
+            total_bytes,
+            omitted_files: 0,
+            ignored_paths: Vec::new(),
+        })
+        .into_response();
+    }
+
+    let mut candidate_paths: Vec<String> = files
+        .iter()
+        .map(|f| normalize_rel_path(&f.path))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if candidate_paths.is_empty() {
+        candidate_paths = extract_diff_paths(&full_diff);
+    }
+
+    let cfg = state.config_snapshot();
+    let mut ignored_set = state.worktrees.check_ignored_paths(&candidate_paths).await;
+    for p in &candidate_paths {
+        if classify_path(p, &[], &cfg.ignore_paths) == PathPolicyStatus::Ignored {
+            ignored_set.insert(p.clone());
+        }
+    }
+    let mut ignored_paths: Vec<String> = ignored_set.iter().cloned().collect();
+    ignored_paths.sort();
+
+    if query.full {
+        let total_bytes = full_diff.len();
+        return Json(MessageDiffResponse {
+            message_id: msg.id,
+            role: msg.role,
+            created_at: msg.created_at,
+            diff_blob: diff_blob.clone(),
+            worktree,
+            base_commit,
+            files,
+            additions,
+            deletions,
+            unified_diff: full_diff,
+            truncated: false,
+            total_bytes,
+            omitted_files: 0,
+            ignored_paths,
+        })
+        .into_response();
+    }
+
+    let max_bytes = query.max_bytes.unwrap_or(DEFAULT_MAX_DIFF_BYTES);
+    let trunc = truncate_unified_diff(
+        &full_diff,
+        max_bytes,
+        DEFAULT_MAX_SINGLE_FILE_DIFF_BYTES,
+        Some(&ignored_set),
+    );
 
     Json(MessageDiffResponse {
         message_id: msg.id,
@@ -1345,7 +1469,11 @@ async fn get_message_diff(State(state): State<AppState>, Path(id): Path<i64>) ->
         files,
         additions,
         deletions,
-        unified_diff,
+        unified_diff: trunc.unified_diff,
+        truncated: trunc.truncated,
+        total_bytes: trunc.total_bytes,
+        omitted_files: trunc.omitted_files,
+        ignored_paths,
     })
     .into_response()
 }
@@ -1924,7 +2052,12 @@ async fn get_files_git_status(
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
-    match tokio::task::spawn_blocking(move || git_status_map(&root)).await {
+    let excludes = state.worktrees.extra_excludes_file(&root).await;
+    match tokio::task::spawn_blocking(move || {
+        git_status_map_with_excludes(&root, excludes.as_ref().map(|e| e.path()))
+    })
+    .await
+    {
         Ok(status) => Json::<GitFileStatusResponse>(status).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
@@ -2010,6 +2143,41 @@ async fn get_worktree_status(
         has_confirmed_verdict,
     })
     .into_response()
+}
+
+async fn get_worktree_file_diff(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Query(query): Query<WorktreeDiffQuery>,
+) -> impl IntoResponse {
+    let committed = matches!(query.kind.as_deref().map(str::trim), Some("committed"));
+    let max_bytes = if query.full {
+        None
+    } else {
+        Some(query.max_bytes.unwrap_or(DEFAULT_MAX_DIFF_BYTES))
+    };
+    match state
+        .worktrees
+        .worktree_file_diff(&slug, &query.path, committed, max_bytes)
+        .await
+    {
+        Ok((unified_diff, truncated, total_bytes)) => Json(WorktreeFileDiffResponse {
+            path: normalize_rel_path(&query.path),
+            unified_diff,
+            truncated,
+            total_bytes,
+        })
+        .into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, msg).into_response()
+        }
+    }
 }
 
 async fn commit_worktree_api(
