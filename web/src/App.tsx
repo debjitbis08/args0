@@ -60,6 +60,48 @@ type WorkspaceTab =
 type Tab = WorkspaceTab | "settings";
 
 const COLLAPSED_GROUPS_KEY = "args0.collapsed_thread_groups";
+const SIDEBAR_COLLAPSED_KEY = "args0.sidebar_collapsed";
+const INSPECTOR_OPEN_KEY = "args0.inspector_open";
+const INSPECTOR_WIDTH_KEY = "args0.inspector_width";
+const INSPECTOR_MIN_WIDTH = 340;
+const STREAM_MIN_WIDTH = 360;
+const SIDEBAR_WIDTH = 260;
+const RESIZER_WIDTH = 6;
+
+function loadStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    if (typeof localStorage === "undefined") return fallback;
+    const raw = localStorage.getItem(key);
+    if (raw === "1" || raw === "true") return true;
+    if (raw === "0" || raw === "false") return false;
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveStoredBool(key: string, val: boolean): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(key, val ? "1" : "0");
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function loadStoredInspectorWidth(): number | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(INSPECTOR_WIDTH_KEY);
+    if (!raw) return null;
+    const num = Number(raw);
+    return Number.isFinite(num) && num >= INSPECTOR_MIN_WIDTH
+      ? Math.round(num)
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 function loadCollapsedGroups(): Record<string, boolean> {
   try {
@@ -151,7 +193,18 @@ export default function App() {
   });
   const [pinnedToBottom, setPinnedToBottom] = createSignal(true);
   const [hasUnreadBelow, setHasUnreadBelow] = createSignal(false);
-  const [inspectorOpen, setInspectorOpen] = createSignal(true);
+  const [sidebarCollapsed, setSidebarCollapsed] = createSignal<boolean>(
+    loadStoredBool(SIDEBAR_COLLAPSED_KEY, false)
+  );
+  const [inspectorOpen, setInspectorOpen] = createSignal<boolean>(
+    loadStoredBool(INSPECTOR_OPEN_KEY, true)
+  );
+  const [inspectorExpanded, setInspectorExpanded] = createSignal<boolean>(false);
+  const [inspectorWidth, setInspectorWidth] = createSignal<number | null>(
+    loadStoredInspectorWidth()
+  );
+  const [isResizingInspector, setIsResizingInspector] =
+    createSignal<boolean>(false);
   const [isWideDesktop, setIsWideDesktop] = createSignal(
     typeof window !== "undefined" &&
       window.matchMedia("(min-width: 1280px)").matches
@@ -193,6 +246,8 @@ export default function App() {
   const BOTTOM_THRESHOLD_PX = 48;
   let ws: WebSocket | undefined;
   let streamEl: HTMLElement | undefined;
+  let workspaceEl: HTMLDivElement | undefined;
+  let stopInspectorResize: (() => void) | null = null;
   let lastStreamScrollTop = 0;
   let savedStreamScrollTop = 0;
   let scrollRafId: number | null = null;
@@ -301,7 +356,7 @@ export default function App() {
         autoSelectFirst &&
         items.length > 0 &&
         selectedDiffId() === null &&
-        (showRightInspector() || tab() === "review")
+        (showInspector() || tab() === "review")
       ) {
         void openDiff(items[0].id);
       }
@@ -672,7 +727,7 @@ export default function App() {
               void refreshReviewData(false).then(() => {
                 if (
                   selectedDiffId() === null &&
-                  (showRightInspector() || tab() === "review")
+                  (showInspector() || tab() === "review")
                 ) {
                   void openDiff(msg.id);
                 }
@@ -914,12 +969,38 @@ export default function App() {
       setIsWideDesktop(mql.matches);
       const onChange = (e: MediaQueryListEvent) => setIsWideDesktop(e.matches);
       mql.addEventListener("change", onChange);
-      onCleanup(() => mql.removeEventListener("change", onChange));
+
+      const onWindowKeyDown = (e: KeyboardEvent) => {
+        if (e.key === "Escape" && !e.defaultPrevented && showExpandedInspector()) {
+          if (
+            e.target instanceof HTMLInputElement &&
+            e.target.type === "search" &&
+            e.target.value.length > 0
+          ) {
+            return;
+          }
+          e.preventDefault();
+          setInspectorExpanded(false);
+        }
+      };
+      window.addEventListener("keydown", onWindowKeyDown);
+
+      onCleanup(() => {
+        mql.removeEventListener("change", onChange);
+        window.removeEventListener("keydown", onWindowKeyDown);
+      });
     }
   });
   onCleanup(() => {
+    stopInspectorResize?.();
     cancelPendingScroll();
     ws?.close();
+  });
+
+  createEffect(() => {
+    if (tab() !== "stream") {
+      setInspectorExpanded(false);
+    }
   });
 
   createEffect(() => {
@@ -930,7 +1011,7 @@ export default function App() {
 
   createEffect(() => {
     if (
-      (showRightInspector() || tab() === "review") &&
+      (showInspector() || tab() === "review") &&
       selectedDiffId() === null &&
       diffList().length > 0
     ) {
@@ -1245,7 +1326,12 @@ export default function App() {
   };
 
   const inspectMessageDiff = (messageId: number) => {
-    if (tab() === "stream" && isWideDesktop() && inspectorOpen()) {
+    if (tab() === "stream") {
+      if (isWideDesktop()) {
+        if (!inspectorOpen()) setInspectorOpenPersisted(true);
+      } else {
+        setInspectorExpanded(true);
+      }
       void refreshReviewData(false).then(() => openDiff(messageId));
       return;
     }
@@ -1334,8 +1420,146 @@ export default function App() {
     return Array.isArray(val) ? (val as ToolCallState[]) : [];
   };
 
-  const showRightInspector = () =>
-    tab() === "stream" && inspectorOpen() && isWideDesktop();
+  const showExpandedInspector = () =>
+    tab() === "stream" && inspectorExpanded();
+
+  const showDockedInspector = () =>
+    tab() === "stream" &&
+    isWideDesktop() &&
+    inspectorOpen() &&
+    !inspectorExpanded();
+
+  const showInspector = () =>
+    showDockedInspector() || showExpandedInspector();
+
+  const toggleSidebarCollapsed = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      saveStoredBool(SIDEBAR_COLLAPSED_KEY, next);
+      return next;
+    });
+  };
+
+  const setInspectorOpenPersisted = (next: boolean) => {
+    setInspectorOpen(next);
+    saveStoredBool(INSPECTOR_OPEN_KEY, next);
+  };
+
+  const persistInspectorWidth = (w: number | null) => {
+    try {
+      if (typeof localStorage === "undefined") return;
+      if (w === null) {
+        localStorage.removeItem(INSPECTOR_WIDTH_KEY);
+      } else {
+        localStorage.setItem(INSPECTOR_WIDTH_KEY, String(w));
+      }
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const resetInspectorWidth = () => {
+    setInspectorWidth(null);
+    persistInspectorWidth(null);
+  };
+
+  const toggleInspectorFromTopbar = () => {
+    if (isWideDesktop()) {
+      if (inspectorOpen() || inspectorExpanded()) {
+        setInspectorExpanded(false);
+        setInspectorOpenPersisted(false);
+      } else {
+        setInspectorOpenPersisted(true);
+      }
+    } else {
+      setInspectorExpanded((v) => !v);
+    }
+  };
+
+  const closeInspector = () => {
+    setInspectorExpanded(false);
+    if (isWideDesktop()) {
+      setInspectorOpenPersisted(false);
+    }
+  };
+
+  const computeMaxInspectorWidth = () => {
+    const totalW =
+      workspaceEl?.getBoundingClientRect().width ??
+      (typeof window !== "undefined" ? window.innerWidth : 1440);
+    const sideW = sidebarCollapsed() ? 0 : SIDEBAR_WIDTH;
+    return Math.max(
+      INSPECTOR_MIN_WIDTH,
+      Math.floor(totalW - sideW - STREAM_MIN_WIDTH - RESIZER_WIDTH)
+    );
+  };
+
+  const startInspectorResize = (e: PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    stopInspectorResize?.();
+    setIsResizingInspector(true);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    let latestWidth: number | null = inspectorWidth();
+
+    const onPointerMove = (ev: PointerEvent) => {
+      const rect = workspaceEl?.getBoundingClientRect();
+      const rightEdge = rect ? rect.right : window.innerWidth;
+      const raw = rightEdge - ev.clientX;
+      const clamped = Math.round(
+        Math.min(computeMaxInspectorWidth(), Math.max(INSPECTOR_MIN_WIDTH, raw))
+      );
+      latestWidth = clamped;
+      setInspectorWidth(clamped);
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerEnd);
+      window.removeEventListener("pointercancel", onPointerEnd);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      setIsResizingInspector(false);
+      stopInspectorResize = null;
+    };
+
+    const onPointerEnd = () => {
+      cleanup();
+      if (latestWidth !== null) {
+        persistInspectorWidth(latestWidth);
+      }
+    };
+
+    stopInspectorResize = cleanup;
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerEnd);
+    window.addEventListener("pointercancel", onPointerEnd);
+  };
+
+  const handleResizerKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "Home" || e.key === "Enter") {
+      e.preventDefault();
+      resetInspectorWidth();
+      return;
+    }
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    const fallbackWidth = Math.round(
+      Math.min(860, Math.max(480, window.innerWidth * 0.4))
+    );
+    const cur = inspectorWidth() ?? fallbackWidth;
+    const delta = e.key === "ArrowLeft" ? 32 : -32;
+    const clamped = Math.round(
+      Math.min(
+        computeMaxInspectorWidth(),
+        Math.max(INSPECTOR_MIN_WIDTH, cur + delta)
+      )
+    );
+    setInspectorWidth(clamped);
+    persistInspectorWidth(clamped);
+  };
 
   const renderThreadItem = (c: Conversation) => (
     <div
@@ -1424,6 +1648,33 @@ export default function App() {
     <div class="shell">
       <header class="topbar">
         <div class="brand">
+          <Show when={tab() !== "settings"}>
+            <button
+              type="button"
+              class={`sidebar-toggle-btn desktop-only ${
+                sidebarCollapsed() ? "collapsed" : ""
+              }`}
+              title={sidebarCollapsed() ? "Show sidebar" : "Hide sidebar"}
+              aria-label={sidebarCollapsed() ? "Show sidebar" : "Hide sidebar"}
+              aria-pressed={!sidebarCollapsed()}
+              onClick={toggleSidebarCollapsed}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+                <line x1="9" y1="3" x2="9" y2="21" />
+              </svg>
+            </button>
+          </Show>
           <span class={`dot ${connected() ? "ok" : "off"}`} />
           <BrandLogo onClick={() => selectWorkspaceTab("stream")} />
           <span class="pill">{project()}</span>
@@ -1473,10 +1724,19 @@ export default function App() {
           <Show when={tab() === "stream"}>
             <button
               type="button"
-              class="secondary compact-btn desktop-wide-only"
-              onClick={() => setInspectorOpen((v) => !v)}
+              class="secondary compact-btn"
+              onClick={toggleInspectorFromTopbar}
             >
-              {inspectorOpen() ? "Hide Inspector" : "Show Inspector"}
+              {isWideDesktop()
+                ? inspectorOpen()
+                  ? "Hide Inspector"
+                  : "Show Inspector"
+                : inspectorExpanded()
+                ? "Hide Inspector"
+                : "Diff Inspector"}
+              <Show when={!showInspector() && diffList().length > 0}>
+                {` (${diffList().length})`}
+              </Show>
             </button>
           </Show>
           <button
@@ -1531,9 +1791,17 @@ export default function App() {
       </header>
 
       <div
-        class={`workspace ${showRightInspector() ? "has-inspector" : ""} ${
+        ref={workspaceEl}
+        class={`workspace ${showDockedInspector() ? "has-inspector" : ""} ${
+          sidebarCollapsed() && tab() !== "settings" ? "sidebar-collapsed" : ""
+        } ${isResizingInspector() ? "is-resizing" : ""} ${
           tab() === "settings" ? "settings-mode" : ""
         }`}
+        style={
+          inspectorWidth() !== null
+            ? { "--inspector-width": `${inspectorWidth()}px` }
+            : undefined
+        }
       >
         <Show when={tab() !== "settings"}>
           <aside class="sidebar">
@@ -2647,17 +2915,77 @@ export default function App() {
           </Show>
         </main>
 
-        <Show when={showRightInspector()}>
-          <aside class="inspector">
+        <Show when={showDockedInspector()}>
+          <div
+            class={`inspector-resizer ${
+              isResizingInspector() ? "dragging" : ""
+            }`}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize Diff Inspector"
+            tabIndex={0}
+            title="Drag to resize · Double-click to reset width"
+            onPointerDown={startInspectorResize}
+            onDblClick={resetInspectorWidth}
+            onKeyDown={handleResizerKeyDown}
+          />
+        </Show>
+
+        <Show when={showExpandedInspector()}>
+          <div
+            class="inspector-backdrop"
+            aria-hidden="true"
+            onClick={() => setInspectorExpanded(false)}
+          />
+        </Show>
+
+        <Show when={showInspector()}>
+          <aside
+            class={`inspector ${
+              showExpandedInspector() ? "inspector-expanded" : ""
+            }`}
+          >
             <div class="inspector-hdr">
               <strong>Diff Inspector</strong>
-              <button
-                type="button"
-                class="link-btn"
-                onClick={() => selectWorkspaceTab("review")}
-              >
-                Open Review
-              </button>
+              <div class="inspector-hdr-actions">
+                <Show when={isWideDesktop()}>
+                  <button
+                    type="button"
+                    class="compact-btn"
+                    title={
+                      showExpandedInspector()
+                        ? "Dock side-by-side (Esc)"
+                        : "Expand to wide overlay"
+                    }
+                    onClick={() => setInspectorExpanded((v) => !v)}
+                  >
+                    {showExpandedInspector() ? "Dock" : "Expand"}
+                  </button>
+                </Show>
+                <button
+                  type="button"
+                  class="link-btn"
+                  onClick={() => {
+                    setInspectorExpanded(false);
+                    selectWorkspaceTab("review");
+                  }}
+                >
+                  Open Review
+                </button>
+                <button
+                  type="button"
+                  class="compact-btn inspector-close-btn"
+                  title={
+                    showExpandedInspector() && !isWideDesktop()
+                      ? "Close diff inspector (Esc)"
+                      : "Hide diff inspector"
+                  }
+                  aria-label="Close diff inspector"
+                  onClick={closeInspector}
+                >
+                  ×
+                </button>
+              </div>
             </div>
             <Show
               when={diffList().length > 0}
@@ -2698,6 +3026,11 @@ export default function App() {
                       truncated={d().truncated}
                       totalBytes={d().total_bytes}
                       compact={true}
+                      onRequestExpand={
+                        showDockedInspector()
+                          ? () => setInspectorExpanded(true)
+                          : undefined
+                      }
                       onOpenFile={(path) => openFileInWorkspace(path, d().worktree)}
                       onFetchFileDiff={(path, full) =>
                         fetchMessageFileDiff(d().message_id, path, full)

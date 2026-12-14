@@ -1,4 +1,11 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  Show,
+  untrack,
+} from "solid-js";
 import type { DiffFileStat } from "../types";
 
 export interface FetchedFileDiff {
@@ -47,6 +54,31 @@ const AUTO_EXPAND_MAX_FILE_CHANGES = 400;
 const FALLBACK_STAT_SCAN_MAX_CHARS = 256 * 1024;
 const MAX_EXPAND_ALL_FILES = 15;
 const MAX_TOC_FILES = 12;
+const DIFF_WRAP_STORAGE_KEY = "args0.diff_wrap_lines";
+
+function loadDiffWrapPreference(): boolean {
+  try {
+    if (typeof localStorage === "undefined") return false;
+    return localStorage.getItem(DIFF_WRAP_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function saveDiffWrapPreference(val: boolean): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(DIFF_WRAP_STORAGE_KEY, val ? "1" : "0");
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function splitPathDisplay(path: string): { dir: string; file: string } {
+  const idx = path.lastIndexOf("/");
+  if (idx === -1) return { dir: "", file: path };
+  return { dir: path.slice(0, idx), file: path.slice(idx + 1) };
+}
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
@@ -588,17 +620,23 @@ function DiffFileBody(props: {
             when={props.mode === "split"}
             fallback={
               <div class="diff-lines">
-                <For each={parsedLines().slice(0, lineLimit())}>
-                  {(line) => (
-                    <div class={`diff-line-row ${line.kind}`}>
-                      <span class="diff-gutter">{line.oldLine ?? ""}</span>
-                      <span class="diff-gutter">{line.newLine ?? ""}</span>
-                      <span class="diff-code">
-                        {line.text ? clipDisplayLine(line.text) : " "}
-                      </span>
-                    </div>
-                  )}
-                </For>
+                <div class="diff-lines-inner">
+                  <For each={parsedLines().slice(0, lineLimit())}>
+                    {(line) => (
+                      <div class={`diff-line-row ${line.kind}`}>
+                        <span class="diff-gutter diff-gutter-old">
+                          {line.oldLine ?? ""}
+                        </span>
+                        <span class="diff-gutter diff-gutter-new">
+                          {line.newLine ?? ""}
+                        </span>
+                        <span class="diff-code">
+                          {line.text ? clipDisplayLine(line.text) : " "}
+                        </span>
+                      </div>
+                    )}
+                  </For>
+                </div>
               </div>
             }
           >
@@ -689,12 +727,14 @@ export default function DiffViewer(props: {
   compact?: boolean;
   diffKey?: string;
   onOpenFile?: (path: string) => void;
+  onRequestExpand?: () => void;
   onFetchFileDiff?: (
     path: string,
     full?: boolean
   ) => Promise<FetchedFileDiff | null>;
 }) {
   const [mode, setMode] = createSignal<"unified" | "split">("unified");
+  const [wrapLines, setWrapLines] = createSignal(loadDiffWrapPreference());
   const [filter, setFilter] = createSignal("");
   const [showIgnored, setShowIgnored] = createSignal(false);
   const [fileLimit, setFileLimit] = createSignal(FILES_PAGE_SIZE);
@@ -750,7 +790,7 @@ export default function DiffViewer(props: {
     const _key = props.diffKey;
     const secs = sections();
     const ig = ignoredSet();
-    const maxAutoFiles = props.compact ? 3 : 5;
+    const maxAutoFiles = untrack(() => props.compact) ? 3 : 5;
     const inlineChars = props.unifiedDiff.length;
 
     fetchGen += 1;
@@ -785,6 +825,26 @@ export default function DiffViewer(props: {
     filter();
     setFileLimit(FILES_PAGE_SIZE);
   });
+
+  const toggleWrapLines = () => {
+    setWrapLines((prev) => {
+      const next = !prev;
+      saveDiffWrapPreference(next);
+      return next;
+    });
+  };
+
+  const selectSplitMode = () => {
+    setMode("split");
+    if (
+      props.onRequestExpand &&
+      rootEl &&
+      rootEl.clientWidth > 0 &&
+      rootEl.clientWidth < 740
+    ) {
+      props.onRequestExpand();
+    }
+  };
 
   const loadFileDiff = async (path: string, full = false) => {
     if (!props.onFetchFileDiff) return;
@@ -883,7 +943,12 @@ export default function DiffViewer(props: {
     Math.max(0, visibleSections().length - paginatedSections().length);
 
   return (
-    <div class="diff-viewer" ref={rootEl}>
+    <div
+      class={`diff-viewer ${props.compact ? "is-compact" : ""} ${
+        wrapLines() ? "is-wrapped" : ""
+      }`}
+      ref={rootEl}
+    >
       <Show when={sections().length > 0}>
         <div class="diff-toolbar">
           <div class="diff-mode-toggle">
@@ -897,10 +962,26 @@ export default function DiffViewer(props: {
             <button
               type="button"
               class={`compact-btn ${mode() === "split" ? "primary" : ""}`}
-              onClick={() => setMode("split")}
+              title={
+                props.onRequestExpand
+                  ? "Side-by-side split view (auto-expands inspector if narrow)"
+                  : "Side-by-side split view"
+              }
+              onClick={selectSplitMode}
             >
               Split
             </button>
+            <Show when={mode() === "unified"}>
+              <button
+                type="button"
+                class={`compact-btn ${wrapLines() ? "primary" : ""}`}
+                title="Toggle soft line wrapping"
+                aria-pressed={wrapLines()}
+                onClick={toggleWrapLines}
+              >
+                Wrap
+              </button>
+            </Show>
             <Show when={anyExpanded()}>
               <button
                 type="button"
@@ -965,7 +1046,6 @@ export default function DiffViewer(props: {
 
         <Show
           when={
-            !props.compact &&
             visibleSections().length > 1 &&
             visibleSections().length <= MAX_TOC_FILES
           }
@@ -1026,18 +1106,29 @@ export default function DiffViewer(props: {
                     <span class="diff-chevron">
                       {isExpanded() ? "▾" : "▸"}
                     </span>
-                    <span class="diff-path" title={sec.path}>
-                      {sec.path}
-                    </span>
+                    {(() => {
+                      const parts = splitPathDisplay(sec.path);
+                      return (
+                        <span class="diff-path" title={sec.path}>
+                          <Show when={parts.dir}>
+                            <span class="diff-path-dir">{parts.dir}</span>
+                            <span class="diff-path-sep">/</span>
+                          </Show>
+                          <span class="diff-path-file">{parts.file}</span>
+                        </span>
+                      );
+                    })()}
                   </button>
                   <span class="diff-hdr-right">
                     <Show when={props.onOpenFile}>
                       <button
                         type="button"
-                        class="compact-btn"
+                        class="compact-btn diff-open-btn"
+                        title={`Open ${sec.path}`}
                         onClick={() => props.onOpenFile?.(sec.path)}
                       >
-                        Open File
+                        <span class="diff-open-label-full">Open File</span>
+                        <span class="diff-open-label-short">Open</span>
                       </button>
                     </Show>
                     <span class="diff-stats">

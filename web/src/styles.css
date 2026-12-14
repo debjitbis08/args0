@@ -196,6 +196,29 @@ body,
   background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
+.sidebar-toggle-btn {
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+}
+
+.sidebar-toggle-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.sidebar-toggle-btn.collapsed {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
 .pill.model-pill {
   border-color: color-mix(in srgb, var(--accent) 45%, transparent);
   color: var(--accent);
@@ -231,10 +254,13 @@ body,
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
+  position: relative;
 }
 
 .sidebar,
 .inspector,
+.inspector-resizer,
+.desktop-only,
 .desktop-wide-only {
   display: none;
 }
@@ -847,6 +873,10 @@ button.danger-btn {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  width: 100%;
+  min-width: 0;
+  container-type: inline-size;
+  container-name: diff-viewer;
 }
 
 .diff-file {
@@ -889,10 +919,34 @@ button.danger-btn {
 }
 
 .diff-path {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.diff-path-dir {
+  color: var(--muted);
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  min-width: 0;
+}
+
+.diff-path-sep {
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+
+.diff-path-file {
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
 }
 
 .diff-banner {
@@ -1000,9 +1054,21 @@ button.danger-btn {
     display: none;
   }
 
+  .desktop-only {
+    display: inline-flex;
+  }
+
   .workspace {
     display: grid;
     grid-template-columns: 260px minmax(0, 1fr);
+  }
+
+  .workspace.sidebar-collapsed {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .workspace.sidebar-collapsed .sidebar {
+    display: none;
   }
 
   .workspace.settings-mode {
@@ -1245,18 +1311,99 @@ button.danger-btn {
   text-decoration: underline;
 }
 
-/* Wide Desktop 3-Column Layout (>= 1280px) with Live Diff Inspector */
+/* Inspector shared layout (also used by < 1280px slide-over drawer) */
+.inspector-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+.inspector-hdr-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.inspector-close-btn {
+  padding: 2px 7px;
+  font-size: 13px;
+  line-height: 1.1;
+}
+
+.inspector-body {
+  flex: 1;
+  overflow: auto;
+  min-height: 0;
+}
+
+/* Wide Desktop 3-Column Layout (>= 1280px) with Resizable Live Diff Inspector */
 @media (min-width: 1280px) {
   .desktop-wide-only {
     display: inline-flex;
   }
 
+  .workspace {
+    --inspector-default-w: clamp(480px, 40vw, 860px);
+  }
+
   .workspace.has-inspector {
-    grid-template-columns: 260px minmax(0, 1fr) 440px;
+    grid-template-columns:
+      260px
+      minmax(360px, 1fr)
+      6px
+      clamp(
+        340px,
+        var(--inspector-width, var(--inspector-default-w)),
+        max(340px, calc(100vw - 626px))
+      );
+  }
+
+  .workspace.has-inspector.sidebar-collapsed {
+    grid-template-columns:
+      minmax(360px, 1fr)
+      6px
+      clamp(
+        340px,
+        var(--inspector-width, var(--inspector-default-w)),
+        max(340px, calc(100vw - 366px))
+      );
   }
 
   .workspace.settings-mode {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .inspector-resizer {
+    display: block;
+    position: relative;
+    cursor: col-resize;
+    background: transparent;
+    user-select: none;
+    touch-action: none;
+    outline: none;
+  }
+
+  .inspector-resizer::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 1px;
+    transform: translateX(-50%);
+    background: var(--border);
+    transition: background 0.12s ease, width 0.12s ease;
+  }
+
+  .inspector-resizer:hover::before,
+  .inspector-resizer:focus-visible::before,
+  .inspector-resizer.dragging::before {
+    width: 3px;
+    background: var(--accent);
   }
 
   .inspector {
@@ -1264,23 +1411,45 @@ button.danger-btn {
     flex-direction: column;
     gap: 10px;
     padding: 12px;
-    border-left: 1px solid var(--border);
     background: var(--surface-alt);
+    min-width: 0;
     min-height: 0;
     overflow: hidden;
   }
+}
 
-  .inspector-hdr {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 13px;
-  }
+/* Expanded / Slide-over Diff Inspector Drawer (must follow @media 1280px rules) */
+.inspector-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  background: rgba(0, 0, 0, 0.48);
+  backdrop-filter: blur(2px);
+}
 
-  .inspector-body {
-    flex: 1;
-    overflow: auto;
-    min-height: 0;
+.inspector.inspector-expanded {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  background: var(--surface-alt);
+  border-left: 1px solid var(--border);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  max-width: 100%;
+  z-index: 31;
+  box-shadow: -12px 0 36px rgba(0, 0, 0, 0.45);
+}
+
+@media (min-width: 960px) {
+  .inspector.inspector-expanded {
+    width: min(88%, 1280px);
   }
 }
 
@@ -1549,6 +1718,31 @@ button.danger-btn {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
+}
+
+.diff-stats {
+  white-space: nowrap;
+}
+
+.diff-open-label-short {
+  display: none;
+}
+
+.diff-lines-inner {
+  width: max-content;
+  min-width: 100%;
+}
+
+.diff-viewer.is-wrapped .diff-lines-inner {
+  width: 100%;
+  min-width: 0;
+}
+
+.diff-viewer.is-wrapped .diff-line-row .diff-code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 
 .diff-line-row {
@@ -1611,7 +1805,7 @@ button.danger-btn {
 
 .diff-split-row {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   min-width: 720px;
 }
 
@@ -1640,6 +1834,71 @@ button.danger-btn {
 
 .diff-split-cell.empty {
   background: color-mix(in srgb, var(--surface-alt) 65%, transparent);
+}
+
+@container diff-viewer (max-width: 640px) {
+  .diff-toolbar {
+    gap: 6px;
+  }
+
+  .diff-mode-toggle {
+    flex-wrap: wrap;
+  }
+
+  .diff-filter-input {
+    min-width: 0;
+    flex: 1 1 130px;
+  }
+
+  .diff-toc {
+    display: none;
+  }
+
+  .diff-file-hdr {
+    padding: 5px 8px;
+    gap: 6px;
+    font-size: 11.5px;
+  }
+
+  .diff-hdr-right {
+    gap: 6px;
+  }
+
+  .diff-open-label-full {
+    display: none;
+  }
+
+  .diff-open-label-short {
+    display: inline;
+  }
+
+  .diff-lines,
+  .diff-line-row {
+    font-size: 11.5px;
+    line-height: 1.42;
+  }
+
+  .diff-line-row {
+    grid-template-columns: 36px minmax(0, 1fr);
+    gap: 2px;
+    padding: 0 4px;
+  }
+
+  .diff-line-row .diff-gutter-old {
+    display: none;
+  }
+
+  .diff-line-row.del .diff-gutter-old {
+    display: block;
+  }
+
+  .diff-line-row.del .diff-gutter-new {
+    display: none;
+  }
+
+  .diff-gutter {
+    padding-right: 4px;
+  }
 }
 
 /* Review Console */
