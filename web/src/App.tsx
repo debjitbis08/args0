@@ -1,4 +1,5 @@
 import {
+  batch,
   createEffect,
   createMemo,
   createSignal,
@@ -18,6 +19,7 @@ import ProfileGate from "./components/ProfileGate";
 import QuestionCard, { formatQaSummary } from "./components/QuestionCard";
 import ReviewConsole, { type ReviewSubTab } from "./components/ReviewConsole";
 import RunCard from "./components/RunCard";
+import ToolCallList from "./components/ToolCallList";
 import SettingsPanel, { type SettingsSection } from "./components/SettingsPanel";
 import VaultPanel from "./components/VaultPanel";
 import VerdictCard from "./components/VerdictCard";
@@ -25,6 +27,15 @@ import QueuedMessages from "./components/QueuedMessages";
 import { resolveMessageDisplay } from "./utils/markdown";
 import { emitServerEvent } from "./utils/serverEvents";
 import { conversationOwningWorktree } from "./utils/worktreeOwner";
+import {
+  decodeSelection,
+  defaultInspectorSelection,
+  encodeSelection,
+  liveWorktreeOptions,
+  reconcileLiveSelection,
+  reconcileTurnSelection,
+  type LiveDiffKind,
+} from "./utils/inspectorSelection";
 import { formatDurationMs, totalToolDurationMs } from "./utils/duration";
 import {
   countPendingByThread,
@@ -66,6 +77,7 @@ import {
   type WorkspaceProfile,
   type WorktreeHydrationConfig,
   type WorktreeInfo,
+  type WorktreeStatusResponse,
   type WorktreeScope,
 } from "./types";
 
@@ -276,6 +288,16 @@ export default function App() {
   const [diffList, setDiffList] = createSignal<DiffSummaryItem[]>([]);
   const [worktrees, setWorktrees] = createSignal<WorktreeInfo[]>([]);
   const [selectedDiffId, setSelectedDiffId] = createSignal<number | null>(null);
+  /** Diff Inspector showing the live worktree diff instead of a per-turn snapshot. */
+  const [inspectorLive, setInspectorLive] = createSignal<{
+    slug: string;
+    diffKind: LiveDiffKind;
+  } | null>(null);
+  const [liveStatus, setLiveStatus] = createSignal<WorktreeStatusResponse | null>(
+    null
+  );
+  const [liveStatusError, setLiveStatusError] = createSignal<string | null>(null);
+  const [liveRefreshTick, setLiveRefreshTick] = createSignal(0);
   const [diffCache, setDiffCache] = createSignal<
     Record<number, MessageDiffResponse>
   >({});
@@ -413,20 +435,30 @@ export default function App() {
       fetch(`/api/diffs?conversation_id=${encodeURIComponent(cid)}`),
       fetch("/api/worktrees"),
     ]);
-    if (diffsRes.ok) {
-      const items: DiffSummaryItem[] = await diffsRes.json();
-      setDiffList(items);
-      if (
-        autoSelectFirst &&
-        items.length > 0 &&
-        selectedDiffId() === null &&
-        (showInspector() || tab() === "review")
-      ) {
-        void openDiff(items[0].id);
+    const items: DiffSummaryItem[] | null = diffsRes.ok
+      ? await diffsRes.json()
+      : null;
+    const wts: WorktreeInfo[] | null = wtRes.ok ? await wtRes.json() : null;
+    // The thread changed while we were fetching: this list belongs to another thread.
+    if (activeConversationId() !== cid) return;
+    batch(() => {
+      if (items) {
+        setDiffList(items);
+        // Drop a selection that no longer belongs to this thread's list.
+        const kept = reconcileTurnSelection(selectedDiffId(), items);
+        if (kept !== selectedDiffId()) setSelectedDiffId(kept);
       }
-    }
-    if (wtRes.ok) {
-      setWorktrees(await wtRes.json());
+      if (wts) setWorktrees(wts);
+      setLiveRefreshTick((n) => n + 1);
+    });
+    if (
+      autoSelectFirst &&
+      items &&
+      items.length > 0 &&
+      selectedDiffId() === null &&
+      tab() === "review"
+    ) {
+      void openDiff(items[0].id);
     }
   };
 
@@ -510,8 +542,13 @@ export default function App() {
   };
 
   const switchConversation = async (cid: string) => {
-    setActiveConversationId(cid);
-    setSelectedDiffId(null);
+    batch(() => {
+      setActiveConversationId(cid);
+      setSelectedDiffId(null);
+      setInspectorLive(null);
+      setLiveStatus(null);
+      setDiffList([]);
+    });
     setMobileEditConvOpen(false);
     await fetchConversationMessages(cid);
     await refreshReviewData(true);
@@ -1292,13 +1329,119 @@ export default function App() {
 
   createEffect(() => {
     if (
-      (showInspector() || tab() === "review") &&
+      tab() === "review" &&
       selectedDiffId() === null &&
       diffList().length > 0
     ) {
       void openDiff(diffList()[0].id);
     }
   });
+
+  const liveOptions = createMemo(() =>
+    liveWorktreeOptions(
+      activeConversationId(),
+      worktrees(),
+      conversations(),
+      defaultRole()
+    )
+  );
+
+  // Inspector default: the thread's live worktree diff when it has changes, else the
+  // newest per-turn snapshot.
+  createEffect(() => {
+    if (!showInspector() || inspectorLive() !== null || selectedDiffId() !== null) {
+      return;
+    }
+    const sel = defaultInspectorSelection(liveOptions(), diffList());
+    if (sel?.kind === "live") {
+      setInspectorLive({ slug: sel.slug, diffKind: sel.diffKind });
+    } else if (sel?.kind === "turn") {
+      void openDiff(sel.id);
+    }
+  });
+
+  // Keep a live selection valid as worktrees change (e.g. commits merged, worktree removed).
+  createEffect(() => {
+    const cur = inspectorLive();
+    if (!cur) return;
+    const next = reconcileLiveSelection(cur, liveOptions());
+    if (next?.slug !== cur.slug || next?.diffKind !== cur.diffKind) {
+      setInspectorLive(next);
+    }
+  });
+
+  // Fetch the live worktree status for the inspector; refreshed with review data.
+  let liveFetchSeq = 0;
+  createEffect(() => {
+    const cur = inspectorLive();
+    liveRefreshTick();
+    worktreesTick();
+    if (!cur || !showInspector()) return;
+    const seq = ++liveFetchSeq;
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/worktrees/${encodeURIComponent(cur.slug)}/status`
+        );
+        if (seq !== liveFetchSeq) return;
+        if (!res.ok) {
+          setLiveStatus(null);
+          setLiveStatusError((await res.text()) || `HTTP ${res.status}`);
+          return;
+        }
+        const data: WorktreeStatusResponse = await res.json();
+        if (seq !== liveFetchSeq) return;
+        setLiveStatus(data);
+        setLiveStatusError(null);
+      } catch (err) {
+        if (seq === liveFetchSeq) {
+          setLiveStatus(null);
+          setLiveStatusError(String(err));
+        }
+      }
+    })();
+  });
+
+  const fetchLiveFileDiff = async (
+    slug: string,
+    path: string,
+    kind: LiveDiffKind,
+    full = false
+  ): Promise<FetchedFileDiff | null> => {
+    const params = new URLSearchParams({ path, kind });
+    if (full) params.set("full", "1");
+    const res = await fetch(
+      `/api/worktrees/${encodeURIComponent(slug)}/diff?${params.toString()}`
+    );
+    if (!res.ok) {
+      throw new Error((await res.text()) || `HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    return {
+      unified_diff: data.unified_diff,
+      truncated: data.truncated,
+      total_bytes: data.total_bytes,
+    };
+  };
+
+  const selectInspectorValue = (value: string) => {
+    const sel = decodeSelection(value);
+    if (!sel) return;
+    if (sel.kind === "live") {
+      setLiveStatus(null);
+      setInspectorLive({ slug: sel.slug, diffKind: sel.diffKind });
+    } else {
+      setInspectorLive(null);
+      void openDiff(sel.id);
+    }
+  };
+
+  const inspectorValue = (): string => {
+    const live = inspectorLive();
+    if (live) return encodeSelection({ kind: "live", ...live });
+    const id = selectedDiffId();
+    return id !== null ? encodeSelection({ kind: "turn", id }) : "";
+  };
 
   const sendWs = (payload: Record<string, unknown>) => {
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
@@ -1658,6 +1801,7 @@ export default function App() {
   };
 
   const inspectMessageDiff = (messageId: number) => {
+    setInspectorLive(null);
     if (tab() === "stream") {
       if (isWideDesktop()) {
         if (!inspectorOpen()) setInspectorOpenPersisted(true);
@@ -2846,27 +2990,7 @@ export default function App() {
                                 </span>
                               </Show>
                             </summary>
-                            <div class="tool-list">
-                              <For each={toolCalls}>
-                                {(tc) => (
-                                  <div class="tool-row">
-                                    <span
-                                      class={`tool-status status-${tc.status}`}
-                                    >
-                                      {tc.status}
-                                    </span>
-                                    <span class="tool-title">{tc.title}</span>
-                                    <Show
-                                      when={typeof tc.duration_ms === "number"}
-                                    >
-                                      <span class="tool-duration">
-                                        {formatDurationMs(tc.duration_ms ?? 0)}
-                                      </span>
-                                    </Show>
-                                  </div>
-                                )}
-                              </For>
-                            </div>
+                            <ToolCallList calls={toolCalls} />
                           </details>
                         </Show>
 
@@ -3530,7 +3654,7 @@ export default function App() {
               </div>
             </div>
             <Show
-              when={diffList().length > 0}
+              when={diffList().length > 0 || liveOptions().length > 0}
               fallback={
                 <p class="muted side-empty">
                   Per-turn diffs from worktree edits appear here automatically.
@@ -3539,45 +3663,161 @@ export default function App() {
             >
               <select
                 class="inspector-select"
-                value={selectedDiffId() ?? ""}
-                onChange={(e) => {
-                  const id = Number(e.currentTarget.value);
-                  if (!Number.isNaN(id)) void openDiff(id);
-                }}
+                aria-label="Diff to inspect"
+                onChange={(e) => selectInspectorValue(e.currentTarget.value)}
               >
-                <For each={diffList()}>
-                  {(item) => (
-                    <option value={item.id}>
-                      #{item.id} @{item.role ?? "agent"} (+{item.additions} -
-                      {item.deletions})
-                    </option>
-                  )}
-                </For>
+                <Show when={inspectorValue() === ""}>
+                  <option value="" selected disabled>
+                    Select a diff…
+                  </option>
+                </Show>
+                <Show when={liveOptions().length > 0}>
+                  <optgroup label="Live worktree (current)">
+                    <For each={liveOptions()}>
+                      {(o) => {
+                        const value = encodeSelection({
+                          kind: "live",
+                          slug: o.slug,
+                          diffKind: o.diffKind,
+                        });
+                        return (
+                          <option value={value} selected={inspectorValue() === value}>
+                            Live {o.slug} ·{" "}
+                            {o.diffKind === "committed"
+                              ? `committed (${o.count} ahead)`
+                              : o.count > 0
+                              ? `uncommitted (${o.count} files)`
+                              : "uncommitted (clean)"}
+                          </option>
+                        );
+                      }}
+                    </For>
+                  </optgroup>
+                </Show>
+                <Show when={diffList().length > 0}>
+                  <optgroup label="Per-turn snapshots">
+                    <For each={diffList()}>
+                      {(item) => {
+                        const value = encodeSelection({ kind: "turn", id: item.id });
+                        return (
+                          <option value={value} selected={inspectorValue() === value}>
+                            #{item.id} @{item.role ?? "agent"} · turn snapshot (+
+                            {item.additions} -{item.deletions})
+                          </option>
+                        );
+                      }}
+                    </For>
+                  </optgroup>
+                </Show>
               </select>
               <div class="inspector-body">
                 <Show
-                  when={selectedDiff()}
-                  fallback={<p class="muted">Select a diff above.</p>}
+                  when={inspectorLive()}
+                  fallback={
+                    <Show
+                      when={selectedDiff()}
+                      fallback={<p class="muted">Select a diff above.</p>}
+                    >
+                      {(d) => (
+                        <>
+                          <p class="muted inspector-note">
+                            Snapshot of what turn #{d().message_id} changed; later
+                            edits are not included.
+                          </p>
+                          <DiffViewer
+                            diffKey={`inspector-msg-${d().message_id}`}
+                            unifiedDiff={d().unified_diff}
+                            files={d().files}
+                            ignoredPaths={d().ignored_paths}
+                            truncated={d().truncated}
+                            totalBytes={d().total_bytes}
+                            compact={true}
+                            onRequestExpand={
+                              showDockedInspector()
+                                ? () => setInspectorExpanded(true)
+                                : undefined
+                            }
+                            onOpenFile={(path) =>
+                              openFileInWorkspace(path, d().worktree)
+                            }
+                            onFetchFileDiff={(path, full) =>
+                              fetchMessageFileDiff(d().message_id, path, full)
+                            }
+                          />
+                        </>
+                      )}
+                    </Show>
+                  }
                 >
-                  {(d) => (
-                    <DiffViewer
-                      diffKey={`inspector-msg-${d().message_id}`}
-                      unifiedDiff={d().unified_diff}
-                      files={d().files}
-                      ignoredPaths={d().ignored_paths}
-                      truncated={d().truncated}
-                      totalBytes={d().total_bytes}
-                      compact={true}
-                      onRequestExpand={
-                        showDockedInspector()
-                          ? () => setInspectorExpanded(true)
-                          : undefined
+                  {(live) => (
+                    <Show
+                      when={liveStatus()?.slug === live().slug ? liveStatus() : null}
+                      fallback={
+                        <p class="muted">
+                          {liveStatusError() ?? "Loading live worktree diff…"}
+                        </p>
                       }
-                      onOpenFile={(path) => openFileInWorkspace(path, d().worktree)}
-                      onFetchFileDiff={(path, full) =>
-                        fetchMessageFileDiff(d().message_id, path, full)
-                      }
-                    />
+                    >
+                      {(st) => {
+                        const committed = () => live().diffKind === "committed";
+                        return (
+                          <>
+                            <p class="muted inspector-note">
+                              {committed()
+                                ? `Commits on ${st().branch ?? live().slug} not yet in ${st().repo_status.branch ?? "HEAD"}.`
+                                : `Current uncommitted changes in ${live().slug}.`}{" "}
+                              <button
+                                type="button"
+                                class="link-btn"
+                                onClick={() => openWorktreeInReview(live().slug)}
+                              >
+                                Open in Review
+                              </button>
+                            </p>
+                            <DiffViewer
+                              diffKey={`inspector-live-${live().slug}-${live().diffKind}-${st().head_short ?? ""}-${st().dirty_files}-${st().ahead_of_repo_head}`}
+                              unifiedDiff={
+                                committed() ? st().committed_diff : st().unified_diff
+                              }
+                              files={
+                                committed()
+                                  ? st().committed_files
+                                  : st()
+                                      .files.filter((f) => f.policy !== "ignored")
+                                      .map((f) => ({
+                                        path: f.path,
+                                        additions: f.additions,
+                                        deletions: f.deletions,
+                                        binary: f.binary,
+                                      }))
+                              }
+                              truncated={
+                                committed()
+                                  ? st().committed_diff_truncated
+                                  : st().unified_diff_truncated
+                              }
+                              totalBytes={
+                                committed()
+                                  ? st().committed_diff_total_bytes
+                                  : st().unified_diff_total_bytes
+                              }
+                              compact={true}
+                              onRequestExpand={
+                                showDockedInspector()
+                                  ? () => setInspectorExpanded(true)
+                                  : undefined
+                              }
+                              onOpenFile={(path) =>
+                                openFileInWorkspace(path, live().slug)
+                              }
+                              onFetchFileDiff={(path, full) =>
+                                fetchLiveFileDiff(live().slug, path, live().diffKind, full)
+                              }
+                            />
+                          </>
+                        );
+                      }}
+                    </Show>
                   )}
                 </Show>
               </div>
