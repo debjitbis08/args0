@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use args0_core::config::WorktreeHydrationConfig;
 use args0_core::models::GitPolicy;
 use args0_core::policy::{classify_path, normalize_rel_path, PathPolicyStatus};
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,7 @@ pub struct WorktreeHandle {
     pub base_commit: Option<String>,
     pub is_git: bool,
     pub ephemeral: bool,
+    pub freshly_created: bool,
     pub snapshot_from_worktree: Option<String>,
 }
 
@@ -463,6 +465,7 @@ impl WorktreeManager {
                     base_commit: None,
                     is_git: false,
                     ephemeral: true,
+                    freshly_created: true,
                     snapshot_from_worktree: None,
                 });
             }
@@ -472,6 +475,7 @@ impl WorktreeManager {
                 base_commit: None,
                 is_git: false,
                 ephemeral: false,
+                freshly_created: false,
                 snapshot_from_worktree: None,
             });
         }
@@ -487,11 +491,13 @@ impl WorktreeManager {
         let wt_path = self.worktrees_dir.join(&safe_slug);
         match policy {
             GitPolicy::ReviewGated => {
+                let mut freshly_created = false;
                 if !wt_path.join(".git").exists() {
                     if wt_path.exists() {
                         let _ = std::fs::remove_dir_all(&wt_path);
                     }
                     self.git_worktree_add_detached(&wt_path).await?;
+                    freshly_created = true;
                 }
                 Ok(WorktreeHandle {
                     slug: safe_slug,
@@ -499,11 +505,13 @@ impl WorktreeManager {
                     base_commit,
                     is_git: true,
                     ephemeral: false,
+                    freshly_created,
                     snapshot_from_worktree: None,
                 })
             }
             GitPolicy::BranchAuto => {
                 let branch = format!("args0/{safe_slug}");
+                let mut freshly_created = false;
                 if !wt_path.join(".git").exists() {
                     if wt_path.exists() {
                         let _ = std::fs::remove_dir_all(&wt_path);
@@ -536,6 +544,7 @@ impl WorktreeManager {
                             String::from_utf8_lossy(&output.stderr)
                         );
                     }
+                    freshly_created = true;
                 }
                 Ok(WorktreeHandle {
                     slug: safe_slug,
@@ -543,6 +552,7 @@ impl WorktreeManager {
                     base_commit,
                     is_git: true,
                     ephemeral: false,
+                    freshly_created,
                     snapshot_from_worktree: None,
                 })
             }
@@ -557,6 +567,7 @@ impl WorktreeManager {
                     base_commit,
                     is_git: true,
                     ephemeral: true,
+                    freshly_created: true,
                     snapshot_from_worktree: None,
                 })
             }
@@ -566,6 +577,7 @@ impl WorktreeManager {
 
     async fn prepare_workspace_repo(&self) -> Result<WorktreeHandle> {
         let ws_path = self.worktrees_dir.join("workspace-repo");
+        let mut freshly_created = false;
         if !ws_path.join(".git").exists() {
             std::fs::create_dir_all(&ws_path)?;
             let init = Command::new("git")
@@ -581,6 +593,7 @@ impl WorktreeManager {
                     String::from_utf8_lossy(&init.stderr)
                 );
             }
+            freshly_created = true;
         }
         let has_head = Command::new("git")
             .arg("-C")
@@ -621,6 +634,7 @@ impl WorktreeManager {
             base_commit,
             is_git: true,
             ephemeral: false,
+            freshly_created,
             snapshot_from_worktree: None,
         })
     }
@@ -715,8 +729,172 @@ impl WorktreeManager {
             base_commit: Some(source_head),
             is_git: true,
             ephemeral: true,
+            freshly_created: true,
             snapshot_from_worktree: Some(source_slug.to_string()),
         })
+    }
+
+    /// Hydrates a prepared worktree (both persistent thread worktrees and ephemeral
+    /// scratch snapshots) with gitignored build caches/dependencies from the main repo.
+    ///
+    /// Safety invariants:
+    /// - Rejects relative-path escapes (`..`, absolute paths, `.git`).
+    /// - Only symlinks/copies paths confirmed gitignored by the target repo (`check_ignored_paths`)
+    ///   so hydrated paths never leak into `snapshot_tree`, turn diffs, or commits.
+    /// - Skips targets that already exist inside the worktree.
+    pub async fn hydrate_worktree(
+        &self,
+        wt: &WorktreeHandle,
+        cfg: &WorktreeHydrationConfig,
+        expanded_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        if wt.path == self.repo_root {
+            return Ok(());
+        }
+        if let (Ok(a), Ok(b)) = (wt.path.canonicalize(), self.repo_root.canonicalize()) {
+            if a == b {
+                return Ok(());
+            }
+        }
+
+        let validate_rel = |raw: &str| -> Option<String> {
+            let trimmed = raw.trim().replace('\\', "/");
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return None;
+            }
+            let raw_path = Path::new(&trimmed);
+            if raw_path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            }) {
+                return None;
+            }
+            let norm = normalize_rel_path(&trimmed);
+            if norm.is_empty() || norm == ".git" || norm.starts_with(".git/") {
+                return None;
+            }
+            Some(norm)
+        };
+
+        let mut sym_candidates = Vec::new();
+        for raw in &cfg.symlink_paths {
+            if let Some(rel) = validate_rel(raw) {
+                if std::fs::symlink_metadata(self.repo_root.join(&rel)).is_ok() {
+                    sym_candidates.push(rel);
+                } else {
+                    tracing::debug!(path = %rel, "Skipping worktree symlink_path absent in main repo");
+                }
+            } else {
+                tracing::warn!(raw = %raw, "Ignoring unsafe worktree symlink_path");
+            }
+        }
+
+        let mut copy_candidates = Vec::new();
+        for raw in &cfg.copy_paths {
+            if let Some(rel) = validate_rel(raw) {
+                if std::fs::symlink_metadata(self.repo_root.join(&rel)).is_ok() {
+                    copy_candidates.push(rel);
+                } else {
+                    tracing::debug!(path = %rel, "Skipping worktree copy_path absent in main repo");
+                }
+            } else {
+                tracing::warn!(raw = %raw, "Ignoring unsafe worktree copy_path");
+            }
+        }
+
+        let mut all_candidates = Vec::new();
+        all_candidates.extend(sym_candidates.iter().cloned());
+        all_candidates.extend(copy_candidates.iter().cloned());
+
+        if !all_candidates.is_empty() && wt.is_git && wt.slug != "workspace-repo" {
+            let ignored = self.check_ignored_paths(&all_candidates).await;
+            for rel in sym_candidates {
+                if !ignored.contains(&rel) {
+                    tracing::warn!(
+                        path = %rel,
+                        worktree = %wt.slug,
+                        "Skipping worktree symlink_path because it is not gitignored in repo"
+                    );
+                    continue;
+                }
+                let src = self.repo_root.join(&rel);
+                let dest = wt.path.join(&rel);
+                if std::fs::symlink_metadata(&dest).is_ok() {
+                    continue;
+                }
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let src_target = src.canonicalize().unwrap_or(src);
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&src_target, &dest).with_context(|| {
+                        format!(
+                            "failed symlinking {} -> {}",
+                            dest.display(),
+                            src_target.display()
+                        )
+                    })?;
+                }
+                #[cfg(not(unix))]
+                {
+                    copy_path_recursive(&src_target, &dest)?;
+                }
+            }
+
+            for rel in copy_candidates {
+                if !ignored.contains(&rel) {
+                    tracing::warn!(
+                        path = %rel,
+                        worktree = %wt.slug,
+                        "Skipping worktree copy_path because it is not gitignored in repo"
+                    );
+                    continue;
+                }
+                let src = self.repo_root.join(&rel);
+                let dest = wt.path.join(&rel);
+                if std::fs::symlink_metadata(&dest).is_ok() {
+                    continue;
+                }
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                copy_path_recursive(&src, &dest)?;
+            }
+        }
+
+        if !wt.ephemeral && wt.freshly_created {
+            if let Some(setup_cmd) = cfg
+                .setup_cmd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let mut cmd = Command::new("sh");
+                cmd.arg("-c")
+                    .arg(setup_cmd)
+                    .current_dir(&wt.path)
+                    .envs(expanded_env);
+                let out = cmd
+                    .output()
+                    .await
+                    .with_context(|| format!("failed executing worktree setup_cmd `{setup_cmd}`"))?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let detail = if !stderr.trim().is_empty() {
+                        stderr.trim()
+                    } else {
+                        stdout.trim()
+                    };
+                    bail!("worktree setup_cmd `{setup_cmd}` failed: {detail}");
+                }
+            }
+        }
+
+        Ok(())
     }
 
     async fn git_worktree_add_detached(&self, wt_path: &Path) -> Result<()> {
@@ -3987,4 +4165,139 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn hydrate_worktree_links_ignored_caches_without_diff_or_target_deletion() {
+        let root = std::env::temp_dir().join(format!("args0-wt-hydrate-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let worktrees = root.join("worktrees");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("web/node_modules/pkg")).unwrap();
+
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join(".gitignore"), "web/node_modules/\n.env.local\n").unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
+        std::fs::write(
+            repo.join("web/node_modules/pkg/index.js"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join(".env.local"), "SECRET_LOCAL=1\n").unwrap();
+
+        run_git(&repo, &["add", ".gitignore", "src/lib.rs", "README.md"]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let mgr = WorktreeManager::new(&repo, &worktrees);
+        let wt = mgr
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+        assert!(wt.freshly_created);
+
+        let cfg = WorktreeHydrationConfig {
+            env: HashMap::new(),
+            symlink_paths: vec![
+                "web/node_modules".into(),
+                "README.md".into(), // NOT gitignored -> must be skipped!
+                "../escape".into(), // unsafe -> must be skipped!
+            ],
+            copy_paths: vec![".env.local".into()],
+            setup_cmd: Some("echo hydrated > .hydrated-marker".into()),
+        };
+
+        // Ignore .hydrated-marker in .gitignore for clean diff test, or check diff before/after.
+        mgr.hydrate_worktree(&wt, &cfg, &HashMap::new())
+            .await
+            .unwrap();
+
+        assert!(wt.path.join("web/node_modules/pkg/index.js").is_file());
+        assert!(wt.path.join(".env.local").is_file());
+        assert!(wt.path.join(".hydrated-marker").is_file());
+        // README.md in worktree was tracked, not overwritten/symlinked.
+        assert!(!std::fs::symlink_metadata(wt.path.join("README.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let _ = std::fs::remove_file(wt.path.join(".hydrated-marker"));
+
+        let before = mgr.snapshot_tree(&wt.path).await.unwrap();
+        let after = mgr.snapshot_tree(&wt.path).await.unwrap();
+        let diff = mgr
+            .diff_trees_filtered(&wt.path, &before, &after, wt.base_commit.clone(), &[])
+            .await
+            .unwrap();
+        assert!(diff.unified_diff.trim().is_empty());
+
+        // Scratch snapshot also hydrates symlinked web/node_modules and copied .env.local.
+        let scratch = mgr
+            .prepare_scratch_from_worktree("scratch-1234", "thread-main")
+            .await
+            .unwrap();
+        assert!(scratch.freshly_created);
+        mgr.hydrate_worktree(&scratch, &cfg, &HashMap::new())
+            .await
+            .unwrap();
+        assert!(scratch.path.join("web/node_modules/pkg/index.js").is_file());
+        assert!(scratch.path.join(".env.local").is_file());
+        // setup_cmd does not run on ephemeral scratch worktrees.
+        assert!(!scratch.path.join(".hydrated-marker").exists());
+
+        // Cleanup scratch and remove thread worktree must NOT delete main repo files!
+        mgr.cleanup_worktree(&scratch.path).await.unwrap();
+        mgr.remove_worktree("thread-main", false).await.unwrap();
+        assert!(repo.join("web/node_modules/pkg/index.js").is_file());
+        assert!(repo.join(".env.local").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+fn copy_path_recursive(src: &Path, dest: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(src)
+        .with_context(|| format!("failed reading metadata for {}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(src)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, dest)?;
+        }
+        #[cfg(not(unix))]
+        {
+            let resolved = if target.is_relative() {
+                src.parent().unwrap_or(Path::new(".")).join(target)
+            } else {
+                target
+            };
+            copy_path_recursive(&resolved, dest)?;
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dest)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == ".git" {
+                continue;
+            }
+            copy_path_recursive(&entry.path(), &dest.join(name))?;
+        }
+        return Ok(());
+    }
+    std::fs::copy(src, dest)
+        .with_context(|| format!("failed copying {} -> {}", src.display(), dest.display()))?;
+    Ok(())
 }

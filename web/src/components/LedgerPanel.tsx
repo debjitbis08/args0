@@ -6,6 +6,7 @@ import type {
   LedgerCounts,
   Message,
   SearchHit,
+  WorkspaceProfile,
 } from "../types";
 import { resolveMessageDisplay } from "../utils/markdown";
 
@@ -42,6 +43,7 @@ function renderHighlightedSnippet(snippet: string) {
 }
 
 export default function LedgerPanel(props: {
+  profile?: WorkspaceProfile | null;
   activeConversationId: string;
   conversations: Conversation[];
   promoteDraft?: LedgerPromoteDraft | null;
@@ -49,6 +51,7 @@ export default function LedgerPanel(props: {
   onCiteId: (id: number) => void;
   onInspectDiff: (messageId: number) => void;
 }) {
+  const isDev = () => props.profile === "dev";
   const [category, setCategory] = createSignal<CategoryTab>("all");
   const [query, setQuery] = createSignal("");
   const [verdictFilter, setVerdictFilter] = createSignal<string>("");
@@ -260,7 +263,9 @@ export default function LedgerPanel(props: {
   return (
     <section class="panel ledger-panel">
       <div class="review-topbar">
-        <h3>Research Ledger (FTS5)</h3>
+        <h3>
+          {isDev() ? "Engineering Ledger (FTS5)" : "Research Ledger (FTS5)"}
+        </h3>
         <div class="role-top-btns">
           <button
             type="button"
@@ -290,14 +295,23 @@ export default function LedgerPanel(props: {
       <div class="ledger-tabs">
         <For
           each={
-            [
-              ["all", `All (${counts().total})`],
-              ["record", `Records (${counts().records})`],
-              ["verdicts", `Verdicts (${counts().verdicts})`],
-              ["citation", `Citations (${counts().citations})`],
-              ["knowledge", `Knowledge (${counts().knowledge})`],
-              ["diffs", `Diffs (${counts().diffs})`],
-            ] as const
+            (isDev()
+              ? [
+                  ["all", `All (${counts().total})`],
+                  ["record", `Decisions / ADRs (${counts().records})`],
+                  ["verdicts", `Reviews (${counts().verdicts})`],
+                  ["citation", `References (${counts().citations})`],
+                  ["knowledge", `Specs & Notes (${counts().knowledge})`],
+                  ["diffs", `Diffs (${counts().diffs})`],
+                ]
+              : [
+                  ["all", `All (${counts().total})`],
+                  ["record", `Records (${counts().records})`],
+                  ["verdicts", `Verdicts (${counts().verdicts})`],
+                  ["citation", `Citations (${counts().citations})`],
+                  ["knowledge", `Knowledge (${counts().knowledge})`],
+                  ["diffs", `Diffs (${counts().diffs})`],
+                ]) as readonly (readonly [CategoryTab, string])[]
           }
         >
           {([key, label]) => (
@@ -325,7 +339,11 @@ export default function LedgerPanel(props: {
       >
         <input
           type="search"
-          placeholder="Search records, verdicts, citations, #IDs..."
+          placeholder={
+            isDev()
+              ? "Search ADRs, specs, reviews, references, #IDs..."
+              : "Search records, verdicts, citations, #IDs..."
+          }
           value={query()}
           onInput={(e) => setQuery(e.currentTarget.value)}
         />
@@ -337,11 +355,24 @@ export default function LedgerPanel(props: {
             void fetchLedger();
           }}
         >
-          <option value="">All verdicts</option>
-          <option value="confirmed">Confirmed</option>
-          <option value="artifact">Artifact</option>
-          <option value="needs-this-null">Needs This Null</option>
-          <option value="inconclusive">Inconclusive</option>
+          <Show
+            when={isDev()}
+            fallback={
+              <>
+                <option value="">All verdicts</option>
+                <option value="confirmed">Confirmed</option>
+                <option value="artifact">Artifact</option>
+                <option value="needs-this-null">Needs This Null</option>
+                <option value="inconclusive">Inconclusive</option>
+              </>
+            }
+          >
+            <option value="">All reviews</option>
+            <option value="approve">Approved</option>
+            <option value="request-changes">Request Changes</option>
+            <option value="needs-tests">Needs Tests</option>
+            <option value="comment">Comment</option>
+          </Show>
         </select>
         <select
           class="inspector-select"
@@ -384,7 +415,9 @@ export default function LedgerPanel(props: {
             <strong>
               {editingId() !== null
                 ? `Edit Entry #${editingId()}`
-                : "New Research Ledger Entry"}
+                : isDev()
+                  ? "New Engineering Ledger Entry"
+                  : "New Research Ledger Entry"}
             </strong>
           </div>
           <div class="field-grid">
@@ -398,9 +431,15 @@ export default function LedgerPanel(props: {
                   )
                 }
               >
-                <option value="record">Record</option>
-                <option value="citation">Citation</option>
-                <option value="knowledge">Knowledge</option>
+                <option value="record">
+                  {isDev() ? "Decision / ADR" : "Record"}
+                </option>
+                <option value="citation">
+                  {isDev() ? "Reference" : "Citation"}
+                </option>
+                <option value="knowledge">
+                  {isDev() ? "Spec / Runbook" : "Knowledge"}
+                </option>
               </select>
             </label>
             <label class="field">
@@ -418,7 +457,9 @@ export default function LedgerPanel(props: {
                 type="text"
                 value={formTags()}
                 onInput={(e) => setFormTags(e.currentTarget.value)}
-                placeholder="sri, gate, baseline"
+                placeholder={
+                  isDev() ? "api, auth, migration" : "sri, gate, baseline"
+                }
               />
             </label>
             <label class="field">
@@ -433,44 +474,61 @@ export default function LedgerPanel(props: {
           </div>
 
           <Show when={formKind() === "citation"}>
-            <div class="field-grid">
-              <label class="field">
-                <span>Authors</span>
-                <input
-                  type="text"
-                  value={citAuthors()}
-                  onInput={(e) => setCitAuthors(e.currentTarget.value)}
-                  placeholder="Biswas et al."
-                />
-              </label>
-              <label class="field">
-                <span>Year</span>
-                <input
-                  type="text"
-                  value={citYear()}
-                  onInput={(e) => setCitYear(e.currentTarget.value)}
-                  placeholder="2026"
-                />
-              </label>
-              <label class="field">
-                <span>Venue</span>
-                <input
-                  type="text"
-                  value={citVenue()}
-                  onInput={(e) => setCitVenue(e.currentTarget.value)}
-                  placeholder="NeurIPS / arXiv"
-                />
-              </label>
-              <label class="field">
-                <span>URL / DOI</span>
-                <input
-                  type="text"
-                  value={citUrl()}
-                  onInput={(e) => setCitUrl(e.currentTarget.value)}
-                  placeholder="https://arxiv.org/abs/..."
-                />
-              </label>
-            </div>
+            <Show
+              when={!isDev()}
+              fallback={
+                <div class="field-grid">
+                  <label class="field full-width">
+                    <span>URL / Issue / RFC</span>
+                    <input
+                      type="text"
+                      value={citUrl()}
+                      onInput={(e) => setCitUrl(e.currentTarget.value)}
+                      placeholder="https://github.com/org/repo/issues/42 or RFC link"
+                    />
+                  </label>
+                </div>
+              }
+            >
+              <div class="field-grid">
+                <label class="field">
+                  <span>Authors</span>
+                  <input
+                    type="text"
+                    value={citAuthors()}
+                    onInput={(e) => setCitAuthors(e.currentTarget.value)}
+                    placeholder="Biswas et al."
+                  />
+                </label>
+                <label class="field">
+                  <span>Year</span>
+                  <input
+                    type="text"
+                    value={citYear()}
+                    onInput={(e) => setCitYear(e.currentTarget.value)}
+                    placeholder="2026"
+                  />
+                </label>
+                <label class="field">
+                  <span>Venue</span>
+                  <input
+                    type="text"
+                    value={citVenue()}
+                    onInput={(e) => setCitVenue(e.currentTarget.value)}
+                    placeholder="NeurIPS / arXiv"
+                  />
+                </label>
+                <label class="field">
+                  <span>URL / DOI</span>
+                  <input
+                    type="text"
+                    value={citUrl()}
+                    onInput={(e) => setCitUrl(e.currentTarget.value)}
+                    placeholder="https://arxiv.org/abs/..."
+                  />
+                </label>
+              </div>
+            </Show>
           </Show>
 
           <label class="field full-width">
@@ -479,7 +537,11 @@ export default function LedgerPanel(props: {
               rows={4}
               value={formContent()}
               onInput={(e) => setFormContent(e.currentTarget.value)}
-              placeholder="Findings, hypothesis, takeaway, or citation notes..."
+              placeholder={
+                isDev()
+                  ? "Architecture decision, specification, runbook, or reference notes..."
+                  : "Findings, hypothesis, takeaway, or citation notes..."
+              }
             />
           </label>
 

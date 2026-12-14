@@ -2366,10 +2366,15 @@ mod tests {
 
         let verdict = Verdict {
             verdict: VerdictKind::Confirmed,
+            schema: None,
             null_test: "label shuffle".into(),
             null_result: "chance".into(),
             evidence: "3 seeds".into(),
             reasoning: "holds".into(),
+            summary: String::new(),
+            checks_run: Vec::new(),
+            findings: Vec::new(),
+            risks: String::new(),
         };
         let updated = store
             .set_message_verdict(rec.id, Some(&verdict))

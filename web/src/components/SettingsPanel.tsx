@@ -1,11 +1,16 @@
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { activeTheme, listThemes, setTheme, type ThemeDefinition } from "../themes";
 import type {
+  BackupStatusView,
   DelegationConfig,
   McpBridgeConfig,
+  ProjectProfileResponse,
   ProviderCatalog,
   Role,
   RunnerNodeView,
+  WorkspaceProfile,
+  WorktreeHydrationConfig,
+  WorktreeInfo,
   WorktreeScope,
 } from "../types";
 import AgentsPanel from "./AgentsPanel";
@@ -13,26 +18,40 @@ import BrandLogo from "./BrandLogo";
 import OptimizerPanel from "./OptimizerPanel";
 import RoleStudio from "./RoleStudio";
 import RunnersPanel from "./RunnersPanel";
+import VaultPanel from "./VaultPanel";
 
 export type SettingsSection =
   | "appearance"
+  | "workspace"
   | "roles"
   | "agents"
   | "runners"
-  | "optimizer";
+  | "optimizer"
+  | "backups";
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "appearance", label: "Appearance & Themes" },
+  { id: "workspace", label: "Workspace & Profile" },
   { id: "roles", label: "Roles & Models" },
   { id: "agents", label: "Agents" },
   { id: "runners", label: "Runner Nodes" },
   { id: "optimizer", label: "Tokens & Optimizer" },
+  { id: "backups", label: "Hot Backups" },
 ];
 
 export default function SettingsPanel(props: {
   section: SettingsSection;
   onSelectSection: (section: SettingsSection) => void;
   onBack: () => void;
+  // Workspace / Profile props
+  profile: WorkspaceProfile | null;
+  project: string;
+  projectRoot: string;
+  kernelEnabled: boolean;
+  artifactsEnabled: boolean;
+  detectedStacks: string[];
+  worktreeConfig: WorktreeHydrationConfig | null;
+  onProfileUpdated: (resp: ProjectProfileResponse) => Promise<void> | void;
   // RoleStudio props
   roles: Role[];
   defaultRole: string;
@@ -68,10 +87,61 @@ export default function SettingsPanel(props: {
   activeConversationId: string;
   optimizerTick?: number;
   onCiteId: (id: number) => void;
+  // Backups props
+  worktrees: WorktreeInfo[];
+  backupsTick?: number;
+  backupStatusEvent?: BackupStatusView | null;
+  onAskReferee: (prompt: string) => void;
 }) {
   const [modeFilter, setModeFilter] = createSignal<"all" | "dark" | "light">(
     "all"
   );
+  const [wsProfile, setWsProfile] = createSignal<WorkspaceProfile>(
+    props.profile ?? "dev"
+  );
+  const [wsKernel, setWsKernel] = createSignal(props.kernelEnabled);
+  const [wsArtifacts, setWsArtifacts] = createSignal(props.artifactsEnabled);
+  const [wsApplyDefaults, setWsApplyDefaults] = createSignal(false);
+  const [wsSaving, setWsSaving] = createSignal(false);
+  const [wsErr, setWsErr] = createSignal<string | null>(null);
+  const [wsOk, setWsOk] = createSignal<string | null>(null);
+
+  createEffect(() => {
+    if (props.profile) setWsProfile(props.profile);
+    setWsKernel(props.kernelEnabled);
+    setWsArtifacts(props.artifactsEnabled);
+  });
+
+  const handleSaveWorkspaceProfile = async (e: Event) => {
+    e.preventDefault();
+    setWsSaving(true);
+    setWsErr(null);
+    setWsOk(null);
+    try {
+      const res = await fetch("/api/project/profile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          profile: wsProfile(),
+          apply_defaults: wsApplyDefaults(),
+          kernel_enabled: wsApplyDefaults() ? undefined : wsKernel(),
+          artifacts_enabled: wsApplyDefaults() ? undefined : wsArtifacts(),
+        }),
+      });
+      if (!res.ok) {
+        setWsErr((await res.text()) || `HTTP ${res.status}`);
+        return;
+      }
+      const data: ProjectProfileResponse = await res.json();
+      setWsApplyDefaults(false);
+      await props.onProfileUpdated(data);
+      setWsOk(`Updated workspace profile to "${data.profile ?? wsProfile()}"`);
+    } catch (err) {
+      setWsErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setWsSaving(false);
+    }
+  };
 
   const groupedThemes = createMemo(() => {
     const filter = modeFilter();
@@ -260,8 +330,206 @@ export default function SettingsPanel(props: {
           </section>
         </Show>
 
+        <Show when={props.section === "workspace"}>
+          <section class="settings-section">
+            <div class="settings-section-hdr">
+              <div>
+                <h2>Workspace &amp; Profile</h2>
+                <p class="muted">
+                  Configure the repository persona, optional research subsystems,
+                  and inspect worktree cache hydration for{" "}
+                  <code>{props.project}</code>.
+                </p>
+              </div>
+              <Show when={props.profile}>
+                {(p) => (
+                  <span class="pill model-pill">profile = "{p()}"</span>
+                )}
+              </Show>
+            </div>
+
+            <form class="card opt-form" onSubmit={handleSaveWorkspaceProfile}>
+              <div class="wt-status-bar">
+                <span class="pill mono-small" title={props.projectRoot}>
+                  {props.projectRoot || props.project}
+                </span>
+                <Show when={props.configPath}>
+                  <span class="pill muted mono-small">{props.configPath}</span>
+                </Show>
+                <For each={props.detectedStacks}>
+                  {(st) => <span class="pill ok-pill">{st}</span>}
+                </For>
+              </div>
+
+              <div class="field-grid">
+                <label class="field">
+                  <span>Repository Profile</span>
+                  <select
+                    value={wsProfile()}
+                    onChange={(e) => {
+                      const next = e.currentTarget.value as WorkspaceProfile;
+                      setWsProfile(next);
+                      if (wsApplyDefaults()) {
+                        setWsKernel(next === "research");
+                        setWsArtifacts(next === "research");
+                      }
+                    }}
+                  >
+                    <option value="dev">
+                      Developer (dev) — @Coder / @Planner / @Reviewer
+                    </option>
+                    <option value="research">
+                      Researcher (research) — @Proposer / @Runner / @Referee
+                    </option>
+                  </select>
+                </label>
+
+                <label class="field checkbox-field">
+                  <span>Python COW Kernel</span>
+                  <div class="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={wsKernel()}
+                      disabled={wsApplyDefaults()}
+                      onChange={(e) => setWsKernel(e.currentTarget.checked)}
+                    />
+                    <span class="muted">
+                      Show Kernel tab &amp; expose <code>kernel_*</code> MCP
+                      tools
+                    </span>
+                  </div>
+                </label>
+
+                <label class="field checkbox-field">
+                  <span>Sealed Artifacts CAS</span>
+                  <div class="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={wsArtifacts()}
+                      disabled={wsApplyDefaults()}
+                      onChange={(e) => setWsArtifacts(e.currentTarget.checked)}
+                    />
+                    <span class="muted">
+                      Show Artifacts tab &amp; expose <code>artifact_*</code>{" "}
+                      MCP tools
+                    </span>
+                  </div>
+                </label>
+              </div>
+
+              <label class="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={wsApplyDefaults()}
+                  onChange={(e) => {
+                    const checked = e.currentTarget.checked;
+                    setWsApplyDefaults(checked);
+                    if (checked) {
+                      setWsKernel(wsProfile() === "research");
+                      setWsArtifacts(wsProfile() === "research");
+                    }
+                  }}
+                />
+                <span>
+                  Apply starter defaults for <code>{wsProfile()}</code>{" "}
+                  (replaces roles, <code>allowed_paths</code>,{" "}
+                  <code>ignore_paths</code>, and <code>[worktree]</code>{" "}
+                  hydration)
+                </span>
+              </label>
+
+              <Show when={wsErr()}>
+                {(err) => <div class="banner-err">{err()}</div>}
+              </Show>
+              <Show when={wsOk()}>
+                {(ok) => <div class="banner-ok">{ok()}</div>}
+              </Show>
+
+              <div class="composer-actions">
+                <button
+                  type="submit"
+                  class="primary"
+                  disabled={wsSaving()}
+                >
+                  {wsSaving() ? "Saving..." : "Save Workspace Profile"}
+                </button>
+              </div>
+            </form>
+
+            <div class="card opt-section">
+              <h3>Worktree Hydration &amp; Context Loading</h3>
+              <p class="muted studio-sub">
+                Always loads <code>.args0/memory.md</code>,{" "}
+                <code>AGENTS.md</code>, and <code>CLAUDE.md</code>{" "}
+                (deduplicated) into the cache-stable system prefix regardless of
+                profile.
+              </p>
+              <div class="field-grid">
+                <div>
+                  <span class="muted">Worktree Env</span>
+                  <Show
+                    when={
+                      Object.keys(props.worktreeConfig?.env ?? {}).length > 0
+                    }
+                    fallback={<p class="muted">None configured</p>}
+                  >
+                    <div class="profile-hydration-items">
+                      <For
+                        each={Object.entries(props.worktreeConfig?.env ?? {})}
+                      >
+                        {([k, v]) => (
+                          <code class="mono-small">
+                            {k}={v}
+                          </code>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+                </div>
+                <div>
+                  <span class="muted">Symlinked Caches (gitignored)</span>
+                  <Show
+                    when={(props.worktreeConfig?.symlink_paths ?? []).length > 0}
+                    fallback={<p class="muted">None configured</p>}
+                  >
+                    <div class="profile-hydration-items">
+                      <For each={props.worktreeConfig?.symlink_paths ?? []}>
+                        {(p) => <code class="mono-small">{p}</code>}
+                      </For>
+                    </div>
+                  </Show>
+                </div>
+                <div>
+                  <span class="muted">Copied Files (gitignored)</span>
+                  <Show
+                    when={(props.worktreeConfig?.copy_paths ?? []).length > 0}
+                    fallback={<p class="muted">None configured</p>}
+                  >
+                    <div class="profile-hydration-items">
+                      <For each={props.worktreeConfig?.copy_paths ?? []}>
+                        {(p) => <code class="mono-small">{p}</code>}
+                      </For>
+                    </div>
+                  </Show>
+                </div>
+              </div>
+              <Show when={props.worktreeConfig?.setup_cmd}>
+                {(cmd) => (
+                  <div>
+                    <span class="muted">Setup Command: </span>
+                    <code class="mono-small">{cmd()}</code>
+                  </div>
+                )}
+              </Show>
+            </div>
+          </section>
+        </Show>
+
         <Show when={props.section === "roles"}>
           <RoleStudio
+            profile={props.profile}
+            kernelEnabled={props.kernelEnabled}
+            artifactsEnabled={props.artifactsEnabled}
             roles={props.roles}
             defaultRole={props.defaultRole}
             verifyRole={props.verifyRole}
@@ -301,6 +569,18 @@ export default function SettingsPanel(props: {
             roles={props.roles}
             optimizerTick={props.optimizerTick}
             onCiteId={props.onCiteId}
+          />
+        </Show>
+
+        <Show when={props.section === "backups"}>
+          <VaultPanel
+            mode="backups"
+            activeConversationId={props.activeConversationId}
+            worktrees={props.worktrees}
+            backupsTick={props.backupsTick}
+            backupStatusEvent={props.backupStatusEvent}
+            verifyRole={props.verifyRole}
+            onAskReferee={props.onAskReferee}
           />
         </Show>
       </div>

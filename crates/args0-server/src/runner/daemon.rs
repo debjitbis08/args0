@@ -389,6 +389,30 @@ where
     }
     .with_context(|| format!("failed preparing remote worktree `{effective_slug}`"))?;
 
+    let expanded_env = args0_core::config::expand_worktree_env(
+        &state.config.worktree.env,
+        &state.project_root,
+        &state.data_dir,
+        &wt.path,
+        &wt.slug,
+    );
+    if let Some(target_dir) = expanded_env.get("CARGO_TARGET_DIR") {
+        let p = std::path::Path::new(target_dir);
+        if p.starts_with(&state.data_dir) {
+            let _ = std::fs::create_dir_all(p);
+        }
+    }
+    if let Err(err) = state
+        .worktrees
+        .hydrate_worktree(&wt, &state.config.worktree, &expanded_env)
+        .await
+    {
+        if wt.ephemeral {
+            let _ = state.worktrees.cleanup_worktree(&wt.path).await;
+        }
+        return Err(err.context(format!("failed hydrating remote worktree `{effective_slug}`")));
+    }
+
     let before_tree = if wt.is_git {
         state.worktrees.snapshot_tree(&wt.path).await.ok()
     } else {
@@ -409,7 +433,7 @@ where
         (Some(rs), None) => Some(rs),
         (None, fb) => fb,
     };
-    let spec = match spec_choice {
+    let mut spec = match spec_choice {
         Some(s) => s,
         None => {
             if wt.ephemeral {
@@ -436,13 +460,21 @@ where
         );
     }
 
+    for (k, v) in expanded_env {
+        spec.env.entry(k).or_insert(v);
+    }
+
     let (mut session, reused_live_session, mcp_token) = if req.effective_mode == SessionMode::Continue {
         let existing = slot_guard.as_mut().and_then(|g| g.take());
         if let Some(mut live) = existing {
-            if live.session.is_alive()
-                && live.worktree_path == wt.path
-                && (!req.mcp_enabled || live.mcp_session_token.is_some())
-            {
+            let mcp_matches = if req.mcp_enabled {
+                live.mcp_session_token.is_some()
+                    && live.kernel_enabled == req.kernel_enabled
+                    && live.artifacts_enabled == req.artifacts_enabled
+            } else {
+                live.mcp_session_token.is_none()
+            };
+            if live.session.is_alive() && live.worktree_path == wt.path && mcp_matches {
                 (live.session, true, live.mcp_session_token)
             } else {
                 if let Some(ref old_tok) = live.mcp_session_token {
@@ -636,6 +668,8 @@ where
                         sent_ref_hashes: HashMap::new(),
                         last_cache_prefix_hash: None,
                         mcp_session_token: mcp_token,
+                        kernel_enabled: req.kernel_enabled,
+                        artifacts_enabled: req.artifacts_enabled,
                     });
                 } else {
                     if let Some(ref tok) = mcp_token {
@@ -781,6 +815,7 @@ async fn spawn_daemon_acp_session(
             req.role.clone(),
             req.conversation_id.clone(),
             req.kernel_enabled,
+            req.artifacts_enabled,
         );
         let spec = state
             .mcp

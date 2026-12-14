@@ -10,7 +10,7 @@ use args0_acp::client::{
     PermissionRequest, ProviderCatalog,
 };
 use args0_acp::worktree::{thread_worktree_slug, TurnDiff};
-use args0_core::config::ProjectConfig;
+use args0_core::config::{expand_worktree_env, ProjectConfig};
 use args0_core::interaction::{
     extract_delegation_blocks, extract_question_blocks, DelegationProvenance, QaInteractionRecord,
     QuestionPrompt, QuestionResponse,
@@ -19,19 +19,22 @@ use args0_core::models::{
     GitPolicy, Message, MessageKind, Role, RoleClass, SessionMode, TokenUsage, Turn, WorktreeScope,
 };
 use args0_core::optimizer::{OptimizationPipeline, OptimizationReport};
-use args0_core::packet::{assemble_packet_with_context, ContextPacket, WorktreeContext};
+use args0_core::packet::{
+    assemble_packet_with_options, ContextPacket, PacketAssembleOptions, WorktreeContext,
+};
 use args0_core::parser::parse_tokens;
+use args0_core::policy::normalize_rel_path;
 use args0_core::verdict::{extract_explicit_verdict, extract_ledger_entries, extract_verdict};
 use args0_store::db::{SavedAgentSession, TokenLedgerEntry};
 use chrono::Utc;
 use serde_json::Value;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
-const MAX_PROJECT_MEMORY_BYTES: usize = 8192;
+const MAX_PROJECT_MEMORY_BYTES: usize = 24_576;
 
 struct PendingPermCleanup {
     state: AppState,
@@ -379,6 +382,43 @@ pub fn run_role_dispatch_with_provenance(
         }
     };
 
+    let expanded_env = expand_worktree_env(
+        &cfg.worktree.env,
+        &state.project_root,
+        &state.data_dir,
+        &wt.path,
+        &wt.slug,
+    );
+    if let Some(target_dir) = expanded_env.get("CARGO_TARGET_DIR") {
+        let p = Path::new(target_dir);
+        if p.starts_with(&state.data_dir) {
+            let _ = std::fs::create_dir_all(p);
+        }
+    }
+    if let Err(err) = state
+        .worktrees
+        .hydrate_worktree(&wt, &cfg.worktree, &expanded_env)
+        .await
+    {
+        if wt.ephemeral {
+            let _ = state.worktrees.cleanup_worktree(&wt.path).await;
+        }
+        return persist_failure_message(
+            &state,
+            &conversation_id,
+            invocation_id,
+            &role,
+            &effective_mode,
+            &run_id,
+            &wt.slug,
+            "local",
+            &refs,
+            &effective_provenance,
+            cold_reviewer_enforced,
+            format!("Failed hydrating worktree `{}`: {err}", wt.slug),
+        );
+    }
+
     let before_tree = if wt.is_git {
         match state.worktrees.snapshot_tree(&wt.path).await {
             Ok(tree) => Some(tree),
@@ -391,7 +431,7 @@ pub fn run_role_dispatch_with_provenance(
         None
     };
 
-    let Some(spec) = resolve_effective_command(&cfg.acp, &role.provider) else {
+    let Some(mut spec) = resolve_effective_command(&cfg.acp, &role.provider) else {
         if wt.ephemeral {
             let _ = state.worktrees.cleanup_worktree(&wt.path).await;
         }
@@ -413,6 +453,10 @@ pub fn run_role_dispatch_with_provenance(
             ),
         );
     };
+
+    for (k, v) in expanded_env {
+        spec.env.entry(k).or_insert(v);
+    }
 
     if !binary_exists(&spec.program) {
         if wt.ephemeral {
@@ -590,6 +634,7 @@ pub fn run_role_dispatch_with_provenance(
         already_sent_refs.clone(),
         prev_cache_hash,
         Some(&wt_ctx),
+        Some(&wt.path),
     )
     .await
     {
@@ -710,6 +755,8 @@ pub fn run_role_dispatch_with_provenance(
                         sent_ref_hashes: merged_refs,
                         last_cache_prefix_hash: opt_report.cache_prefix_hash.clone(),
                         mcp_session_token: mcp_token,
+                        kernel_enabled: cfg.kernel.enabled,
+                        artifacts_enabled: cfg.artifacts.enabled,
                     });
                 } else {
                     if let Some(ref tok) = mcp_token {
@@ -936,6 +983,7 @@ async fn run_remote_dispatch(
         HashMap::new(),
         prev_cache_hash,
         Some(&wt_ctx),
+        None,
     )
     .await
     {
@@ -1054,6 +1102,7 @@ async fn run_remote_dispatch(
     let node_mcp = target_node.to_string();
     let prov_mcp = provenance.clone();
     let kernel_enabled = cfg.kernel.enabled;
+    let artifacts_enabled = cfg.artifacts.enabled;
     let mcp_handler: McpToolCallback = Arc::new(move |tool_name, arguments, worktree_path| {
         let s = state_mcp.clone();
         let rid = run_id_mcp.clone();
@@ -1078,6 +1127,7 @@ async fn run_remote_dispatch(
                 &role,
                 &cid,
                 kernel_enabled,
+                artifacts_enabled,
                 &turn,
                 &tool_name,
                 arguments,
@@ -1102,6 +1152,7 @@ async fn run_remote_dispatch(
         mcp_enabled: cfg.mcp.enabled,
         mcp_transport: cfg.mcp.transport,
         kernel_enabled: cfg.kernel.enabled,
+        artifacts_enabled: cfg.artifacts.enabled,
         parent_run_id: provenance.parent_run_id.clone(),
         scratch_source_worktree: remote_scratch_src,
     };
@@ -1192,6 +1243,7 @@ async fn assemble_and_optimize_packet(
     already_sent_refs: HashMap<i64, String>,
     prev_cache_prefix_hash: Option<String>,
     worktree_ctx: Option<&WorktreeContext>,
+    worktree_root: Option<&Path>,
 ) -> anyhow::Result<(ContextPacket, OptimizationReport)> {
     let ref_msgs = state.store.get_messages_by_ids(refs).unwrap_or_default();
     let mut ref_diffs = HashMap::new();
@@ -1202,13 +1254,13 @@ async fn assemble_and_optimize_packet(
             }
         }
     }
-    let project_memory = load_project_memory(&state.project_root);
+    let project_memory = load_project_memory(worktree_root, &state.project_root, &cfg.context_files);
     let max_diff_inline = if cfg.optimizer.enable_diff_compaction {
         0
     } else {
         cfg.optimizer.max_tool_output_chars
     };
-    let mut packet = assemble_packet_with_context(
+    let mut packet = assemble_packet_with_options(
         role,
         project_memory.as_deref(),
         content,
@@ -1216,6 +1268,11 @@ async fn assemble_and_optimize_packet(
         &ref_diffs,
         max_diff_inline,
         worktree_ctx,
+        PacketAssembleOptions {
+            profile: cfg.profile,
+            kernel_enabled: cfg.kernel.enabled,
+            artifacts_enabled: cfg.artifacts.enabled,
+        },
     );
     packet.include_system = include_system;
     packet.history_turns = raw_prior_turns;
@@ -1586,7 +1643,13 @@ async fn acquire_or_spawn_session(
     if *effective_mode == SessionMode::Continue {
         if let Some(guard) = slot_guard {
             if let Some(mut live) = guard.take() {
-                let mcp_matches = live.mcp_session_token.is_some() == cfg.mcp.enabled;
+                let mcp_matches = if cfg.mcp.enabled {
+                    live.mcp_session_token.is_some()
+                        && live.kernel_enabled == cfg.kernel.enabled
+                        && live.artifacts_enabled == cfg.artifacts.enabled
+                } else {
+                    live.mcp_session_token.is_none()
+                };
                 if live.session.is_alive() && live.worktree_path == wt_path && mcp_matches {
                     return Ok((
                         live.session,
@@ -1614,6 +1677,7 @@ async fn acquire_or_spawn_session(
                 role.clone(),
                 conversation_id.to_string(),
                 cfg.kernel.enabled,
+                cfg.artifacts.enabled,
             );
             let mspec = match state
                 .mcp
@@ -1711,6 +1775,7 @@ async fn acquire_or_spawn_session(
             role.clone(),
             conversation_id.to_string(),
             cfg.kernel.enabled,
+            cfg.artifacts.enabled,
         );
         let mspec = match state
             .mcp
@@ -2210,15 +2275,80 @@ fn resolve_remote_scratch_source_hint(
     Some(thread_worktree_slug(conversation_id))
 }
 
-fn load_project_memory(project_root: &std::path::Path) -> Option<String> {
-    let path = project_root.join(".args0").join("memory.md");
-    let raw = std::fs::read_to_string(path).ok()?;
-    if raw.len() <= MAX_PROJECT_MEMORY_BYTES {
-        return Some(raw);
+pub(crate) fn load_project_memory(
+    worktree_root: Option<&Path>,
+    project_root: &Path,
+    extra_context_files: &[String],
+) -> Option<String> {
+    let mut candidates = vec![
+        ".args0/memory.md".to_string(),
+        "AGENTS.md".to_string(),
+        "CLAUDE.md".to_string(),
+    ];
+    for raw in extra_context_files {
+        let trimmed = raw.trim().replace('\\', "/");
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            continue;
+        }
+        let raw_path = Path::new(&trimmed);
+        if raw_path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            continue;
+        }
+        let norm = normalize_rel_path(&trimmed);
+        if norm.is_empty()
+            || norm == ".git"
+            || norm.starts_with(".git/")
+            || candidates.iter().any(|existing| existing == &norm)
+        {
+            continue;
+        }
+        candidates.push(norm);
+    }
+
+    let mut seen_canonical: HashSet<PathBuf> = HashSet::new();
+    let mut sections = Vec::new();
+    for rel in candidates {
+        let wt_candidate = worktree_root.map(|w| w.join(&rel)).filter(|p| p.is_file());
+        let repo_candidate = project_root.join(&rel);
+        let chosen = if let Some(wp) = wt_candidate {
+            wp
+        } else if repo_candidate.is_file() {
+            repo_candidate
+        } else {
+            continue;
+        };
+
+        let canon = chosen.canonicalize().unwrap_or_else(|_| chosen.clone());
+        if !seen_canonical.insert(canon) {
+            continue;
+        }
+
+        let Ok(raw) = std::fs::read_to_string(&chosen) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        sections.push(format!("### {rel}\n{trimmed}"));
+    }
+
+    if sections.is_empty() {
+        return None;
+    }
+
+    let combined = sections.join("\n\n");
+    if combined.len() <= MAX_PROJECT_MEMORY_BYTES {
+        return Some(combined);
     }
     let mut end = MAX_PROJECT_MEMORY_BYTES;
-    while end > 0 && !raw.is_char_boundary(end) {
+    while end > 0 && !combined.is_char_boundary(end) {
         end -= 1;
     }
-    Some(raw[..end].to_string())
+    Some(combined[..end].to_string())
 }

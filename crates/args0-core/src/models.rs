@@ -97,6 +97,20 @@ pub enum MessageKind {
     Artifact,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkspaceProfile {
+    Research,
+    Dev,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerdictSchema {
+    Research,
+    CodeReview,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum VerdictKind {
@@ -104,15 +118,88 @@ pub enum VerdictKind {
     Artifact,
     NeedsThisNull,
     Inconclusive,
+    Approve,
+    RequestChanges,
+    NeedsTests,
+    Comment,
+}
+
+impl VerdictKind {
+    pub fn is_passing(&self) -> bool {
+        matches!(self, Self::Confirmed | Self::Approve)
+    }
+
+    pub fn is_code_review(&self) -> bool {
+        matches!(
+            self,
+            Self::Approve | Self::RequestChanges | Self::NeedsTests | Self::Comment
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewFinding {
+    #[serde(default = "default_finding_severity")]
+    pub severity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    pub message: String,
+}
+
+fn default_finding_severity() -> String {
+    "major".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewCheckResult {
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Verdict {
     pub verdict: VerdictKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<VerdictSchema>,
+    #[serde(default)]
     pub null_test: String,
+    #[serde(default)]
     pub null_result: String,
+    #[serde(default)]
     pub evidence: String,
+    #[serde(default)]
     pub reasoning: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks_run: Vec<ReviewCheckResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<ReviewFinding>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub risks: String,
+}
+
+impl Verdict {
+    pub fn effective_schema(&self) -> VerdictSchema {
+        if let Some(s) = self.schema {
+            return s;
+        }
+        if self.verdict.is_code_review()
+            || !self.summary.trim().is_empty()
+            || !self.findings.is_empty()
+            || !self.checks_run.is_empty()
+            || !self.risks.trim().is_empty()
+        {
+            VerdictSchema::CodeReview
+        } else {
+            VerdictSchema::Research
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -145,6 +232,8 @@ pub struct Role {
     #[serde(default)]
     pub want_verdict: bool,
     #[serde(default)]
+    pub verdict_schema: Option<VerdictSchema>,
+    #[serde(default)]
     pub can_record: bool,
     #[serde(default)]
     pub can_search_records: bool,
@@ -163,6 +252,16 @@ pub struct Role {
 impl Role {
     pub fn effective_worktree_scope(&self, project_default: WorktreeScope) -> WorktreeScope {
         self.worktree_scope.unwrap_or(project_default)
+    }
+
+    pub fn effective_verdict_schema(&self, profile: Option<WorkspaceProfile>) -> VerdictSchema {
+        if let Some(schema) = self.verdict_schema {
+            return schema;
+        }
+        match profile {
+            Some(WorkspaceProfile::Dev) => VerdictSchema::CodeReview,
+            Some(WorkspaceProfile::Research) | None => VerdictSchema::Research,
+        }
     }
 }
 

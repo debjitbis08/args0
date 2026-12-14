@@ -155,6 +155,8 @@ pub struct LiveSessionEntry {
     pub sent_ref_hashes: HashMap<i64, String>,
     pub last_cache_prefix_hash: Option<String>,
     pub mcp_session_token: Option<String>,
+    pub kernel_enabled: bool,
+    pub artifacts_enabled: bool,
 }
 
 #[derive(Default)]

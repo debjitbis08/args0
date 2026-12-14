@@ -2559,6 +2559,7 @@ for raw in sys.stdin:
             worktree_scope: None,
             kernel_access: true,
             want_verdict: false,
+            verdict_schema: None,
             can_record: true,
             can_search_records: true,
             can_delegate: true,

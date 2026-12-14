@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use args0_acp::client::{binary_exists, probe_availability, probe_provider_catalog, ProviderCatalog};
 use args0_acp::worktree::WorktreeManager;
 use args0_core::config::{expand_tilde, external_data_dir, ProjectConfig};
-use args0_core::models::{ArtifactManifest, MessageKind, Turn};
+use args0_core::models::{ArtifactManifest, MessageKind, Turn, WorkspaceProfile};
 use args0_core::optimizer::{ExternalStdioOptimizer, OptimizationPipeline};
 use args0_core::packet::{ContextPacket, PacketContextMeta};
 use args0_store::artifacts::{ArtifactCas, LinkMode};
@@ -21,7 +21,7 @@ use args0_store::backup::{
 };
 use args0_store::blobs::BlobStore;
 use args0_store::db::Store;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use runner::daemon::{serve_runner_stdio, serve_runner_tcp, RunnerDaemonState};
 use state::AppState;
 use std::collections::HashMap;
@@ -43,12 +43,29 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum CliWorkspaceProfile {
+    Research,
+    Dev,
+}
+
+impl From<CliWorkspaceProfile> for WorkspaceProfile {
+    fn from(value: CliWorkspaceProfile) -> Self {
+        match value {
+            CliWorkspaceProfile::Research => WorkspaceProfile::Research,
+            CliWorkspaceProfile::Dev => WorkspaceProfile::Dev,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Initialize `.args0/config.toml` in a project directory.
     Init {
         #[arg(long, default_value = ".")]
         project: PathBuf,
+        #[arg(long, value_enum)]
+        profile: Option<CliWorkspaceProfile>,
     },
     /// Run the args0 HTTP + WebSocket daemon (and serve the SolidJS PWA).
     Serve {
@@ -245,8 +262,11 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
-        Commands::Init { project } => {
-            let cfg = ProjectConfig::default_for_project(&project);
+        Commands::Init { project, profile } => {
+            let cfg = match profile {
+                Some(p) => ProjectConfig::default_for_profile(&project, p.into()),
+                None => ProjectConfig::default_for_project(&project),
+            };
             let path = cfg.save(&project)?;
             println!("Initialized {}", path.display());
         }
@@ -306,6 +326,17 @@ async fn run_server(project_root: PathBuf, bind: SocketAddr, web_dist: Option<Pa
     let config = ProjectConfig::load_or_default(&project_root)?;
     let data_dir = external_data_dir(&project_root);
     let store = Store::open(data_dir.join("state.db"))?;
+    if config.profile == Some(WorkspaceProfile::Dev) {
+        if let Ok(Some(main_conv)) = store.get_conversation("main") {
+            let has_messages = store
+                .list_messages(Some("main"), 1)
+                .map(|m| !m.is_empty())
+                .unwrap_or(true);
+            if !has_messages && main_conv.title == "Main Research Stream" {
+                let _ = store.update_conversation("main", Some("Main Thread"), None);
+            }
+        }
+    }
     let blobs = BlobStore::open(data_dir.join("blobs"))?;
     let worktrees = WorktreeManager::new(&project_root, data_dir.join("worktrees"));
     let acp_status = probe_availability(&config.acp);
@@ -1137,6 +1168,7 @@ for raw in sys.stdin:
             worktree_scope: None,
             kernel_access: true,
             want_verdict: false,
+            verdict_schema: None,
             can_record: true,
             can_search_records: true,
             can_delegate: true,
@@ -5865,6 +5897,7 @@ for raw in sys.stdin:
             worktree_scope: None,
             kernel_access: false,
             want_verdict: false,
+            verdict_schema: None,
             can_record: false,
             can_search_records: false,
             can_delegate: false,
@@ -5926,6 +5959,180 @@ for raw in sys.stdin:
         let ud = diff_json["unified_diff"].as_str().unwrap();
         assert!(ud.contains("src/lib.rs"));
         assert!(!ud.contains("runs/exp1/events.jsonl"));
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn profile_api_always_on_context_and_dev_mcp_gating() {
+        let root = std::env::temp_dir().join(format!("args0-profile-m6-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(repo.join("web")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+        std::fs::write(repo.join("web/package.json"), "{}").unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "# Agent Rules\nAlways run cargo test.\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("AGENTS.md", repo.join("CLAUDE.md")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let cfg = ProjectConfig::load_or_default(&repo).unwrap();
+        assert_eq!(cfg.profile, None);
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Unset profile returns profile: null and detected stacks.
+        let (code, body) = http_get(addr, "/api/project/profile").await;
+        assert_eq!(code, 200);
+        let prof_json: Value = serde_json::from_str(&body).unwrap();
+        assert!(prof_json["profile"].is_null());
+        assert_eq!(prof_json["config_exists"], false);
+        assert!(prof_json["detected_stacks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("Rust")));
+
+        // 2. Selecting dev profile persists config, defaults to @Coder, disables kernel & artifacts, and renames empty main thread.
+        let (code, post_body) = http_request(
+            addr,
+            "POST",
+            "/api/project/profile",
+            Some(r#"{"profile":"dev"}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let post_json: Value = serde_json::from_str(&post_body).unwrap();
+        assert_eq!(post_json["profile"], "dev");
+        assert_eq!(post_json["config_exists"], true);
+        assert_eq!(post_json["kernel_enabled"], false);
+        assert_eq!(post_json["artifacts_enabled"], false);
+
+        let saved_cfg = state.config_snapshot();
+        assert_eq!(saved_cfg.default_role, "Coder");
+        assert_eq!(saved_cfg.verify_role.as_deref(), Some("Reviewer"));
+        assert!(!saved_cfg.kernel.enabled);
+        assert!(!saved_cfg.artifacts.enabled);
+        assert!(saved_cfg.allowed_paths.is_empty());
+
+        let main_conv = state.store.get_conversation("main").unwrap().unwrap();
+        assert_eq!(main_conv.title, "Main Thread");
+
+        // 3. apply_defaults=false preserves custom roles when switching profile.
+        let (code, _) = http_request(
+            addr,
+            "POST",
+            "/api/project/profile",
+            Some(r#"{"profile":"research","apply_defaults":false}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(state.config_snapshot().default_role, "Coder");
+        assert_eq!(
+            state.config_snapshot().profile,
+            Some(WorkspaceProfile::Research)
+        );
+
+        // 4. Always-on AGENTS.md / CLAUDE.md loading with symlink deduplication.
+        let mem = dispatch::load_project_memory(None, &repo, &[]).unwrap();
+        assert!(mem.contains("### AGENTS.md"));
+        assert!(mem.contains("Always run cargo test."));
+        #[cfg(unix)]
+        assert!(!mem.contains("### CLAUDE.md"));
+
+        // 5. MCP tool list omits kernel_* and artifact_* when disabled in dev profile.
+        let dev_cfg = ProjectConfig::default_for_profile(&repo, WorkspaceProfile::Dev);
+        let coder = &dev_cfg.roles[0];
+        let tools = mcp::list_tools_for_role(coder, dev_cfg.kernel.enabled, dev_cfg.artifacts.enabled);
+        let tool_names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!tool_names.iter().any(|n| n.starts_with("kernel_")));
+        assert!(!tool_names.iter().any(|n| n.starts_with("artifact_")));
+        assert!(tool_names.contains(&"ask_user"));
+        assert!(tool_names.contains(&"ledger_search"));
+
+        // 6. Worktree status treats code-review Approve verdict as passing (has_confirmed_verdict = true).
+        let wt = state
+            .worktrees
+            .prepare_worktree("thread-main", &args0_core::models::GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+        let mut diff_meta = HashMap::new();
+        diff_meta.insert("worktree".into(), Value::String(wt.slug.clone()));
+        let diff_msg = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Coder"),
+                "Implemented fix",
+                &[],
+                None,
+                Some("fakeblob"),
+                None,
+                &diff_meta,
+            )
+            .unwrap();
+        let approve_verdict = args0_core::models::Verdict {
+            verdict: args0_core::models::VerdictKind::Approve,
+            schema: Some(args0_core::models::VerdictSchema::CodeReview),
+            null_test: String::new(),
+            null_result: String::new(),
+            evidence: String::new(),
+            reasoning: String::new(),
+            summary: "Looks solid".into(),
+            checks_run: vec![],
+            findings: vec![],
+            risks: String::new(),
+        };
+        state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Reviewer"),
+                "Approved",
+                &[diff_msg.id],
+                Some(&approve_verdict),
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        let (code, wt_body) = http_get(addr, "/api/worktrees/thread-main/status").await;
+        assert_eq!(code, 200);
+        let wt_json: Value = serde_json::from_str(&wt_body).unwrap();
+        assert_eq!(wt_json["has_confirmed_verdict"], true);
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&root);

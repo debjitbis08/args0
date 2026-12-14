@@ -14,6 +14,7 @@ import FilesWorkspace from "./components/FilesWorkspace";
 import KernelPanel from "./components/KernelPanel";
 import LedgerPanel, { type LedgerPromoteDraft } from "./components/LedgerPanel";
 import MarkdownView from "./components/MarkdownView";
+import ProfileGate from "./components/ProfileGate";
 import QuestionCard, { formatQaSummary } from "./components/QuestionCard";
 import ReviewConsole, { type ReviewSubTab } from "./components/ReviewConsole";
 import RunCard from "./components/RunCard";
@@ -38,6 +39,7 @@ import {
   type PendingDelegationView,
   type PendingPermissionView,
   type PendingQuestionView,
+  type ProjectProfileResponse,
   type ProviderCatalog,
   type QaInteractionRecord,
   type QuestionPrompt,
@@ -45,6 +47,8 @@ import {
   type RunnerNodeView,
   type SessionMode,
   type ToolCallState,
+  type WorkspaceProfile,
+  type WorktreeHydrationConfig,
   type WorktreeInfo,
   type WorktreeScope,
 } from "./types";
@@ -116,7 +120,18 @@ function loadCollapsedGroups(): Record<string, boolean> {
 
 export default function App() {
   const [connected, setConnected] = createSignal(false);
+  const [snapshotLoaded, setSnapshotLoaded] = createSignal(false);
   const [project, setProject] = createSignal("args0");
+  const [projectRoot, setProjectRoot] = createSignal("");
+  const [profile, setProfile] = createSignal<WorkspaceProfile | null>(null);
+  const [configExists, setConfigExists] = createSignal(false);
+  const [kernelEnabled, setKernelEnabled] = createSignal(true);
+  const [artifactsEnabled, setArtifactsEnabled] = createSignal(true);
+  const [detectedStacks, setDetectedStacks] = createSignal<string[]>([]);
+  const [detectedWorktree, setDetectedWorktree] =
+    createSignal<WorktreeHydrationConfig | null>(null);
+  const [worktreeConfig, setWorktreeConfig] =
+    createSignal<WorktreeHydrationConfig | null>(null);
   const [gitPolicy, setGitPolicy] = createSignal("review-gated");
   const [worktreeScope, setWorktreeScope] = createSignal<WorktreeScope>("thread");
   const [defaultRole, setDefaultRole] = createSignal("Proposer");
@@ -189,6 +204,14 @@ export default function App() {
   createEffect(() => {
     if (tab() === "files") {
       setFilesVisited(true);
+    }
+  });
+
+  createEffect(() => {
+    if (tab() === "kernel" && !kernelEnabled()) {
+      selectWorkspaceTab("stream");
+    } else if (tab() === "vault" && !artifactsEnabled()) {
+      selectWorkspaceTab("stream");
     }
   });
   const [pinnedToBottom, setPinnedToBottom] = createSignal(true);
@@ -419,6 +442,20 @@ export default function App() {
     () => conversations().find((c) => c.id === activeConversationId()) ?? null
   );
 
+  const activeThreadWorktree = createMemo(() => {
+    const slug = `thread-${activeConversationId()}`;
+    return worktrees().find((w) => w.slug === slug) ?? null;
+  });
+
+  const copyPath = async (wtPath: string) => {
+    try {
+      await navigator.clipboard.writeText(wtPath);
+      showNotice(`Copied path: ${wtPath}`);
+    } catch {
+      showNotice(`Path: ${wtPath}`);
+    }
+  };
+
   const toggleGroupCollapsed = (name: string) => {
     setCollapsedGroups((prev) => {
       const next = { ...prev, [name]: !prev[name] };
@@ -570,6 +607,32 @@ export default function App() {
     };
   };
 
+  const applyProfileResponse = async (resp: ProjectProfileResponse) => {
+    setProfile(resp.profile);
+    setConfigExists(resp.config_exists);
+    if (resp.config_path) setConfigPath(resp.config_path);
+    if (resp.project_root) setProjectRoot(resp.project_root);
+    setKernelEnabled(resp.kernel_enabled);
+    setArtifactsEnabled(resp.artifacts_enabled);
+    setDetectedStacks(resp.detected_stacks ?? []);
+    setDetectedWorktree(resp.detected_worktree ?? null);
+    setWorktreeConfig(resp.worktree ?? null);
+    try {
+      const rolesRes = await fetch("/api/roles");
+      if (rolesRes.ok) {
+        const data = await rolesRes.json();
+        if (Array.isArray(data.roles)) setRoles(data.roles);
+        if (data.default_role) setDefaultRole(data.default_role);
+        if (typeof data.verify_role === "string") setVerifyRole(data.verify_role);
+        if (data.worktree_scope === "thread" || data.worktree_scope === "role") {
+          setWorktreeScope(data.worktree_scope);
+        }
+      }
+    } catch {
+      // WS profile_updated will sync roles if fetch fails
+    }
+  };
+
   const upsertCatalog = (cat: ProviderCatalog) => {
     setCatalogs((prev) => {
       const idx = prev.findIndex((c) => c.provider === cat.provider);
@@ -593,6 +656,31 @@ export default function App() {
       switch (data.type) {
         case "snapshot":
           setProject(data.project);
+          if (typeof data.project_root === "string") {
+            setProjectRoot(data.project_root);
+          }
+          setProfile(
+            data.profile === "dev" || data.profile === "research"
+              ? data.profile
+              : null
+          );
+          setConfigExists(Boolean(data.config_exists));
+          setKernelEnabled(
+            typeof data.kernel_enabled === "boolean"
+              ? data.kernel_enabled
+              : true
+          );
+          setArtifactsEnabled(
+            typeof data.artifacts_enabled === "boolean"
+              ? data.artifacts_enabled
+              : true
+          );
+          setDetectedStacks(
+            Array.isArray(data.detected_stacks) ? data.detected_stacks : []
+          );
+          setDetectedWorktree(data.detected_worktree ?? null);
+          setWorktreeConfig(data.worktree_config ?? null);
+          setSnapshotLoaded(true);
           setGitPolicy(data.git_policy);
           if (data.worktree_scope === "thread" || data.worktree_scope === "role") {
             setWorktreeScope(data.worktree_scope);
@@ -713,6 +801,39 @@ export default function App() {
             setWorktreeScope(data.worktree_scope);
           }
           showNotice("Roles updated");
+          break;
+        case "profile_updated":
+          if (data.profile === "dev" || data.profile === "research") {
+            setProfile(data.profile);
+          }
+          if (typeof data.config_exists === "boolean") {
+            setConfigExists(data.config_exists);
+          }
+          if (typeof data.kernel_enabled === "boolean") {
+            setKernelEnabled(data.kernel_enabled);
+          }
+          if (typeof data.artifacts_enabled === "boolean") {
+            setArtifactsEnabled(data.artifacts_enabled);
+          }
+          if (data.worktree_config) {
+            setWorktreeConfig(data.worktree_config);
+          }
+          if (Array.isArray(data.roles)) {
+            setRoles(data.roles);
+          }
+          if (data.default_role) {
+            setDefaultRole(data.default_role);
+          }
+          if (typeof data.verify_role === "string") {
+            setVerifyRole(data.verify_role);
+          }
+          if (data.worktree_scope === "thread" || data.worktree_scope === "role") {
+            setWorktreeScope(data.worktree_scope);
+          }
+          if (data.git_policy) {
+            setGitPolicy(data.git_policy);
+          }
+          showNotice(`Workspace profile: ${data.profile}`);
           break;
         case "message":
           if (data.message) {
@@ -1645,7 +1766,33 @@ export default function App() {
   );
 
   return (
-    <div class="shell">
+    <Show
+      when={snapshotLoaded() && profile() !== null}
+      fallback={
+        <Show
+          when={snapshotLoaded()}
+          fallback={
+            <div class="profile-gate-backdrop">
+              <div class="card profile-gate-loading">
+                <BrandLogo size="lg" />
+                <p class="muted">Connecting to args[0] workbench...</p>
+              </div>
+            </div>
+          }
+        >
+          <ProfileGate
+            project={project()}
+            projectRoot={projectRoot()}
+            configExists={configExists()}
+            configPath={configPath()}
+            detectedStacks={detectedStacks()}
+            detectedWorktree={detectedWorktree()}
+            onProfileSelected={(resp) => void applyProfileResponse(resp)}
+          />
+        </Show>
+      }
+    >
+      <div class="shell">
       <header class="topbar">
         <div class="brand">
           <Show when={tab() !== "settings"}>
@@ -1678,6 +1825,14 @@ export default function App() {
           <span class={`dot ${connected() ? "ok" : "off"}`} />
           <BrandLogo onClick={() => selectWorkspaceTab("stream")} />
           <span class="pill">{project()}</span>
+          <button
+            type="button"
+            class="pill model-pill pill-btn"
+            title="Configure workspace profile"
+            onClick={() => openSettings("workspace")}
+          >
+            {profile()}
+          </button>
           <span class="pill muted">{gitPolicy()}</span>
           <Show when={activeRuns().length > 0}>
             <span class="pill running">{activeRuns().length} live</span>
@@ -1840,25 +1995,29 @@ export default function App() {
               >
                 <span>Ledger</span>
               </button>
-              <button
-                type="button"
-                class={tab() === "kernel" ? "active" : ""}
-                onClick={() => selectWorkspaceTab("kernel")}
-              >
-                <span>Kernel</span>
-                <Show when={kernelRunning()}>
-                  <span class="pill ok-pill">
-                    {kernelForksCount() > 0 ? `${kernelForksCount()}f` : "on"}
-                  </span>
-                </Show>
-              </button>
-              <button
-                type="button"
-                class={tab() === "vault" ? "active" : ""}
-                onClick={() => selectWorkspaceTab("vault")}
-              >
-                <span>Artifacts &amp; Backups</span>
-              </button>
+              <Show when={kernelEnabled()}>
+                <button
+                  type="button"
+                  class={tab() === "kernel" ? "active" : ""}
+                  onClick={() => selectWorkspaceTab("kernel")}
+                >
+                  <span>Kernel</span>
+                  <Show when={kernelRunning()}>
+                    <span class="pill ok-pill">
+                      {kernelForksCount() > 0 ? `${kernelForksCount()}f` : "on"}
+                    </span>
+                  </Show>
+                </button>
+              </Show>
+              <Show when={artifactsEnabled()}>
+                <button
+                  type="button"
+                  class={tab() === "vault" ? "active" : ""}
+                  onClick={() => selectWorkspaceTab("vault")}
+                >
+                  <span>Artifacts &amp; Backups</span>
+                </button>
+              </Show>
             </nav>
 
           <datalist id="thread-group-options">
@@ -2101,6 +2260,18 @@ export default function App() {
                 </select>
               </div>
               <div class="thread-bar-right">
+                <Show when={activeThreadWorktree()}>
+                  {(wt) => (
+                    <button
+                      type="button"
+                      class="compact-btn"
+                      title={wt().path}
+                      onClick={() => void copyPath(wt().path)}
+                    >
+                      Copy WT Path
+                    </button>
+                  )}
+                </Show>
                 <button
                   type="button"
                   class="compact-btn"
@@ -2399,8 +2570,24 @@ export default function App() {
                           {(v) => (
                             <VerdictCard
                               verdict={v()}
+                              messageId={m.id}
                               refs={m.refs}
+                              coderRole={defaultRole()}
                               onCiteId={(id) => insertToken(`#${id}`)}
+                              onOpenFile={(file) => {
+                                const msgWt = messageMetaStr(m, "worktree");
+                                const validWt =
+                                  msgWt &&
+                                  worktrees().some((w) => w.slug === msgWt)
+                                    ? msgWt
+                                    : activeThreadWorktree()?.slug ?? null;
+                                openFileInWorkspace(file, validWt);
+                              }}
+                              onFixFindings={(prompt) => {
+                                setDraft(prompt);
+                                setModeOverride("auto");
+                                selectWorkspaceTab("stream");
+                              }}
                             />
                           )}
                         </Show>
@@ -2549,11 +2736,12 @@ export default function App() {
                               class="link-btn"
                               onClick={() =>
                                 askReferee(
-                                  `@${resolvedVerifyRole()} verify #${m.id}`
+                                  `@${resolvedVerifyRole()} ${profile() === "dev" ? "review" : "verify"} #${m.id}`
                                 )
                               }
                             >
-                              Verify (@{resolvedVerifyRole()})
+                              {profile() === "dev" ? "Review" : "Verify"} (@
+                              {resolvedVerifyRole()})
                             </button>
                           </Show>
                           <button
@@ -2563,7 +2751,7 @@ export default function App() {
                           >
                             Save to Ledger
                           </button>
-                          <Show when={m.kind === "artifact"}>
+                          <Show when={m.kind === "artifact" && artifactsEnabled()}>
                             <button
                               type="button"
                               class="link-btn"
@@ -2572,7 +2760,7 @@ export default function App() {
                               Open Vault
                             </button>
                           </Show>
-                          <Show when={m.kind === "cell"}>
+                          <Show when={m.kind === "cell" && kernelEnabled()}>
                             <button
                               type="button"
                               class="link-btn"
@@ -2757,7 +2945,11 @@ export default function App() {
               </div>
               <textarea
                 rows={2}
-                placeholder={`@${defaultRole()} verify #1... (Ctrl/Cmd+Enter to dispatch)`}
+                placeholder={
+                  profile() === "dev"
+                    ? `@${defaultRole()} implement or fix... (Ctrl/Cmd+Enter to dispatch)`
+                    : `@${defaultRole()} verify #1... (Ctrl/Cmd+Enter to dispatch)`
+                }
                 value={draft()}
                 onInput={(e) => setDraft(e.currentTarget.value)}
                 onKeyDown={(e) => {
@@ -2814,6 +3006,7 @@ export default function App() {
 
           <Show when={tab() === "review"}>
             <ReviewConsole
+              profile={profile()}
               diffList={diffList()}
               worktrees={worktrees()}
               selectedDiffId={selectedDiffId()}
@@ -2823,21 +3016,29 @@ export default function App() {
               initialFileTarget={reviewFileTarget()}
               initialWorktreeSlug={reviewWorktreeSlug()}
               navToken={reviewNavToken()}
+              defaultRole={defaultRole()}
               verifyRole={resolvedVerifyRole()}
               onSelectDiff={(id) => void openDiff(id)}
               onFetchMessageFileDiff={fetchMessageFileDiff}
               onRefresh={() => void refreshReviewData(false)}
               onAskReferee={askReferee}
+              onFixFindings={(prompt) => {
+                setDraft(prompt);
+                setModeOverride("auto");
+                selectWorkspaceTab("stream");
+              }}
               onCiteId={(id) => {
                 selectWorkspaceTab("stream");
                 insertToken(`#${id}`);
               }}
               onOpenInEditor={(path, wt) => openFileInWorkspace(path, wt)}
+              onNotice={showNotice}
             />
           </Show>
 
           <Show when={tab() === "ledger"}>
             <LedgerPanel
+              profile={profile()}
               activeConversationId={activeConversationId()}
               conversations={conversations()}
               promoteDraft={promoteDraft()}
@@ -2850,7 +3051,7 @@ export default function App() {
             />
           </Show>
 
-          <Show when={tab() === "kernel"}>
+          <Show when={kernelEnabled() && tab() === "kernel"}>
             <KernelPanel
               activeConversationId={activeConversationId()}
               worktrees={worktrees()}
@@ -2871,7 +3072,7 @@ export default function App() {
             />
           </Show>
 
-          <Show when={tab() === "vault"}>
+          <Show when={artifactsEnabled() && tab() === "vault"}>
             <VaultPanel
               activeConversationId={activeConversationId()}
               worktrees={worktrees()}
@@ -2888,6 +3089,14 @@ export default function App() {
               section={settingsSection()}
               onSelectSection={setSettingsSection}
               onBack={closeSettings}
+              profile={profile()}
+              project={project()}
+              projectRoot={projectRoot()}
+              kernelEnabled={kernelEnabled()}
+              artifactsEnabled={artifactsEnabled()}
+              detectedStacks={detectedStacks()}
+              worktreeConfig={worktreeConfig()}
+              onProfileUpdated={applyProfileResponse}
               roles={roles()}
               defaultRole={defaultRole()}
               verifyRole={resolvedVerifyRole()}
@@ -2911,6 +3120,10 @@ export default function App() {
                 selectWorkspaceTab("stream");
                 insertToken(`#${id}`);
               }}
+              worktrees={worktrees()}
+              backupsTick={backupsTick()}
+              backupStatusEvent={backupStatusEvent()}
+              onAskReferee={askReferee}
             />
           </Show>
         </main>
@@ -3063,18 +3276,22 @@ export default function App() {
         >
           Review
         </button>
-        <button
-          class={tab() === "kernel" ? "active" : ""}
-          onClick={() => selectWorkspaceTab("kernel")}
-        >
-          Kernel
-        </button>
-        <button
-          class={tab() === "vault" ? "active" : ""}
-          onClick={() => selectWorkspaceTab("vault")}
-        >
-          Vault
-        </button>
+        <Show when={kernelEnabled()}>
+          <button
+            class={tab() === "kernel" ? "active" : ""}
+            onClick={() => selectWorkspaceTab("kernel")}
+          >
+            Kernel
+          </button>
+        </Show>
+        <Show when={artifactsEnabled()}>
+          <button
+            class={tab() === "vault" ? "active" : ""}
+            onClick={() => selectWorkspaceTab("vault")}
+          >
+            Vault
+          </button>
+        </Show>
         <button
           class={tab() === "ledger" ? "active" : ""}
           onClick={() => selectWorkspaceTab("ledger")}
@@ -3089,5 +3306,6 @@ export default function App() {
         </button>
       </nav>
     </div>
+    </Show>
   );
 }

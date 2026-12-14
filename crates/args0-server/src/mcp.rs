@@ -53,6 +53,7 @@ pub struct McpBridgeSession {
     pub role: Role,
     pub conversation_id: String,
     pub kernel_enabled: bool,
+    pub artifacts_enabled: bool,
     pub turn_ctx: Mutex<Option<McpTurnContext>>,
     pub remote_proxy: Mutex<Option<RemoteMcpProxy>>,
 }
@@ -119,6 +120,7 @@ impl McpBridgeHub {
         role: Role,
         conversation_id: String,
         kernel_enabled: bool,
+        artifacts_enabled: bool,
     ) -> String {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let session = Arc::new(McpBridgeSession {
@@ -126,6 +128,7 @@ impl McpBridgeHub {
             role,
             conversation_id,
             kernel_enabled,
+            artifacts_enabled,
             turn_ctx: Mutex::new(None),
             remote_proxy: Mutex::new(None),
         });
@@ -256,7 +259,11 @@ async fn handle_mcp_http(
         "resources/list" => jsonrpc_ok(req_id, json!({ "resources": [] })),
         "prompts/list" => jsonrpc_ok(req_id, json!({ "prompts": [] })),
         "tools/list" => {
-            let tools = list_tools_for_role(&session.role, session.kernel_enabled);
+            let tools = list_tools_for_role(
+                &session.role,
+                session.kernel_enabled,
+                session.artifacts_enabled,
+            );
             jsonrpc_ok(req_id, json!({ "tools": tools }))
         }
         "tools/call" => {
@@ -274,6 +281,7 @@ async fn handle_mcp_http(
                         if !is_tool_allowed_for_role(
                             &session.role,
                             session.kernel_enabled,
+                            session.artifacts_enabled,
                             tool_name,
                         ) {
                             Err(format!(
@@ -313,6 +321,7 @@ async fn handle_mcp_http(
                                     &session.role,
                                     &session.conversation_id,
                                     session.kernel_enabled,
+                                    session.artifacts_enabled,
                                     &turn,
                                     tool_name,
                                     args,
@@ -368,7 +377,12 @@ fn jsonrpc_error(id: Option<Value>, code: i64, message: &str) -> Value {
     })
 }
 
-pub fn is_tool_allowed_for_role(role: &Role, kernel_enabled: bool, tool_name: &str) -> bool {
+pub fn is_tool_allowed_for_role(
+    role: &Role,
+    kernel_enabled: bool,
+    artifacts_enabled: bool,
+    tool_name: &str,
+) -> bool {
     match tool_name {
         "kernel_status"
         | "kernel_start"
@@ -379,13 +393,18 @@ pub fn is_tool_allowed_for_role(role: &Role, kernel_enabled: bool, tool_name: &s
         | "kernel_close_fork" => role.kernel_access && kernel_enabled,
         "ledger_search" | "ledger_get" => role.can_search_records,
         "ledger_record" => role.can_record,
-        "artifact_list" | "artifact_verify" | "artifact_link" | "ask_user" => true,
+        "artifact_list" | "artifact_verify" | "artifact_link" => artifacts_enabled,
+        "ask_user" => true,
         "delegate_to_role" => role.can_delegate,
         _ => false,
     }
 }
 
-pub fn list_tools_for_role(role: &Role, kernel_enabled: bool) -> Vec<Value> {
+pub fn list_tools_for_role(
+    role: &Role,
+    kernel_enabled: bool,
+    artifacts_enabled: bool,
+) -> Vec<Value> {
     let mut tools = Vec::new();
 
     if role.kernel_access && kernel_enabled {
@@ -517,37 +536,39 @@ pub fn list_tools_for_role(role: &Role, kernel_enabled: bool) -> Vec<Value> {
         }));
     }
 
-    tools.push(json!({
-        "name": "artifact_list",
-        "description": "List sealed Tier-2 experiment artifacts and their SHA-256 roots in the CAS.",
-        "inputSchema": { "type": "object", "properties": {} }
-    }));
-    tools.push(json!({
-        "name": "artifact_verify",
-        "description": "Cryptographically verify a sealed artifact in CAS or against a directory inside the current worktree.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "name_or_root": { "type": "string" },
-                "dir": { "type": "string", "description": "Optional worktree-relative directory to verify against manifest" },
-                "strict": { "type": "boolean" }
-            },
-            "required": ["name_or_root"]
-        }
-    }));
-    tools.push(json!({
-        "name": "artifact_link",
-        "description": "Link a sealed CAS artifact read-only (zero-copy symlink/hardlink) into a relative destination path inside your worktree.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "name_or_root": { "type": "string" },
-                "dest": { "type": "string", "description": "Worktree-relative target path (must not already exist)" },
-                "mode": { "type": "string", "enum": ["symlink", "hardlink"] }
-            },
-            "required": ["name_or_root", "dest"]
-        }
-    }));
+    if artifacts_enabled {
+        tools.push(json!({
+            "name": "artifact_list",
+            "description": "List sealed Tier-2 experiment artifacts and their SHA-256 roots in the CAS.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }));
+        tools.push(json!({
+            "name": "artifact_verify",
+            "description": "Cryptographically verify a sealed artifact in CAS or against a directory inside the current worktree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name_or_root": { "type": "string" },
+                    "dir": { "type": "string", "description": "Optional worktree-relative directory to verify against manifest" },
+                    "strict": { "type": "boolean" }
+                },
+                "required": ["name_or_root"]
+            }
+        }));
+        tools.push(json!({
+            "name": "artifact_link",
+            "description": "Link a sealed CAS artifact read-only (zero-copy symlink/hardlink) into a relative destination path inside your worktree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name_or_root": { "type": "string" },
+                    "dest": { "type": "string", "description": "Worktree-relative target path (must not already exist)" },
+                    "mode": { "type": "string", "enum": ["symlink", "hardlink"] }
+                },
+                "required": ["name_or_root", "dest"]
+            }
+        }));
+    }
     tools.push(json!({
         "name": "ask_user",
         "description": "Ask the human user an interactive blocking question with clickable options and optional custom text.",
@@ -610,12 +631,13 @@ pub fn execute_hub_tool<'a>(
     session_role: &'a Role,
     conversation_id: &'a str,
     kernel_enabled: bool,
+    artifacts_enabled: bool,
     turn: &'a McpTurnContext,
     tool_name: &'a str,
     args: Value,
 ) -> Pin<Box<dyn Future<Output = std::result::Result<Value, String>> + Send + 'a>> {
     Box::pin(async move {
-    if !is_tool_allowed_for_role(session_role, kernel_enabled, tool_name) {
+    if !is_tool_allowed_for_role(session_role, kernel_enabled, artifacts_enabled, tool_name) {
         return Err(format!(
             "Tool `{tool_name}` is not permitted for role @{}",
             session_role.name

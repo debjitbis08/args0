@@ -154,6 +154,10 @@ pub struct HelloAck {
     pub node_name: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerDispatchRequest {
     pub run_id: String,
@@ -171,6 +175,8 @@ pub struct RunnerDispatchRequest {
     pub mcp_transport: McpTransport,
     #[serde(default)]
     pub kernel_enabled: bool,
+    #[serde(default = "default_true")]
+    pub artifacts_enabled: bool,
     #[serde(default)]
     pub parent_run_id: Option<String>,
     #[serde(default)]

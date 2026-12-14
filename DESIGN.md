@@ -1,6 +1,6 @@
 # args0 — Architecture & Design
 
-**args0** is an open-source, speed-first, multi-agent research & engineering workbench. It evolves the dispatch/review philosophy of `mcs_workbench` into a standalone, project-agnostic tool powered by the **Agent Client Protocol (ACP)**—letting users orchestrate **Antigravity (`agy`)**, **Claude Code**, and **Codex** using their own subscriptions (no API keys required).
+**args0** is an open-source, speed-first, multi-agent research & engineering workbench. It evolves the dispatch/review philosophy of `mcs_workbench` into a standalone, project-agnostic tool powered by the **Agent Client Protocol (ACP)**—letting users orchestrate **Antigravity (`agy`)**, **Claude Code**, and **Codex** using their own subscriptions (no API keys required), across two first-class workspace personas: **Researcher (`profile = "research"`)** and **Software Developer (`profile = "dev"`)**.
 
 It combines:
 - **Single-binary Rust footprint** (~15–30 MB idle RAM, sub-ms startup) with read/review-first speed for inspecting agent diffs, code, and experiment reports.
@@ -98,7 +98,8 @@ Token efficiency is a first-class architectural constraint:
 
 ### 3.3 Storage, Backups, Git Policy & Sealed Artifacts (`args0-store`)
 - **Inside target repo (`.args0/config.toml`, ~2 KB, optional to commit):**
-  Declarative roles, ACP agent commands, Git policy, kernel venv path, artifact rules, optimizer hooks. **Never commits `.db` files or raw transcripts.**
+  Declarative workspace profile (`research` or `dev`), roles, ACP agent commands, Git policy, worktree hydration (`[worktree]`), kernel venv path, artifact rules, optimizer hooks. **Never commits `.db` files or raw transcripts.**
+  - **Always-on repository context:** Regardless of `profile`, `args0` always loads `.args0/memory.md`, `AGENTS.md`, and `CLAUDE.md` (deduplicated by canonical path, preferring the active worktree copy) plus any configured `context_files` into the cache-stable system prefix.
 - **Outside target repo (`~/.local/share/args0/projects/<hash>/`):**
   - `state.db` — SQLite (`WAL` + `FTS5`) for messages, threads, verdicts, records, citations, knowledge items, and token ledger.
   - `blobs/` — zstd-compressed content-addressed store for large stdout, figures, and per-turn diff snapshots.
@@ -154,6 +155,36 @@ Default `.args0/config.toml` preset for `../sri`:
 
 ---
 
+## 4b. Second Persona: Software Developer (`profile = "dev"`) & Dogfooding `args0` on `args0`
+
+While **Researcher (`research`)** targets ML/scientific experimentation (null-test verdicts, Python COW kernel, Sealed Artifacts CAS), **Software Developer (`dev`)** turns the same `#ID` + shared-worktree + cold-reviewer architecture into a general-purpose software engineering workbench—capable of building and dogfooding **`args0` itself**:
+
+- **Per-Repo `profile` & Blocking First-Run Profile Gate:**
+  - Every repo stores `profile = "research"` or `profile = "dev"` in `.args0/config.toml`.
+  - When a repo is opened without a configured `profile` (e.g., an unbootstrapped repo or a legacy config missing `profile`), the backend returns `profile: null` in `/api/project/profile` and the WebSocket `snapshot`, and the UI **blocks with a full-screen Profile Gate** asking the user to choose **Developer (`dev`)** or **Researcher (`research`)** before interacting with the workbench. Everything in the UI (tabs, ledger vocabulary, verdict rendering, default roles) adapts immediately to the selected profile.
+  - Existing repos that already have `.args0/config.toml` can select a profile with `apply_defaults = false` to preserve custom roles/paths unchanged.
+- **Default Developer Role Roster (`default_role = "Coder"`, `verify_role = "Reviewer"`, `worktree_scope = "thread"`):**
+  - **`@Coder`** *(default)* (`codex` or `agy`, `Continue`, `ReviewGated`, `can_delegate = true`) — implements features/fixes directly in the shared `thread-<id>` worktree, runs tests, and optionally hands off to `@Reviewer`.
+  - **`@Planner`** (`agy` or `claude-code`, `Continue`, `ReviewGated`, `can_record = true`, `can_delegate = true`) — inspects the codebase, clarifies tradeoffs with `ask_user`, writes citeable `#ID` architecture specs/ADRs, and delegates implementation to `@Coder`.
+  - **`@Reviewer`** (`claude-code` or `codex` — ideally a different model family from `@Coder`, `Fresh`, `Scratch`, `want_verdict = true`, `verdict_schema = "code-review"`) — cold independent reviewer operating in an ephemeral scratch snapshot of `thread-<id>`; checks correctness, edge cases, regressions, security, and tests without seeing `@Coder`'s private chat history.
+- **Code-Review Verdict Schema (`verdict_schema = "code-review"`):**
+  - Stored in the existing `verdict_json` SQLite column (backward-compatible extension of `Verdict` with `#[serde(default)]` fields):
+    - `verdict`: `approve` | `request-changes` | `needs-tests` | `comment` (alongside research kinds `confirmed` | `artifact` | `needs-this-null` | `inconclusive`).
+    - Structured `summary`, `checks_run` (`name`, `status`, `detail`), `findings` (`severity`: `blocking | major | minor | nit`, `file`, `line`, `message`), and `risks`.
+  - Pre-merge readiness treats `approve` and `confirmed` uniformly via `VerdictKind::is_passing()`. UI renders clickable `file:line` jumps and a one-click **"Fix with `@Coder`"** button on `request-changes` / `needs-tests`.
+- **Worktree Hydration & Shared Build Caches (`[worktree]`):**
+  - Normal apps (and Rust + Node monorepos like `args0`) fail or waste minutes per worktree if `target/` or `node_modules/` are missing from Git worktrees and ephemeral `@Reviewer` scratch snapshots.
+  - `[worktree]` supports `env` (with `${REPO_ROOT}`, `${DATA_DIR}`, `${WORKTREE_PATH}`, `${WORKTREE_SLUG}` template expansion, e.g., `CARGO_TARGET_DIR = "${DATA_DIR}/cache/cargo-target"`), `symlink_paths` (e.g., `web/node_modules`, `.venv`), `copy_paths` (e.g., `.env.local`), and `setup_cmd`.
+  - **Safety invariants:** `hydrate_worktree` verifies hydrated paths against `.gitignore` (`check_ignored_paths`) so they never leak into diffs/commits, hydrates both thread worktrees and ephemeral `scratch-*` snapshots, and unlinks symlinks safely on `cleanup_worktree` without deleting targets in the main repo.
+- **Profile-Driven UI & MCP Progressive Disclosure:**
+  - When `kernel.enabled = false` and `artifacts.enabled = false` (the `dev` profile default), the `Kernel` and `Artifacts & Backups` tabs are hidden from navigation, SQLite hot backups remain available under **Settings → Backups**, and `kernel_*` / `artifact_*` MCP tools are omitted from agent sessions to keep token overhead low.
+  - In `dev` profile, the Ledger UI reframes `Record` / `Knowledge` / `Citation` / `Verdicts` as **Engineering Ledger** entries (`Decisions / ADRs`, `Specs & Runbooks`, `References`, `Code Reviews`).
+- **Safe Self-Hosting Rules (Dogfooding `args0` on `args0`):**
+  1. Run the host workbench from a stable installed binary outside the repo (`~/.local/bin/args0 serve --project /path/to/args0`) rather than `cargo run` inside the repo, so worktree merges and builds never lock or overwrite the running host binary.
+  2. When launching preview instances from thread worktrees (M8), point `--project` at an isolated disposable fixture repository under `${DATA_DIR}/preview-fixture`—never at the live `args0` working repo—so UI testing never mutates the host's `state.db` or worktrees.
+
+---
+
 ## 5. Phased Milestones
 
 - **M0 — Workspace & Skeleton (this session):**
@@ -168,3 +199,11 @@ Default `.args0/config.toml` preset for `../sri`:
   Built-in compaction/windowing metrics dashboard + stdio external optimizer plugin protocol + multi-machine `RunnerNode` support.
 - **M5 — Interactive Agent Q&A, Embedded MCP Workbench Tools & Role Delegation (SRI Pre-Flight):**
   Interactive mid-turn (`ask_user`) & turn-end (`args0-question`) option prompts in PWA, per-role embedded MCP server (`mcpServers`) exposing COW Python kernel, Research Ledger FTS5, and Sealed Artifacts CAS tools, and policy-gated `@Role` delegation (`can_delegate`) with provenance tracking.
+- **M6 — Developer Persona, Profile Gate, Worktree Hydration & Code-Review Verdicts:**
+  Per-repo `profile` (`research` | `dev`) with blocking UI Profile Gate when unset, always-on `AGENTS.md`/`CLAUDE.md` + `.args0/memory.md` context loading, `dev` defaults (`@Coder`, `@Planner`, cold `@Reviewer`, open `allowed_paths`, stack auto-detection), `[worktree]` build-cache hydration across thread and scratch worktrees, dual `code-review` verdict schema in `verdict_json`, and profile-driven UI/MCP progressive disclosure.
+- **M7 — Deterministic Verification Checks (`[checks]`) & Inline Diff Review Basket:**
+  Declarative `[[checks]]` commands run per worktree with live WebSocket log streaming, `tree_sha` staleness tracking, `check_list` / `check_run` MCP tools, pre-merge check strip, and clickable `file:line` review comment accumulation in `DiffViewer` ("Send N comments to `@Coder`").
+- **M8 — Managed App Preview Services (`[services]`) & Safe Self-Hosting:**
+  Per-worktree `[[services]]` supervisor with ephemeral `${PORT}` allocation, health probing, built-in HTTP/WS reverse proxy (`/preview/<slug>/<service>/...`), live log tailing + `service_logs` MCP tool, and `scripts/rebuild-host.sh` for promoting merged `main` builds.
+- **M9 — Developer Git/PR Ergonomics, Fast Code Search & Worktree Terminal:**
+  Human-triggered branch push, remote ahead/behind tracking, PR creation (`gh` / markdown export), adopt existing branch into a thread worktree, `Cmd+P` Quick Open + ripgrep file search (`/api/files/search`), and an optional worktree-scoped command/PTY drawer.

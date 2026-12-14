@@ -1,4 +1,6 @@
-use crate::models::{GitPolicy, Message, Role, SessionMode, Turn, WorktreeScope};
+use crate::models::{
+    GitPolicy, Message, Role, SessionMode, Turn, VerdictSchema, WorkspaceProfile, WorktreeScope,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -27,6 +29,22 @@ pub struct PacketContextMeta {
     pub prev_cache_prefix_hash: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketAssembleOptions {
+    pub profile: Option<WorkspaceProfile>,
+    pub kernel_enabled: bool,
+    pub artifacts_enabled: bool,
+}
+
+impl Default for PacketAssembleOptions {
+    fn default() -> Self {
+        Self {
+            profile: None,
+            kernel_enabled: true,
+            artifacts_enabled: true,
+        }
+    }
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorktreeContext {
     pub slug: String,
@@ -58,27 +76,40 @@ pub struct ContextPacket {
 
 const VERDICT_INSTRUCTION: &str = "\n\nOutput discipline: end your response with a structured verdict in a fenced `args0-verdict` JSON block:\n```args0-verdict\n{\"verdict\": \"confirmed | artifact | needs-this-null | inconclusive\", \"null_test\": \"...\", \"null_result\": \"...\", \"evidence\": \"...\", \"reasoning\": \"...\"}\n```\nKeep your human-readable analysis above the block.";
 
+const CODE_REVIEW_VERDICT_INSTRUCTION: &str = "\n\nOutput discipline: end your response with a structured code-review verdict in a fenced `args0-verdict` JSON block:\n```args0-verdict\n{\"schema\": \"code-review\", \"verdict\": \"approve | request-changes | needs-tests | comment\", \"summary\": \"...\", \"checks_run\": [{\"name\": \"...\", \"status\": \"pass | fail | skipped\", \"detail\": \"...\"}], \"findings\": [{\"severity\": \"blocking | major | minor | nit\", \"file\": \"...\", \"line\": 1, \"message\": \"...\"}], \"risks\": \"...\"}\n```\nKeep your human-readable analysis above the block.";
+
 const RECORD_INSTRUCTION: &str = "\n\nOptional research ledger recording: to persist durable findings, emit fenced `args0-record`, `args0-citation`, or `args0-knowledge` JSON blocks with `{\"title\": \"...\", \"content\": \"...\", \"tags\": [...], \"refs\": [...]}`.";
+
+const DEV_RECORD_INSTRUCTION: &str = "\n\nOptional engineering ledger recording: to persist durable decisions, ADRs, specs, or references, emit fenced `args0-record`, `args0-citation`, or `args0-knowledge` JSON blocks with `{\"title\": \"...\", \"content\": \"...\", \"tags\": [...], \"refs\": [...]}`.";
 
 const QUESTION_BLOCK_INSTRUCTION: &str = "\nInteractive user choices: when asking the user to pick between options mid-turn, call MCP `ask_user`; for turn-end follow-up choices, emit a fenced `args0-question` JSON block (`{\"question\": \"...\", \"options\": [{\"id\": \"...\", \"label\": \"...\", \"recommended\": true}], \"multi_select\": false}`). Do not repeat the same question or option list in plain text when using `ask_user` or `args0-question`, because the workbench renders them interactively.";
 
 const DELEGATION_INSTRUCTION: &str = "\nRole delegation: to hand off work to another `@Role`, call MCP `delegate_to_role` or emit a fenced `args0-delegate` JSON block (`{\"target_role\": \"...\", \"instruction\": \"...\", \"refs\": [...]}`). Cold reviewer roles only receive explicitly cited `#ID` references.";
 
-fn build_mcp_workbench_instruction(role: &Role) -> String {
+fn build_mcp_workbench_instruction(role: &Role, opts: PacketAssembleOptions) -> String {
     let mut capabilities = Vec::new();
-    if role.kernel_access {
-        capabilities.push("Python COW Kernel (`kernel_status`, `kernel_start`, `kernel_fork`, `kernel_exec`, `kernel_inspect`, `kernel_promote`, `kernel_close_fork`)");
+    let ledger_name = if opts.profile == Some(WorkspaceProfile::Dev) {
+        "Engineering Ledger"
+    } else {
+        "Research Ledger"
+    };
+    if role.kernel_access && opts.kernel_enabled {
+        capabilities.push("Python COW Kernel (`kernel_status`, `kernel_start`, `kernel_fork`, `kernel_exec`, `kernel_inspect`, `kernel_promote`, `kernel_close_fork`)".to_string());
     }
     if role.can_search_records {
-        capabilities.push("Research Ledger read (`ledger_search`, `ledger_get`)");
+        capabilities.push(format!("{ledger_name} read (`ledger_search`, `ledger_get`)"));
     }
     if role.can_record {
-        capabilities.push("Research Ledger write (`ledger_record`)");
+        capabilities.push(format!("{ledger_name} write (`ledger_record`)"));
     }
-    capabilities.push("Sealed Artifacts CAS (`artifact_list`, `artifact_verify`, `artifact_link`)");
-    capabilities.push("Human Q&A (`ask_user`)");
+    if opts.artifacts_enabled {
+        capabilities.push(
+            "Sealed Artifacts CAS (`artifact_list`, `artifact_verify`, `artifact_link`)".into(),
+        );
+    }
+    capabilities.push("Human Q&A (`ask_user`)".into());
     if role.can_delegate {
-        capabilities.push("Role Delegation (`delegate_to_role`)");
+        capabilities.push("Role Delegation (`delegate_to_role`)".into());
     }
     format!(
         "\n\n## Workbench Tools (MCP)\nAvailable tools for @{}: {}.",
@@ -255,6 +286,29 @@ pub fn assemble_packet_with_context(
     max_diff_chars: usize,
     worktree: Option<&WorktreeContext>,
 ) -> ContextPacket {
+    assemble_packet_with_options(
+        role,
+        project_memory,
+        user_instruction,
+        referenced_messages,
+        ref_diffs,
+        max_diff_chars,
+        worktree,
+        PacketAssembleOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_packet_with_options(
+    role: &Role,
+    project_memory: Option<&str>,
+    user_instruction: &str,
+    referenced_messages: &[Message],
+    ref_diffs: &HashMap<i64, String>,
+    max_diff_chars: usize,
+    worktree: Option<&WorktreeContext>,
+    opts: PacketAssembleOptions,
+) -> ContextPacket {
     let mut sys = String::new();
     if let Some(mem) = project_memory {
         if !mem.trim().is_empty() {
@@ -270,12 +324,18 @@ pub fn assemble_packet_with_context(
         sys.push_str(role.standing_discipline.trim());
     }
     if role.want_verdict {
-        sys.push_str(VERDICT_INSTRUCTION);
+        match role.effective_verdict_schema(opts.profile) {
+            VerdictSchema::CodeReview => sys.push_str(CODE_REVIEW_VERDICT_INSTRUCTION),
+            VerdictSchema::Research => sys.push_str(VERDICT_INSTRUCTION),
+        }
     }
     if role.can_record {
-        sys.push_str(RECORD_INSTRUCTION);
+        match opts.profile {
+            Some(WorkspaceProfile::Dev) => sys.push_str(DEV_RECORD_INSTRUCTION),
+            Some(WorkspaceProfile::Research) | None => sys.push_str(RECORD_INSTRUCTION),
+        }
     }
-    sys.push_str(&build_mcp_workbench_instruction(role));
+    sys.push_str(&build_mcp_workbench_instruction(role, opts));
     if let Some(wt) = worktree {
         sys.push_str(&build_worktree_workflow_instruction(wt));
     }
@@ -315,15 +375,65 @@ pub fn assemble_packet_with_context(
                 m.content.trim()
             ));
             if let Some(ref v) = m.verdict {
-                body.push_str(&format!(
-                    "#### Verdict for #{}\n- Verdict: {:?}\n- Null test: {}\n- Null result: {}\n- Evidence: {}\n- Reasoning: {}\n\n",
-                    m.id,
-                    v.verdict,
-                    v.null_test.trim(),
-                    v.null_result.trim(),
-                    v.evidence.trim(),
-                    v.reasoning.trim()
-                ));
+                match v.effective_schema() {
+                    VerdictSchema::CodeReview => {
+                        body.push_str(&format!(
+                            "#### Verdict for #{}\n- Verdict: {:?}\n",
+                            m.id, v.verdict
+                        ));
+                        if !v.summary.trim().is_empty() {
+                            body.push_str(&format!("- Summary: {}\n", v.summary.trim()));
+                        }
+                        if !v.checks_run.is_empty() {
+                            let checks = v
+                                .checks_run
+                                .iter()
+                                .map(|c| {
+                                    if c.detail.trim().is_empty() {
+                                        format!("{} [{}]", c.name, c.status)
+                                    } else {
+                                        format!("{} [{}] ({})", c.name, c.status, c.detail.trim())
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            body.push_str(&format!("- Checks run: {checks}\n"));
+                        }
+                        if !v.findings.is_empty() {
+                            body.push_str("- Findings:\n");
+                            for f in &v.findings {
+                                let loc = match (f.file.as_deref(), f.line) {
+                                    (Some(file), Some(line)) => format!(" ({file}:{line})"),
+                                    (Some(file), None) => format!(" ({file})"),
+                                    _ => String::new(),
+                                };
+                                body.push_str(&format!(
+                                    "  - [{}]{loc} {}\n",
+                                    f.severity,
+                                    f.message.trim()
+                                ));
+                            }
+                        }
+                        if !v.risks.trim().is_empty() {
+                            body.push_str(&format!("- Risks: {}\n", v.risks.trim()));
+                        }
+                        if !v.reasoning.trim().is_empty() {
+                            body.push_str(&format!("- Reasoning: {}\n", v.reasoning.trim()));
+                        }
+                        body.push('\n');
+                    }
+                    VerdictSchema::Research => {
+                        body.push_str(&format!(
+                            "#### Verdict for #{}\n- Verdict: {:?}\n- Null test: {}\n- Null result: {}\n- Evidence: {}\n- Reasoning: {}\n\n",
+                            m.id,
+                            v.verdict,
+                            v.null_test.trim(),
+                            v.null_result.trim(),
+                            v.evidence.trim(),
+                            v.reasoning.trim()
+                        ));
+                    }
+                }
             }
             if let Some(diff) = ref_diffs.get(&m.id) {
                 let trimmed = diff.trim();
@@ -408,6 +518,7 @@ mod tests {
             worktree_scope: None,
             kernel_access: true,
             want_verdict: true,
+            verdict_schema: None,
             can_record: false,
             can_search_records: false,
             can_delegate: false,
@@ -470,10 +581,15 @@ mod tests {
         msg.meta.insert("title".into(), serde_json::json!("Gate Check"));
         msg.verdict = Some(Verdict {
             verdict: VerdictKind::Confirmed,
+            schema: None,
             null_test: "label shuffle".into(),
             null_result: "chance accuracy".into(),
             evidence: "3 seeds".into(),
             reasoning: "passes cleanly".into(),
+            summary: String::new(),
+            checks_run: Vec::new(),
+            findings: Vec::new(),
+            risks: String::new(),
         });
 
         let pkt = assemble_packet(&role, None, "Summarize #9", &[msg]);
@@ -629,5 +745,61 @@ mod tests {
             Some(&ws_wt),
         );
         assert!(ws_pkt.system_prompt.contains("separate managed workspace repository `workspace-repo`"));
+    }
+
+    #[test]
+    fn dev_packet_uses_code_review_verdict_and_gates_kernel_artifacts() {
+        use crate::models::{ReviewCheckResult, ReviewFinding, Verdict};
+
+        let mut reviewer = test_role();
+        reviewer.name = "Reviewer".into();
+        reviewer.kernel_access = false;
+        reviewer.verdict_schema = Some(VerdictSchema::CodeReview);
+
+        let mut prior = test_message(4, "Initial review");
+        prior.role = Some("Reviewer".into());
+        prior.verdict = Some(Verdict {
+            verdict: crate::models::VerdictKind::RequestChanges,
+            schema: Some(VerdictSchema::CodeReview),
+            null_test: String::new(),
+            null_result: String::new(),
+            evidence: String::new(),
+            reasoning: String::new(),
+            summary: "Missing bounds check".into(),
+            checks_run: vec![ReviewCheckResult {
+                name: "cargo test".into(),
+                status: "pass".into(),
+                detail: "10 passed".into(),
+            }],
+            findings: vec![ReviewFinding {
+                severity: "blocking".into(),
+                file: Some("src/lib.rs".into()),
+                line: Some(42),
+                message: "Check empty slice".into(),
+            }],
+            risks: "Panics on empty input".into(),
+        });
+
+        let opts = PacketAssembleOptions {
+            profile: Some(WorkspaceProfile::Dev),
+            kernel_enabled: false,
+            artifacts_enabled: false,
+        };
+        let pkt = assemble_packet_with_options(
+            &reviewer,
+            None,
+            "Re-verify after #4",
+            &[prior],
+            &HashMap::new(),
+            0,
+            None,
+            opts,
+        );
+        assert!(pkt.system_prompt.contains("\"schema\": \"code-review\""));
+        assert!(!pkt.system_prompt.contains("kernel_fork"));
+        assert!(!pkt.system_prompt.contains("artifact_verify"));
+        assert!(pkt.user_prompt.contains("Summary: Missing bounds check"));
+        assert!(pkt.user_prompt.contains("[blocking] (src/lib.rs:42) Check empty slice"));
+        assert!(pkt.user_prompt.contains("Risks: Panics on empty input"));
     }
 }

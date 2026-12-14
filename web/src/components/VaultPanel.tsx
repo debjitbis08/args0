@@ -31,6 +31,7 @@ function formatTs(unixSec?: number | null): string {
 }
 
 export default function VaultPanel(props: {
+  mode?: "all" | "backups";
   activeConversationId: string;
   worktrees: WorktreeInfo[];
   artifactsTick?: number;
@@ -39,8 +40,11 @@ export default function VaultPanel(props: {
   verifyRole?: string;
   onAskReferee: (prompt: string) => void;
 }) {
+  const backupsOnly = () => props.mode === "backups";
   const verifyRoleName = () => props.verifyRole?.trim() || "Referee";
-  const [subTab, setSubTab] = createSignal<VaultSubTab>("artifacts");
+  const [subTab, setSubTab] = createSignal<VaultSubTab>(
+    backupsOnly() ? "backups" : "artifacts"
+  );
 
   // Sealed Artifacts state
   const [overview, setOverview] = createSignal<ArtifactsOverviewResponse | null>(
@@ -158,12 +162,14 @@ export default function VaultPanel(props: {
   };
 
   onMount(() => {
-    void loadArtifacts();
+    if (!backupsOnly()) {
+      void loadArtifacts();
+    }
     void loadBackups();
   });
 
   createEffect(() => {
-    if ((props.artifactsTick ?? 0) > 0) {
+    if ((props.artifactsTick ?? 0) > 0 && !backupsOnly()) {
       void loadArtifacts();
     }
   });
@@ -535,31 +541,46 @@ export default function VaultPanel(props: {
     <section class="panel vault-panel">
       <div class="review-topbar">
         <div>
-          <h3>Sealed Artifacts & Hot Backups</h3>
+          <h3>
+            {backupsOnly()
+              ? "Hot SQLite Backups"
+              : "Sealed Artifacts & Hot Backups"}
+          </h3>
           <p class="muted studio-sub">
-            SHA-256 content-addressed Tier-2 experiment blocks and scheduled{" "}
-            <code>VACUUM INTO</code> zstd backups.
+            {backupsOnly() ? (
+              <>
+                Scheduled <code>VACUUM INTO</code> zstd backups of{" "}
+                <code>state.db</code>.
+              </>
+            ) : (
+              <>
+                SHA-256 content-addressed Tier-2 experiment blocks and scheduled{" "}
+                <code>VACUUM INTO</code> zstd backups.
+              </>
+            )}
           </p>
         </div>
-        <div class="review-subtabs">
-          <button
-            type="button"
-            class={`chip-btn ${subTab() === "artifacts" ? "active-chip" : ""}`}
-            onClick={() => setSubTab("artifacts")}
-          >
-            Sealed Artifacts ({overview()?.artifacts.length ?? 0})
-          </button>
-          <button
-            type="button"
-            class={`chip-btn ${subTab() === "backups" ? "active-chip" : ""}`}
-            onClick={() => setSubTab("backups")}
-          >
-            Backups ({backups()?.snapshots.length ?? 0})
-          </button>
-        </div>
+        <Show when={!backupsOnly()}>
+          <div class="review-subtabs">
+            <button
+              type="button"
+              class={`chip-btn ${subTab() === "artifacts" ? "active-chip" : ""}`}
+              onClick={() => setSubTab("artifacts")}
+            >
+              Sealed Artifacts ({overview()?.artifacts.length ?? 0})
+            </button>
+            <button
+              type="button"
+              class={`chip-btn ${subTab() === "backups" ? "active-chip" : ""}`}
+              onClick={() => setSubTab("backups")}
+            >
+              Backups ({backups()?.snapshots.length ?? 0})
+            </button>
+          </div>
+        </Show>
       </div>
 
-      <Show when={subTab() === "artifacts"}>
+      <Show when={!backupsOnly() && subTab() === "artifacts"}>
         <div class="card vault-summary-bar">
           <div class="wt-status-bar">
             <span class="pill muted mono-small">

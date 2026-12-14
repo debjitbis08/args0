@@ -4,6 +4,29 @@ export type WorktreeScope = "thread" | "role";
 
 export type AcpProvider = string | Record<string, string>;
 
+export type WorkspaceProfile = "research" | "dev";
+
+export type VerdictSchema = "research" | "code-review";
+
+export interface WorktreeHydrationConfig {
+  env: Record<string, string>;
+  symlink_paths: string[];
+  copy_paths: string[];
+  setup_cmd?: string | null;
+}
+
+export interface ProjectProfileResponse {
+  profile: WorkspaceProfile | null;
+  config_exists: boolean;
+  config_path: string;
+  project_root: string;
+  kernel_enabled: boolean;
+  artifacts_enabled: boolean;
+  detected_stacks: string[];
+  detected_worktree: WorktreeHydrationConfig;
+  worktree: WorktreeHydrationConfig;
+}
+
 export interface Role {
   name: string;
   provider: AcpProvider;
@@ -17,6 +40,7 @@ export interface Role {
   worktree_scope?: WorktreeScope | null;
   kernel_access: boolean;
   want_verdict: boolean;
+  verdict_schema?: VerdictSchema | null;
   can_record?: boolean;
   can_search_records?: boolean;
   can_delegate?: boolean;
@@ -165,14 +189,36 @@ export type VerdictKind =
   | "confirmed"
   | "artifact"
   | "needs-this-null"
-  | "inconclusive";
+  | "inconclusive"
+  | "approve"
+  | "request-changes"
+  | "needs-tests"
+  | "comment";
+
+export interface ReviewFinding {
+  severity: string;
+  file?: string | null;
+  line?: number | null;
+  message: string;
+}
+
+export interface ReviewCheckResult {
+  name: string;
+  status: string;
+  detail?: string;
+}
 
 export interface Verdict {
   verdict: VerdictKind;
-  null_test: string;
-  null_result: string;
-  evidence: string;
-  reasoning: string;
+  schema?: VerdictSchema | null;
+  null_test?: string;
+  null_result?: string;
+  evidence?: string;
+  reasoning?: string;
+  summary?: string;
+  checks_run?: ReviewCheckResult[];
+  findings?: ReviewFinding[];
+  risks?: string;
 }
 
 export interface Conversation {

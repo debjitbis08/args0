@@ -29,8 +29,9 @@ use args0_acp::worktree::{
     DEFAULT_MAX_SINGLE_FILE_DIFF_BYTES,
 };
 use args0_core::config::{
-    external_data_dir, validate_runner_id, AcpCommandSpec, AcpConfig, DelegationConfig,
-    McpBridgeConfig, OptimizerConfig, RunnerNodeConfig, RunnerTransport,
+    detect_repo_dev_defaults, external_data_dir, validate_runner_id, AcpCommandSpec, AcpConfig,
+    DelegationConfig, McpBridgeConfig, OptimizerConfig, RunnerNodeConfig, RunnerTransport,
+    WorktreeHydrationConfig,
 };
 use args0_core::interaction::{
     extract_question_blocks, format_question_response_summary, QaInteractionRecord, QuestionPrompt,
@@ -38,7 +39,7 @@ use args0_core::interaction::{
 };
 use args0_core::models::{
     AcpProvider, ArtifactManifest, Conversation, Message, MessageKind, Role, SessionMode, Turn,
-    Verdict, VerdictKind, WorktreeScope,
+    Verdict, VerdictKind, WorkspaceProfile, WorktreeScope,
 };
 use args0_core::optimizer::{
     ExternalPluginInfo, ExternalStdioOptimizer, OptimizationPipeline, OptimizationReport,
@@ -71,6 +72,30 @@ use tower_http::cors::CorsLayer;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const INSTALL_PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[derive(Serialize)]
+struct ProjectProfileResponse {
+    profile: Option<WorkspaceProfile>,
+    config_exists: bool,
+    config_path: String,
+    project_root: String,
+    kernel_enabled: bool,
+    artifacts_enabled: bool,
+    detected_stacks: Vec<String>,
+    detected_worktree: WorktreeHydrationConfig,
+    worktree: WorktreeHydrationConfig,
+}
+
+#[derive(Deserialize)]
+struct UpdateProjectProfileRequest {
+    profile: WorkspaceProfile,
+    #[serde(default)]
+    apply_defaults: Option<bool>,
+    #[serde(default)]
+    kernel_enabled: Option<bool>,
+    #[serde(default)]
+    artifacts_enabled: Option<bool>,
+}
 
 #[derive(Serialize)]
 struct HealthResponse {
@@ -544,6 +569,12 @@ enum ClientEvent {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route(
+            "/api/project/profile",
+            get(get_project_profile_api)
+                .post(update_project_profile_api)
+                .put(update_project_profile_api),
+        )
         .route("/api/search", get(search))
         .route(
             "/api/conversations",
@@ -682,6 +713,118 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
             .into_owned(),
         acp: state.acp_availability(),
     })
+}
+
+async fn get_project_profile_api(State(state): State<AppState>) -> Json<ProjectProfileResponse> {
+    let cfg = state.config_snapshot();
+    let cfg_path = state.project_root.join(".args0").join("config.toml");
+    let config_exists = cfg_path.is_file();
+    let detected = detect_repo_dev_defaults(&state.project_root);
+    Json(ProjectProfileResponse {
+        profile: cfg.profile,
+        config_exists,
+        config_path: cfg_path.to_string_lossy().into_owned(),
+        project_root: state.project_root.to_string_lossy().into_owned(),
+        kernel_enabled: cfg.kernel.enabled,
+        artifacts_enabled: cfg.artifacts.enabled,
+        detected_stacks: detected.stacks,
+        detected_worktree: detected.worktree,
+        worktree: cfg.worktree,
+    })
+}
+
+async fn update_project_profile_api(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateProjectProfileRequest>,
+) -> impl IntoResponse {
+    let cfg_path = state.project_root.join(".args0").join("config.toml");
+    let config_exists = cfg_path.is_file();
+    let apply_defaults = req.apply_defaults.unwrap_or(!config_exists);
+
+    let cfg_to_save = {
+        let mut cfg = state.config.write().unwrap();
+        cfg.apply_profile(&state.project_root, req.profile, apply_defaults);
+        if let Some(ke) = req.kernel_enabled {
+            cfg.kernel.enabled = ke;
+        }
+        if let Some(ae) = req.artifacts_enabled {
+            cfg.artifacts.enabled = ae;
+        }
+        cfg.clone()
+    };
+
+    let saved_path = match cfg_to_save.save(&state.project_root) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed saving config.toml: {err}"),
+            )
+                .into_response();
+        }
+    };
+
+    state.sessions.reset_all_sessions().await;
+    if !cfg_to_save.kernel.enabled {
+        let _ = state.kernel.stop(&state).await;
+    }
+
+    let target_main_title = match req.profile {
+        WorkspaceProfile::Dev => "Main Thread",
+        WorkspaceProfile::Research => "Main Research Stream",
+    };
+    if let Ok(Some(main_conv)) = state.store.get_conversation("main") {
+        let is_default_title = main_conv.title == "Main Research Stream" || main_conv.title == "Main Thread";
+        let has_messages = state
+            .store
+            .list_messages(Some("main"), 1)
+            .map(|msgs| !msgs.is_empty())
+            .unwrap_or(true);
+        if is_default_title
+            && !has_messages
+            && main_conv.title != target_main_title
+            && state
+                .store
+                .update_conversation("main", Some(target_main_title), None)
+                .is_ok()
+        {
+            if let Ok(convs) = state.store.list_conversations() {
+                state.broadcast_json(&serde_json::json!({
+                    "type": "conversations_updated",
+                    "conversations": convs,
+                }));
+            }
+        }
+    }
+
+    let effective_verify_role = cfg_to_save.effective_verify_role();
+    let detected = detect_repo_dev_defaults(&state.project_root);
+    state.broadcast_json(&serde_json::json!({
+        "type": "profile_updated",
+        "profile": cfg_to_save.profile,
+        "config_exists": true,
+        "roles": cfg_to_save.roles,
+        "default_role": cfg_to_save.default_role,
+        "verify_role": effective_verify_role,
+        "worktree_scope": cfg_to_save.worktree_scope,
+        "git_policy": cfg_to_save.git_policy,
+        "kernel_enabled": cfg_to_save.kernel.enabled,
+        "artifacts_enabled": cfg_to_save.artifacts.enabled,
+        "worktree_config": cfg_to_save.worktree,
+    }));
+
+    Json(ProjectProfileResponse {
+        profile: cfg_to_save.profile,
+        config_exists: true,
+        config_path: saved_path.to_string_lossy().into_owned(),
+        project_root: state.project_root.to_string_lossy().into_owned(),
+        kernel_enabled: cfg_to_save.kernel.enabled,
+        artifacts_enabled: cfg_to_save.artifacts.enabled,
+        detected_stacks: detected.stacks,
+        detected_worktree: detected.worktree,
+        worktree: cfg_to_save.worktree,
+    })
+    .into_response()
 }
 
 async fn search(
@@ -2130,11 +2273,9 @@ async fn get_worktree_status(
         .store
         .find_verdicts_referencing(&diff_message_ids, 20)
         .unwrap_or_default();
-    let has_confirmed_verdict = verdicts.iter().any(|m| {
-        m.verdict
-            .as_ref()
-            .is_some_and(|v| v.verdict == VerdictKind::Confirmed)
-    });
+    let has_confirmed_verdict = verdicts
+        .iter()
+        .any(|m| m.verdict.as_ref().is_some_and(|v| v.verdict.is_passing()));
 
     Json(WorktreeStatusResponse {
         detail,
@@ -2580,14 +2721,25 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let (kernel_running, kernel_forks_count) = state.kernel.summary_snapshot();
     let runners = state.runners.snapshot_views(&state).await;
     let effective_verify_role = cfg.effective_verify_role();
+    let cfg_path = state.project_root.join(".args0").join("config.toml");
+    let config_exists = cfg_path.is_file();
+    let detected = detect_repo_dev_defaults(&state.project_root);
     let snapshot = serde_json::json!({
         "type": "snapshot",
         "project": cfg.project_name,
+        "project_root": state.project_root.to_string_lossy(),
+        "profile": cfg.profile,
+        "config_exists": config_exists,
         "git_policy": cfg.git_policy,
         "worktree_scope": cfg.worktree_scope,
         "default_role": cfg.default_role,
         "verify_role": effective_verify_role,
-        "config_path": state.project_root.join(".args0").join("config.toml").to_string_lossy(),
+        "config_path": cfg_path.to_string_lossy(),
+        "kernel_enabled": cfg.kernel.enabled,
+        "artifacts_enabled": cfg.artifacts.enabled,
+        "detected_stacks": detected.stacks,
+        "detected_worktree": detected.worktree,
+        "worktree_config": cfg.worktree,
         "roles": cfg.roles,
         "acp": state.acp_availability(),
         "provider_catalogs": state.snapshot_catalogs(),

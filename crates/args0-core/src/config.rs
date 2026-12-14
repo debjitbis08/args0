@@ -1,6 +1,6 @@
 use crate::models::{
     AcpProvider, DelegationPolicy, GitPolicy, McpTransport, Role, RoleClass, SessionMode,
-    TokenUsage, WorktreeScope,
+    TokenUsage, VerdictSchema, WorkspaceProfile, WorktreeScope,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectConfig {
     pub project_name: String,
+    #[serde(default)]
+    pub profile: Option<WorkspaceProfile>,
     #[serde(default = "default_role_name")]
     pub default_role: String,
     #[serde(default)]
@@ -19,12 +21,17 @@ pub struct ProjectConfig {
     pub git_policy: GitPolicy,
     #[serde(default)]
     pub worktree_scope: WorktreeScope,
+    /// Optional additional repo-relative context files loaded alongside `.args0/memory.md`, `AGENTS.md`, and `CLAUDE.md`.
+    #[serde(default)]
+    pub context_files: Vec<String>,
     /// Paths agents are allowed to track/commit when git_policy permits.
     #[serde(default = "default_allowed_paths")]
     pub allowed_paths: Vec<String>,
     /// Paths never tracked in Git (large artifacts, checkpoints, local state).
     #[serde(default = "default_ignore_paths")]
     pub ignore_paths: Vec<String>,
+    #[serde(default)]
+    pub worktree: WorktreeHydrationConfig,
     #[serde(default)]
     pub acp: AcpConfig,
     #[serde(default)]
@@ -67,6 +74,119 @@ fn default_ignore_paths() -> Vec<String> {
         "*.ckpt".into(),
         "*.safetensors".into(),
     ]
+}
+
+fn default_dev_ignore_paths() -> Vec<String> {
+    vec![
+        ".args0/state.db*".into(),
+        ".env".into(),
+        ".env.*".into(),
+        "*.log".into(),
+    ]
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorktreeHydrationConfig {
+    /// Environment variables injected into ACP runs inside worktrees (`${REPO_ROOT}`, `${DATA_DIR}`, `${WORKTREE_PATH}`, `${WORKTREE_SLUG}`).
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    /// Gitignored paths symlinked from main repo into created/scratch worktrees (e.g. `web/node_modules`, `.venv`).
+    #[serde(default)]
+    pub symlink_paths: Vec<String>,
+    /// Gitignored paths copied from main repo into created/scratch worktrees (e.g. `.env.local`).
+    #[serde(default)]
+    pub copy_paths: Vec<String>,
+    /// Optional idempotent setup shell command executed once when a non-scratch worktree is created.
+    #[serde(default)]
+    pub setup_cmd: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepoDevDetection {
+    pub stacks: Vec<String>,
+    pub worktree: WorktreeHydrationConfig,
+}
+
+pub fn detect_repo_dev_defaults(project_root: &Path) -> RepoDevDetection {
+    let mut stacks = Vec::new();
+    let mut worktree = WorktreeHydrationConfig::default();
+
+    if project_root.join("Cargo.toml").is_file() {
+        stacks.push("Rust (Cargo)".into());
+        worktree.env.insert(
+            "CARGO_TARGET_DIR".into(),
+            "${DATA_DIR}/cache/cargo-target".into(),
+        );
+    }
+
+    for prefix in ["", "web", "frontend", "client", "app", "ui"] {
+        let pkg = if prefix.is_empty() {
+            project_root.join("package.json")
+        } else {
+            project_root.join(prefix).join("package.json")
+        };
+        if pkg.is_file() {
+            let label = if prefix.is_empty() {
+                "Node/JS".to_string()
+            } else {
+                format!("Node/JS ({prefix}/)")
+            };
+            if !stacks.contains(&label) {
+                stacks.push(label);
+            }
+            let nm_rel = if prefix.is_empty() {
+                "node_modules".to_string()
+            } else {
+                format!("{prefix}/node_modules")
+            };
+            if !worktree.symlink_paths.contains(&nm_rel) {
+                worktree.symlink_paths.push(nm_rel);
+            }
+        }
+    }
+
+    if project_root.join("go.mod").is_file() {
+        stacks.push("Go".into());
+    }
+
+    if project_root.join("pyproject.toml").is_file()
+        || project_root.join("requirements.txt").is_file()
+    {
+        stacks.push("Python".into());
+        if project_root.join(".venv").exists()
+            && !worktree.symlink_paths.contains(&".venv".to_string())
+        {
+            worktree.symlink_paths.push(".venv".to_string());
+        }
+    }
+
+    RepoDevDetection { stacks, worktree }
+}
+
+pub fn expand_worktree_env(
+    env_map: &HashMap<String, String>,
+    repo_root: &Path,
+    data_dir: &Path,
+    worktree_path: &Path,
+    worktree_slug: &str,
+) -> HashMap<String, String> {
+    let repo_str = repo_root.to_string_lossy();
+    let data_str = data_dir.to_string_lossy();
+    let wt_str = worktree_path.to_string_lossy();
+
+    let mut out = HashMap::with_capacity(env_map.len());
+    for (k, v) in env_map {
+        let replaced = v
+            .replace("${REPO_ROOT}", repo_str.as_ref())
+            .replace("${DATA_DIR}", data_str.as_ref())
+            .replace("${WORKTREE_PATH}", wt_str.as_ref())
+            .replace("${WORKTREE_SLUG}", worktree_slug);
+        let expanded = expand_tilde(Path::new(&replaced))
+            .to_string_lossy()
+            .into_owned();
+        out.insert(k.clone(), expanded);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -463,6 +583,9 @@ pub fn verify_runner_token(expected: Option<&str>, provided: Option<&str>) -> bo
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactConfig {
+    /// Whether Sealed Artifacts CAS tools & Vault tab are enabled for this project.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     /// External CAS directory for sealed Tier-2 multi-GB artifact blocks.
     #[serde(default)]
     pub cas_dir: Option<PathBuf>,
@@ -474,6 +597,7 @@ pub struct ArtifactConfig {
 impl Default for ArtifactConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             cas_dir: None,
             remote: None,
         }
@@ -577,6 +701,7 @@ pub fn default_roles() -> Vec<Role> {
             worktree_scope: None,
             kernel_access: true,
             want_verdict: false,
+            verdict_schema: None,
             can_record: true,
             can_search_records: true,
             can_delegate: true,
@@ -597,6 +722,7 @@ pub fn default_roles() -> Vec<Role> {
             worktree_scope: None,
             kernel_access: true,
             want_verdict: false,
+            verdict_schema: None,
             can_record: true,
             can_search_records: true,
             can_delegate: false,
@@ -617,12 +743,81 @@ pub fn default_roles() -> Vec<Role> {
             worktree_scope: None,
             kernel_access: true,
             want_verdict: true,
+            verdict_schema: None,
             can_record: false,
             can_search_records: false,
             can_delegate: false,
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: "Act as a cold, independent reviewer. Check for shortcuts, seed leakage, or artifacts; recompute discriminating nulls on a kernel fork and end with a structured verdict.".into(),
+        },
+    ]
+}
+
+pub fn default_dev_roles() -> Vec<Role> {
+    vec![
+        Role {
+            name: "Coder".into(),
+            provider: AcpProvider::Codex,
+            model: None,
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            role_class: RoleClass::Worker,
+            default_mode: SessionMode::Continue,
+            git_policy: GitPolicy::ReviewGated,
+            worktree_scope: None,
+            kernel_access: false,
+            want_verdict: false,
+            verdict_schema: None,
+            can_record: false,
+            can_search_records: true,
+            can_delegate: true,
+            auto_approve_permissions: None,
+            runner_node: None,
+            standing_discipline: "Implement clean, idiomatic changes in the shared thread worktree. Write or update tests, run build/test checks before finishing, never relax tests or assertions, and never commit or push directly to main.".into(),
+        },
+        Role {
+            name: "Planner".into(),
+            provider: AcpProvider::Agy,
+            model: None,
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            role_class: RoleClass::Worker,
+            default_mode: SessionMode::Continue,
+            git_policy: GitPolicy::ReviewGated,
+            worktree_scope: None,
+            kernel_access: false,
+            want_verdict: false,
+            verdict_schema: None,
+            can_record: true,
+            can_search_records: true,
+            can_delegate: true,
+            auto_approve_permissions: None,
+            runner_node: None,
+            standing_discipline: "Inspect the codebase carefully, clarify ambiguous tradeoffs with ask_user, produce concrete implementation specs and architecture decisions (#IDs), and delegate focused implementation tasks to @Coder.".into(),
+        },
+        Role {
+            name: "Reviewer".into(),
+            provider: AcpProvider::ClaudeCode,
+            model: None,
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            role_class: RoleClass::Reviewer,
+            default_mode: SessionMode::Fresh,
+            git_policy: GitPolicy::Scratch,
+            worktree_scope: None,
+            kernel_access: false,
+            want_verdict: true,
+            verdict_schema: Some(VerdictSchema::CodeReview),
+            can_record: false,
+            can_search_records: false,
+            can_delegate: false,
+            auto_approve_permissions: None,
+            runner_node: None,
+            standing_discipline: "Act as a cold, independent senior code reviewer in the isolated scratch snapshot. Inspect referenced specs and diffs, run tests/checks when possible, check correctness, security, edge cases, and test coverage, and end with a structured code-review verdict.".into(),
         },
     ]
 }
@@ -636,12 +831,15 @@ impl ProjectConfig {
             .to_string();
         Self {
             project_name,
+            profile: None,
             default_role: default_role_name(),
             verify_role: None,
             git_policy: GitPolicy::ReviewGated,
             worktree_scope: WorktreeScope::Thread,
+            context_files: Vec::new(),
             allowed_paths: default_allowed_paths(),
             ignore_paths: default_ignore_paths(),
+            worktree: WorktreeHydrationConfig::default(),
             acp: AcpConfig::default(),
             kernel: KernelConfig::default(),
             optimizer: OptimizerConfig::default(),
@@ -651,6 +849,47 @@ impl ProjectConfig {
             mcp: McpBridgeConfig::default(),
             runners: Vec::new(),
             roles: default_roles(),
+        }
+    }
+
+    pub fn default_for_profile(project_root: &Path, profile: WorkspaceProfile) -> Self {
+        let mut cfg = Self::default_for_project(project_root);
+        cfg.apply_profile(project_root, profile, true);
+        cfg
+    }
+
+    pub fn apply_profile(
+        &mut self,
+        project_root: &Path,
+        profile: WorkspaceProfile,
+        apply_defaults: bool,
+    ) {
+        self.profile = Some(profile);
+        if !apply_defaults {
+            return;
+        }
+        match profile {
+            WorkspaceProfile::Research => {
+                self.default_role = "Proposer".into();
+                self.verify_role = Some("Referee".into());
+                self.allowed_paths = default_allowed_paths();
+                self.ignore_paths = default_ignore_paths();
+                self.worktree = WorktreeHydrationConfig::default();
+                self.kernel.enabled = true;
+                self.artifacts.enabled = true;
+                self.roles = default_roles();
+            }
+            WorkspaceProfile::Dev => {
+                let detected = detect_repo_dev_defaults(project_root);
+                self.default_role = "Coder".into();
+                self.verify_role = Some("Reviewer".into());
+                self.allowed_paths = Vec::new();
+                self.ignore_paths = default_dev_ignore_paths();
+                self.worktree = detected.worktree;
+                self.kernel.enabled = false;
+                self.artifacts.enabled = false;
+                self.roles = default_dev_roles();
+            }
         }
     }
 
@@ -1031,5 +1270,72 @@ worktree_scope = "thread"
         let toml_str = toml::to_string_pretty(&cfg).unwrap();
         let parsed: ProjectConfig = toml::from_str(&toml_str).unwrap();
         assert_eq!(parsed.verify_role.as_deref(), Some("DeletedRole"));
+    }
+
+    #[test]
+    fn dev_profile_detection_apply_profile_and_env_expansion() {
+        let root = std::env::temp_dir().join(format!("args0-cfg-dev-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::create_dir_all(root.join(".venv")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+        std::fs::write(root.join("web/package.json"), "{}").unwrap();
+        std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+
+        let detected = detect_repo_dev_defaults(&root);
+        assert!(detected.stacks.iter().any(|s| s.contains("Rust")));
+        assert!(detected.stacks.iter().any(|s| s.contains("Node/JS (web/)")));
+        assert!(detected.stacks.iter().any(|s| s.contains("Python")));
+        assert_eq!(
+            detected.worktree.env.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some("${DATA_DIR}/cache/cargo-target")
+        );
+        assert!(detected
+            .worktree
+            .symlink_paths
+            .contains(&"web/node_modules".to_string()));
+        assert!(detected.worktree.symlink_paths.contains(&".venv".to_string()));
+
+        let dev_cfg = ProjectConfig::default_for_profile(&root, WorkspaceProfile::Dev);
+        assert_eq!(dev_cfg.profile, Some(WorkspaceProfile::Dev));
+        assert_eq!(dev_cfg.default_role, "Coder");
+        assert_eq!(dev_cfg.verify_role.as_deref(), Some("Reviewer"));
+        assert!(dev_cfg.allowed_paths.is_empty());
+        assert!(!dev_cfg.kernel.enabled);
+        assert!(!dev_cfg.artifacts.enabled);
+        assert_eq!(dev_cfg.roles.len(), 3);
+        assert_eq!(
+            dev_cfg.roles[2].verdict_schema,
+            Some(VerdictSchema::CodeReview)
+        );
+
+        let expanded = expand_worktree_env(
+            &dev_cfg.worktree.env,
+            &root,
+            Path::new("/var/data/args0"),
+            Path::new("/var/data/args0/worktrees/thread-main"),
+            "thread-main",
+        );
+        assert_eq!(
+            expanded.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some("/var/data/args0/cache/cargo-target")
+        );
+
+        // apply_profile with apply_defaults=false preserves custom roles/paths.
+        let mut legacy = ProjectConfig::default_for_project(&root);
+        assert_eq!(legacy.profile, None);
+        legacy.roles.truncate(1);
+        legacy.apply_profile(&root, WorkspaceProfile::Dev, false);
+        assert_eq!(legacy.profile, Some(WorkspaceProfile::Dev));
+        assert_eq!(legacy.roles.len(), 1);
+        assert_eq!(legacy.roles[0].name, "Proposer");
+
+        // Roundtrip TOML
+        let raw = toml::to_string_pretty(&dev_cfg).unwrap();
+        let parsed: ProjectConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(parsed.profile, Some(WorkspaceProfile::Dev));
+        assert_eq!(parsed.worktree, dev_cfg.worktree);
+        assert!(!parsed.artifacts.enabled);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

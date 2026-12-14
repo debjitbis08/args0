@@ -16,11 +16,13 @@ import type {
   WorktreeFileDiffResponse,
   WorktreeInfo,
   WorktreeStatusResponse,
+  WorkspaceProfile,
 } from "../types";
 
 export type ReviewSubTab = "diffs" | "worktrees" | "files";
 
 export default function ReviewConsole(props: {
+  profile?: WorkspaceProfile | null;
   diffList: DiffSummaryItem[];
   worktrees: WorktreeInfo[];
   selectedDiffId: number | null;
@@ -30,6 +32,7 @@ export default function ReviewConsole(props: {
   initialFileTarget?: { path: string; worktree?: string | null } | null;
   initialWorktreeSlug?: string | null;
   navToken?: number;
+  defaultRole?: string;
   verifyRole?: string;
   onSelectDiff: (messageId: number) => void;
   onFetchMessageFileDiff?: (
@@ -39,10 +42,22 @@ export default function ReviewConsole(props: {
   ) => Promise<FetchedFileDiff | null>;
   onRefresh: () => void;
   onAskReferee: (prompt: string) => void;
+  onFixFindings?: (prompt: string) => void;
   onCiteId: (id: number) => void;
   onOpenInEditor?: (path: string, worktree?: string | null) => void;
+  onNotice?: (msg: string) => void;
 }) {
-  const verifyRoleName = () => props.verifyRole?.trim() || "Referee";
+  const isDev = () => props.profile === "dev";
+  const verifyRoleName = () =>
+    props.verifyRole?.trim() || (isDev() ? "Reviewer" : "Referee");
+  const copyWorktreePath = async (wtPath: string) => {
+    try {
+      await navigator.clipboard.writeText(wtPath);
+      props.onNotice?.(`Copied worktree path: ${wtPath}`);
+    } catch {
+      props.onNotice?.(`Worktree path: ${wtPath}`);
+    }
+  };
   const [subTab, setSubTab] = createSignal<ReviewSubTab>(
     props.initialSubTab ?? "diffs"
   );
@@ -807,10 +822,18 @@ export default function ReviewConsole(props: {
             {(st) => (
               <div class="wt-console">
                 <div class="wt-status-bar">
-                  <span class="pill">
+                  <span class="pill" title={st().path}>
                     worktree: {st().slug} ({st().branch ?? "detached"}{" "}
                     {st().head_short ?? "?"})
                   </span>
+                  <button
+                    type="button"
+                    class="compact-btn"
+                    title={st().path}
+                    onClick={() => void copyWorktreePath(st().path)}
+                  >
+                    Copy Path
+                  </button>
                   <Show when={st().ahead_of_repo_head > 0}>
                     <span class="pill running">
                       +{st().ahead_of_repo_head} ahead
@@ -848,15 +871,17 @@ export default function ReviewConsole(props: {
                   </Show>
                 </div>
 
-                {/* Linked Referee Verdicts / Soft Warning */}
+                {/* Linked Referee / Reviewer Verdicts / Soft Warning */}
                 <Show
                   when={st().has_confirmed_verdict}
                   fallback={
                     <div class="warn-banner">
                       <span>
-                        No <strong>Confirmed</strong> @{verifyRoleName()} verdict
-                        linked to this worktree yet. You can still commit or
-                        promote, or request a cold review first.
+                        No{" "}
+                        <strong>{isDev() ? "Approved" : "Confirmed"}</strong>{" "}
+                        @{verifyRoleName()} verdict linked to this worktree yet.
+                        You can still commit or promote, or request a cold
+                        review first.
                       </span>
                       <button
                         type="button"
@@ -867,7 +892,7 @@ export default function ReviewConsole(props: {
                             .map((id) => `#${id}`)
                             .join(" ");
                           props.onAskReferee(
-                            `@${verifyRoleName()} verify ${refs || st().slug}`.trim()
+                            `@${verifyRoleName()} ${isDev() ? "review" : "verify"} ${refs || st().slug}`.trim()
                           );
                         }}
                       >
@@ -887,7 +912,12 @@ export default function ReviewConsole(props: {
                               role={vm.role}
                               refs={vm.refs}
                               compact
+                              coderRole={props.defaultRole}
                               onCiteId={props.onCiteId}
+                              onOpenFile={(file) =>
+                                props.onOpenInEditor?.(file, st().slug)
+                              }
+                              onFixFindings={props.onFixFindings}
                             />
                           )}
                         </Show>

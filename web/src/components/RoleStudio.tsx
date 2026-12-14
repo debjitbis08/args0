@@ -13,6 +13,8 @@ import {
   type Role,
   type RunnerNodeView,
   type SessionMode,
+  type VerdictSchema,
+  type WorkspaceProfile,
   type WorktreeScope,
 } from "../types";
 
@@ -179,6 +181,9 @@ function friendlyModeName(
 }
 
 export default function RoleStudio(props: {
+  profile?: WorkspaceProfile | null;
+  kernelEnabled?: boolean;
+  artifactsEnabled?: boolean;
   roles: Role[];
   defaultRole: string;
   verifyRole: string;
@@ -475,8 +480,9 @@ export default function RoleStudio(props: {
         default_mode: "continue",
         git_policy: "review-gated",
         worktree_scope: null,
-        kernel_access: true,
+        kernel_access: Boolean(props.kernelEnabled ?? (props.profile !== "dev")),
         want_verdict: false,
+        verdict_schema: null,
         can_record: true,
         can_search_records: true,
         can_delegate: false,
@@ -1341,9 +1347,41 @@ export default function RoleStudio(props: {
                             })
                           }
                         />
-                        <span class="muted">Require referee verdict</span>
+                        <span class="muted">
+                          Require{" "}
+                          {props.profile === "dev" ? "review" : "referee"}{" "}
+                          verdict
+                        </span>
                       </div>
                     </label>
+
+                    <Show when={role.want_verdict}>
+                      <label class="field">
+                        <span>Verdict Schema</span>
+                        <select
+                          value={role.verdict_schema ?? ""}
+                          onChange={(e) => {
+                            const v = e.currentTarget.value;
+                            updateRole(idx(), {
+                              verdict_schema:
+                                v === "code-review" || v === "research"
+                                  ? (v as VerdictSchema)
+                                  : null,
+                            });
+                          }}
+                        >
+                          <option value="">
+                            Auto (
+                            {props.profile === "dev"
+                              ? "Code Review"
+                              : "Research"}
+                            )
+                          </option>
+                          <option value="code-review">Code Review</option>
+                          <option value="research">Research (Null Test)</option>
+                        </select>
+                      </label>
+                    </Show>
 
                     <For each={extraOpts()}>
                       {(opt) => {
@@ -1538,7 +1576,12 @@ export default function RoleStudio(props: {
                             })
                           }
                         />
-                        <span>Python COW Kernel</span>
+                        <span>
+                          Python COW Kernel
+                          <Show when={props.kernelEnabled === false}>
+                            <span class="muted"> (disabled in Workspace)</span>
+                          </Show>
+                        </span>
                       </label>
                       <label class="checkbox-inline">
                         <input
@@ -1579,7 +1622,11 @@ export default function RoleStudio(props: {
                     </div>
                     <div class="mcp-tool-pills">
                       <span class="muted">MCP tools:</span>
-                      <Show when={role.kernel_access}>
+                      <Show
+                        when={
+                          role.kernel_access && props.kernelEnabled !== false
+                        }
+                      >
                         <span class="pill ok-pill">kernel_*</span>
                       </Show>
                       <Show when={role.can_search_records}>
@@ -1588,7 +1635,9 @@ export default function RoleStudio(props: {
                       <Show when={role.can_record}>
                         <span class="pill ok-pill">ledger_record</span>
                       </Show>
-                      <span class="pill">artifact_list/verify/link</span>
+                      <Show when={props.artifactsEnabled !== false}>
+                        <span class="pill">artifact_list/verify/link</span>
+                      </Show>
                       <span class="pill">ask_user</span>
                       <Show when={role.can_delegate}>
                         <span class="pill model-pill">delegate_to_role</span>

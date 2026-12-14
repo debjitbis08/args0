@@ -1,4 +1,6 @@
-use crate::models::{MessageKind, Verdict, VerdictKind};
+use crate::models::{
+    MessageKind, ReviewCheckResult, ReviewFinding, Verdict, VerdictKind, VerdictSchema,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -39,6 +41,21 @@ pub fn parse_verdict_kind(raw: &str) -> Option<VerdictKind> {
             Some(VerdictKind::NeedsThisNull)
         }
         "inconclusive" | "unknown" | "uncertain" => Some(VerdictKind::Inconclusive),
+        "approve" | "approved" | "lgtm" | "ship" | "ship-it" | "ship it" => {
+            Some(VerdictKind::Approve)
+        }
+        "request-changes"
+        | "request changes"
+        | "changes-requested"
+        | "changes requested"
+        | "reject"
+        | "rejected"
+        | "block"
+        | "blocked" => Some(VerdictKind::RequestChanges),
+        "needs-tests" | "needs tests" | "missing-tests" | "missing tests" => {
+            Some(VerdictKind::NeedsTests)
+        }
+        "comment" | "comments" | "note" | "advisory" => Some(VerdictKind::Comment),
         _ => None,
     }
 }
@@ -402,11 +419,135 @@ pub(crate) fn json_value_to_text(val: &Value) -> String {
     }
 }
 
+fn parse_verdict_schema(raw: &str) -> Option<VerdictSchema> {
+    let norm = raw.trim().to_ascii_lowercase().replace('_', "-");
+    match norm.as_str() {
+        "research" => Some(VerdictSchema::Research),
+        "code-review" | "codereview" | "code review" | "review" => Some(VerdictSchema::CodeReview),
+        _ => None,
+    }
+}
+
+fn parse_checks_run(val: Option<&Value>) -> Vec<ReviewCheckResult> {
+    let Some(Value::Array(arr)) = val else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        match item {
+            Value::String(s) => {
+                let name = s.trim();
+                if !name.is_empty() {
+                    out.push(ReviewCheckResult {
+                        name: name.to_string(),
+                        status: "info".into(),
+                        detail: String::new(),
+                    });
+                }
+            }
+            Value::Object(map) => {
+                let name = map
+                    .get("name")
+                    .or_else(|| map.get("command"))
+                    .or_else(|| map.get("check"))
+                    .map(json_value_to_text)
+                    .unwrap_or_default();
+                let status = map
+                    .get("status")
+                    .or_else(|| map.get("result"))
+                    .map(json_value_to_text)
+                    .unwrap_or_else(|| "info".into());
+                let detail = map
+                    .get("detail")
+                    .or_else(|| map.get("output"))
+                    .or_else(|| map.get("notes"))
+                    .map(json_value_to_text)
+                    .unwrap_or_default();
+                if !name.is_empty() || !detail.is_empty() {
+                    out.push(ReviewCheckResult {
+                        name: if name.is_empty() {
+                            "check".into()
+                        } else {
+                            name
+                        },
+                        status: status.to_ascii_lowercase(),
+                        detail,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_findings(val: Option<&Value>) -> Vec<ReviewFinding> {
+    let Some(Value::Array(arr)) = val else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        match item {
+            Value::String(s) => {
+                let msg = s.trim();
+                if !msg.is_empty() {
+                    out.push(ReviewFinding {
+                        severity: "major".into(),
+                        file: None,
+                        line: None,
+                        message: msg.to_string(),
+                    });
+                }
+            }
+            Value::Object(map) => {
+                let severity = map
+                    .get("severity")
+                    .or_else(|| map.get("level"))
+                    .map(json_value_to_text)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "major".into());
+                let file = map
+                    .get("file")
+                    .or_else(|| map.get("path"))
+                    .map(json_value_to_text)
+                    .filter(|s| !s.is_empty());
+                let line = map.get("line").and_then(|v| {
+                    v.as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
+                });
+                let message = map
+                    .get("message")
+                    .or_else(|| map.get("description"))
+                    .or_else(|| map.get("summary"))
+                    .or_else(|| map.get("detail"))
+                    .map(json_value_to_text)
+                    .unwrap_or_default();
+                if !message.is_empty() {
+                    out.push(ReviewFinding {
+                        severity,
+                        file,
+                        line,
+                        message,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn parse_verdict_json(raw: &str) -> Option<Verdict> {
     let val = parse_lenient_json(raw)?;
     let obj = val.as_object()?;
     let kind_raw = obj.get("verdict")?.as_str()?;
     let verdict = parse_verdict_kind(kind_raw)?;
+    let explicit_schema = obj
+        .get("schema")
+        .and_then(Value::as_str)
+        .and_then(parse_verdict_schema);
     let null_test = obj
         .get("null_test")
         .or_else(|| obj.get("nullTest"))
@@ -426,13 +567,42 @@ fn parse_verdict_json(raw: &str) -> Option<Verdict> {
         .or_else(|| obj.get("reason"))
         .map(json_value_to_text)
         .unwrap_or_default();
+    let summary = obj
+        .get("summary")
+        .map(json_value_to_text)
+        .unwrap_or_default();
+    let risks = obj
+        .get("risks")
+        .or_else(|| obj.get("risk"))
+        .map(json_value_to_text)
+        .unwrap_or_default();
+    let checks_run = parse_checks_run(obj.get("checks_run").or_else(|| obj.get("checksRun")));
+    let findings = parse_findings(obj.get("findings"));
+
+    let inferred_schema = explicit_schema.or_else(|| {
+        if verdict.is_code_review()
+            || !summary.is_empty()
+            || !findings.is_empty()
+            || !checks_run.is_empty()
+            || !risks.is_empty()
+        {
+            Some(VerdictSchema::CodeReview)
+        } else {
+            None
+        }
+    });
 
     Some(Verdict {
         verdict,
+        schema: inferred_schema,
         null_test,
         null_result,
         evidence,
         reasoning,
+        summary,
+        checks_run,
+        findings,
+        risks,
     })
 }
 
@@ -479,6 +649,8 @@ fn parse_markdown_verdict(text: &str) -> Option<Verdict> {
     let mut null_result = String::new();
     let mut evidence = String::new();
     let mut reasoning = String::new();
+    let mut summary = String::new();
+    let mut risks = String::new();
     let mut active_field: Option<&'static str> = None;
 
     for line in lines.iter().skip(start + 1) {
@@ -493,6 +665,8 @@ fn parse_markdown_verdict(text: &str) -> Option<Verdict> {
                 "null result" | "null_result" | "null-result" => Some("null_result"),
                 "evidence" => Some("evidence"),
                 "reasoning" | "reason" | "rationale" => Some("reasoning"),
+                "summary" => Some("summary"),
+                "risks" | "risk" => Some("risks"),
                 "verdict" => {
                     active_field = None;
                     None
@@ -504,37 +678,73 @@ fn parse_markdown_verdict(text: &str) -> Option<Verdict> {
             };
             if let Some(field) = target {
                 active_field = Some(field);
-                append_field_line(
-                    field,
-                    val,
-                    &mut null_test,
-                    &mut null_result,
-                    &mut evidence,
-                    &mut reasoning,
-                );
+                let dst = match field {
+                    "summary" => &mut summary,
+                    "risks" => &mut risks,
+                    _ => {
+                        append_field_line(
+                            field,
+                            val,
+                            &mut null_test,
+                            &mut null_result,
+                            &mut evidence,
+                            &mut reasoning,
+                        );
+                        continue;
+                    }
+                };
+                let t = val.trim();
+                if !t.is_empty() {
+                    if !dst.is_empty() {
+                        dst.push(' ');
+                    }
+                    dst.push_str(t);
+                }
             }
         } else if let Some(field) = active_field {
             if trimmed.starts_with('#') {
                 active_field = None;
             } else if !trimmed.is_empty() {
-                append_field_line(
-                    field,
-                    trimmed,
-                    &mut null_test,
-                    &mut null_result,
-                    &mut evidence,
-                    &mut reasoning,
-                );
+                let dst = match field {
+                    "summary" => &mut summary,
+                    "risks" => &mut risks,
+                    _ => {
+                        append_field_line(
+                            field,
+                            trimmed,
+                            &mut null_test,
+                            &mut null_result,
+                            &mut evidence,
+                            &mut reasoning,
+                        );
+                        continue;
+                    }
+                };
+                if !dst.is_empty() {
+                    dst.push(' ');
+                }
+                dst.push_str(trimmed);
             }
         }
     }
 
+    let schema = if kind.is_code_review() || !summary.is_empty() || !risks.is_empty() {
+        Some(VerdictSchema::CodeReview)
+    } else {
+        None
+    };
+
     Some(Verdict {
         verdict: kind,
+        schema,
         null_test,
         null_result,
         evidence,
         reasoning,
+        summary,
+        checks_run: Vec::new(),
+        findings: Vec::new(),
+        risks,
     })
 }
 
@@ -833,5 +1043,72 @@ not valid json {{{
             entries[2].content,
             "Cross-batch statistics leak validation splits."
         );
+    }
+
+    #[test]
+    fn parses_code_review_verdict_json_and_markdown() {
+        assert_eq!(parse_verdict_kind("approve"), Some(VerdictKind::Approve));
+        assert_eq!(parse_verdict_kind("`LGTM`"), Some(VerdictKind::Approve));
+        assert_eq!(
+            parse_verdict_kind("request_changes"),
+            Some(VerdictKind::RequestChanges)
+        );
+        assert_eq!(
+            parse_verdict_kind("needs tests"),
+            Some(VerdictKind::NeedsTests)
+        );
+        assert_eq!(parse_verdict_kind("comment"), Some(VerdictKind::Comment));
+
+        let text = r#"
+Review complete.
+
+```args0-verdict
+{
+  "schema": "code-review",
+  "verdict": "request-changes",
+  "summary": "Found an unhandled path traversal edge case.",
+  "checks_run": [
+    { "name": "cargo test", "status": "pass", "detail": "42 passed" },
+    { "name": "web build", "status": "fail", "detail": "TS2322" }
+  ],
+  "findings": [
+    {
+      "severity": "blocking",
+      "file": "crates/args0-server/src/api.rs",
+      "line": 412,
+      "message": "Validate relative path before reading."
+    }
+  ],
+  "risks": "Existing absolute paths are unaffected."
+}
+```
+"#;
+        let v = extract_verdict(text).unwrap();
+        assert_eq!(v.verdict, VerdictKind::RequestChanges);
+        assert_eq!(v.effective_schema(), VerdictSchema::CodeReview);
+        assert!(!v.verdict.is_passing());
+        assert_eq!(v.summary, "Found an unhandled path traversal edge case.");
+        assert_eq!(v.checks_run.len(), 2);
+        assert_eq!(v.checks_run[0].status, "pass");
+        assert_eq!(v.findings.len(), 1);
+        assert_eq!(v.findings[0].severity, "blocking");
+        assert_eq!(
+            v.findings[0].file.as_deref(),
+            Some("crates/args0-server/src/api.rs")
+        );
+        assert_eq!(v.findings[0].line, Some(412));
+
+        let md = r#"
+## Verdict
+approve
+- **Summary**: Clean implementation and solid tests.
+- **Risks**: Low.
+"#;
+        let v2 = extract_verdict(md).unwrap();
+        assert_eq!(v2.verdict, VerdictKind::Approve);
+        assert!(v2.verdict.is_passing());
+        assert_eq!(v2.effective_schema(), VerdictSchema::CodeReview);
+        assert_eq!(v2.summary, "Clean implementation and solid tests.");
+        assert_eq!(v2.risks, "Low.");
     }
 }
