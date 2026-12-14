@@ -129,7 +129,6 @@ export default function ChecksStrip(props: {
     if (!slug) return;
     const gen = ++loadGen;
     setLoading(true);
-    if (!view()) props.onReadiness?.({ kind: "loading" });
     try {
       const res = await authorizedFetch(
         `/api/worktrees/${encodeURIComponent(slug)}/checks`

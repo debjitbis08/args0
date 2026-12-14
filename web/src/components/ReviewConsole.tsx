@@ -180,7 +180,9 @@ export default function ReviewConsole(props: {
       return;
     }
     setReadiness(decision.readiness);
-    setChecksRefreshKey((n) => n + 1);
+    if (decision.readiness.kind === "summary") {
+      setChecksRefreshKey((n) => n + 1);
+    }
     if (decision.action === "confirm") {
       setConfirmUncheckedMerge(slug);
       return;
