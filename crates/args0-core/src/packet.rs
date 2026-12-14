@@ -1,5 +1,6 @@
 use crate::models::{
-    GitPolicy, Message, Role, SessionMode, Turn, VerdictSchema, WorkspaceProfile, WorktreeScope,
+    GitPolicy, Message, Role, SessionMode, Turn, Verdict, VerdictSchema, WorkspaceProfile,
+    WorktreeScope,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -364,8 +365,8 @@ pub fn assemble_packet_with_options(
                 .filter(|s| !s.is_empty())
                 .map(|t| format!(" — {t}"))
                 .unwrap_or_default();
-            body.push_str(&format!(
-                "### #{} [{:?}{}]{}\n{}\n\n",
+            let header = format!(
+                "### #{} [{:?}{}]{}\n",
                 m.id,
                 m.kind,
                 m.role
@@ -373,8 +374,15 @@ pub fn assemble_packet_with_options(
                     .map(|r| format!(" / @{r}"))
                     .unwrap_or_default(),
                 title_suffix,
-                m.content.trim()
-            ));
+            );
+            body.push_str(&header);
+            // Compact handoff: when a structured verdict carries the findings,
+            // omit the (often verbose) prose + fenced verdict JSON it duplicates.
+            let compact = m.verdict.as_ref().is_some_and(has_structured_verdict);
+            if !compact {
+                body.push_str(m.content.trim());
+                body.push_str("\n\n");
+            }
             if let Some(ref v) = m.verdict {
                 match v.effective_schema() {
                     VerdictSchema::CodeReview => {
@@ -390,7 +398,8 @@ pub fn assemble_packet_with_options(
                                 .checks_run
                                 .iter()
                                 .map(|c| {
-                                    if c.detail.trim().is_empty() {
+                                    let passed = c.status.trim().eq_ignore_ascii_case("pass");
+                                    if c.detail.trim().is_empty() || (compact && passed) {
                                         format!("{} [{}]", c.name, c.status)
                                     } else {
                                         format!("{} [{}] ({})", c.name, c.status, c.detail.trim())
@@ -436,6 +445,12 @@ pub fn assemble_packet_with_options(
                     }
                 }
             }
+            if compact {
+                body.push_str(&format!(
+                    "_Full review prose omitted to save context; call ledger_get(id: {}) if needed._\n\n",
+                    m.id
+                ));
+            }
             if let Some(diff) = ref_diffs.get(&m.id) {
                 let trimmed = diff.trim();
                 if !trimmed.is_empty() {
@@ -470,6 +485,26 @@ pub fn assemble_packet_with_options(
     }
 }
 
+/// True when a verdict carries enough structured content to stand in for the
+/// message's raw prose in downstream context packets.
+pub fn has_structured_verdict(v: &Verdict) -> bool {
+    match v.effective_schema() {
+        VerdictSchema::CodeReview => {
+            !v.summary.trim().is_empty()
+                || !v.findings.is_empty()
+                || !v.checks_run.is_empty()
+                || !v.risks.trim().is_empty()
+                || !v.reasoning.trim().is_empty()
+        }
+        VerdictSchema::Research => {
+            !v.null_test.trim().is_empty()
+                || !v.null_result.trim().is_empty()
+                || !v.evidence.trim().is_empty()
+                || !v.reasoning.trim().is_empty()
+        }
+    }
+}
+
 fn compute_ref_fingerprint(m: &Message, diff: Option<&str>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(m.id.to_le_bytes());
@@ -497,7 +532,10 @@ fn truncate_utf8_with_marker(text: &str, max_chars: usize) -> String {
         end -= 1;
     }
     let omitted = text.len().saturating_sub(end);
-    format!("{}\n... [diff truncated: {omitted} bytes omitted]", &text[..end])
+    format!(
+        "{}\n... [diff truncated: {omitted} bytes omitted]",
+        &text[..end]
+    )
 }
 
 #[cfg(test)]
@@ -556,10 +594,14 @@ mod tests {
         // Include multibyte UTF-8 characters near boundary to verify boundary safety.
         diffs.insert(
             7,
-            format!("--- a/lib.rs\n+++ b/lib.rs\n+// café — {}\n", "x".repeat(40)),
+            format!(
+                "--- a/lib.rs\n+++ b/lib.rs\n+// café — {}\n",
+                "x".repeat(40)
+            ),
         );
 
-        let pkt = assemble_packet_with_diffs(&role, Some("Repo rules"), "Check #7", &[msg], &diffs, 36);
+        let pkt =
+            assemble_packet_with_diffs(&role, Some("Repo rules"), "Check #7", &[msg], &diffs, 36);
         assert_eq!(pkt.referenced_ids, vec![7]);
         assert!(pkt.system_prompt.contains("Repo rules"));
         assert!(pkt.system_prompt.contains("structured verdict"));
@@ -579,7 +621,8 @@ mod tests {
 
         let mut msg = test_message(9, "Verified null test.");
         msg.role = Some("Referee".into());
-        msg.meta.insert("title".into(), serde_json::json!("Gate Check"));
+        msg.meta
+            .insert("title".into(), serde_json::json!("Gate Check"));
         msg.verdict = Some(Verdict {
             verdict: VerdictKind::Confirmed,
             schema: None,
@@ -595,7 +638,9 @@ mod tests {
 
         let pkt = assemble_packet(&role, None, "Summarize #9", &[msg]);
         assert!(pkt.system_prompt.contains("args0-record"));
-        assert!(pkt.user_prompt.contains("### #9 [Result / @Referee] — Gate Check"));
+        assert!(pkt
+            .user_prompt
+            .contains("### #9 [Result / @Referee] — Gate Check"));
         assert!(pkt.user_prompt.contains("#### Verdict for #9"));
         assert!(pkt.user_prompt.contains("label shuffle"));
     }
@@ -671,8 +716,12 @@ mod tests {
             Some(&thread_wt),
         );
         assert!(pkt.system_prompt.contains("## Workspace & Git Workflow"));
-        assert!(pkt.system_prompt.contains("shared thread worktree `thread-main`"));
-        assert!(pkt.system_prompt.contains("merges to `main` via the Review Console"));
+        assert!(pkt
+            .system_prompt
+            .contains("shared thread worktree `thread-main`"));
+        assert!(pkt
+            .system_prompt
+            .contains("merges to `main` via the Review Console"));
 
         let role_wt = WorktreeContext {
             slug: "main-runner".into(),
@@ -690,7 +739,9 @@ mod tests {
             0,
             Some(&role_wt),
         );
-        assert!(role_pkt.system_prompt.contains("role-isolated worktree `main-runner`"));
+        assert!(role_pkt
+            .system_prompt
+            .contains("role-isolated worktree `main-runner`"));
         assert!(role_pkt.system_prompt.contains("`develop`"));
 
         let branch_wt = WorktreeContext {
@@ -709,7 +760,9 @@ mod tests {
             0,
             Some(&branch_wt),
         );
-        assert!(branch_pkt.system_prompt.contains("branch `args0/thread-main`"));
+        assert!(branch_pkt
+            .system_prompt
+            .contains("branch `args0/thread-main`"));
 
         let scratch_wt = WorktreeContext {
             slug: "scratch-deadbeef".into(),
@@ -727,7 +780,9 @@ mod tests {
             0,
             Some(&scratch_wt),
         );
-        assert!(scratch_pkt.system_prompt.contains("ephemeral scratch snapshot `scratch-deadbeef` copied from worktree `thread-main`"));
+        assert!(scratch_pkt.system_prompt.contains(
+            "ephemeral scratch snapshot `scratch-deadbeef` copied from worktree `thread-main`"
+        ));
 
         let ws_wt = WorktreeContext {
             slug: "workspace-repo".into(),
@@ -745,7 +800,9 @@ mod tests {
             0,
             Some(&ws_wt),
         );
-        assert!(ws_pkt.system_prompt.contains("separate managed workspace repository `workspace-repo`"));
+        assert!(ws_pkt
+            .system_prompt
+            .contains("separate managed workspace repository `workspace-repo`"));
     }
 
     #[test]
@@ -800,7 +857,103 @@ mod tests {
         assert!(!pkt.system_prompt.contains("kernel_fork"));
         assert!(!pkt.system_prompt.contains("artifact_verify"));
         assert!(pkt.user_prompt.contains("Summary: Missing bounds check"));
-        assert!(pkt.user_prompt.contains("[blocking] (src/lib.rs:42) Check empty slice"));
+        assert!(pkt
+            .user_prompt
+            .contains("[blocking] (src/lib.rs:42) Check empty slice"));
         assert!(pkt.user_prompt.contains("Risks: Panics on empty input"));
+    }
+
+    fn code_review_verdict() -> crate::models::Verdict {
+        use crate::models::{ReviewCheckResult, ReviewFinding, Verdict, VerdictKind};
+        Verdict {
+            verdict: VerdictKind::RequestChanges,
+            schema: Some(VerdictSchema::CodeReview),
+            null_test: String::new(),
+            null_result: String::new(),
+            evidence: String::new(),
+            reasoning: String::new(),
+            summary: "Two races remain".into(),
+            checks_run: vec![
+                ReviewCheckResult {
+                    name: "cargo test".into(),
+                    status: "pass".into(),
+                    detail: "running 109 tests ... ok ".repeat(50),
+                },
+                ReviewCheckResult {
+                    name: "tsc".into(),
+                    status: "fail".into(),
+                    detail: "TS2345 in App.tsx".into(),
+                },
+            ],
+            findings: vec![ReviewFinding {
+                severity: "major".into(),
+                file: Some("web/src/components/ReviewConsole.tsx".into()),
+                line: Some(149),
+                message: "Merge verification can authorize the wrong worktree".into(),
+            }],
+            risks: "Wrong worktree promoted".into(),
+        }
+    }
+
+    #[test]
+    fn reviewer_handoff_is_compact_with_structured_verdict() {
+        let role = test_role();
+        let prose = format!(
+            "{}\n```args0-verdict\n{{\"schema\": \"code-review\"}}\n```",
+            "Lengthy review narration that repeats every finding. ".repeat(200)
+        );
+        let mut verbose = test_message(12, &prose);
+        verbose.role = Some("Reviewer".into());
+        let mut compact = verbose.clone();
+        compact.verdict = Some(code_review_verdict());
+        let mut baseline = verbose.clone();
+        baseline.verdict = None;
+
+        let pkt = assemble_packet(&role, None, "Fix #12", &[compact]);
+        let full = assemble_packet(&role, None, "Fix #12", &[baseline]);
+        let p = &pkt.user_prompt;
+        assert!(p.contains("### #12 [Result / @Reviewer]\n#### Verdict for #12"));
+        assert!(!p.contains("Lengthy review narration"));
+        assert!(!p.contains("args0-verdict"));
+        assert!(p.contains("- Verdict: RequestChanges"));
+        assert!(p.contains("- Summary: Two races remain"));
+        assert!(p.contains(
+            "[major] (web/src/components/ReviewConsole.tsx:149) Merge verification can authorize the wrong worktree"
+        ));
+        assert!(p.contains("- Risks: Wrong worktree promoted"));
+        assert!(p.contains("- Checks run: cargo test [pass]; tsc [fail] (TS2345 in App.tsx)"));
+        assert!(!p.contains("running 109 tests"));
+        assert!(p.contains("call ledger_get(id: 12) if needed"));
+        assert!(pkt.user_prompt.len() * 5 < full.user_prompt.len());
+    }
+
+    #[test]
+    fn handoff_falls_back_to_content_without_structured_verdict() {
+        use crate::models::{Verdict, VerdictKind};
+        let role = test_role();
+
+        let plain = test_message(3, "Plain reviewer prose.");
+        let pkt = assemble_packet(&role, None, "Fix #3", &[plain.clone()]);
+        assert!(pkt.user_prompt.contains("Plain reviewer prose."));
+        assert!(!pkt.user_prompt.contains("ledger_get(id: 3)"));
+
+        let mut empty = plain;
+        empty.verdict = Some(Verdict {
+            verdict: VerdictKind::Approve,
+            schema: None,
+            null_test: String::new(),
+            null_result: String::new(),
+            evidence: String::new(),
+            reasoning: "  ".into(),
+            summary: String::new(),
+            checks_run: Vec::new(),
+            findings: Vec::new(),
+            risks: String::new(),
+        });
+        assert!(!has_structured_verdict(empty.verdict.as_ref().unwrap()));
+        let pkt = assemble_packet(&role, None, "Fix #3", &[empty]);
+        assert!(pkt.user_prompt.contains("Plain reviewer prose."));
+        assert!(pkt.user_prompt.contains("#### Verdict for #3"));
+        assert!(!pkt.user_prompt.contains("ledger_get(id: 3)"));
     }
 }

@@ -506,6 +506,21 @@ body,
   color: var(--accent);
 }
 
+.tool-duration {
+  margin-left: auto;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.tool-log summary .tool-duration {
+  margin-left: 0;
+}
+.tool-duration-live {
+  color: var(--accent);
+}
+
 .perm-box {
   margin: 8px 0;
   padding: 10px;

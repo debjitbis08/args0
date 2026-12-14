@@ -25,6 +25,7 @@ import QueuedMessages from "./components/QueuedMessages";
 import { resolveMessageDisplay } from "./utils/markdown";
 import { emitServerEvent } from "./utils/serverEvents";
 import { conversationOwningWorktree } from "./utils/worktreeOwner";
+import { formatDurationMs, totalToolDurationMs } from "./utils/duration";
 import {
   countPendingByThread,
   describePendingCounts,
@@ -1065,7 +1066,15 @@ export default function App() {
                 );
                 const nextCalls =
                   idx >= 0
-                    ? r.tool_calls.map((t, i) => (i === idx ? tc : t))
+                    ? r.tool_calls.map((t, i) =>
+                        i === idx
+                          ? {
+                              ...tc,
+                              started_at_ms:
+                                t.started_at_ms ?? tc.started_at_ms,
+                            }
+                          : t
+                      )
                     : [...r.tool_calls, tc];
                 return { ...r, tool_calls: nextCalls };
               })
@@ -1100,6 +1109,12 @@ export default function App() {
                             data.output !== undefined && data.output !== null
                               ? data.output
                               : t.output,
+                          started_at_ms:
+                            t.started_at_ms ?? data.started_at_ms ?? null,
+                          finished_at_ms:
+                            data.finished_at_ms ?? t.finished_at_ms ?? null,
+                          duration_ms:
+                            data.duration_ms ?? t.duration_ms ?? null,
                         }
                       : t
                   )
@@ -1110,6 +1125,9 @@ export default function App() {
                       title: data.title ?? "tool",
                       status: data.status ?? "in_progress",
                       output: data.output,
+                      started_at_ms: data.started_at_ms ?? null,
+                      finished_at_ms: data.finished_at_ms ?? null,
+                      duration_ms: data.duration_ms ?? null,
                     },
                   ];
               return { ...r, tool_calls: nextCalls };
@@ -2684,6 +2702,7 @@ export default function App() {
                     const hasError =
                       Boolean(m.meta?.error) || stopReason === "error";
                     const toolCalls = messageToolCalls(m);
+                    const toolTotalMs = totalToolDurationMs(toolCalls);
                     const diffFiles = messageDiffFiles(m);
                     const adds = messageMetaNum(m, "diff_additions");
                     const dels = messageMetaNum(m, "diff_deletions");
@@ -2820,6 +2839,12 @@ export default function App() {
                             <summary>
                               {toolCalls.length} tool call
                               {toolCalls.length === 1 ? "" : "s"}
+                              <Show when={toolTotalMs !== null}>
+                                <span class="tool-duration">
+                                  {" · "}
+                                  {formatDurationMs(toolTotalMs ?? 0)}
+                                </span>
+                              </Show>
                             </summary>
                             <div class="tool-list">
                               <For each={toolCalls}>
@@ -2831,6 +2856,13 @@ export default function App() {
                                       {tc.status}
                                     </span>
                                     <span class="tool-title">{tc.title}</span>
+                                    <Show
+                                      when={typeof tc.duration_ms === "number"}
+                                    >
+                                      <span class="tool-duration">
+                                        {formatDurationMs(tc.duration_ms ?? 0)}
+                                      </span>
+                                    </Show>
                                   </div>
                                 )}
                               </For>

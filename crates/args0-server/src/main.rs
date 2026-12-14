@@ -4480,7 +4480,7 @@ for raw in sys.stdin:
             })["result"]
             assert not res.get("isError"), res
             child = json.loads(res["content"][0]["text"])
-            assert "REVIEW_OK" in child["content"], child
+            assert "Cold review clean" in child["content"], child
             out = f"Chain finished: {child['content']}"
         else:
             # Token cap check: first child succeeds and spends >20 tokens, second must fail cap
@@ -4581,7 +4581,11 @@ for raw in sys.stdin:
             assert not rev.get("isError"), rev
             rev_json = json.loads(rev["content"][0]["text"])
             assert rev_json["cold_reviewer_enforced"] is True
-            out = f"Runner delegated cold review: {rev_json['content']}"
+            # Structured verdicts replace the duplicated reviewer prose.
+            assert "REVIEW_OK" not in rev_json["content"], rev_json
+            assert "see structured verdict" in rev_json["content"], rev_json
+            assert rev_json["verdict"]["summary"] == "Cold review clean", rev_json
+            out = f"Runner delegated cold review: {rev_json['verdict']['summary']}"
         else:
             out = f"Executed prompt: {prompt_str}"
 
@@ -4898,7 +4902,7 @@ for raw in sys.stdin:
         )
         .await
         .unwrap();
-        assert!(msg_chain.content.contains("REVIEW_OK"));
+        assert!(msg_chain.content.contains("Cold review clean"));
 
         let msgs_after = state.store.list_messages(Some("main"), 50).unwrap();
         let cold_ref_msg = msgs_after

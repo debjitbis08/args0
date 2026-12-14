@@ -1,4 +1,11 @@
-import { createMemo, For, Show } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  onCleanup,
+  Show,
+} from "solid-js";
 import type {
   ActiveRunView,
   DelegationProposalPatch,
@@ -7,11 +14,17 @@ import type {
   PendingQuestionView,
   Role,
   RunnerNodeView,
+  ToolCallState,
 } from "../types";
 import {
   extractQuestionBlocksFromText,
   stripProtocolBlocks,
 } from "../utils/markdown";
+import {
+  formatDurationMs,
+  isTerminalToolStatus,
+  toolCallElapsedMs,
+} from "../utils/duration";
 import DelegationCard from "./DelegationCard";
 import MarkdownView from "./MarkdownView";
 import QuestionCard from "./QuestionCard";
@@ -52,6 +65,21 @@ export default function RunCard(props: {
       return String(val);
     }
   };
+
+  const isToolRunning = (tc: ToolCallState) =>
+    tc.finished_at_ms == null && !isTerminalToolStatus(tc.status);
+
+  // Live elapsed timer: tick only while some tool call is still running.
+  const [now, setNow] = createSignal(Date.now());
+  const hasRunningTool = createMemo(() =>
+    props.run.tool_calls.some(isToolRunning)
+  );
+  createEffect(() => {
+    if (!hasRunningTool()) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 250);
+    onCleanup(() => clearInterval(timer));
+  });
 
   const cleanedText = createMemo(() => {
     const hasQuestions =
@@ -149,6 +177,14 @@ export default function RunCard(props: {
                   <span class="tool-title">{tc.title}</span>
                   <Show when={tc.kind}>
                     <span class="pill muted">{tc.kind}</span>
+                  </Show>
+                  <Show when={toolCallElapsedMs(tc, now()) !== null}>
+                    <span
+                      class="tool-duration"
+                      classList={{ "tool-duration-live": isToolRunning(tc) }}
+                    >
+                      {formatDurationMs(toolCallElapsedMs(tc, now()) ?? 0)}
+                    </span>
                   </Show>
                 </summary>
                 <Show when={tc.input !== null && tc.input !== undefined}>

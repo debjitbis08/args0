@@ -183,6 +183,11 @@ export interface ToolCallState {
   status: string;
   input?: unknown;
   output?: unknown;
+  /** Unix epoch ms when the server first observed the call. */
+  started_at_ms?: number | null;
+  /** Unix epoch ms when the call reached a terminal status. */
+  finished_at_ms?: number | null;
+  duration_ms?: number | null;
 }
 
 export type VerdictKind =

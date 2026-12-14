@@ -6,6 +6,7 @@ use anyhow::{bail, Result};
 use args0_core::config::ProjectConfig;
 use args0_core::interaction::{DelegationProposal, DelegationProvenance};
 use args0_core::models::{DelegationPolicy, Message, MessageKind, Role, RoleClass, SessionMode};
+use args0_core::packet::has_structured_verdict;
 use args0_core::parser::parse_tokens;
 use chrono::Utc;
 use serde::Deserialize;
@@ -15,6 +16,8 @@ use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 const MAX_AWAIT_RESULT_CHARS: usize = 12_000;
+const STRUCTURED_VERDICT_CONTENT_POINTER: &str =
+    "(omitted — see structured verdict; call ledger_get for full prose)";
 
 struct PendingDelegationCleanup {
     state: AppState,
@@ -582,7 +585,12 @@ pub async fn execute_validated_delegation(
             }
         }
 
-        let content_bounded = truncate_utf8(&msg.content, MAX_AWAIT_RESULT_CHARS);
+        // A structured verdict already carries the findings; avoid duplicating prose.
+        let content_bounded = if msg.verdict.as_ref().is_some_and(has_structured_verdict) {
+            STRUCTURED_VERDICT_CONTENT_POINTER.to_string()
+        } else {
+            truncate_utf8(&msg.content, MAX_AWAIT_RESULT_CHARS)
+        };
         return Ok(json!({
             "status": "completed",
             "target_role": validated.target_role.name,

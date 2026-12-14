@@ -16,7 +16,8 @@ use args0_core::interaction::{
     QuestionPrompt, QuestionResponse,
 };
 use args0_core::models::{
-    GitPolicy, Message, MessageKind, Role, RoleClass, SessionMode, TokenUsage, Turn, WorktreeScope,
+    GitPolicy, Message, MessageKind, Role, RoleClass, SessionMode, TokenUsage, Turn, VerdictSchema,
+    WorktreeScope,
 };
 use args0_core::optimizer::{OptimizationPipeline, OptimizationReport};
 use args0_core::packet::{
@@ -1855,7 +1856,7 @@ async fn assemble_and_optimize_packet(
 ) -> anyhow::Result<(ContextPacket, OptimizationReport)> {
     let ref_msgs = state.store.get_messages_by_ids(refs).unwrap_or_default();
     let mut ref_diffs = HashMap::new();
-    for m in &ref_msgs {
+    for m in ref_msgs.iter().filter(|m| should_inline_ref_diff(m)) {
         if let Some(hash) = &m.diff_blob {
             if let Ok(bytes) = state.blobs.get(hash) {
                 ref_diffs.insert(m.id, String::from_utf8_lossy(&bytes).into_owned());
@@ -2017,7 +2018,9 @@ fn finalize_turn_output(
     let mut child_message_ids: Vec<i64> = Vec::new();
     if let Some(fs) = finished_state {
         if !fs.view.tool_calls.is_empty() {
-            if let Ok(tcs) = serde_json::to_value(&fs.view.tool_calls) {
+            let mut tool_calls = fs.view.tool_calls.clone();
+            close_out_tool_calls(&mut tool_calls, now_ms());
+            if let Ok(tcs) = serde_json::to_value(&tool_calls) {
                 meta.insert("tool_calls".into(), tcs);
             }
         }
@@ -2594,22 +2597,18 @@ fn handle_acp_event(state: &AppState, run_id: &str, evt: AcpEvent) {
                 status,
                 input,
                 output: Value::Null,
+                started_at_ms: None,
+                finished_at_ms: None,
+                duration_ms: None,
             };
-            {
+            let now = now_ms();
+            let tc = {
                 let mut runs = state.active_runs.lock().unwrap();
-                if let Some(run) = runs.get_mut(run_id) {
-                    if let Some(existing) = run
-                        .view
-                        .tool_calls
-                        .iter_mut()
-                        .find(|t| !tc.tool_call_id.is_empty() && t.tool_call_id == tc.tool_call_id)
-                    {
-                        *existing = tc.clone();
-                    } else {
-                        run.view.tool_calls.push(tc.clone());
-                    }
+                match runs.get_mut(run_id) {
+                    Some(run) => upsert_tool_call(&mut run.view.tool_calls, tc, now),
+                    None => stamp_new_tool_call(tc, now),
                 }
-            }
+            };
             state.broadcast_json(&serde_json::json!({
                 "type": "run_tool_call",
                 "run_id": run_id,
@@ -2622,36 +2621,23 @@ fn handle_acp_event(state: &AppState, run_id: &str, evt: AcpEvent) {
             title,
             output,
         } => {
-            {
+            let now = now_ms();
+            let snapshot = {
                 let mut runs = state.active_runs.lock().unwrap();
-                if let Some(run) = runs.get_mut(run_id) {
-                    if let Some(existing) = run
-                        .view
-                        .tool_calls
-                        .iter_mut()
-                        .find(|t| !tool_call_id.is_empty() && t.tool_call_id == tool_call_id)
-                    {
-                        if let Some(ref s) = status {
-                            existing.status = s.clone();
-                        }
-                        if let Some(ref t) = title {
-                            existing.title = t.clone();
-                        }
-                        if !output.is_null() {
-                            existing.output = output.clone();
-                        }
-                    } else {
-                        run.view.tool_calls.push(ToolCallState {
-                            tool_call_id: tool_call_id.clone(),
-                            title: title.clone().unwrap_or_else(|| "tool".into()),
-                            kind: None,
-                            status: status.clone().unwrap_or_else(|| "in_progress".into()),
-                            input: Value::Null,
-                            output: output.clone(),
-                        });
-                    }
-                }
-            }
+                runs.get_mut(run_id).map(|run| {
+                    apply_tool_call_update(
+                        &mut run.view.tool_calls,
+                        &tool_call_id,
+                        status.as_deref(),
+                        title.as_deref(),
+                        &output,
+                        now,
+                    )
+                })
+            };
+            let (started_at_ms, finished_at_ms, duration_ms) = snapshot
+                .map(|t| (t.started_at_ms, t.finished_at_ms, t.duration_ms))
+                .unwrap_or_default();
             state.broadcast_json(&serde_json::json!({
                 "type": "run_tool_update",
                 "run_id": run_id,
@@ -2659,6 +2645,9 @@ fn handle_acp_event(state: &AppState, run_id: &str, evt: AcpEvent) {
                 "status": status,
                 "title": title,
                 "output": output,
+                "started_at_ms": started_at_ms,
+                "finished_at_ms": finished_at_ms,
+                "duration_ms": duration_ms,
             }));
         }
         AcpEvent::Usage { usage } => {
@@ -2850,6 +2839,135 @@ fn remove_active_run(state: &AppState, run_id: &str) -> Option<ActiveRunState> {
         handle_released_claim(state, r);
     }
     removed
+}
+
+/// Reviewer scratch diffs (code-review verdicts / cold-reviewer turns) are never
+/// injected into downstream prompts; the structured verdict carries the findings.
+fn should_inline_ref_diff(m: &Message) -> bool {
+    let code_review = m
+        .verdict
+        .as_ref()
+        .is_some_and(|v| v.effective_schema() == VerdictSchema::CodeReview);
+    let cold_reviewer = m.meta.get("cold_reviewer_enforced") == Some(&Value::Bool(true));
+    !code_review && !cold_reviewer
+}
+
+fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+fn is_terminal_tool_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed" | "failed" | "cancelled" | "error" | "denied"
+    )
+}
+
+/// Marks a tool call finished at `now` (no-op when already finished).
+fn finish_tool_call(tc: &mut ToolCallState, now: i64) {
+    if tc.finished_at_ms.is_some() {
+        return;
+    }
+    let started = *tc.started_at_ms.get_or_insert(now);
+    tc.finished_at_ms = Some(now);
+    tc.duration_ms = Some(now.saturating_sub(started).max(0) as u64);
+}
+
+fn stamp_new_tool_call(mut tc: ToolCallState, now: i64) -> ToolCallState {
+    tc.started_at_ms = Some(now);
+    tc.finished_at_ms = None;
+    tc.duration_ms = None;
+    if is_terminal_tool_status(&tc.status) {
+        finish_tool_call(&mut tc, now);
+    }
+    tc
+}
+
+/// Inserts or replaces a tool call (keyed by id), preserving the original start time.
+/// Returns the stored state.
+fn upsert_tool_call(calls: &mut Vec<ToolCallState>, tc: ToolCallState, now: i64) -> ToolCallState {
+    let existing = calls
+        .iter_mut()
+        .find(|t| !tc.tool_call_id.is_empty() && t.tool_call_id == tc.tool_call_id);
+    match existing {
+        Some(existing) => {
+            let prev_started = existing.started_at_ms;
+            let prev_finish = (existing.finished_at_ms, existing.duration_ms);
+            *existing = tc;
+            existing.started_at_ms = Some(prev_started.unwrap_or(now));
+            if is_terminal_tool_status(&existing.status) {
+                (existing.finished_at_ms, existing.duration_ms) = prev_finish;
+                finish_tool_call(existing, now);
+            } else {
+                existing.finished_at_ms = None;
+                existing.duration_ms = None;
+            }
+            existing.clone()
+        }
+        None => {
+            let tc = stamp_new_tool_call(tc, now);
+            calls.push(tc.clone());
+            tc
+        }
+    }
+}
+
+/// Applies an ACP `tool_call_update`, creating a placeholder entry when the id is unknown.
+/// Returns the stored state.
+fn apply_tool_call_update(
+    calls: &mut Vec<ToolCallState>,
+    tool_call_id: &str,
+    status: Option<&str>,
+    title: Option<&str>,
+    output: &Value,
+    now: i64,
+) -> ToolCallState {
+    let existing = calls
+        .iter_mut()
+        .find(|t| !tool_call_id.is_empty() && t.tool_call_id == tool_call_id);
+    match existing {
+        Some(existing) => {
+            if let Some(s) = status {
+                existing.status = s.to_string();
+            }
+            if let Some(t) = title {
+                existing.title = t.to_string();
+            }
+            if !output.is_null() {
+                existing.output = output.clone();
+            }
+            existing.started_at_ms.get_or_insert(now);
+            if is_terminal_tool_status(&existing.status) {
+                finish_tool_call(existing, now);
+            }
+            existing.clone()
+        }
+        None => {
+            let tc = stamp_new_tool_call(
+                ToolCallState {
+                    tool_call_id: tool_call_id.to_string(),
+                    title: title.unwrap_or("tool").to_string(),
+                    kind: None,
+                    status: status.unwrap_or("in_progress").to_string(),
+                    input: Value::Null,
+                    output: output.clone(),
+                    started_at_ms: None,
+                    finished_at_ms: None,
+                    duration_ms: None,
+                },
+                now,
+            );
+            calls.push(tc.clone());
+            tc
+        }
+    }
+}
+
+/// Closes out any still-open tool calls so persisted durations are complete.
+fn close_out_tool_calls(calls: &mut [ToolCallState], now: i64) {
+    for tc in calls.iter_mut().filter(|t| t.finished_at_ms.is_none()) {
+        finish_tool_call(tc, now);
+    }
 }
 
 fn extract_diff_blob(
@@ -3105,4 +3223,148 @@ pub(crate) fn load_project_memory(
         end -= 1;
     }
     Some(combined[..end].to_string())
+}
+
+#[cfg(test)]
+mod tool_timing_tests {
+    use super::*;
+
+    fn tc(id: &str, status: &str) -> ToolCallState {
+        ToolCallState {
+            tool_call_id: id.into(),
+            title: "Read".into(),
+            kind: Some("read".into()),
+            status: status.into(),
+            input: Value::Null,
+            output: Value::Null,
+            started_at_ms: None,
+            finished_at_ms: None,
+            duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn terminal_status_matching_is_case_insensitive() {
+        for s in ["completed", "FAILED", " Cancelled ", "error", "denied"] {
+            assert!(is_terminal_tool_status(s), "{s}");
+        }
+        for s in ["pending", "in_progress", ""] {
+            assert!(!is_terminal_tool_status(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn tool_call_resend_preserves_started_at() {
+        let mut calls = Vec::new();
+        let first = upsert_tool_call(&mut calls, tc("a", "pending"), 1_000);
+        assert_eq!(first.started_at_ms, Some(1_000));
+        assert_eq!(first.finished_at_ms, None);
+
+        let again = upsert_tool_call(&mut calls, tc("a", "in_progress"), 1_500);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(again.started_at_ms, Some(1_000));
+        assert_eq!(again.duration_ms, None);
+
+        let done = upsert_tool_call(&mut calls, tc("a", "completed"), 2_250);
+        assert_eq!(done.started_at_ms, Some(1_000));
+        assert_eq!(done.finished_at_ms, Some(2_250));
+        assert_eq!(done.duration_ms, Some(1_250));
+
+        // A later duplicate terminal event does not move the finish time.
+        let dup = upsert_tool_call(&mut calls, tc("a", "completed"), 9_000);
+        assert_eq!(dup.finished_at_ms, Some(2_250));
+        assert_eq!(dup.duration_ms, Some(1_250));
+
+        let instant = upsert_tool_call(&mut calls, tc("b", "completed"), 3_000);
+        assert_eq!(instant.started_at_ms, Some(3_000));
+        assert_eq!(instant.duration_ms, Some(0));
+    }
+
+    #[test]
+    fn tool_call_update_computes_duration_on_terminal_transition() {
+        let mut calls = Vec::new();
+        upsert_tool_call(&mut calls, tc("a", "pending"), 10_000);
+
+        let status = Some("in_progress");
+        let mid = apply_tool_call_update(&mut calls, "a", status, None, &Value::Null, 10_400);
+        assert_eq!(mid.started_at_ms, Some(10_000));
+        assert_eq!(mid.finished_at_ms, None);
+
+        let out = serde_json::json!("ok");
+        let done = apply_tool_call_update(
+            &mut calls,
+            "a",
+            Some("Completed"),
+            Some("Read file"),
+            &out,
+            13_200,
+        );
+        assert_eq!(done.finished_at_ms, Some(13_200));
+        assert_eq!(done.duration_ms, Some(3_200));
+        assert_eq!(done.title, "Read file");
+        assert_eq!(done.output, out);
+
+        // Unknown id: placeholder entry gets a start time.
+        let ph = apply_tool_call_update(&mut calls, "z", None, None, &Value::Null, 20_000);
+        assert_eq!(ph.started_at_ms, Some(20_000));
+        assert_eq!(ph.status, "in_progress");
+        assert_eq!(calls.len(), 2);
+
+        // Legacy entry without a start time gets one on update.
+        let mut legacy = vec![tc("old", "in_progress")];
+        let s = apply_tool_call_update(&mut legacy, "old", None, None, &Value::Null, 5);
+        assert_eq!(s.started_at_ms, Some(5));
+    }
+
+    #[test]
+    fn finalization_closes_out_open_tool_calls() {
+        let mut calls = Vec::new();
+        upsert_tool_call(&mut calls, tc("open", "in_progress"), 1_000);
+        upsert_tool_call(&mut calls, tc("done", "pending"), 1_000);
+        apply_tool_call_update(&mut calls, "done", Some("completed"), None, &Value::Null, 1_200);
+
+        close_out_tool_calls(&mut calls, 4_000);
+        assert_eq!(calls[0].finished_at_ms, Some(4_000));
+        assert_eq!(calls[0].duration_ms, Some(3_000));
+        assert_eq!(calls[1].finished_at_ms, Some(1_200));
+        assert_eq!(calls[1].duration_ms, Some(200));
+
+        // Persisted messages from before this change still deserialize.
+        let legacy: ToolCallState = serde_json::from_value(serde_json::json!({
+            "tool_call_id": "x", "title": "t", "kind": null, "status": "completed",
+            "input": null, "output": null
+        }))
+        .unwrap();
+        assert_eq!(legacy.started_at_ms, None);
+        assert_eq!(legacy.duration_ms, None);
+    }
+
+    #[test]
+    fn reviewer_scratch_diffs_are_not_inlined() {
+        use args0_core::models::{Verdict, VerdictKind};
+        let mut m: Message = serde_json::from_value(serde_json::json!({
+            "id": 1, "conversation_id": "c", "kind": "result", "role": "Coder",
+            "content": "done", "diff_blob": "abc", "created_at": 0
+        }))
+        .unwrap();
+        assert!(should_inline_ref_diff(&m));
+
+        let mut cold = m.clone();
+        cold.meta.insert("cold_reviewer_enforced".into(), Value::Bool(true));
+        assert!(!should_inline_ref_diff(&cold));
+
+        m.verdict = Some(Verdict {
+            verdict: VerdictKind::Approve,
+            schema: None,
+            null_test: String::new(),
+            null_result: String::new(),
+            evidence: String::new(),
+            reasoning: String::new(),
+            summary: String::new(),
+            checks_run: Vec::new(),
+            findings: Vec::new(),
+            risks: String::new(),
+        });
+        assert!(!should_inline_ref_diff(&m));
+    }
 }

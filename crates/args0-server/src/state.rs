@@ -35,6 +35,14 @@ pub struct ToolCallState {
     pub status: String,
     pub input: Value,
     pub output: Value,
+    /// Unix epoch ms when the tool call was first observed.
+    #[serde(default)]
+    pub started_at_ms: Option<i64>,
+    /// Unix epoch ms when the tool call reached a terminal status.
+    #[serde(default)]
+    pub finished_at_ms: Option<i64>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
 }
 
 fn default_local_node() -> String {
