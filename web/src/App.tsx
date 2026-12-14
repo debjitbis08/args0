@@ -37,6 +37,7 @@ import {
   type LiveDiffKind,
 } from "./utils/inspectorSelection";
 import { formatDurationMs, totalToolDurationMs } from "./utils/duration";
+import { formatDocumentTitle } from "./utils/documentTitle";
 import {
   countPendingByThread,
   describePendingCounts,
@@ -514,6 +515,15 @@ export default function App() {
   const activeConversation = createMemo(
     () => conversations().find((c) => c.id === activeConversationId()) ?? null
   );
+
+  createEffect(() => {
+    if (typeof document === "undefined") return;
+    document.title = formatDocumentTitle({
+      project: project(),
+      tab: tab(),
+      threadTitle: activeConversation()?.title,
+    });
+  });
 
   const activeThreadWorktree = createMemo(() => {
     const slug = `thread-${activeConversationId()}`;
