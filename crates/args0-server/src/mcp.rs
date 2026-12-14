@@ -8,7 +8,7 @@ use args0_core::interaction::{
     delegation_proposal_from_object, extract_questions_from_json_value,
     format_question_response_summary, DelegationProvenance, QuestionResponse,
 };
-use args0_core::models::{McpTransport, MessageKind, Role};
+use args0_core::models::{GitPolicy, McpTransport, MessageKind, Role};
 use args0_core::parser::parse_tokens;
 use args0_store::artifacts::LinkMode;
 use args0_store::db::SearchFilter;
@@ -41,6 +41,8 @@ pub struct McpTurnContext {
     pub target_node: String,
     pub provenance: DelegationProvenance,
     pub cancel_rx: watch::Receiver<bool>,
+    /// Effective git policy of the turn's worktree (gates `git_commit`).
+    pub git_policy: GitPolicy,
 }
 
 pub type RemoteMcpProxy = Arc<
@@ -522,6 +524,7 @@ pub fn is_tool_allowed_for_role(
         // Availability additionally depends on hub `[[services]]` config.
         "service_status" | "service_logs" => true,
         "delegate_to_role" => role.can_delegate,
+        "git_commit" => role.may_git_commit(),
         _ => false,
     }
 }
@@ -694,6 +697,9 @@ pub fn list_tools_for_role(
                 "required": ["name_or_root", "dest"]
             }
         }));
+    }
+    if role.may_git_commit() {
+        tools.push(git_commit_tool_spec());
     }
     tools.push(json!({
         "name": "check_user_messages",
@@ -886,6 +892,101 @@ fn compact_checks_view(view: &crate::checks::WorktreeChecksView) -> Value {
         "checks": checks,
         "summary": view.summary,
     })
+}
+
+fn git_commit_tool_spec() -> Value {
+    json!({
+        "name": "git_commit",
+        "description": "Commit this turn's worktree changes on the worktree branch (`args0/<slug>` when detached). Only paths permitted by the project's allowed/ignore path policy are staged. Never commits to the target branch (e.g. `main`) and never pushes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "message": { "type": "string", "description": "Commit message (required, non-empty)." },
+                "paths": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional relative file paths to stage and commit. Omit or leave empty to commit all allowed modified/untracked files."
+                }
+            },
+            "required": ["message"]
+        }
+    })
+}
+
+/// Guarded agent commit for the MCP `git_commit` tool (see [`git_commit_tool_spec`]).
+pub(crate) async fn execute_git_commit(
+    state: &AppState,
+    turn: &McpTurnContext,
+    args: &Value,
+) -> std::result::Result<Value, String> {
+    if turn.git_policy == GitPolicy::Scratch {
+        return Err(
+            "git_commit refused: this turn runs in an ephemeral scratch worktree; commits are not allowed"
+                .into(),
+        );
+    }
+    if turn.target_node != "local" {
+        return Err(format!(
+            "git_commit is only supported on local hub worktrees (this turn runs on node `{}`)",
+            turn.target_node
+        ));
+    }
+    let message = args
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if message.is_empty() {
+        return Err("git_commit requires a non-empty `message`".into());
+    }
+    let paths: Vec<String> = match args.get("paths") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(|p| p.trim().to_string())
+                    .ok_or_else(|| "`paths` must be an array of strings".to_string())
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .collect(),
+        Some(_) => return Err("`paths` must be an array of strings".into()),
+    };
+
+    state
+        .worktrees
+        .ensure_agent_commit_target(&turn.worktree_slug)
+        .await
+        .map_err(|e| e.to_string())?;
+    let cfg = state.config_snapshot();
+    let committed = state
+        .worktrees
+        .commit_worktree(
+            &turn.worktree_slug,
+            message,
+            &paths,
+            None,
+            &cfg.allowed_paths,
+            &cfg.ignore_paths,
+            false,
+        )
+        .await
+        .map_err(|e| format!("git_commit failed: {e}"))?;
+
+    let result = json!({
+        "worktree": committed.worktree,
+        "branch": committed.branch,
+        "commit_sha": committed.commit_sha,
+        "commit_short": committed.commit_short,
+        "files": committed.files,
+    });
+    if let Some(run) = state.active_runs.lock().unwrap().get_mut(&turn.run_id) {
+        run.git_commits.push(result.clone());
+    }
+    crate::api::record_worktree_commit(state, &turn.worktree_slug, &committed, Vec::new());
+    Ok(result)
 }
 
 pub fn execute_hub_tool<'a>(
@@ -1526,6 +1627,7 @@ pub fn execute_hub_tool<'a>(
         }
         // Messages are claimed by the caller (`claim_mid_turn_messages`, shared by every
         // delivery path) and replace this empty result when there are any.
+        "git_commit" => execute_git_commit(state, turn, &args).await,
         "check_user_messages" => Ok(json!({ "messages": [], "note": "No new user messages." })),
         "ask_user" => {
             if !args.is_object() {

@@ -93,6 +93,8 @@ pub struct ActiveRunState {
     pub delegations: Vec<Value>,
     pub child_message_ids: Vec<i64>,
     pub before_tree: Option<String>,
+    /// Commits made during this turn via the MCP `git_commit` tool.
+    pub git_commits: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

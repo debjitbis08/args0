@@ -1286,6 +1286,53 @@ impl WorktreeManager {
         })
     }
 
+    /// Branches agents must never commit to through the MCP `git_commit` tool: the target
+    /// repository's checked-out branch, its `origin/HEAD` default branch, and `main`/`master`.
+    pub async fn protected_branches(&self) -> Vec<String> {
+        let mut out = vec!["main".to_string(), "master".to_string()];
+        if let Some(b) = git_branch_in(&self.repo_root).await {
+            if b != "HEAD" && !out.contains(&b) {
+                out.push(b);
+            }
+        }
+        let origin_head = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo_root)
+            .args(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+            .output()
+            .await;
+        if let Ok(o) = origin_head {
+            if o.status.success() {
+                let full = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if let Some(b) = full.strip_prefix("origin/").filter(|b| !b.is_empty()) {
+                    if !out.iter().any(|p| p == b) {
+                        out.push(b.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Refuses agent commits when worktree `slug` is checked out on a protected branch.
+    /// Returns its current branch (`HEAD` when detached; `commit_worktree` then creates
+    /// `args0/<slug>`).
+    pub async fn ensure_agent_commit_target(&self, slug: &str) -> Result<String> {
+        let wt_path = self.resolve_worktree_path(slug)?;
+        if !wt_path.join(".git").exists() {
+            bail!("worktree `{slug}` is not a git repository");
+        }
+        let branch = git_branch_in(&wt_path)
+            .await
+            .with_context(|| format!("failed reading branch of worktree `{slug}`"))?;
+        if branch != "HEAD" && self.protected_branches().await.contains(&branch) {
+            bail!(
+                "refusing to commit: worktree `{slug}` is on protected target branch `{branch}`; agents may only commit to worktree branches such as `args0/{slug}`"
+            );
+        }
+        Ok(branch)
+    }
+
     pub async fn worktree_status(
         &self,
         slug: &str,

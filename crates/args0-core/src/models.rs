@@ -250,6 +250,13 @@ pub struct Role {
 }
 
 impl Role {
+    /// Whether the role may use the guarded MCP `git_commit` tool. Reviewers and
+    /// scratch-policy roles never commit; the hub additionally checks the turn's
+    /// effective policy and refuses protected branches.
+    pub fn may_git_commit(&self) -> bool {
+        self.role_class != RoleClass::Reviewer && self.git_policy != GitPolicy::Scratch
+    }
+
     pub fn effective_worktree_scope(&self, project_default: WorktreeScope) -> WorktreeScope {
         self.worktree_scope.unwrap_or(project_default)
     }

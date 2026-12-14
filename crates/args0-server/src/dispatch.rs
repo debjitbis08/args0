@@ -960,6 +960,7 @@ pub fn run_role_dispatch_with_provenance(
             delegations: Vec::new(),
             child_message_ids: Vec::new(),
             before_tree: before_tree.clone(),
+            git_commits: Vec::new(),
         },
     );
     state.broadcast_json(&serde_json::json!({
@@ -1076,6 +1077,7 @@ pub fn run_role_dispatch_with_provenance(
                     target_node: "local".into(),
                     provenance: effective_provenance.clone(),
                     cancel_rx: cancel_rx_mcp.clone(),
+                    git_policy: role.git_policy.clone(),
                 },
             );
         }
@@ -1635,6 +1637,7 @@ async fn run_remote_dispatch(
             delegations: Vec::new(),
             child_message_ids: Vec::new(),
             before_tree: None,
+            git_commits: Vec::new(),
         },
     );
     state.broadcast_json(&serde_json::json!({
@@ -1732,6 +1735,7 @@ async fn run_remote_dispatch(
                 target_node: node,
                 provenance: prov,
                 cancel_rx: crx,
+                git_policy: role.git_policy.clone(),
             };
             let res = crate::mcp::execute_hub_tool(
                 &s,
@@ -2024,6 +2028,7 @@ fn finalize_turn_output(
                 meta.insert("tool_calls".into(), tcs);
             }
         }
+        insert_git_commit_meta(&mut meta, &fs.git_commits);
         if !fs.qa_interactions.is_empty() {
             if let Ok(qas) = serde_json::to_value(&fs.qa_interactions) {
                 meta.insert("qa_interactions".into(), qas);
@@ -2852,6 +2857,24 @@ fn should_inline_ref_diff(m: &Message) -> bool {
     !code_review && !cold_reviewer
 }
 
+/// Persists commits made via MCP `git_commit` into turn meta: the full list plus the
+/// latest commit's `committed_sha` / `committed_short` / `committed_branch`.
+fn insert_git_commit_meta(meta: &mut HashMap<String, Value>, commits: &[Value]) {
+    let Some(last) = commits.last() else {
+        return;
+    };
+    meta.insert("git_commits".into(), Value::Array(commits.to_vec()));
+    for (meta_key, commit_key) in [
+        ("committed_sha", "commit_sha"),
+        ("committed_short", "commit_short"),
+        ("committed_branch", "branch"),
+    ] {
+        if let Some(v) = last.get(commit_key).filter(|v| v.is_string()) {
+            meta.insert(meta_key.into(), v.clone());
+        }
+    }
+}
+
 fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
@@ -3337,6 +3360,21 @@ mod tool_timing_tests {
         .unwrap();
         assert_eq!(legacy.started_at_ms, None);
         assert_eq!(legacy.duration_ms, None);
+    }
+
+    #[test]
+    fn git_commit_meta_records_all_commits_and_latest_sha() {
+        let mut meta = HashMap::new();
+        insert_git_commit_meta(&mut meta, &[]);
+        assert!(meta.is_empty());
+
+        let c1 = serde_json::json!({"branch": "args0/t", "commit_sha": "aaa", "commit_short": "a"});
+        let c2 = serde_json::json!({"branch": "args0/t", "commit_sha": "bbb", "commit_short": "b"});
+        insert_git_commit_meta(&mut meta, &[c1.clone(), c2.clone()]);
+        assert_eq!(meta["git_commits"], serde_json::json!([c1, c2]));
+        assert_eq!(meta["committed_sha"], "bbb");
+        assert_eq!(meta["committed_short"], "b");
+        assert_eq!(meta["committed_branch"], "args0/t");
     }
 
     #[test]

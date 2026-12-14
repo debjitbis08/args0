@@ -2597,40 +2597,24 @@ async fn get_worktree_file_diff(
     }
 }
 
-async fn commit_worktree_api(
-    State(state): State<AppState>,
-    Path(slug): Path<String>,
-    Json(req): Json<CommitWorktreeRequest>,
-) -> impl IntoResponse {
-    let cfg = state.config_snapshot();
-    let res = state
-        .worktrees
-        .commit_worktree(
-            &slug,
-            &req.message,
-            &req.files,
-            req.branch.as_deref(),
-            &cfg.allowed_paths,
-            &cfg.ignore_paths,
-            req.allow_outside_allowed,
-        )
-        .await;
-
-    let committed = match res {
-        Ok(c) => c,
-        Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
-    };
-
-    let source_ids = if req.source_message_ids.is_empty() {
+/// Stamps `committed_*` meta onto the worktree's diff messages (or `source_ids` when given)
+/// and broadcasts `message_updated` / `worktrees_updated` so the Review Console refreshes.
+pub(crate) fn record_worktree_commit(
+    state: &AppState,
+    slug: &str,
+    committed: &CommitResult,
+    source_ids: Vec<i64>,
+) {
+    let source_ids = if source_ids.is_empty() {
         state
             .store
-            .list_diff_messages_for_worktree(&slug, 50)
+            .list_diff_messages_for_worktree(slug, 50)
             .unwrap_or_default()
             .into_iter()
             .map(|m| m.id)
             .collect()
     } else {
-        req.source_message_ids
+        source_ids
     };
 
     let mut patch = HashMap::new();
@@ -2658,6 +2642,33 @@ async fn commit_worktree_api(
     state.broadcast_json(&serde_json::json!({
         "type": "worktrees_updated",
     }));
+}
+
+async fn commit_worktree_api(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Json(req): Json<CommitWorktreeRequest>,
+) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let res = state
+        .worktrees
+        .commit_worktree(
+            &slug,
+            &req.message,
+            &req.files,
+            req.branch.as_deref(),
+            &cfg.allowed_paths,
+            &cfg.ignore_paths,
+            req.allow_outside_allowed,
+        )
+        .await;
+
+    let committed = match res {
+        Ok(c) => c,
+        Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    };
+
+    record_worktree_commit(&state, &slug, &committed, req.source_message_ids);
 
     Json::<CommitResult>(committed).into_response()
 }

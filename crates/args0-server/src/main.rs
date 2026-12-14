@@ -7102,6 +7102,7 @@ for raw in sys.stdin:
             target_node: "local".into(),
             provenance: Default::default(),
             cancel_rx,
+            git_policy: args0_core::models::GitPolicy::ReviewGated,
         };
         let listed = mcp::execute_hub_tool(&state, &role, "main", false, false, &turn, "check_list", serde_json::json!({}))
             .await
@@ -7345,6 +7346,7 @@ for raw in sys.stdin:
             target_node: "local".into(),
             provenance: Default::default(),
             cancel_rx: rx,
+            git_policy: args0_core::models::GitPolicy::ReviewGated,
         };
         let (_, body) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["hang"]}"#)).await;
         let user_hang = run_ids(&body)[0].clone();
@@ -7515,6 +7517,7 @@ for raw in sys.stdin:
             target_node: "local".into(),
             provenance: Default::default(),
             cancel_rx,
+            git_policy: args0_core::models::GitPolicy::ReviewGated,
         };
         let ran = mcp::execute_hub_tool(
             &state,
@@ -9524,6 +9527,7 @@ for raw in sys.stdin:
                 delegations: Vec::new(),
                 child_message_ids: Vec::new(),
                 before_tree: None,
+                git_commits: Vec::new(),
             },
         ));
         ret
@@ -10148,6 +10152,138 @@ for raw in sys.stdin:
         assert_eq!(mid_turn_notes(&state)[0].meta["delivered_to_run"], "run-1");
         assert_eq!(queued_contents(&state), ["@Coder B"]);
         confirm_run2_and_finish(&state, &coder, &["@Coder A", "@Coder B"], &["run-1", "run-2"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn git_commit_mcp_tool_is_gated_guarded_and_commits_on_worktree_branch() {
+        let root = std::env::temp_dir().join(format!("args0-git-commit-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("README.md"), "# repo\n").unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "// lib\n").unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "init"],
+        );
+        let git_out = |dir: &std::path::Path, args: &[&str]| -> String {
+            let out = StdCommand::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let main_head = git_out(&repo, &["rev-parse", "main"]);
+
+        let mut cfg = ProjectConfig::default_for_profile(&repo, WorkspaceProfile::Dev);
+        cfg.allowed_paths = vec!["src/**".into()];
+        let role = |name: &str| cfg.roles.iter().find(|r| r.name == name).unwrap().clone();
+        let (coder, planner, reviewer) = (role("Coder"), role("Planner"), role("Reviewer"));
+        let mut scratch_coder = coder.clone();
+        scratch_coder.git_policy = GitPolicy::Scratch;
+
+        // 1. Role gating: workers only, never reviewers or scratch-policy roles.
+        assert!(mcp::is_tool_allowed_for_role(&coder, false, false, "git_commit"));
+        assert!(mcp::is_tool_allowed_for_role(&planner, false, false, "git_commit"));
+        assert!(!mcp::is_tool_allowed_for_role(&reviewer, false, false, "git_commit"));
+        assert!(!mcp::is_tool_allowed_for_role(&scratch_coder, false, false, "git_commit"));
+        let lists = |r: &Role| {
+            mcp::list_tools_for_role(r, false, false)
+                .iter()
+                .any(|t| t["name"] == "git_commit")
+        };
+        assert!(lists(&coder));
+        assert!(!lists(&reviewer));
+        assert!(!lists(&scratch_coder));
+        let spec = mcp::list_tools_for_role(&coder, false, false)
+            .into_iter()
+            .find(|t| t["name"] == "git_commit")
+            .unwrap();
+        assert_eq!(spec["inputSchema"]["required"], serde_json::json!(["message"]));
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg.clone(), store, blobs, worktrees);
+        let wt = state
+            .worktrees
+            .prepare_worktree("thread-gc", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+        std::fs::write(wt.path.join("src/feature.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::write(wt.path.join("README.md"), "# edited outside allowed paths\n").unwrap();
+        let _run_tx = fake_run(&state, "run-gc", "Coder", false);
+        let mut rx = state.tx.subscribe();
+
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let turn = mcp::McpTurnContext {
+            run_id: "run-gc".into(),
+            invocation_id: 1,
+            worktree_slug: wt.slug.clone(),
+            worktree_path: wt.path.clone(),
+            target_node: "local".into(),
+            provenance: Default::default(),
+            cancel_rx,
+            git_policy: GitPolicy::ReviewGated,
+        };
+        let call = |r: &Role, t: &mcp::McpTurnContext, args: Value| {
+            let (state, r, t) = (state.clone(), r.clone(), t.clone());
+            async move {
+                mcp::execute_hub_tool(&state, &r, "main", false, false, &t, "git_commit", args)
+                    .await
+            }
+        };
+        let ok_args = serde_json::json!({"message": "Add feature", "paths": ["src/feature.rs"]});
+
+        // 2. Refusals: reviewer role, scratch turn, remote node, empty message, bad paths,
+        //    files outside allowed_paths.
+        let err = call(&reviewer, &turn, ok_args.clone()).await.unwrap_err();
+        assert!(err.contains("not permitted"), "{err}");
+        let scratch_turn = mcp::McpTurnContext { git_policy: GitPolicy::Scratch, ..turn.clone() };
+        let err = call(&coder, &scratch_turn, ok_args.clone()).await.unwrap_err();
+        assert!(err.contains("scratch"), "{err}");
+        let remote_turn = mcp::McpTurnContext { target_node: "gpu-box".into(), ..turn.clone() };
+        let err = call(&coder, &remote_turn, ok_args.clone()).await.unwrap_err();
+        assert!(err.contains("only supported on local"), "{err}");
+        let err = call(&coder, &turn, serde_json::json!({"message": "   "})).await.unwrap_err();
+        assert!(err.contains("non-empty `message`"), "{err}");
+        let err = call(&coder, &turn, serde_json::json!({"message": "m", "paths": [1]}))
+            .await
+            .unwrap_err();
+        assert!(err.contains("array of strings"), "{err}");
+        let err = call(&coder, &turn, serde_json::json!({"message": "m", "paths": ["README.md"]}))
+            .await
+            .unwrap_err();
+        assert!(err.contains("git_commit failed"), "{err}");
+
+        // 3. Refuses when the worktree is checked out on the protected target branch.
+        run_git(&wt.path, &["checkout", "--ignore-other-worktrees", "main"]);
+        let err = call(&coder, &turn, ok_args.clone()).await.unwrap_err();
+        assert!(err.contains("protected target branch `main`"), "{err}");
+        assert_eq!(git_out(&repo, &["rev-parse", "main"]), main_head);
+        run_git(&wt.path, &["checkout", "--detach"]);
+        assert!(state.active_runs.lock().unwrap()["run-gc"].git_commits.is_empty());
+
+        // 4. Success: commits only the selected allowed file on `args0/<slug>`.
+        let res = call(&coder, &turn, ok_args.clone()).await.unwrap();
+        assert_eq!(res["worktree"], "thread-gc");
+        assert_eq!(res["branch"], "args0/thread-gc");
+        assert_eq!(res["files"], serde_json::json!(["src/feature.rs"]));
+        let sha = res["commit_sha"].as_str().unwrap();
+        assert_eq!(sha.len(), 40);
+        assert_eq!(res["commit_short"].as_str().unwrap(), &sha[..8]);
+        assert_eq!(git_out(&wt.path, &["rev-parse", "args0/thread-gc"]), sha);
+        assert_eq!(git_out(&wt.path, &["log", "-1", "--format=%s"]), "Add feature");
+        assert_eq!(git_out(&repo, &["rev-parse", "main"]), main_head);
+        assert!(git_out(&wt.path, &["status", "--porcelain"]).contains("README.md"));
+        assert_eq!(state.active_runs.lock().unwrap()["run-gc"].git_commits, vec![res.clone()]);
+        let mut saw_refresh = false;
+        while let Ok(raw) = rx.try_recv() {
+            saw_refresh |= raw.contains("\"worktrees_updated\"");
+        }
+        assert!(saw_refresh, "git_commit must broadcast worktrees_updated");
 
         let _ = std::fs::remove_dir_all(&root);
     }

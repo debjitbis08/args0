@@ -112,6 +112,9 @@ fn build_mcp_workbench_instruction(role: &Role, opts: PacketAssembleOptions) -> 
     if role.can_delegate {
         capabilities.push("Role Delegation (`delegate_to_role`)".into());
     }
+    if role.may_git_commit() {
+        capabilities.push("Git (`git_commit`)".into());
+    }
     capabilities.push("User inbox (`check_user_messages`)".into());
     format!(
         "\n\n## Workbench Tools (MCP)\nAvailable tools for @{}: {}.\nMessages the user sends while you work are delivered inside args0 tool results as `[args0 user message]` blocks; treat them as updated instructions. During long tasks, call `check_user_messages` between major steps.",
@@ -130,12 +133,14 @@ fn build_worktree_workflow_instruction(wt: &WorktreeContext) -> String {
     let detail = match wt.git_policy {
         GitPolicy::ReviewGated => match wt.scope {
             WorktreeScope::Thread => format!(
-                "You are working in the shared thread worktree `{}`. All worker roles in this thread edit the same working tree directly, so no cross-worktree merging is needed. Edit files without creating commits; the human reviews diffs and merges to `{branch}` via the Review Console. Never checkout or modify `{branch}` directly and never run `git push`.",
-                wt.slug
+                "You are working in the shared thread worktree `{}`. All worker roles in this thread edit the same working tree directly, so no cross-worktree merging is needed. Edit files without creating commits; the human reviews diffs and merges to `{branch}` via the Review Console. If asked to commit, use the MCP `git_commit` tool (commits land on the worktree branch, `args0/{slug}` when detached). Never checkout or modify `{branch}` directly and never run `git push`.",
+                wt.slug,
+                slug = wt.slug
             ),
             WorktreeScope::Role => format!(
-                "You are working in your role-isolated worktree `{}`. Edit files without creating commits; the human reviews diffs and merges to `{branch}` via the Review Console. Never checkout or modify `{branch}` directly and never run `git push`.",
-                wt.slug
+                "You are working in your role-isolated worktree `{}`. Edit files without creating commits; the human reviews diffs and merges to `{branch}` via the Review Console. If asked to commit, use the MCP `git_commit` tool (commits land on the worktree branch, `args0/{slug}` when detached). Never checkout or modify `{branch}` directly and never run `git push`.",
+                wt.slug,
+                slug = wt.slug
             ),
         },
         GitPolicy::BranchAuto => {
@@ -144,17 +149,17 @@ fn build_worktree_workflow_instruction(wt: &WorktreeContext) -> String {
                 WorktreeScope::Role => "role-isolated",
             };
             format!(
-                "You are working in the {scope_label} worktree `{slug}` on branch `args0/{slug}`. You may commit checkpoints on `args0/{slug}`; the human merges into `{branch}` via the Review Console. Never commit to or modify `{branch}` directly and never run `git push`.",
+                "You are working in the {scope_label} worktree `{slug}` on branch `args0/{slug}`. You may commit checkpoints on `args0/{slug}` with the MCP `git_commit` tool; the human merges into `{branch}` via the Review Console. Never commit to or modify `{branch}` directly and never run `git push`.",
                 slug = wt.slug
             )
         }
         GitPolicy::Scratch => match wt.snapshot_from_worktree.as_deref() {
             Some(src) if !src.trim().is_empty() => format!(
-                "You are running in an ephemeral scratch snapshot `{}` copied from worktree `{src}` (including uncommitted edits). Tests and inspections reflect current thread changes, and any scratch edits are discarded when this turn ends. Never modify `{branch}` or run `git push`.",
+                "You are running in an ephemeral scratch snapshot `{}` copied from worktree `{src}` (including uncommitted edits). Tests and inspections reflect current thread changes, and any scratch edits are discarded when this turn ends. Do not create commits, never modify `{branch}`, and never run `git push`.",
                 wt.slug
             ),
             _ => format!(
-                "You are running in an ephemeral scratch checkout `{}` of `{branch}`. Any edits are discarded when this turn ends. Never modify `{branch}` or run `git push`.",
+                "You are running in an ephemeral scratch checkout `{}` of `{branch}`. Any edits are discarded when this turn ends. Do not create commits, never modify `{branch}`, and never run `git push`.",
                 wt.slug
             ),
         },
@@ -955,5 +960,51 @@ mod tests {
         assert!(pkt.user_prompt.contains("Plain reviewer prose."));
         assert!(pkt.user_prompt.contains("#### Verdict for #3"));
         assert!(!pkt.user_prompt.contains("ledger_get(id: 3)"));
+    }
+
+    #[test]
+    fn git_commit_tool_is_gated_by_role_class_and_policy() {
+        let reviewer = test_role();
+        assert_eq!(reviewer.role_class, RoleClass::Reviewer);
+        let pkt = assemble_packet(&reviewer, None, "Review", &[]);
+        assert!(!pkt.system_prompt.contains("git_commit"));
+
+        let mut coder = test_role();
+        coder.name = "Coder".into();
+        coder.role_class = RoleClass::Worker;
+        coder.git_policy = GitPolicy::ReviewGated;
+        let pkt = assemble_packet(&coder, None, "Implement", &[]);
+        assert!(pkt.system_prompt.contains("Git (`git_commit`)"));
+
+        let mut scratch_coder = coder.clone();
+        scratch_coder.git_policy = GitPolicy::Scratch;
+        let pkt = assemble_packet(&scratch_coder, None, "Implement", &[]);
+        assert!(!pkt.system_prompt.contains("git_commit"));
+    }
+
+    #[test]
+    fn worktree_workflow_mentions_git_commit_except_for_scratch() {
+        let mk = |git_policy, scope| WorktreeContext {
+            slug: "thread-x".into(),
+            scope,
+            git_policy,
+            repo_branch: Some("main".into()),
+            snapshot_from_worktree: None,
+        };
+        for scope in [WorktreeScope::Thread, WorktreeScope::Role] {
+            let gated = build_worktree_workflow_instruction(&mk(GitPolicy::ReviewGated, scope));
+            assert!(gated.contains("MCP `git_commit` tool"), "{gated}");
+            assert!(gated.contains("`args0/thread-x`"), "{gated}");
+            assert!(gated.contains("never run `git push`"), "{gated}");
+        }
+        let auto =
+            build_worktree_workflow_instruction(&mk(GitPolicy::BranchAuto, WorktreeScope::Thread));
+        assert!(
+            auto.contains("commit checkpoints on `args0/thread-x` with the MCP `git_commit` tool")
+        );
+        let scratch =
+            build_worktree_workflow_instruction(&mk(GitPolicy::Scratch, WorktreeScope::Thread));
+        assert!(!scratch.contains("git_commit"));
+        assert!(scratch.contains("Do not create commits"));
     }
 }
