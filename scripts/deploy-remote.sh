@@ -20,6 +20,8 @@ Options:
   --project <remote-path>    Remote project root to serve (or ARGS0_REMOTE_PROJECT)
                              If set (and --no-restart is omitted), starts/restarts `args0 serve`
   --bind <addr>              Bind address on remote host (default: 127.0.0.1:7420)
+  --allow-host <host>        Extra allowed Host header value (repeatable, e.g. '*.ts.net')
+  --allow-origin <origin>    Extra allowed CORS/Origin value (repeatable, e.g. 'https://host.ts.net')
   --local-port <port>        Local SSH tunnel port for --tunnel (default: remote bind port)
   --bin <remote-bin>         Remote install path (default: $HOME/.local/bin/args0)
   --tmux-session <name>      Remote tmux session name (default: args0)
@@ -58,6 +60,8 @@ REMOTE_BIN="${ARGS0_REMOTE_BIN:-\$HOME/.local/bin/args0}"
 TMUX_SESSION="${ARGS0_TMUX_SESSION:-args0}"
 TARGET="${ARGS0_TARGET:-}"
 PROFILE="release"
+ALLOW_HOSTS=()
+ALLOW_ORIGINS=()
 SKIP_WEB=0
 SKIP_BUILD=0
 NO_RESTART=0
@@ -77,6 +81,16 @@ while [[ $# -gt 0 ]]; do
     --bind)
       [[ $# -ge 2 ]] || { echo "error: --bind requires a value" >&2; exit 2; }
       REMOTE_BIND="$2"
+      shift 2
+      ;;
+    --allow-host)
+      [[ $# -ge 2 ]] || { echo "error: --allow-host requires a value" >&2; exit 2; }
+      ALLOW_HOSTS+=("$2")
+      shift 2
+      ;;
+    --allow-origin)
+      [[ $# -ge 2 ]] || { echo "error: --allow-origin requires a value" >&2; exit 2; }
+      ALLOW_ORIGINS+=("$2")
       shift 2
       ;;
     --local-port)
@@ -273,14 +287,23 @@ EOF
 
 if [[ -n "$REMOTE_PROJECT" && "$NO_RESTART" -eq 0 ]]; then
   REMOTE_PROJECT_EXPANDED="$(expand_remote_path "$REMOTE_PROJECT")"
+  EXTRA_SERVE_ARGS=()
+  for h in ${ALLOW_HOSTS[@]+"${ALLOW_HOSTS[@]}"}; do
+    EXTRA_SERVE_ARGS+=(--allow-host "$h")
+  done
+  for o in ${ALLOW_ORIGINS[@]+"${ALLOW_ORIGINS[@]}"}; do
+    EXTRA_SERVE_ARGS+=(--allow-origin "$o")
+  done
   echo "==> Restarting args0 on $HOST for project $REMOTE_PROJECT_EXPANDED ($REMOTE_BIND)..."
-  ssh "$HOST" bash -s -- "$REMOTE_BIN_EXPANDED" "$REMOTE_PROJECT_EXPANDED" "$REMOTE_BIND" "$TMUX_SESSION" "$TUNNEL_TARGET" <<'EOF'
+  ssh "$HOST" bash -s -- "$REMOTE_BIN_EXPANDED" "$REMOTE_PROJECT_EXPANDED" "$REMOTE_BIND" "$TMUX_SESSION" "$TUNNEL_TARGET" ${EXTRA_SERVE_ARGS[@]+"${EXTRA_SERVE_ARGS[@]}"} <<'EOF'
 set -euo pipefail
 BIN_PATH="$1"
 PROJECT_DIR="$2"
 BIND_ADDR="$3"
 SESSION="$4"
 HEALTH_HOST="$5"
+shift 5
+SERVE_ARGS=(serve --project "$PROJECT_DIR" --bind "$BIND_ADDR" "$@")
 
 if [[ ! -d "$PROJECT_DIR" ]]; then
   echo "error: remote project directory does not exist: $PROJECT_DIR" >&2
@@ -300,7 +323,8 @@ if command -v tmux >/dev/null 2>&1; then
     tmux kill-session -t "$SESSION" 2>/dev/null || true
   fi
 
-  printf -v RUN_CMD '%q serve --project %q --bind %q' "$BIN_PATH" "$PROJECT_DIR" "$BIND_ADDR"
+  printf -v RUN_CMD '%q ' "$BIN_PATH" "${SERVE_ARGS[@]}"
+  RUN_CMD="${RUN_CMD% }"
   tmux new-session -d -s "$SESSION"
   tmux send-keys -t "$SESSION" -l "$RUN_CMD"
   tmux send-keys -t "$SESSION" Enter
@@ -327,7 +351,7 @@ else
     fi
   fi
 
-  nohup "$BIN_PATH" serve --project "$PROJECT_DIR" --bind "$BIND_ADDR" >"$LOG_FILE" 2>&1 </dev/null &
+  nohup "$BIN_PATH" "${SERVE_ARGS[@]}" >"$LOG_FILE" 2>&1 </dev/null &
   echo $! >"$PID_FILE"
   MODE="nohup:$LOG_FILE"
 fi
