@@ -9,8 +9,9 @@ use crate::runner::protocol::{RunnerKernelOp, RunnerKernelReply, RunnerNodeStatu
 use crate::runner::{RunnerNode, RunnerNodeView};
 use crate::state::{AppState, PendingDelegationView, PendingQuestionView};
 use args0_acp::client::{
-    binary_exists, detect_native_cli, probe_provider_catalog, resolve_effective_command,
-    AcpAvailability, PermissionDecision, ProviderCatalog,
+    agy_usage_command_args, binary_exists, detect_native_cli, probe_agy_cli_usage,
+    probe_provider_catalog, probe_provider_quota, provider_display_name, resolve_effective_command,
+    unix_now_ms, AcpAvailability, PermissionDecision, ProviderCatalog, ProviderQuota,
 };
 use args0_acp::files::{
     create_entry, delete_entry, git_status_map_with_excludes, list_files_with_options,
@@ -69,6 +70,7 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+const QUOTA_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const INSTALL_PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -142,6 +144,12 @@ pub struct ProbeRequest {
     pub provider: Option<String>,
     #[serde(default)]
     pub config_overrides: HashMap<String, Value>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct QuotaRefreshRequest {
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -886,6 +894,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/roles", get(get_roles).put(update_roles))
         .route("/api/acp/catalogs", get(list_catalogs))
         .route("/api/acp/probe", post(probe_catalogs))
+        .route("/api/acp/quota", get(list_quotas))
+        .route("/api/acp/quota/refresh", post(refresh_quotas))
         .route("/api/acp/agents", get(get_agents).put(update_agent))
         .route("/api/acp/agents/{provider}", delete(delete_agent))
         .route("/api/acp/test", post(test_agent))
@@ -1325,28 +1335,172 @@ async fn probe_catalogs(
 
     let mut handles = Vec::with_capacity(targets.len());
     for (name, spec) in targets {
-        let cwd = state.project_root.clone();
+        let st = state.clone();
         let overrides = req.config_overrides.clone();
         handles.push(tokio::spawn(async move {
-            probe_provider_catalog(&name, &spec, &cwd, &overrides, PROBE_TIMEOUT).await
+            let cat = probe_provider_catalog(
+                &name,
+                &spec,
+                &st.project_root,
+                &overrides,
+                PROBE_TIMEOUT,
+            )
+            .await;
+            if persist_base {
+                st.set_catalog(cat.clone());
+                st.broadcast_json(&serde_json::json!({
+                    "type": "provider_catalog",
+                    "catalog": cat,
+                }));
+                sync_quota_after_catalog_probe(&st, &name, &spec, &cat).await;
+            }
+            cat
         }));
     }
 
     let mut results = Vec::with_capacity(handles.len());
     for h in handles {
         if let Ok(cat) = h.await {
-            if persist_base {
-                state.set_catalog(cat.clone());
-                state.broadcast_json(&serde_json::json!({
-                    "type": "provider_catalog",
-                    "catalog": cat,
-                }));
-            }
             results.push(cat);
         }
     }
 
     Json(results).into_response()
+}
+
+async fn list_quotas(State(state): State<AppState>) -> Json<Vec<ProviderQuota>> {
+    Json(state.snapshot_quotas())
+}
+
+async fn refresh_quotas(
+    State(state): State<AppState>,
+    req: Option<Json<QuotaRefreshRequest>>,
+) -> impl IntoResponse {
+    let req = req.map(|Json(r)| r).unwrap_or_default();
+    let cfg = state.config_snapshot();
+    let targets = match req.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => match resolve_provider_spec(&cfg.acp, name) {
+            Some(spec) => vec![(name.to_string(), spec)],
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("Unknown ACP provider `{name}`"),
+                )
+                    .into_response();
+            }
+        },
+        None => collect_configured_providers(&cfg.acp),
+    };
+
+    {
+        let mut map = state.provider_quotas.lock().unwrap();
+        for (name, spec) in &targets {
+            let available = binary_exists(&spec.program);
+            let entry = map
+                .entry(name.clone())
+                .or_insert_with(|| ProviderQuota::initial(name, available));
+            entry.available = available;
+            entry.loading = true;
+            let snapshot = entry.clone();
+            state.broadcast_json(&serde_json::json!({
+                "type": "provider_quota",
+                "quota": snapshot,
+            }));
+        }
+    }
+
+    let mut handles = Vec::with_capacity(targets.len());
+    for (name, spec) in targets {
+        let st = state.clone();
+        handles.push(tokio::spawn(async move {
+            let q = probe_provider_quota(&name, &spec, &st.project_root, QUOTA_PROBE_TIMEOUT).await;
+            st.set_quota(q.clone());
+            st.broadcast_json(&serde_json::json!({
+                "type": "provider_quota",
+                "quota": q,
+            }));
+            q
+        }));
+    }
+
+    let mut results = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(q) = h.await {
+            results.push(q);
+        }
+    }
+
+    Json(results).into_response()
+}
+
+pub(crate) async fn sync_quota_after_catalog_probe(
+    state: &AppState,
+    provider: &str,
+    spec: &AcpCommandSpec,
+    catalog: &ProviderCatalog,
+) {
+    if !catalog.available {
+        let q = ProviderQuota {
+            provider: provider.to_string(),
+            display_name: provider_display_name(provider),
+            available: false,
+            supported: false,
+            source: "none".to_string(),
+            loading: false,
+            fetched: true,
+            updated_at_ms: Some(unix_now_ms()),
+            error: catalog.error.clone(),
+            pools: Vec::new(),
+        };
+        state.set_quota(q.clone());
+        state.broadcast_json(&serde_json::json!({
+            "type": "provider_quota",
+            "quota": q,
+        }));
+    } else if let Some(pools) = catalog.initial_quota_pools.clone() {
+        let q = ProviderQuota {
+            provider: provider.to_string(),
+            display_name: provider_display_name(provider),
+            available: true,
+            supported: true,
+            source: "acp".to_string(),
+            loading: false,
+            fetched: true,
+            updated_at_ms: Some(unix_now_ms()),
+            error: None,
+            pools,
+        };
+        state.set_quota(q.clone());
+        state.broadcast_json(&serde_json::json!({
+            "type": "provider_quota",
+            "quota": q,
+        }));
+    } else if agy_usage_command_args(provider, spec).is_some() {
+        let q = probe_agy_cli_usage(provider, spec, &state.project_root, QUOTA_PROBE_TIMEOUT).await;
+        state.set_quota(q.clone());
+        state.broadcast_json(&serde_json::json!({
+            "type": "provider_quota",
+            "quota": q,
+        }));
+    } else if catalog.probed && catalog.error.is_none() && !catalog.supports_quota {
+        let q = ProviderQuota {
+            provider: provider.to_string(),
+            display_name: provider_display_name(provider),
+            available: true,
+            supported: false,
+            source: "none".to_string(),
+            loading: false,
+            fetched: true,
+            updated_at_ms: Some(unix_now_ms()),
+            error: None,
+            pools: Vec::new(),
+        };
+        state.set_quota(q.clone());
+        state.broadcast_json(&serde_json::json!({
+            "type": "provider_quota",
+            "quota": q,
+        }));
+    }
 }
 
 async fn get_agents(State(state): State<AppState>) -> Json<AgentsOverviewResponse> {
@@ -1432,12 +1586,18 @@ async fn update_agent(
     let available = binary_exists(&effective.program);
     let catalog = ProviderCatalog::unprobed(&provider, &effective.program, available);
     state.set_catalog(catalog.clone());
+    let quota = ProviderQuota::initial(&provider, available);
+    state.set_quota(quota.clone());
     state.sessions.reset_all_sessions().await;
 
     state.broadcast_json(&serde_json::json!({
         "type": "acp_updated",
         "acp": state.acp_availability(),
         "catalog": catalog,
+    }));
+    state.broadcast_json(&serde_json::json!({
+        "type": "provider_quota",
+        "quota": quota,
     }));
 
     Json(ConfiguredAgentView {
@@ -1476,6 +1636,7 @@ async fn delete_agent(
     }
 
     state.remove_catalog(&provider);
+    state.remove_quota(&provider);
     state.sessions.reset_all_sessions().await;
     state.broadcast_json(&serde_json::json!({
         "type": "acp_updated",
@@ -1522,6 +1683,7 @@ async fn test_agent(
         "acp": state.acp_availability(),
         "catalog": cat,
     }));
+    sync_quota_after_catalog_probe(&state, &provider, &spec, &cat).await;
 
     Json(cat).into_response()
 }
@@ -1617,6 +1779,7 @@ async fn install_registry(
         "acp": state.acp_availability(),
         "catalog": cat,
     }));
+    sync_quota_after_catalog_probe(&state, &provider_key, &spec, &cat).await;
 
     Json(InstallRegistryResponse {
         provider_key,
@@ -1668,15 +1831,6 @@ fn set_provider_spec(acp: &mut AcpConfig, provider: &str, spec: AcpCommandSpec) 
 
 fn is_builtin_provider(provider: &str) -> bool {
     matches!(provider, "agy" | "claude-code" | "codex")
-}
-
-fn provider_display_name(provider: &str) -> String {
-    match provider {
-        "agy" => "Antigravity".into(),
-        "claude-code" => "Claude Code".into(),
-        "codex" => "Codex".into(),
-        other => other.to_string(),
-    }
 }
 
 pub fn collect_configured_providers(acp: &AcpConfig) -> Vec<(String, AcpCommandSpec)> {
@@ -3180,6 +3334,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, mut checks_author
         "roles": cfg.roles,
         "acp": state.acp_availability(),
         "provider_catalogs": state.snapshot_catalogs(),
+        "provider_quotas": state.snapshot_quotas(),
         "conversations": state.store.list_conversations().unwrap_or_default(),
         "messages": state.store.list_messages(Some("main"), 200).unwrap_or_default(),
         "active_runs": state.snapshot_active_runs(),

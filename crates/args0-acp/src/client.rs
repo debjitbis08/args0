@@ -8,10 +8,11 @@ use args0_core::models::{AcpProvider, Role, TokenUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
@@ -358,6 +359,94 @@ pub struct ExternalDefaultsInfo {
     pub how_to_change: String,
 }
 
+pub fn provider_display_name(provider: &str) -> String {
+    match provider {
+        "agy" => "Antigravity".into(),
+        "claude-code" => "Claude Code".into(),
+        "codex" => "Codex".into(),
+        other => other.to_string(),
+    }
+}
+
+pub fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QuotaMeter {
+    pub meter_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub used_percent: Option<f64>,
+    #[serde(default)]
+    pub used: Option<f64>,
+    #[serde(default)]
+    pub limit: Option<f64>,
+    #[serde(default)]
+    pub remaining: Option<f64>,
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub window: Option<String>,
+    #[serde(default)]
+    pub resets_at: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QuotaPool {
+    pub pool_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub meters: Vec<QuotaMeter>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProviderQuota {
+    pub provider: String,
+    pub display_name: String,
+    pub available: bool,
+    pub supported: bool,
+    pub source: String,
+    pub loading: bool,
+    pub fetched: bool,
+    #[serde(default)]
+    pub updated_at_ms: Option<i64>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub pools: Vec<QuotaPool>,
+}
+
+impl ProviderQuota {
+    pub fn initial(provider: &str, available: bool) -> Self {
+        Self {
+            provider: provider.to_string(),
+            display_name: provider_display_name(provider),
+            available,
+            supported: false,
+            source: "none".to_string(),
+            loading: false,
+            fetched: false,
+            updated_at_ms: None,
+            error: None,
+            pools: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderCatalog {
     pub provider: String,
@@ -399,6 +488,10 @@ pub struct ProviderCatalog {
     pub native_cli_detected: Option<String>,
     #[serde(default)]
     pub external_defaults: Option<ExternalDefaultsInfo>,
+    #[serde(default)]
+    pub supports_quota: bool,
+    #[serde(skip)]
+    pub initial_quota_pools: Option<Vec<QuotaPool>>,
 }
 
 impl ProviderCatalog {
@@ -426,6 +519,8 @@ impl ProviderCatalog {
             latency_ms: None,
             native_cli_detected: detect_native_cli(provider),
             external_defaults: inspect_external_defaults(provider),
+            supports_quota: false,
+            initial_quota_pools: None,
         }
     }
 
@@ -474,6 +569,8 @@ impl ProviderCatalog {
             latency_ms: None,
             native_cli_detected: detect_native_cli(provider),
             external_defaults: inspect_external_defaults(provider),
+            supports_quota: false,
+            initial_quota_pools: None,
         }
     }
 }
@@ -616,6 +713,9 @@ pub enum AcpEvent {
     Usage {
         usage: TokenUsage,
     },
+    QuotaStatusUpdate {
+        pools: Vec<QuotaPool>,
+    },
     Completed {
         full_text: String,
         stop_reason: String,
@@ -728,6 +828,17 @@ impl AcpSession {
                 .pointer("/mcp_capabilities/http")
                 .and_then(Value::as_bool)
                 == Some(true)
+    }
+
+    pub fn supports_quota(&self) -> bool {
+        self.agent_capabilities
+            .get("quota")
+            .is_some_and(|v| !v.is_null())
+    }
+
+    pub async fn quota_status(&mut self) -> Result<Vec<QuotaPool>> {
+        let res = self.rpc_call("quota/status", serde_json::json!({})).await?;
+        Ok(parse_quota_pools(&res))
     }
 
     pub async fn initialize(&mut self) -> Result<Value> {
@@ -1282,6 +1393,10 @@ impl AcpSession {
                 // Notification (no `id`).
                 if method == "session/update" {
                     handle_session_update(&params, &mut full_text, &mut last_usage, &mut on_event);
+                } else if method == "quota/status_update" {
+                    on_event(AcpEvent::QuotaStatusUpdate {
+                        pools: parse_quota_pools(&params),
+                    });
                 } else {
                     on_event(AcpEvent::RawNotification {
                         method: method.to_string(),
@@ -1494,6 +1609,17 @@ pub async fn probe_provider_catalog(
         let mut catalog =
             ProviderCatalog::from_session_init(provider_name, &spec.program, &session.agent_info, &init);
         catalog.auth_methods = session.auth_methods.clone();
+        catalog.supports_quota = session.supports_quota();
+        if session.supports_quota() {
+            match session.quota_status().await {
+                Ok(pools) => {
+                    catalog.initial_quota_pools = Some(pools);
+                }
+                Err(err) => {
+                    tracing::debug!(provider = %provider_name, error = %err, "initial quota/status probe failed");
+                }
+            }
+        }
         catalog.latency_ms = Some(started.elapsed().as_millis() as u64);
         session.close_session().await;
         let _ = session.shutdown().await;
@@ -1520,6 +1646,475 @@ pub async fn probe_provider_catalog(
             ));
             cat
         }
+    }
+}
+
+fn opt_non_empty_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+pub fn parse_quota_pools(val: &Value) -> Vec<QuotaPool> {
+    let Some(arr) = val.get("pools").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let pool_id = item
+                .get("poolId")
+                .or_else(|| item.get("pool_id"))
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let meters = item
+                .get("meters")
+                .and_then(Value::as_array)
+                .map(|m_arr| {
+                    m_arr
+                        .iter()
+                        .filter_map(|m| {
+                            let meter_id = m
+                                .get("meterId")
+                                .or_else(|| m.get("meter_id"))
+                                .or_else(|| m.get("id"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())?
+                                .to_string();
+                            Some(QuotaMeter {
+                                meter_id,
+                                label: opt_non_empty_str(m.get("label")),
+                                used_percent: m
+                                    .get("usedPercent")
+                                    .or_else(|| m.get("used_percent"))
+                                    .and_then(Value::as_f64),
+                                used: m.get("used").and_then(Value::as_f64),
+                                limit: m.get("limit").and_then(Value::as_f64),
+                                remaining: m.get("remaining").and_then(Value::as_f64),
+                                unit: opt_non_empty_str(m.get("unit")),
+                                window: opt_non_empty_str(m.get("window")),
+                                resets_at: opt_non_empty_str(
+                                    m.get("resetsAt").or_else(|| m.get("resets_at")),
+                                ),
+                                status: opt_non_empty_str(m.get("status")),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(QuotaPool {
+                pool_id,
+                label: opt_non_empty_str(item.get("label")),
+                description: opt_non_empty_str(item.get("description")),
+                url: opt_non_empty_str(item.get("url")),
+                state: opt_non_empty_str(item.get("state")),
+                meters,
+            })
+        })
+        .collect()
+}
+
+fn slugify_pool_id(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    out.trim_end_matches('_').to_string()
+}
+
+fn strip_remaining_suffix(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.to_ascii_lowercase().ends_with(" remaining") {
+        trimmed[..trimmed.len() - " remaining".len()]
+            .trim()
+            .to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn quota_window_sort_rank(window: Option<&str>) -> usize {
+    match window {
+        Some("PT5H") => 0,
+        Some("P1D") => 1,
+        Some("P7D") => 2,
+        Some("P1M") => 3,
+        _ => 4,
+    }
+}
+
+pub fn parse_agy_usage_json(raw: &str) -> Result<Vec<QuotaPool>> {
+    let trimmed = raw.trim();
+    let parsed: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(first_err) => {
+            let line_json = raw
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| l.starts_with('{') && l.ends_with('}'));
+            match line_json {
+                Some(candidate) => serde_json::from_str(candidate)
+                    .with_context(|| format!("failed parsing agy usage JSON: {first_err}"))?,
+                None => {
+                    return Err(anyhow::anyhow!(
+                        "failed parsing agy usage JSON: {first_err}"
+                    ));
+                }
+            }
+        }
+    };
+
+    let groups = parsed
+        .pointer("/command/data/groups")
+        .and_then(Value::as_array)
+        .context("missing `command.data.groups` in `agy usage --json` output")?;
+
+    let mut pools = Vec::with_capacity(groups.len());
+    for (idx, group) in groups.iter().enumerate() {
+        let label = opt_non_empty_str(group.get("name"));
+        let description = opt_non_empty_str(group.get("description"));
+        let pool_id = label
+            .as_deref()
+            .map(slugify_pool_id)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("agy_group_{idx}"));
+
+        let mut meters = Vec::new();
+        if let Some(buckets) = group.get("buckets").and_then(Value::as_array) {
+            for (b_idx, bucket) in buckets.iter().enumerate() {
+                let meter_id = opt_non_empty_str(bucket.get("id"))
+                    .unwrap_or_else(|| format!("meter_{b_idx}"));
+                let raw_window = bucket
+                    .get("window")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let window = match raw_window {
+                    "5h" => Some("PT5H".to_string()),
+                    "weekly" => Some("P7D".to_string()),
+                    "daily" => Some("P1D".to_string()),
+                    "monthly" => Some("P1M".to_string()),
+                    w if w.starts_with('P') => Some(w.to_string()),
+                    _ => None,
+                };
+                let raw_name = opt_non_empty_str(bucket.get("name"));
+                let meter_label = match raw_window {
+                    "5h" => Some("5-hour limit".to_string()),
+                    "weekly" => Some("Weekly limit".to_string()),
+                    "daily" => Some("Daily limit".to_string()),
+                    "monthly" => Some("Monthly limit".to_string()),
+                    _ => raw_name.as_deref().map(strip_remaining_suffix),
+                };
+                let remaining_fraction = bucket.get("remaining_fraction").and_then(Value::as_f64);
+                let used_percent = remaining_fraction
+                    .map(|rf| ((1.0 - rf).clamp(0.0, 1.0) * 1000.0).round() / 10.0);
+                let status = remaining_fraction.map(|rf| {
+                    if rf <= 0.0 {
+                        "exceeded".to_string()
+                    } else if rf <= 0.15 {
+                        "warning".to_string()
+                    } else {
+                        "ok".to_string()
+                    }
+                });
+                let resets_at = opt_non_empty_str(bucket.get("reset_time"));
+                meters.push(QuotaMeter {
+                    meter_id,
+                    label: meter_label,
+                    used_percent,
+                    used: None,
+                    limit: None,
+                    remaining: None,
+                    unit: None,
+                    window,
+                    resets_at,
+                    status,
+                });
+            }
+        }
+        meters.sort_by_key(|m| quota_window_sort_rank(m.window.as_deref()));
+
+        let state = if meters
+            .iter()
+            .any(|m| m.status.as_deref() == Some("exceeded"))
+        {
+            Some("exhausted".to_string())
+        } else {
+            Some("available".to_string())
+        };
+
+        pools.push(QuotaPool {
+            pool_id,
+            label,
+            description,
+            url: None,
+            state,
+            meters,
+        });
+    }
+
+    Ok(pools)
+}
+
+pub fn agy_usage_command_args(provider_name: &str, spec: &AcpCommandSpec) -> Option<Vec<String>> {
+    let is_agy_stem = Path::new(&spec.program).file_stem() == Some(OsStr::new("agy"));
+    if provider_name != "agy" && !is_agy_stem {
+        return None;
+    }
+    if spec.args.last().map(String::as_str) == Some("acp") {
+        let mut args = spec.args.clone();
+        args.pop();
+        args.push("usage".into());
+        args.push("--json".into());
+        Some(args)
+    } else if is_agy_stem && spec.args.is_empty() {
+        Some(vec!["usage".into(), "--json".into()])
+    } else {
+        None
+    }
+}
+
+pub async fn probe_agy_cli_usage(
+    provider_name: &str,
+    spec: &AcpCommandSpec,
+    cwd: &Path,
+    timeout: Duration,
+) -> ProviderQuota {
+    let Some(args) = agy_usage_command_args(provider_name, spec) else {
+        return ProviderQuota {
+            provider: provider_name.to_string(),
+            display_name: provider_display_name(provider_name),
+            available: binary_exists(&spec.program),
+            supported: false,
+            source: "none".to_string(),
+            loading: false,
+            fetched: true,
+            updated_at_ms: Some(unix_now_ms()),
+            error: None,
+            pools: Vec::new(),
+        };
+    };
+
+    if !binary_exists(&spec.program) {
+        return ProviderQuota {
+            provider: provider_name.to_string(),
+            display_name: provider_display_name(provider_name),
+            available: false,
+            supported: false,
+            source: "none".to_string(),
+            loading: false,
+            fetched: true,
+            updated_at_ms: Some(unix_now_ms()),
+            error: Some(format!("Binary `{}` not found in PATH", spec.program)),
+            pools: Vec::new(),
+        };
+    }
+
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&args)
+        .current_dir(cwd)
+        .envs(&spec.env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let fut = async {
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("failed spawning `{}` usage command", spec.program))?;
+        let out = child.wait_with_output().await?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            anyhow::bail!(
+                "usage command exited with {}{}",
+                out.status,
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            );
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        parse_agy_usage_json(&raw)
+    };
+
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(pools)) => ProviderQuota {
+            provider: provider_name.to_string(),
+            display_name: provider_display_name(provider_name),
+            available: true,
+            supported: true,
+            source: "cli".to_string(),
+            loading: false,
+            fetched: true,
+            updated_at_ms: Some(unix_now_ms()),
+            error: None,
+            pools,
+        },
+        Ok(Err(err)) => ProviderQuota {
+            provider: provider_name.to_string(),
+            display_name: provider_display_name(provider_name),
+            available: true,
+            supported: true,
+            source: "cli".to_string(),
+            loading: false,
+            fetched: true,
+            updated_at_ms: Some(unix_now_ms()),
+            error: Some(err.to_string()),
+            pools: Vec::new(),
+        },
+        Err(_) => ProviderQuota {
+            provider: provider_name.to_string(),
+            display_name: provider_display_name(provider_name),
+            available: true,
+            supported: true,
+            source: "cli".to_string(),
+            loading: false,
+            fetched: true,
+            updated_at_ms: Some(unix_now_ms()),
+            error: Some(format!(
+                "Timed out running `{} usage` after {}s",
+                spec.program,
+                timeout.as_secs()
+            )),
+            pools: Vec::new(),
+        },
+    }
+}
+
+/// Probes an external ACP adapter subprocess for account quota via ACP `quota/status`
+/// (with a `session/new` fallback when pre-session `quota/status` returns empty pools,
+/// as seen in `@agentclientprotocol/claude-agent-acp`) or falls back to `agy usage --json`.
+pub async fn probe_provider_quota(
+    provider_name: &str,
+    spec: &AcpCommandSpec,
+    cwd: &Path,
+    timeout: Duration,
+) -> ProviderQuota {
+    if !binary_exists(&spec.program) {
+        return ProviderQuota {
+            provider: provider_name.to_string(),
+            display_name: provider_display_name(provider_name),
+            available: false,
+            supported: false,
+            source: "none".to_string(),
+            loading: false,
+            fetched: true,
+            updated_at_ms: Some(unix_now_ms()),
+            error: Some(format!("Binary `{}` not found in PATH", spec.program)),
+            pools: Vec::new(),
+        };
+    }
+
+    let started = std::time::Instant::now();
+    let fut = async {
+        let mut session = AcpSession::spawn(spec, cwd).await?;
+        session.initialize().await?;
+
+        if session.supports_quota() {
+            let mut pools = session.quota_status().await?;
+            // Claude Code's adapter advertises `quota` and responds pre-session with empty pools
+            // until a session has been created and initialized.
+            if pools.is_empty() {
+                match session.new_session_detailed(cwd).await {
+                    Ok(_) => {
+                        if let Ok(post_pools) = session.quota_status().await {
+                            pools = post_pools;
+                        }
+                        session.close_session().await;
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            provider = %provider_name,
+                            error = %err,
+                            "session/new fallback during quota probe failed"
+                        );
+                    }
+                }
+            }
+            let _ = session.shutdown().await;
+            return Ok::<ProviderQuota, anyhow::Error>(ProviderQuota {
+                provider: provider_name.to_string(),
+                display_name: provider_display_name(provider_name),
+                available: true,
+                supported: true,
+                source: "acp".to_string(),
+                loading: false,
+                fetched: true,
+                updated_at_ms: Some(unix_now_ms()),
+                error: None,
+                pools,
+            });
+        }
+
+        let _ = session.shutdown().await;
+        if agy_usage_command_args(provider_name, spec).is_some() {
+            let remaining = timeout
+                .saturating_sub(started.elapsed())
+                .max(Duration::from_secs(2));
+            return Ok(probe_agy_cli_usage(provider_name, spec, cwd, remaining).await);
+        }
+
+        Ok(ProviderQuota {
+            provider: provider_name.to_string(),
+            display_name: provider_display_name(provider_name),
+            available: true,
+            supported: false,
+            source: "none".to_string(),
+            loading: false,
+            fetched: true,
+            updated_at_ms: Some(unix_now_ms()),
+            error: None,
+            pools: Vec::new(),
+        })
+    };
+
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(quota)) => quota,
+        Ok(Err(err)) => ProviderQuota {
+            provider: provider_name.to_string(),
+            display_name: provider_display_name(provider_name),
+            available: true,
+            supported: false,
+            source: "none".to_string(),
+            loading: false,
+            fetched: true,
+            updated_at_ms: Some(unix_now_ms()),
+            error: Some(err.to_string()),
+            pools: Vec::new(),
+        },
+        Err(_) => ProviderQuota {
+            provider: provider_name.to_string(),
+            display_name: provider_display_name(provider_name),
+            available: true,
+            supported: false,
+            source: "none".to_string(),
+            loading: false,
+            fetched: true,
+            updated_at_ms: Some(unix_now_ms()),
+            error: Some(format!(
+                "Timed out probing quota for `{}` after {}s",
+                spec.program,
+                timeout.as_secs()
+            )),
+            pools: Vec::new(),
+        },
     }
 }
 
@@ -3039,6 +3634,326 @@ for raw in sys.stdin:
         assert_eq!(cancelled.stop_reason, "cancelled");
 
         session.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_acp_quota_pools_for_codex_claude_and_snake_case() {
+        let codex_payload = serde_json::json!({
+            "pools": [
+                {
+                    "poolId": "codex",
+                    "state": "available",
+                    "meters": [
+                        {
+                            "meterId": "primary",
+                            "usedPercent": 64,
+                            "window": "PT5H",
+                            "resetsAt": "2026-12-14T18:51:18.000Z"
+                        },
+                        {
+                            "meterId": "secondary",
+                            "usedPercent": 29,
+                            "window": "P7D",
+                            "resetsAt": "2026-12-20T16:05:08.000Z"
+                        }
+                    ]
+                },
+                {
+                    "poolId": "credits",
+                    "label": "Credits",
+                    "state": "available",
+                    "meters": [
+                        {
+                            "meterId": "balance",
+                            "remaining": 575.40987,
+                            "unit": "credits"
+                        }
+                    ]
+                }
+            ]
+        });
+        let codex_pools = parse_quota_pools(&codex_payload);
+        assert_eq!(codex_pools.len(), 2);
+        assert_eq!(codex_pools[0].pool_id, "codex");
+        assert_eq!(codex_pools[0].meters[0].used_percent, Some(64.0));
+        assert_eq!(codex_pools[0].meters[0].window.as_deref(), Some("PT5H"));
+        assert_eq!(codex_pools[1].meters[0].remaining, Some(575.40987));
+        assert_eq!(codex_pools[1].meters[0].unit.as_deref(), Some("credits"));
+
+        let claude_payload = serde_json::json!({
+            "pools": [
+                {
+                    "poolId": "plan",
+                    "label": "Plan usage",
+                    "state": "exhausted",
+                    "meters": [
+                        {
+                            "meterId": "five_hour",
+                            "label": "5-hour limit",
+                            "usedPercent": 100,
+                            "window": "PT5H",
+                            "resetsAt": "2026-12-14T18:00:00.000Z",
+                            "status": "exceeded"
+                        },
+                        {
+                            "meterId": "seven_day",
+                            "label": "Weekly limit",
+                            "usedPercent": 16.4,
+                            "window": "P7D",
+                            "resetsAt": "2026-12-20T19:00:00.000Z"
+                        }
+                    ]
+                },
+                {
+                    "poolId": "extra_usage",
+                    "label": "Extra usage",
+                    "state": "available",
+                    "meters": [
+                        {
+                            "meterId": "monthly_cap",
+                            "label": "Monthly spend limit",
+                            "usedPercent": 16,
+                            "used": 16.04,
+                            "limit": 100,
+                            "unit": "USD"
+                        }
+                    ]
+                }
+            ]
+        });
+        let claude_pools = parse_quota_pools(&claude_payload);
+        assert_eq!(claude_pools.len(), 2);
+        assert_eq!(claude_pools[0].state.as_deref(), Some("exhausted"));
+        assert_eq!(claude_pools[0].meters[0].status.as_deref(), Some("exceeded"));
+        assert_eq!(claude_pools[0].meters[1].used_percent, Some(16.4));
+        assert_eq!(claude_pools[1].meters[0].used, Some(16.04));
+        assert_eq!(claude_pools[1].meters[0].limit, Some(100.0));
+        assert_eq!(claude_pools[1].meters[0].unit.as_deref(), Some("USD"));
+
+        let snake_payload = serde_json::json!({
+            "pools": [
+                {
+                    "pool_id": "custom_pool",
+                    "meters": [
+                        {
+                            "meter_id": "daily_req",
+                            "used_percent": 45.5,
+                            "resets_at": "2026-12-15T00:00:00Z"
+                        }
+                    ]
+                }
+            ]
+        });
+        let snake_pools = parse_quota_pools(&snake_payload);
+        assert_eq!(snake_pools[0].pool_id, "custom_pool");
+        assert_eq!(snake_pools[0].meters[0].meter_id, "daily_req");
+        assert_eq!(snake_pools[0].meters[0].used_percent, Some(45.5));
+        assert_eq!(
+            snake_pools[0].meters[0].resets_at.as_deref(),
+            Some("2026-12-15T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn parses_agy_usage_json_with_sorting_rounding_and_exhausted_state() {
+        let raw = r#"{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.6257713437080383,"reset_time":"2026-12-20T04:37:02Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.7638662457466125,"reset_time":"2026-12-14T17:58:37Z"}]},{"name":"Claude and GPT models","description":"3P models","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.0,"reset_time":"2026-12-19T15:59:16Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.9}]}]}}}"#;
+        let pools = parse_agy_usage_json(raw).unwrap();
+        assert_eq!(pools.len(), 2);
+
+        // First group: 5h sorted before weekly, rounded to 0.1%
+        assert_eq!(pools[0].pool_id, "gemini_models");
+        assert_eq!(pools[0].label.as_deref(), Some("Gemini Models"));
+        assert_eq!(pools[0].state.as_deref(), Some("available"));
+        assert_eq!(pools[0].meters.len(), 2);
+        assert_eq!(pools[0].meters[0].meter_id, "gemini-5h");
+        assert_eq!(pools[0].meters[0].window.as_deref(), Some("PT5H"));
+        assert_eq!(pools[0].meters[0].label.as_deref(), Some("5-hour limit"));
+        assert_eq!(pools[0].meters[0].used_percent, Some(23.6));
+        assert_eq!(pools[0].meters[0].status.as_deref(), Some("ok"));
+        assert_eq!(pools[0].meters[1].meter_id, "gemini-weekly");
+        assert_eq!(pools[0].meters[1].window.as_deref(), Some("P7D"));
+        assert_eq!(pools[0].meters[1].label.as_deref(), Some("Weekly limit"));
+        assert_eq!(pools[0].meters[1].used_percent, Some(37.4));
+
+        // Second group: exhausted because weekly remaining_fraction == 0.0
+        assert_eq!(pools[1].pool_id, "claude_and_gpt_models");
+        assert_eq!(pools[1].state.as_deref(), Some("exhausted"));
+        assert_eq!(pools[1].meters[0].meter_id, "3p-5h");
+        assert_eq!(pools[1].meters[0].used_percent, Some(10.0));
+        assert_eq!(pools[1].meters[0].resets_at, None);
+        assert_eq!(pools[1].meters[1].meter_id, "3p-weekly");
+        assert_eq!(pools[1].meters[1].used_percent, Some(100.0));
+        assert_eq!(pools[1].meters[1].status.as_deref(), Some("exceeded"));
+    }
+
+    #[tokio::test]
+    async fn probes_quota_across_acp_variants_agy_cli_and_streaming_updates() {
+        let dir = std::env::temp_dir().join(format!("args0-acp-quota-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // (a) Codex pattern: pre-session quota/status returns pools immediately; session/new not called
+        let codex_script = dir.join("mock_codex.py");
+        std::fs::write(
+            &codex_script,
+            r#"import json, sys
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"quota": {}}}}
+    elif m == "quota/status":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"pools": [{"poolId": "codex", "state": "available", "meters": [{"meterId": "primary", "usedPercent": 42, "window": "PT5H"}]}]}}
+    elif m == "session/new":
+        raise RuntimeError("session/new should not be called when pre-session quota/status is non-empty")
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        let codex_spec = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![codex_script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        let codex_q = probe_provider_quota("codex", &codex_spec, &dir, Duration::from_secs(5)).await;
+        assert!(codex_q.available);
+        assert!(codex_q.supported);
+        assert_eq!(codex_q.source, "acp");
+        assert!(codex_q.fetched);
+        assert!(codex_q.error.is_none());
+        assert_eq!(codex_q.pools.len(), 1);
+        assert_eq!(codex_q.pools[0].pool_id, "codex");
+        assert_eq!(codex_q.pools[0].meters[0].used_percent, Some(42.0));
+
+        // (b) Claude pattern: empty pools pre-session, populated after session/new; also emits quota/status_update during prompt
+        let claude_script = dir.join("mock_claude.py");
+        std::fs::write(
+            &claude_script,
+            r#"import json, sys
+has_session = False
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"quota": {}, "sessionCapabilities": {"close": {}}}}}
+    elif m == "session/new":
+        has_session = True
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "cl-sess-1"}}
+    elif m == "quota/status":
+        pools = [] if not has_session else [{"poolId": "plan", "label": "Plan usage", "state": "available", "meters": [{"meterId": "five_hour", "usedPercent": 55, "window": "PT5H"}]}]
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"pools": pools}}
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "quota/status_update",
+            "params": {"pools": [{"poolId": "plan", "state": "available", "meters": [{"meterId": "five_hour", "usedPercent": 58, "window": "PT5H"}]}]}
+        }) + "\n")
+        sys.stdout.flush()
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        let claude_spec = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![claude_script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        let claude_q =
+            probe_provider_quota("claude-code", &claude_spec, &dir, Duration::from_secs(5)).await;
+        assert!(claude_q.supported);
+        assert_eq!(claude_q.source, "acp");
+        assert!(claude_q.error.is_none());
+        assert_eq!(claude_q.pools.len(), 1);
+        assert_eq!(claude_q.pools[0].meters[0].used_percent, Some(55.0));
+
+        // Verify streaming quota/status_update notification during prompt_with_callbacks
+        let mut claude_sess = AcpSession::spawn(&claude_spec, &dir).await.unwrap();
+        claude_sess.initialize().await.unwrap();
+        assert!(claude_sess.supports_quota());
+        claude_sess.new_session_detailed(&dir).await.unwrap();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut seen_events = Vec::new();
+        claude_sess
+            .prompt(
+                "hi",
+                cancel_rx,
+                |ev| seen_events.push(ev),
+                |_| async { PermissionDecision::Cancelled },
+            )
+            .await
+            .unwrap();
+        assert!(seen_events.iter().any(|ev| matches!(
+            ev,
+            AcpEvent::QuotaStatusUpdate { pools } if pools.len() == 1 && pools[0].meters[0].used_percent == Some(58.0)
+        )));
+        claude_sess.shutdown().await.unwrap();
+
+        // (c) agy CLI fallback (`args: [script, "acp"]` -> `[script, "usage", "--json"]`)
+        let agy_script = dir.join("mock_agy.py");
+        std::fs::write(
+            &agy_script,
+            r#"import json, sys
+mode = sys.argv[1] if len(sys.argv) > 1 else ""
+if mode == "usage":
+    sys.stdout.write(json.dumps({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [{"name": "Gemini Models", "buckets": [{"id": "g-5h", "window": "5h", "remaining_fraction": 0.75}]}]}}}) + "\n")
+    sys.stdout.flush()
+    sys.exit(0)
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        let agy_spec = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![agy_script.to_string_lossy().into_owned(), "acp".into()],
+            env: HashMap::new(),
+        };
+        let agy_q = probe_provider_quota("agy", &agy_spec, &dir, Duration::from_secs(5)).await;
+        assert!(agy_q.supported);
+        assert_eq!(agy_q.source, "cli");
+        assert!(agy_q.error.is_none());
+        assert_eq!(agy_q.pools.len(), 1);
+        assert_eq!(agy_q.pools[0].meters[0].used_percent, Some(25.0));
+
+        // (d) Unsupported agent (no quota capability and not agy CLI)
+        let unsup_spec = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![agy_script.to_string_lossy().into_owned(), "acp".into()],
+            env: HashMap::new(),
+        };
+        let unsup_q =
+            probe_provider_quota("custom-agent", &unsup_spec, &dir, Duration::from_secs(5)).await;
+        assert!(unsup_q.available);
+        assert!(!unsup_q.supported);
+        assert_eq!(unsup_q.source, "none");
+        assert!(unsup_q.pools.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

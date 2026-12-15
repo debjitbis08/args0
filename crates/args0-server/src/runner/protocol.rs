@@ -240,7 +240,9 @@ impl RunnerStreamEvent {
                 output,
             }),
             AcpEvent::Usage { usage } => Some(Self::Usage { usage }),
-            AcpEvent::Completed { .. } | AcpEvent::RawNotification { .. } => None,
+            AcpEvent::Completed { .. }
+            | AcpEvent::RawNotification { .. }
+            | AcpEvent::QuotaStatusUpdate { .. } => None,
         }
     }
 

@@ -21,6 +21,7 @@ import ReviewConsole, { type ReviewSubTab } from "./components/ReviewConsole";
 import RunCard from "./components/RunCard";
 import ToolCallList from "./components/ToolCallList";
 import SettingsPanel, { type SettingsSection } from "./components/SettingsPanel";
+import UsageDropdown from "./components/UsageDropdown";
 import VaultPanel from "./components/VaultPanel";
 import VerdictCard from "./components/VerdictCard";
 import QueuedMessages from "./components/QueuedMessages";
@@ -69,6 +70,7 @@ import {
   type PendingQuestionView,
   type ProjectProfileResponse,
   type ProviderCatalog,
+  type ProviderQuota,
   type QaInteractionRecord,
   type QuestionPrompt,
   type Role,
@@ -173,6 +175,7 @@ export default function App() {
     codex: false,
   });
   const [catalogs, setCatalogs] = createSignal<ProviderCatalog[]>([]);
+  const [providerQuotas, setProviderQuotas] = createSignal<ProviderQuota[]>([]);
   const [messages, setMessages] = createSignal<Message[]>([]);
   const [conversations, setConversations] = createSignal<Conversation[]>([
     { id: "main", title: "Main Research Stream", created_at: 0 },
@@ -793,6 +796,27 @@ export default function App() {
     });
   };
 
+  const upsertQuota = (quota: ProviderQuota) => {
+    const order: Record<string, number> = {
+      agy: 0,
+      "claude-code": 1,
+      codex: 2,
+    };
+    setProviderQuotas((prev) => {
+      const idx = prev.findIndex((q) => q.provider === quota.provider);
+      const next =
+        idx >= 0
+          ? prev.map((q, i) => (i === idx ? quota : q))
+          : [...prev, quota];
+      return [...next].sort((a, b) => {
+        const ra = order[a.provider] ?? 100;
+        const rb = order[b.provider] ?? 100;
+        if (ra !== rb) return ra - rb;
+        return a.provider.localeCompare(b.provider);
+      });
+    });
+  };
+
   const connect = () => {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     ws = new WebSocket(`${proto}//${location.host}/ws`);
@@ -849,6 +873,9 @@ export default function App() {
           setAcp(data.acp ?? { agy: false, claude_code: false, codex: false });
           if (Array.isArray(data.provider_catalogs)) {
             setCatalogs(data.provider_catalogs);
+          }
+          if (Array.isArray(data.provider_quotas)) {
+            setProviderQuotas(data.provider_quotas);
           }
           if (Array.isArray(data.conversations) && data.conversations.length > 0) {
             setConversations(data.conversations);
@@ -932,6 +959,11 @@ export default function App() {
             upsertCatalog(data.catalog);
           }
           break;
+        case "provider_quota":
+          if (data.quota) {
+            upsertQuota(data.quota);
+          }
+          break;
         case "acp_updated":
           if (data.acp) {
             setAcp(data.acp);
@@ -942,6 +974,9 @@ export default function App() {
           if (data.removed_provider) {
             setCatalogs((prev) =>
               prev.filter((c) => c.provider !== data.removed_provider)
+            );
+            setProviderQuotas((prev) =>
+              prev.filter((q) => q.provider !== data.removed_provider)
             );
           }
           break;
@@ -1737,6 +1772,18 @@ export default function App() {
     }
   };
 
+  const refreshProviderQuotas = async (provider?: string) => {
+    const res = await fetch("/api/acp/quota/refresh", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(provider ? { provider } : {}),
+    });
+    if (res.ok) {
+      const list: ProviderQuota[] = await res.json();
+      for (const q of list) upsertQuota(q);
+    }
+  };
+
   const probeProviderCatalog = async (
     provider: string,
     overrides?: Record<string, unknown>
@@ -2288,6 +2335,11 @@ export default function App() {
           >
             codex
           </button>
+          <UsageDropdown
+            quotas={providerQuotas()}
+            onRefresh={refreshProviderQuotas}
+            onOpenAgents={() => openSettings("agents")}
+          />
           <button
             type="button"
             class={`settings-btn ${tab() === "settings" ? "active" : ""}`}

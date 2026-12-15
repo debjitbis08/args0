@@ -5,8 +5,8 @@ use crate::mcp::McpBridgeHub;
 use crate::runner::RunnerManager;
 use crate::services::ServiceManager;
 use args0_acp::client::{
-    binary_exists, probe_availability, resolve_effective_command, AcpAvailability, AcpSession,
-    PermissionDecision, PermissionOption, ProviderCatalog,
+    binary_exists, probe_availability, resolve_effective_command, unix_now_ms, AcpAvailability,
+    AcpSession, PermissionDecision, PermissionOption, ProviderCatalog, ProviderQuota, QuotaPool,
 };
 use args0_acp::registry::{RegistryIndex, DEFAULT_REGISTRY_URL};
 use args0_acp::worktree::WorktreeManager;
@@ -448,6 +448,7 @@ pub struct HubServices {
     pub blobs: BlobStore,
     pub worktrees: WorktreeManager,
     pub provider_catalogs: Arc<Mutex<HashMap<String, ProviderCatalog>>>,
+    pub provider_quotas: Arc<Mutex<HashMap<String, ProviderQuota>>>,
     pub agents_dir: PathBuf,
     pub registry_url: String,
     pub registry_cache: Arc<Mutex<Option<(RegistryIndex, bool, Option<String>)>>>,
@@ -482,6 +483,7 @@ impl HubServices {
             blobs: self.blobs.clone(),
             worktrees: self.worktrees.clone(),
             provider_catalogs: Arc::clone(&self.provider_catalogs),
+            provider_quotas: Arc::clone(&self.provider_quotas),
             agents_dir: self.agents_dir.clone(),
             registry_url: self.registry_url.clone(),
             registry_cache: Arc::clone(&self.registry_cache),
@@ -524,6 +526,7 @@ pub struct AppState {
     pub blobs: BlobStore,
     pub worktrees: WorktreeManager,
     pub provider_catalogs: Arc<Mutex<HashMap<String, ProviderCatalog>>>,
+    pub provider_quotas: Arc<Mutex<HashMap<String, ProviderQuota>>>,
     pub agents_dir: PathBuf,
     pub registry_url: String,
     pub registry_cache: Arc<Mutex<Option<(RegistryIndex, bool, Option<String>)>>>,
@@ -606,6 +609,26 @@ impl AppState {
             );
         }
 
+        let mut quotas = HashMap::new();
+        quotas.insert(
+            "agy".to_string(),
+            ProviderQuota::initial("agy", acp_status.agy),
+        );
+        quotas.insert(
+            "claude-code".to_string(),
+            ProviderQuota::initial("claude-code", acp_status.claude_code),
+        );
+        quotas.insert(
+            "codex".to_string(),
+            ProviderQuota::initial("codex", acp_status.codex),
+        );
+        for (name, spec) in &config.acp.custom {
+            quotas.insert(
+                name.clone(),
+                ProviderQuota::initial(name, binary_exists(&spec.program)),
+            );
+        }
+
         let runners = Arc::new(RunnerManager::new(
             config.project_name.clone(),
             &config.runners,
@@ -625,6 +648,7 @@ impl AppState {
             blobs,
             worktrees,
             provider_catalogs: Arc::new(Mutex::new(catalogs)),
+            provider_quotas: Arc::new(Mutex::new(quotas)),
             agents_dir: global_agents_dir(),
             registry_url: DEFAULT_REGISTRY_URL.to_string(),
             registry_cache: Arc::new(Mutex::new(None)),
@@ -654,6 +678,7 @@ impl AppState {
             blobs: state.blobs.clone(),
             worktrees: state.worktrees.clone(),
             provider_catalogs: Arc::clone(&state.provider_catalogs),
+            provider_quotas: Arc::clone(&state.provider_quotas),
             agents_dir: state.agents_dir.clone(),
             registry_url: state.registry_url.clone(),
             registry_cache: Arc::clone(&state.registry_cache),
@@ -739,6 +764,53 @@ impl AppState {
         for key in custom_keys {
             if let Some(c) = map.get(key) {
                 out.push(c.clone());
+            }
+        }
+        out
+    }
+
+    pub fn set_quota(&self, quota: ProviderQuota) {
+        let mut map = self.provider_quotas.lock().unwrap();
+        map.insert(quota.provider.clone(), quota);
+    }
+
+    pub fn remove_quota(&self, provider: &str) {
+        let mut map = self.provider_quotas.lock().unwrap();
+        map.remove(provider);
+    }
+
+    pub fn update_quota_pools(&self, provider: &str, pools: Vec<QuotaPool>) -> ProviderQuota {
+        let mut map = self.provider_quotas.lock().unwrap();
+        let entry = map
+            .entry(provider.to_string())
+            .or_insert_with(|| ProviderQuota::initial(provider, true));
+        entry.available = true;
+        entry.supported = true;
+        entry.source = "acp".to_string();
+        entry.loading = false;
+        entry.fetched = true;
+        entry.error = None;
+        entry.updated_at_ms = Some(unix_now_ms());
+        entry.pools = pools;
+        entry.clone()
+    }
+
+    pub fn snapshot_quotas(&self) -> Vec<ProviderQuota> {
+        let map = self.provider_quotas.lock().unwrap();
+        let mut out = Vec::new();
+        for key in ["agy", "claude-code", "codex"] {
+            if let Some(q) = map.get(key) {
+                out.push(q.clone());
+            }
+        }
+        let mut custom_keys: Vec<&String> = map
+            .keys()
+            .filter(|k| !matches!(k.as_str(), "agy" | "claude-code" | "codex"))
+            .collect();
+        custom_keys.sort();
+        for key in custom_keys {
+            if let Some(q) = map.get(key) {
+                out.push(q.clone());
             }
         }
         out

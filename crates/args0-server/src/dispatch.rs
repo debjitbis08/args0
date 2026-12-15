@@ -2665,6 +2665,21 @@ fn handle_acp_event(state: &AppState, run_id: &str, evt: AcpEvent) {
                 "usage": usage,
             }));
         }
+        AcpEvent::QuotaStatusUpdate { pools } => {
+            let provider = state
+                .active_runs
+                .lock()
+                .unwrap()
+                .get(run_id)
+                .map(|r| r.view.provider.clone());
+            if let Some(provider) = provider {
+                let updated = state.update_quota_pools(&provider, pools);
+                state.broadcast_json(&serde_json::json!({
+                    "type": "provider_quota",
+                    "quota": updated,
+                }));
+            }
+        }
         AcpEvent::Completed { .. } | AcpEvent::RawNotification { .. } => {}
     }
 }

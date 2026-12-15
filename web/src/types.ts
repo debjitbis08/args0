@@ -120,6 +120,42 @@ export interface ProviderCatalog {
   latency_ms?: number | null;
   native_cli_detected?: string | null;
   external_defaults?: ExternalDefaultsInfo | null;
+  supports_quota?: boolean;
+}
+
+export interface QuotaMeter {
+  meter_id: string;
+  label?: string | null;
+  used_percent?: number | null;
+  used?: number | null;
+  limit?: number | null;
+  remaining?: number | null;
+  unit?: string | null;
+  window?: string | null;
+  resets_at?: string | null;
+  status?: string | null;
+}
+
+export interface QuotaPool {
+  pool_id: string;
+  label?: string | null;
+  description?: string | null;
+  url?: string | null;
+  state?: string | null;
+  meters: QuotaMeter[];
+}
+
+export interface ProviderQuota {
+  provider: string;
+  display_name: string;
+  available: boolean;
+  supported: boolean;
+  source: string;
+  loading: boolean;
+  fetched: boolean;
+  updated_at_ms?: number | null;
+  error?: string | null;
+  pools: QuotaPool[];
 }
 
 export interface AcpCommandSpec {

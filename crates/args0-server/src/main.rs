@@ -1510,6 +1510,7 @@ fn spawn_startup_catalog_probe(state: AppState) {
                 "type": "provider_catalog",
                 "catalog": cat,
             }));
+            api::sync_quota_after_catalog_probe(&st, &name, &spec, &cat).await;
         });
     }
 }
@@ -10285,6 +10286,162 @@ for raw in sys.stdin:
         }
         assert!(saw_refresh, "git_commit must broadcast worktrees_updated");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn acp_quota_endpoints_probe_acp_and_agy_cli_and_validate_provider() {
+        let root = std::env::temp_dir().join(format!("args0-quota-api-test-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let codex_mock = root.join("mock_codex.py");
+        std::fs::write(
+            &codex_mock,
+            r#"import json, sys
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentInfo": {"name": "Codex Mock", "version": "1.0"}, "agentCapabilities": {"quota": {}}}}
+    elif m == "quota/status":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"pools": [{"poolId": "codex", "state": "available", "meters": [{"meterId": "primary", "usedPercent": 38, "window": "PT5H"}]}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let agy_mock = root.join("mock_agy.py");
+        std::fs::write(
+            &agy_mock,
+            r#"import json, sys
+if len(sys.argv) > 1 and sys.argv[1] == "usage":
+    sys.stdout.write(json.dumps({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gem-5h", "window": "5h", "remaining_fraction": 0.8}
+                        ]
+                    }
+                ]
+            }
+        }
+    }) + "\n")
+    sys.stdout.flush()
+    sys.exit(0)
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.acp.agy = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![agy_mock.to_string_lossy().into_owned(), "acp".into()],
+            env: HashMap::new(),
+        };
+        cfg.acp.codex = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![codex_mock.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.acp.claude_code = AcpCommandSpec {
+            program: root.join("nonexistent-claude-acp").to_string_lossy().into_owned(),
+            args: vec![],
+            env: HashMap::new(),
+        };
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let mut state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        state.agents_dir = root.join("agents");
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (code, init_body) = http_get(addr, "/api/acp/quota").await;
+        assert_eq!(code, 200);
+        let initial: Vec<Value> = serde_json::from_str(&init_body).unwrap();
+        assert_eq!(initial.len(), 3);
+        assert_eq!(initial[0]["provider"], "agy");
+        assert_eq!(initial[0]["fetched"], false);
+
+        let (code, bad_body) = http_request(
+            addr,
+            "POST",
+            "/api/acp/quota/refresh",
+            Some(r#"{"provider":"unknown-agent"}"#),
+        )
+        .await;
+        assert_eq!(code, 400, "unexpected status {code}: {bad_body}");
+
+        let (code, ref_body) =
+            http_request(addr, "POST", "/api/acp/quota/refresh", Some("{}")).await;
+        assert_eq!(code, 200, "refresh failed: {ref_body}");
+        let refreshed: Vec<Value> = serde_json::from_str(&ref_body).unwrap();
+        assert_eq!(refreshed.len(), 3);
+
+        let (code, after_body) = http_get(addr, "/api/acp/quota").await;
+        assert_eq!(code, 200);
+        let after: Vec<Value> = serde_json::from_str(&after_body).unwrap();
+        let agy = after.iter().find(|q| q["provider"] == "agy").unwrap();
+        assert_eq!(agy["supported"], true);
+        assert_eq!(agy["source"], "cli");
+        assert_eq!(agy["pools"][0]["meters"][0]["used_percent"], 20.0);
+
+        let claude = after.iter().find(|q| q["provider"] == "claude-code").unwrap();
+        assert_eq!(claude["available"], false);
+        assert_eq!(claude["fetched"], true);
+
+        let codex = after.iter().find(|q| q["provider"] == "codex").unwrap();
+        assert_eq!(codex["supported"], true);
+        assert_eq!(codex["source"], "acp");
+        assert_eq!(codex["pools"][0]["meters"][0]["used_percent"], 38.0);
+
+        // Single-provider refresh with no body on unknown vs known
+        let (code, single_body) = http_request(
+            addr,
+            "POST",
+            "/api/acp/quota/refresh",
+            Some(r#"{"provider":"codex"}"#),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let single: Vec<Value> = serde_json::from_str(&single_body).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0]["provider"], "codex");
+
+        server_task.abort();
         let _ = std::fs::remove_dir_all(&root);
     }
 }
