@@ -149,3 +149,103 @@ test("onApiTokenChange notifies subscribers on setApiToken and stops after unsub
     (globalThis as any).window = origWindow;
   }
 });
+
+test("scopeApiPath prefixes project routes and leaves daemon routes alone", async () => {
+  const { scopeApiPath, setActiveProjectId } = await import("../src/utils/apiAuth.ts");
+  const origWindow = (globalThis as any).window;
+  const { localStorage } = installMockStorage();
+  try {
+    (globalThis as any).window = { localStorage, location: { search: "", hash: "" } };
+    setActiveProjectId(null);
+    assert.equal(scopeApiPath("/api/conversations"), "/api/conversations");
+    setActiveProjectId("alpha-0123456789ab");
+    assert.equal(
+      scopeApiPath("/api/conversations"),
+      "/api/p/alpha-0123456789ab/conversations"
+    );
+    assert.equal(
+      scopeApiPath("/api/project/profile"),
+      "/api/p/alpha-0123456789ab/project/profile"
+    );
+    for (const p of [
+      "/api/health",
+      "/api/auth/status",
+      "/api/pair/exchange",
+      "/api/projects",
+      "/api/projects/x",
+      "/api/devices/dev_1",
+      "/api/ws-ticket",
+      "/api/p/beta-0123456789ab/files",
+      "/assets/app.js",
+    ]) {
+      assert.equal(scopeApiPath(p), p, p);
+    }
+  } finally {
+    (globalThis as any).window = origWindow;
+  }
+});
+
+test("capturePairCodeFromUrl stashes #pair= for the unlock screen and strips it", async () => {
+  const { capturePairCodeFromUrl, takePendingPairCode } = await import(
+    "../src/utils/apiAuth.ts"
+  );
+  const origWindow = (globalThis as any).window;
+  const { localStorage } = installMockStorage();
+  const replaced: string[] = [];
+  try {
+    (globalThis as any).window = {
+      localStorage,
+      location: { pathname: "/", search: "?x=1", hash: "#pair=ABCD-EFGH&tab=stream" },
+      history: {
+        replaceState: (_s: unknown, _t: string, url: string) => replaced.push(url),
+      },
+    };
+    assert.equal(capturePairCodeFromUrl(), "ABCD-EFGH");
+    assert.deepEqual(replaced, ["/?x=1#tab=stream"]);
+    assert.equal(takePendingPairCode(), "ABCD-EFGH");
+    assert.equal(takePendingPairCode(), null);
+  } finally {
+    (globalThis as any).window = origWindow;
+  }
+});
+
+test("project selection survives reload even when the page was opened with ?project=", async () => {
+  const origWindow = (globalThis as any).window;
+  const { store, localStorage } = installMockStorage();
+  const location = { pathname: "/", search: "?project=alpha&x=1", hash: "#tab=stream" };
+  (globalThis as any).window = {
+    localStorage,
+    location,
+    history: {
+      replaceState: (_s: unknown, _t: string, url: string) => {
+        const u = new URL(url, "http://h");
+        location.pathname = u.pathname;
+        location.search = u.search;
+        location.hash = u.hash;
+      },
+    },
+  };
+  // Each "page load" gets a fresh module instance, like a browser reload.
+  let loads = 0;
+  const load = () => import(`../src/utils/apiAuth.ts?reload=${++loads}`);
+  try {
+    const first = await load();
+    assert.equal(first.getActiveProjectId(), "alpha");
+    assert.equal(location.search, "?x=1", "one-shot ?project= is stripped");
+    assert.equal(location.hash, "#tab=stream");
+    first.setActiveProjectId("beta");
+    const second = await load();
+    assert.equal(second.getActiveProjectId(), "beta");
+
+    // Switching before the query was ever read must also win after reload.
+    location.search = "?project=alpha";
+    const third = await load();
+    third.setActiveProjectId("gamma");
+    assert.equal(location.search, "");
+    const fourth = await load();
+    assert.equal(fourth.getActiveProjectId(), "gamma");
+    assert.equal(store.get("args0.active_project"), "gamma");
+  } finally {
+    (globalThis as any).window = origWindow;
+  }
+});

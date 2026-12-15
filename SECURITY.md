@@ -45,11 +45,16 @@ This document defines the threat model, formal security invariants (`SEC-1` thro
 Every invariant below has a **required property** and a **proof obligation** (the automated evidence required in CI to claim the invariant holds).
 
 ### `SEC-1`: Default-Deny Remote Authentication Gate
-- **Invariant:** Every HTTP endpoint and WebSocket upgrade—*except* `GET /api/health` (returning minimal `{ ok, version }` without paths/secrets), static PWA shell assets, and `POST /api/pair/exchange`—MUST reject unauthenticated requests with `401 Unauthorized` whenever:
+- **Invariant:** Every HTTP endpoint and WebSocket upgrade—*except* the explicit public surface below—MUST reject unauthenticated requests with `401 Unauthorized` whenever:
   - the server is bound to a non-loopback interface, **or**
-  - the request arrives via a non-loopback `Host` / `X-Forwarded-Host` (e.g., tunnel/proxy forwarding to `127.0.0.1`), **or**
+  - the request arrives via a non-loopback `Host`, `X-Forwarded-Host`, `Forwarded`, or `X-Forwarded-For` header (e.g., tunnel/proxy forwarding to `127.0.0.1`), **or**
   - `--require-auth` is enabled.
-- **Proof Obligation:** Exhaustive router-introspection test verifying that **every** registered `/api/*` and `/ws` route returns `401` without a valid token (prevents newly added routes from accidentally bypassing auth).
+- **Permitted Public Surface (Unauthenticated):**
+  - `GET /api/health` — when auth is required and the caller is unauthenticated, returns only `{ ok, version, web_embedded, auth_required, multi_project }` with no host paths, project names, or ACP probes.
+  - `GET /api/auth/status` — when auth is required and the caller is unauthenticated, returns only `{ auth_required, authenticated: false, principal: null, multi_project }` with no project IDs/names, host paths, device details, or secrets (`default_project_id` and non-null `principal` are only included when authenticated or when auth is not required).
+  - `POST /api/pair/exchange` — rate-limited single-use pairing code exchange.
+  - Static PWA shell assets.
+- **Proof Obligation:** Exhaustive router-introspection test verifying that **every** registered `/api/*` and `/ws` route outside the permitted public surface returns `401` without a valid token (prevents newly added routes from accidentally bypassing auth), and verifying the minimal unauthenticated response contracts for `GET /api/health` and `GET /api/auth/status`.
 
 ### `SEC-2`: DNS-Rebinding, CSRF & Cross-Site WebSocket Hijacking (CSWSH) Defense
 - **Invariant:**

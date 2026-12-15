@@ -54,6 +54,7 @@ use args0_store::backup::{
 };
 use args0_store::db::{LedgerCounts, SearchFilter, SearchHit, TokenMetricsDashboard};
 use args0_store::remote::RemoteTarget;
+use args0_server::auth::{AuthPrincipal, WsRevoke};
 use axum::body::Body;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
@@ -643,6 +644,20 @@ fn origin_matches_allowed(origin_raw: &str, allowed: &[String]) -> Option<String
     None
 }
 
+/// Whether the request carries Fetch Metadata, i.e. was issued by a browser.
+fn is_browser_request(headers: &HeaderMap) -> bool {
+    ["sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"]
+        .iter()
+        .any(|h| headers.contains_key(*h))
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"))
+}
+
 fn origin_is_same_host(origin_raw: &str, headers: &HeaderMap) -> bool {
     let Some((scheme, o_host, o_port)) = parse_origin(origin_raw) else {
         return false;
@@ -674,6 +689,16 @@ async fn enforce_trusted_origin(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    check_trusted_origin(&state.allowed_origins, req, next).await
+}
+
+/// Rejects untrusted `Origin` / cross-site `Sec-Fetch-Site` requests (SEC-2) and answers CORS
+/// preflights for allow-listed origins. Shared by project routers and the daemon router.
+pub(crate) async fn check_trusted_origin(
+    allowed_origins: &[String],
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
     let mut origin_vals = req.headers().get_all(header::ORIGIN).iter();
     let origin_header = match (origin_vals.next(), origin_vals.next()) {
         (Some(_), Some(_)) => {
@@ -700,9 +725,23 @@ async fn enforce_trusted_origin(
         (None, _) => None,
     };
 
+    // SEC-2.3: browsers always attach `Origin` to state-mutating requests and WebSocket
+    // upgrades. A browser-originated one (it carries Fetch Metadata) without `Origin` is
+    // suspicious, so reject it. Non-browser clients (CLI, MCP) send no Fetch Metadata and are
+    // still gated by the auth layer.
+    if origin_header.is_none() && is_browser_request(req.headers()) {
+        let mutating = !matches!(
+            *req.method(),
+            Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
+        );
+        if mutating || is_websocket_upgrade(req.headers()) {
+            return (StatusCode::FORBIDDEN, "missing Origin header").into_response();
+        }
+    }
+
     let mut allowed_match: Option<String> = None;
     if let Some(ref origin_str) = origin_header {
-        allowed_match = origin_matches_allowed(origin_str, &state.allowed_origins);
+        allowed_match = origin_matches_allowed(origin_str, allowed_origins);
         let same_origin = origin_is_same_host(origin_str, req.headers());
         if !same_origin && allowed_match.is_none() {
             return (StatusCode::FORBIDDEN, "untrusted origin").into_response();
@@ -753,7 +792,7 @@ async fn enforce_trusted_origin(
     resp
 }
 
-fn extract_api_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn extract_api_token(headers: &HeaderMap) -> Option<&str> {
     if let Some(auth_val) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -774,6 +813,10 @@ async fn require_api_auth(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    // A principal is only ever inserted by the daemon after verifying the caller.
+    if req.extensions().get::<AuthPrincipal>().is_some() {
+        return next.run(req).await;
+    }
     let provided = extract_api_token(req.headers());
     if !args0_core::config::verify_api_token(state.api_token(), provided) {
         return (
@@ -786,7 +829,16 @@ async fn require_api_auth(
     next.run(req).await
 }
 
+/// Single-project router (kept for the standalone/test entry point); identical to
+/// [`project_router`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn router(state: AppState) -> Router {
+    project_router(state)
+}
+
+/// Per-project API + `/ws` router. The multi-project daemon dispatches
+/// `/api/p/{project_id}/...` here after authenticating the caller (SEC-1, SEC-5).
+pub fn project_router(state: AppState) -> Router {
     let checks_router = Router::new()
         .route(
             "/api/worktrees/{slug}/checks",
@@ -3280,11 +3332,17 @@ pub(crate) fn build_sync_pending_event(state: &AppState, checks_authorized: bool
 async fn ws_handler(
     headers: HeaderMap,
     State(state): State<AppState>,
+    principal: Option<axum::Extension<AuthPrincipal>>,
+    revoke: Option<axum::Extension<WsRevoke>>,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
     let has_auth_header =
         headers.contains_key(header::AUTHORIZATION) || headers.contains_key(&X_ARGS0_TOKEN_HEADER);
-    let checks_authorized = if has_auth_header {
+    let principal_authorized = principal.is_some();
+    let revoke = revoke.map(|axum::Extension(WsRevoke(rx))| rx);
+    let checks_authorized = if principal_authorized {
+        true
+    } else if has_auth_header {
         let provided = extract_api_token(&headers);
         if !args0_core::config::verify_api_token(state.api_token(), provided) {
             return (
@@ -3300,12 +3358,33 @@ async fn ws_handler(
     };
 
     match ws {
-        Ok(ws) => ws.on_upgrade(move |socket| handle_socket(socket, state, checks_authorized)),
+        Ok(ws) => ws.on_upgrade(move |socket| {
+            handle_socket(socket, state, checks_authorized, principal_authorized, revoke)
+        }),
         Err(rejection) => rejection.into_response(),
     }
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState, mut checks_authorized: bool) {
+/// Resolves once `revoke` fires (or its sender is dropped); never resolves without one.
+async fn wait_revoked(revoke: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match revoke.as_mut() {
+        Some(rx) => {
+            let _ = rx.wait_for(|revoked| *revoked).await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn handle_socket(
+    mut socket: WebSocket,
+    state: AppState,
+    mut checks_authorized: bool,
+    principal_authorized: bool,
+    mut revoke: Option<tokio::sync::watch::Receiver<bool>>,
+) {
+    if revoke.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return;
+    }
     let mut rx = state.tx.subscribe();
     let cfg = state.config_snapshot();
     let (kernel_running, kernel_forks_count) = state.kernel.summary_snapshot();
@@ -3368,6 +3447,16 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, mut checks_author
 
     loop {
         tokio::select! {
+            _ = wait_revoked(&mut revoke) => {
+                // SEC-4: the device was revoked; close immediately.
+                let _ = socket
+                    .send(WsMessage::Close(Some(axum::extract::ws::CloseFrame {
+                        code: axum::extract::ws::close_code::POLICY,
+                        reason: "device revoked".into(),
+                    })))
+                    .await;
+                break;
+            }
             recv = rx.recv() => {
                 match recv {
                     Ok(broadcast_msg) => {
@@ -3398,10 +3487,11 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, mut checks_author
                     if let Ok(evt) = serde_json::from_str::<ClientEvent>(&txt) {
                         match evt {
                             ClientEvent::Authenticate { token } => {
-                                let ok = args0_core::config::verify_api_token(
-                                    state.api_token(),
-                                    token.as_deref(),
-                                );
+                                let ok = principal_authorized
+                                    || args0_core::config::verify_api_token(
+                                        state.api_token(),
+                                        token.as_deref(),
+                                    );
                                 checks_authorized = ok;
                                 let reply = if ok {
                                     let mut reply = serde_json::json!({

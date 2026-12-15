@@ -1,6 +1,7 @@
 mod api;
 mod backup;
 mod checks;
+mod daemon;
 mod delegation;
 mod dispatch;
 mod kernel;
@@ -12,8 +13,7 @@ mod thread_queue;
 mod web_assets;
 
 use anyhow::{bail, Context, Result};
-use args0_acp::client::{binary_exists, probe_availability, probe_provider_catalog, ProviderCatalog};
-use args0_acp::worktree::WorktreeManager;
+use args0_acp::client::{binary_exists, probe_provider_catalog, ProviderCatalog};
 use args0_core::config::{expand_tilde, external_data_dir, ProjectConfig};
 use args0_core::models::{ArtifactManifest, MessageKind, Turn, WorkspaceProfile};
 use args0_core::optimizer::{ExternalStdioOptimizer, OptimizationPipeline};
@@ -22,7 +22,6 @@ use args0_store::artifacts::{ArtifactCas, LinkMode};
 use args0_store::backup::{
     list_backups, restore_backup_file, run_backup, verify_backup_file,
 };
-use args0_store::blobs::BlobStore;
 use args0_store::db::Store;
 use clap::{Parser, Subcommand, ValueEnum};
 use runner::daemon::{serve_runner_stdio, serve_runner_tcp, RunnerDaemonState};
@@ -72,8 +71,13 @@ enum Commands {
     },
     /// Run the args0 HTTP + WebSocket daemon (and serve the SolidJS PWA).
     Serve {
-        #[arg(long, default_value = ".")]
-        project: PathBuf,
+        /// Project directory to load (repeatable). Without `--project`/`--root`, the projects
+        /// saved in `projects.toml` are loaded (or `.` if none).
+        #[arg(long = "project")]
+        projects: Vec<PathBuf>,
+        /// Parent folder to scan 1–2 levels deep for `.args0/config.toml` projects (repeatable).
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
         #[arg(long, default_value = "127.0.0.1:7420")]
         bind: SocketAddr,
         #[arg(long)]
@@ -84,6 +88,14 @@ enum Commands {
         auth_token_env: Option<String>,
         #[arg(long = "allow-origin")]
         allow_origins: Vec<String>,
+        /// Extra allowed `Host` header value (repeatable; exact host/IP or `*.suffix` such as
+        /// `*.ts.net`). Also read from comma-separated `ARGS0_ALLOWED_HOSTS`.
+        #[arg(long = "allow-host")]
+        allow_hosts: Vec<String>,
+        /// Require authentication for every API/WebSocket request, even from loopback
+        /// (also `ARGS0_REQUIRE_AUTH=1`). Always on when bound to a non-loopback address.
+        #[arg(long)]
+        require_auth: bool,
         /// Listen address of the origin-isolated app preview proxy (SEC-7). Must differ from
         /// `--bind`; `none` (or an empty value) disables previews.
         #[arg(long, default_value = "127.0.0.1:7422")]
@@ -95,6 +107,20 @@ enum Commands {
         /// in front of `--preview-bind`), used to build preview URLs. Origin only, no path.
         #[arg(long)]
         preview_base_url: Option<String>,
+    },
+    /// Create a single-use pairing code for a new remote device (talks to the running daemon).
+    Pair {
+        /// Code lifetime in seconds.
+        #[arg(long, default_value_t = 300)]
+        ttl: u64,
+        /// Daemon URL (defaults to the one recorded in `daemon.addr`).
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// List or revoke paired devices.
+    Device {
+        #[command(subcommand)]
+        action: DeviceCommands,
     },
     /// Create, list, verify, or restore hot, zstd-compressed SQLite backup snapshots.
     Backup {
@@ -146,6 +172,21 @@ enum Commands {
         token: Option<String>,
         #[arg(long, default_value = "ARGS0_MCP_TOKEN")]
         token_env: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum DeviceCommands {
+    /// List paired devices.
+    List {
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Revoke a paired device (closes its live sessions immediately).
+    Revoke {
+        id: String,
+        #[arg(long)]
+        url: Option<String>,
     },
 }
 
@@ -329,27 +370,40 @@ async fn main() -> Result<()> {
                 .unwrap_or_default();
             mcp::run_mcp_bridge_stdio(&endpoint, &resolved_token).await?;
         }
+        Commands::Pair { ttl, url } => {
+            daemon::cli_pair(url, ttl).await?;
+        }
+        Commands::Device { action } => match action {
+            DeviceCommands::List { url } => daemon::cli_device_list(url).await?,
+            DeviceCommands::Revoke { id, url } => daemon::cli_device_revoke(id, url).await?,
+        },
         Commands::Serve {
-            project,
+            projects,
+            roots,
             bind,
             web_dist,
             auth_token,
             auth_token_env,
             allow_origins,
+            allow_hosts,
+            require_auth,
             preview_bind,
             no_preview,
             preview_base_url,
         } => {
             let preview = PreviewOptions::from_cli(&preview_bind, no_preview, preview_base_url)?;
-            run_server(
-                project,
+            run_server(ServeOptions {
+                projects,
+                roots,
                 bind,
                 web_dist,
                 auth_token,
                 auth_token_env,
                 allow_origins,
+                allow_hosts,
+                require_auth,
                 preview,
-            )
+            })
             .await?;
         }
     }
@@ -723,20 +777,94 @@ async fn shutdown_signal() {
 /// Upper bound for draining HTTP connections after a shutdown signal.
 const SERVER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn run_server(
-    project_root: PathBuf,
+struct ServeOptions {
+    projects: Vec<PathBuf>,
+    roots: Vec<PathBuf>,
     bind: SocketAddr,
     web_dist: Option<PathBuf>,
     auth_token: Option<String>,
     auth_token_env: Option<String>,
     allow_origins: Vec<String>,
+    allow_hosts: Vec<String>,
+    require_auth: bool,
     preview: PreviewOptions,
-) -> Result<()> {
-    let project_root = project_root.canonicalize().unwrap_or(project_root);
-    let config = ProjectConfig::load_or_default(&project_root)?;
-    let data_dir = external_data_dir(&project_root);
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Project roots for `args0 serve`: `--project` + `--root` discovery, else `projects.toml`,
+/// else the current directory.
+fn resolve_project_roots(projects: Vec<PathBuf>, roots: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    let mut out = projects;
+    for root in &roots {
+        let root = expand_tilde(root);
+        let found = daemon::discover_projects(&root);
+        if found.is_empty() {
+            warn!(root = %root.display(), "no `.args0/config.toml` projects found under --root");
+        }
+        out.extend(found);
+    }
+    if out.is_empty() && roots.is_empty() {
+        out = daemon::load_registry(&daemon::registry_path())?;
+    }
+    if out.is_empty() {
+        out.push(PathBuf::from("."));
+    }
+    Ok(out)
+}
+
+/// Default `Host` allowlist: loopback names, the bound IP, hosts of trusted origins, and
+/// `--allow-host` / `ARGS0_ALLOWED_HOSTS` entries (SEC-2).
+fn build_host_allowlist(
+    bind: SocketAddr,
+    allowed_origins: &[String],
+    allow_hosts: Vec<String>,
+) -> args0_server::http_security::HostAllowlist {
+    let mut entries: Vec<String> = vec!["127.0.0.1".into(), "localhost".into(), "[::1]".into()];
+    if !bind.ip().is_unspecified() {
+        entries.push(match bind.ip() {
+            std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+            ip => ip.to_string(),
+        });
+    }
+    entries.extend(allowed_origins.iter().cloned());
+    entries.extend(allow_hosts);
+    if let Ok(env_hosts) = std::env::var("ARGS0_ALLOWED_HOSTS") {
+        entries.extend(env_hosts.split(',').map(str::to_string));
+    }
+    let (allow, invalid) = args0_server::http_security::HostAllowlist::new(entries);
+    for bad in invalid {
+        warn!(host = %bad, "ignoring invalid --allow-host/ARGS0_ALLOWED_HOSTS entry");
+    }
+    allow
+}
+
+async fn run_server(opts: ServeOptions) -> Result<()> {
+    let ServeOptions {
+        projects,
+        roots,
+        bind,
+        web_dist,
+        auth_token,
+        auth_token_env,
+        allow_origins,
+        allow_hosts,
+        require_auth,
+        preview,
+    } = opts;
+    let project_roots = resolve_project_roots(projects, roots)?;
+    let data_base = args0_core::config::args0_data_base();
     if let Some(pb) = preview.bind {
-        if pb.port() == bind.port()
+        // Port 0 means "ephemeral", which can never collide with the workbench listener.
+        if pb.port() != 0
+            && pb.port() == bind.port()
             && (pb.ip() == bind.ip() || pb.ip().is_unspecified() || bind.ip().is_unspecified())
         {
             bail!(
@@ -774,7 +902,7 @@ async fn run_server(
         .filter(|s| !s.is_empty())
         .collect();
     let (api_token, token_file) =
-        resolve_or_create_server_api_token(&data_dir, auth_token, auth_token_env)?;
+        resolve_or_create_server_api_token(&data_base, auth_token, auth_token_env)?;
     let mut allowed_origins = resolve_allowed_origins(allow_origins);
     if let Some(ref po) = preview_origin {
         // SEC-7: preview origins run untrusted app code and must never be trusted workbench
@@ -795,63 +923,59 @@ async fn run_server(
             !excluded
         });
     }
-    let store = Store::open(data_dir.join("state.db"))?;
-    if config.profile == Some(WorkspaceProfile::Dev) {
-        if let Ok(Some(main_conv)) = store.get_conversation("main") {
-            let has_messages = store
-                .list_messages(Some("main"), 1)
-                .map(|m| !m.is_empty())
-                .unwrap_or(true);
-            if !has_messages && main_conv.title == "Main Research Stream" {
-                let _ = store.update_conversation("main", Some("Main Thread"), None);
-            }
-        }
-    }
-    let blobs = BlobStore::open(data_dir.join("blobs"))?;
-    let worktrees = WorktreeManager::new(&project_root, data_dir.join("worktrees"));
-    let acp_status = probe_availability(&config.acp);
+    let hosts = Arc::new(build_host_allowlist(bind, &allowed_origins, allow_hosts));
+    let require_auth_always =
+        require_auth || env_flag("ARGS0_REQUIRE_AUTH") || !bind.ip().is_loopback();
+    let auth = Arc::new(args0_server::auth::AuthManager::new(
+        api_token,
+        Some(daemon::devices_path()),
+    )?);
+    // Other daemons / the offline CLI may revoke devices in the shared store.
+    auth.spawn_store_watcher();
 
-    info!(
-        project = %config.project_name,
-        data_dir = %data_dir.display(),
-        agy = acp_status.agy,
-        claude_code = acp_status.claude_code,
-        codex = acp_status.codex,
-        "Starting args0 server"
-    );
     if let Some(ref path) = token_file {
         info!(
             token_file = %path.display(),
-            "Check API requires bearer auth (Authorization: Bearer <token> or open UI with ?token=<token>)"
+            "Admin API token (Authorization: Bearer <token>); pair other devices with `args0 pair`"
         );
-    } else {
-        info!("Check API requires configured bearer auth token");
+    }
+    info!(
+        require_auth_always,
+        allowed_hosts = ?hosts.entries(),
+        "Remote access: unauthenticated requests are refused whenever auth is required"
+    );
+    if bind.ip().is_unspecified() {
+        info!("Bound to all interfaces: add your LAN/tailnet host names with --allow-host");
     }
 
-    let state = AppState::new_with_security(
-        project_root,
-        config,
-        store,
-        blobs,
-        worktrees,
-        api_token,
-        allowed_origins,
+    let web = attach_web_ui(axum::Router::new(), web_dist)?;
+    let d = daemon::DaemonState::new(
+        daemon::DaemonConfig {
+            auth,
+            allowed_origins: Arc::new(allowed_origins),
+            require_auth_always,
+            preview_origin: preview_origin.clone(),
+            registry_path: Some(daemon::registry_path()),
+            credential_env_names,
+        },
+        web,
     );
-    // Only the hub that owns check execution recovers runs left active by a previous process;
-    // done after binding so a second `serve` that fails on a port conflict can't clobber a
-    // live hub's checks.
-    match state.store.fail_interrupted_check_runs() {
-        Ok(0) => {}
-        Ok(n) => info!(count = n, "Marked interrupted check runs as errors"),
-        Err(err) => tracing::warn!(error = %err, "failed recovering interrupted check runs"),
+    for root in project_roots {
+        if let Err(err) = d.add_project(root.clone(), false).await {
+            warn!(root = %root.display(), error = %err, "failed loading project");
+        }
     }
-    state.services.set_preview_origin(preview_origin.clone());
-    state.services.add_credential_env_names(credential_env_names);
-    let _backup_scheduler = state.backups.spawn_scheduler(state.clone(), None);
-    spawn_startup_catalog_probe(state.clone());
-    let app = attach_web_ui(api::router(state.clone()), web_dist)?.layer(
-        axum::middleware::from_fn(args0_server::http_security::workbench_headers_layer),
-    );
+    if d.project_count() == 0 {
+        bail!("no project could be loaded");
+    }
+    let app = daemon::daemon_router(d.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            hosts,
+            args0_server::http_security::enforce_allowed_host,
+        ))
+        .layer(axum::middleware::from_fn(
+            args0_server::http_security::workbench_headers_layer,
+        ));
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let wait_shutdown = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
@@ -867,11 +991,21 @@ async fn run_server(
         let _ = shutdown_tx.send(true);
     });
 
+    let _addr_guard = match daemon::DaemonAddrGuard::write(&workbench_origin) {
+        Ok(g) => Some(g),
+        Err(err) => {
+            warn!(error = %err, "failed writing daemon.addr");
+            None
+        }
+    };
     info!("Listening on {workbench_origin} (bind {bind})");
     let workbench = async {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(wait_shutdown(shutdown_rx.clone()))
-            .await
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(wait_shutdown(shutdown_rx.clone()))
+        .await
     };
     let preview_server = async {
         match preview_listener {
@@ -882,7 +1016,7 @@ async fn run_server(
                     "Serving origin-isolated app previews"
                 );
                 let resolver: Arc<dyn args0_server::preview::PreviewTargetResolver> =
-                    state.services.clone();
+                    Arc::new(d.clone());
                 axum::serve(
                     l,
                     args0_server::preview::preview_router(resolver, preview_origin.clone()),
@@ -911,7 +1045,7 @@ async fn run_server(
         _ = drain_deadline => warn!("Timed out draining HTTP connections; forcing shutdown"),
     }
     // Reap every supervised service process group before exiting.
-    state.services.shutdown_all().await;
+    d.shutdown_all().await;
     result
 }
 
@@ -1518,6 +1652,8 @@ fn spawn_startup_catalog_probe(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use args0_acp::worktree::WorktreeManager;
+    use args0_store::blobs::BlobStore;
     use args0_acp::client::PermissionDecision;
     use args0_core::config::{AcpCommandSpec, ProjectConfig};
     use args0_core::models::{AcpProvider, GitPolicy, MessageKind, Role, RoleClass, SessionMode};

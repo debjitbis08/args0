@@ -16,6 +16,8 @@ import KernelPanel from "./components/KernelPanel";
 import LedgerPanel, { type LedgerPromoteDraft } from "./components/LedgerPanel";
 import MarkdownView from "./components/MarkdownView";
 import ProfileGate from "./components/ProfileGate";
+import AuthGate from "./components/AuthGate";
+import ProjectSwitcher from "./components/ProjectSwitcher";
 import QuestionCard, { formatQaSummary } from "./components/QuestionCard";
 import ReviewConsole, { type ReviewSubTab } from "./components/ReviewConsole";
 import RunCard from "./components/RunCard";
@@ -46,9 +48,15 @@ import {
   type ThreadPendingCounts,
 } from "./utils/threadPending";
 import {
+  buildWorkbenchSocketUrl,
   buildWsAuthMessage,
+  fetchAuthStatus,
+  getActiveProjectId,
   getApiToken,
   onApiTokenChange,
+  onUnauthorized,
+  setActiveProjectId,
+  setApiToken,
 } from "./utils/apiAuth";
 import {
   formatProvider,
@@ -152,6 +160,7 @@ function loadCollapsedGroups(): Record<string, boolean> {
 export default function App() {
   const [connected, setConnected] = createSignal(false);
   const [snapshotLoaded, setSnapshotLoaded] = createSignal(false);
+  const [authLocked, setAuthLocked] = createSignal(false);
   const [project, setProject] = createSignal("args0");
   const [projectRoot, setProjectRoot] = createSignal("");
   const [profile, setProfile] = createSignal<WorkspaceProfile | null>(null);
@@ -817,9 +826,45 @@ export default function App() {
     });
   };
 
-  const connect = () => {
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    ws = new WebSocket(`${proto}//${location.host}/ws`);
+  /** Locks the UI behind the AuthGate when the daemon requires credentials we lack. */
+  const checkAuthLock = async (): Promise<boolean> => {
+    const status = await fetchAuthStatus();
+    const locked = Boolean(status?.auth_required && !status.authenticated);
+    setAuthLocked(locked);
+    return locked;
+  };
+
+  /** Drops a remembered project the daemon no longer serves (falls back to the default). */
+  const validateActiveProject = async () => {
+    const active = getActiveProjectId();
+    if (!active) return;
+    try {
+      const resp = await fetch("/api/projects");
+      if (!resp.ok) return;
+      const list = (await resp.json()) as { id: string }[];
+      if (!list.some((p) => p.id === active)) setActiveProjectId(null);
+    } catch {
+      // Keep the current selection on transient errors.
+    }
+  };
+
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleReconnect = () => {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(() => void connect(), 2000);
+  };
+
+  const connect = async () => {
+    if (await checkAuthLock()) return;
+    await validateActiveProject();
+    let url: string;
+    try {
+      url = await buildWorkbenchSocketUrl();
+    } catch {
+      scheduleReconnect();
+      return;
+    }
+    ws = new WebSocket(url);
     ws.onopen = () => {
       setConnected(true);
       const tok = getApiToken();
@@ -827,9 +872,14 @@ export default function App() {
         ws.send(buildWsAuthMessage(tok));
       }
     };
-    ws.onclose = () => {
+    ws.onclose = (evt) => {
       setConnected(false);
-      setTimeout(connect, 2000);
+      if (evt.code === 1008) {
+        // Device revoked (or policy violation): drop the dead credential.
+        setApiToken(null);
+      }
+      if (authLocked()) return;
+      scheduleReconnect();
     };
     ws.onmessage = (evt) => {
       const data = JSON.parse(evt.data);
@@ -1318,9 +1368,15 @@ export default function App() {
   };
 
   let stopTokenSync: (() => void) | undefined;
+  let stopUnauthorized: (() => void) | undefined;
 
   onMount(() => {
-    connect();
+    void connect();
+    stopUnauthorized = onUnauthorized(() => {
+      void checkAuthLock().then((locked) => {
+        if (locked) ws?.close();
+      });
+    });
     stopTokenSync = onApiTokenChange((token) => {
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(buildWsAuthMessage(token));
@@ -1355,6 +1411,8 @@ export default function App() {
   });
   onCleanup(() => {
     stopTokenSync?.();
+    stopUnauthorized?.();
+    clearTimeout(reconnectTimer);
     stopInspectorResize?.();
     cancelPendingScroll();
     ws?.close();
@@ -2184,6 +2242,17 @@ export default function App() {
 
   return (
     <Show
+      when={!authLocked()}
+      fallback={
+        <AuthGate
+          onUnlocked={() => {
+            setAuthLocked(false);
+            void connect();
+          }}
+        />
+      }
+    >
+    <Show
       when={snapshotLoaded() && profile() !== null}
       fallback={
         <Show
@@ -2241,7 +2310,7 @@ export default function App() {
           </Show>
           <span class={`dot ${connected() ? "ok" : "off"}`} />
           <BrandLogo onClick={() => selectWorkspaceTab("stream")} />
-          <span class="pill">{project()}</span>
+          <ProjectSwitcher project={project()} />
           <button
             type="button"
             class="pill model-pill pill-btn"
@@ -3937,6 +4006,7 @@ export default function App() {
         </button>
       </nav>
     </div>
+    </Show>
     </Show>
   );
 }

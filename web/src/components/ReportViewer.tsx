@@ -1,4 +1,11 @@
-import { createMemo, createSignal, For, Show } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  onCleanup,
+  Show,
+} from "solid-js";
 import type { FileContentResponse } from "../types";
 import MarkdownView from "./MarkdownView";
 
@@ -74,6 +81,35 @@ export default function ReportViewer(props: {
     if (props.worktree) params.set("worktree", props.worktree);
     return `/api/files/raw?${params.toString()}`;
   };
+
+  // `<img src>` bypasses the fetch interceptor (no bearer token, no project scoping), so load
+  // images through `fetch` and render them from an object URL.
+  const [imgSrc, setImgSrc] = createSignal<string | null>(null);
+  const [imgErr, setImgErr] = createSignal<string | null>(null);
+  createEffect(() => {
+    setImgSrc(null);
+    setImgErr(null);
+    if (!props.file.is_image) return;
+    const url = rawUrl();
+    const ctrl = new AbortController();
+    let objectUrl: string | null = null;
+    onCleanup(() => {
+      ctrl.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    });
+    fetch(url, { signal: ctrl.signal })
+      .then(async (resp) => {
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
+        if (ctrl.signal.aborted) return;
+        objectUrl = URL.createObjectURL(blob);
+        setImgSrc(objectUrl);
+      })
+      .catch((error) => {
+        if (ctrl.signal.aborted) return;
+        setImgErr(error instanceof Error ? error.message : String(error));
+      });
+  });
 
   const tableData = createMemo(() => {
     if (
@@ -193,7 +229,16 @@ export default function ReportViewer(props: {
 
       <Show when={props.file.is_image}>
         <div class={`report-image-wrap ${imgFit() ? "fit" : "actual"}`}>
-          <img src={rawUrl()} alt={props.file.path} />
+          <Show
+            when={imgSrc()}
+            fallback={
+              <p class="muted">
+                {imgErr() ? `Failed to load image (${imgErr()})` : "Loading image…"}
+              </p>
+            }
+          >
+            {(src) => <img src={src()} alt={props.file.path} />}
+          </Show>
         </div>
       </Show>
 

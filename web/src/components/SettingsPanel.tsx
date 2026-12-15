@@ -16,6 +16,7 @@ import type {
 import AgentsPanel from "./AgentsPanel";
 import BrandLogo from "./BrandLogo";
 import OptimizerPanel from "./OptimizerPanel";
+import RemoteAccess from "./RemoteAccess";
 import RoleStudio from "./RoleStudio";
 import RunnersPanel from "./RunnersPanel";
 import VaultPanel from "./VaultPanel";
@@ -27,7 +28,8 @@ export type SettingsSection =
   | "agents"
   | "runners"
   | "optimizer"
-  | "backups";
+  | "backups"
+  | "remote";
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "appearance", label: "Appearance & Themes" },
@@ -37,6 +39,7 @@ const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "runners", label: "Runner Nodes" },
   { id: "optimizer", label: "Tokens & Optimizer" },
   { id: "backups", label: "Hot Backups" },
+  { id: "remote", label: "Remote Access" },
 ];
 
 export default function SettingsPanel(props: {
@@ -582,6 +585,10 @@ export default function SettingsPanel(props: {
             verifyRole={props.verifyRole}
             onAskReferee={props.onAskReferee}
           />
+        </Show>
+
+        <Show when={props.section === "remote"}>
+          <RemoteAccess />
         </Show>
       </div>
     </div>

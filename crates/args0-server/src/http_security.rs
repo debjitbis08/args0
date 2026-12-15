@@ -377,6 +377,137 @@ pub fn origin_port(raw: &str) -> Option<u16> {
     parse_http_origin_config(raw).map(|o| o.port)
 }
 
+/// `Host` header allowlist (SEC-2 DNS-rebinding defense). Entries are exact hosts/IPs
+/// (ports ignored) or `*.suffix` wildcards such as `*.ts.net`.
+#[derive(Clone, Debug, Default)]
+pub struct HostAllowlist {
+    exact: Vec<String>,
+    suffixes: Vec<String>,
+}
+
+impl HostAllowlist {
+    /// Builds an allowlist from raw entries; invalid entries are returned in the error list.
+    pub fn new<I, S>(entries: I) -> (Self, Vec<String>)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut out = Self::default();
+        let mut invalid = Vec::new();
+        for raw in entries {
+            let raw = raw.as_ref().trim();
+            if raw.is_empty() {
+                continue;
+            }
+            if !out.add(raw) {
+                invalid.push(raw.to_string());
+            }
+        }
+        (out, invalid)
+    }
+
+    /// Adds one entry; `false` if it doesn't parse.
+    pub fn add(&mut self, raw: &str) -> bool {
+        let raw = raw.trim();
+        if let Some(suffix) = raw.strip_prefix("*.") {
+            let Some((host, _)) = parse_http_authority(suffix, 80) else {
+                return false;
+            };
+            if host.starts_with('[') || host.is_empty() {
+                return false;
+            }
+            let entry = format!(".{host}");
+            if !self.suffixes.contains(&entry) {
+                self.suffixes.push(entry);
+            }
+            return true;
+        }
+        // Accept bare hosts, `host:port`, and full origins (`https://host`).
+        let host = parse_http_origin_config(raw)
+            .map(|o| o.host)
+            .or_else(|| parse_http_authority(raw, 80).map(|(h, _)| h))
+            .or_else(|| {
+                raw.parse::<Ipv6Addr>()
+                    .ok()
+                    .map(|a| format!("[{}]", format_whatwg_ipv6(a)))
+            });
+        match host {
+            Some(h) => {
+                if !self.exact.contains(&h) {
+                    self.exact.push(h);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// True when the raw `Host` header value names an allowed host.
+    pub fn allows(&self, host_header: &str) -> bool {
+        let Some((host, _)) = parse_http_authority(host_header, 80) else {
+            return false;
+        };
+        let host = host.strip_suffix('.').map(str::to_string).unwrap_or(host);
+        self.exact.iter().any(|h| *h == host)
+            || self
+                .suffixes
+                .iter()
+                .any(|s| host.len() > s.len() && host.ends_with(s.as_str()))
+    }
+
+    pub fn entries(&self) -> Vec<String> {
+        self.exact
+            .iter()
+            .cloned()
+            .chain(self.suffixes.iter().map(|s| format!("*{s}")))
+            .collect()
+    }
+}
+
+/// True for loopback host names / addresses (`localhost`, `127.0.0.0/8`, `[::1]`).
+pub fn is_loopback_host(host_header: &str) -> bool {
+    let Some((host, _)) = parse_http_authority(host_header, 80) else {
+        return false;
+    };
+    if host == "localhost" || host == "[::1]" {
+        return true;
+    }
+    host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Proxy forwarding headers whose presence marks a request as remote (SEC-1).
+const FORWARDING_HEADERS: &[&str] = &["forwarded", "x-forwarded-for", "x-forwarded-host"];
+
+/// True when a request did not come straight from a loopback client: non-loopback `Host`, a
+/// missing `Host`, or any proxy forwarding header.
+pub fn request_looks_remote(headers: &axum::http::HeaderMap) -> bool {
+    if FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h)) {
+        return true;
+    }
+    match headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        Some(h) => !is_loopback_host(h),
+        None => true,
+    }
+}
+
+/// `axum::middleware::from_fn_with_state` layer rejecting missing, duplicated or
+/// non-allowlisted `Host` headers with `403` before any handler runs (SEC-2).
+pub async fn enforce_allowed_host(
+    axum::extract::State(allow): axum::extract::State<std::sync::Arc<HostAllowlist>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let mut vals = req.headers().get_all(header::HOST).iter();
+    let ok = match (vals.next(), vals.next()) {
+        (Some(v), None) => v.to_str().is_ok_and(|h| allow.allows(h)),
+        _ => false,
+    };
+    if !ok {
+        return (axum::http::StatusCode::FORBIDDEN, "host not allowed").into_response();
+    }
+    next.run(req).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,5 +660,47 @@ mod tests {
             assert!(parse_http_origin(bad).is_none(), "expected reject: {bad}");
         }
         assert!(parse_http_origin_config("http://example.com//").is_none());
+    }
+
+    #[test]
+    fn host_allowlist_matches_exact_and_wildcards() {
+        let (allow, invalid) = HostAllowlist::new([
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
+            "*.ts.net",
+            "https://work.example.com:8443/",
+            "box.lan:7420",
+            "::1",
+            "bad host",
+        ]);
+        assert_eq!(invalid, vec!["bad host".to_string()]);
+        for ok in [
+            "127.0.0.1:7420",
+            "LOCALHOST",
+            "[::1]:7420",
+            "laptop.tail1234.ts.net",
+            "laptop.tail1234.ts.net.",
+            "work.example.com",
+            "box.lan",
+        ] {
+            assert!(allow.allows(ok), "{ok}");
+        }
+        for bad in ["evil.com", "ts.net", "evilts.net", "127.0.0.2", "", "work.example.com.evil.com"] {
+            assert!(!allow.allows(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn remote_detection() {
+        let mut h = axum::http::HeaderMap::new();
+        assert!(request_looks_remote(&h));
+        h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:7420"));
+        assert!(!request_looks_remote(&h));
+        h.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        assert!(request_looks_remote(&h));
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("laptop.ts.net"));
+        assert!(request_looks_remote(&h));
     }
 }

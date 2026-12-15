@@ -5992,3 +5992,89 @@ button.danger-btn {
     max-width: none;
   }
 }
+
+/* Remote access: unlock gate, project switcher, paired devices */
+.auth-gate {
+  max-width: 460px;
+}
+
+.auth-gate-tabs {
+  display: flex;
+  gap: 6px;
+}
+
+.auth-gate input {
+  font-size: 16px; /* avoid iOS zoom-on-focus */
+}
+
+.project-switcher {
+  position: relative;
+  display: inline-flex;
+}
+
+.project-switcher-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 200;
+  min-width: 260px;
+  max-width: min(420px, 90vw);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.project-switcher-menu button[role="option"] {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  color: inherit;
+}
+
+.project-switcher-menu button[role="option"]:hover,
+.project-switcher-menu button[role="option"].active {
+  background: var(--surface-2, rgba(127, 127, 127, 0.12));
+}
+
+.project-switcher-menu .mono-small {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-pair-code {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.remote-pair-code code {
+  font-size: 18px;
+  letter-spacing: 0.04em;
+}
+
+.remote-device-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.remote-device-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}

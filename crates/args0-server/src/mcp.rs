@@ -2076,7 +2076,7 @@ async fn post_loopback_json(
     Ok((status, String::from_utf8_lossy(&body_bytes).into_owned()))
 }
 
-fn decode_http_chunked(raw: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn decode_http_chunked(raw: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < raw.len() {

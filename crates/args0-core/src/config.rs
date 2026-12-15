@@ -1055,7 +1055,9 @@ impl ProjectConfig {
     }
 }
 
-fn args0_data_base() -> PathBuf {
+/// Machine-wide args0 data directory (`$XDG_DATA_HOME/args0` or `~/.local/share/args0`), home of
+/// daemon-level files (`api.token`, `devices.toml`, `projects.toml`, `daemon.addr`).
+pub fn args0_data_base() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
