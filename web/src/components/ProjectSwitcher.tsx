@@ -1,5 +1,14 @@
-import { createSignal, For, Show } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  onCleanup,
+  Show,
+} from "solid-js";
 import { getActiveProjectId, setActiveProjectId } from "../utils/apiAuth";
+import { parentDirectory } from "../utils/folderPicker";
+import FolderPickerModal from "./FolderPickerModal";
 
 interface ProjectEntry {
   id: string;
@@ -14,8 +23,11 @@ interface ProjectEntry {
  */
 export default function ProjectSwitcher(props: { project: string }) {
   const [open, setOpen] = createSignal(false);
+  const [pickerOpen, setPickerOpen] = createSignal(false);
   const [projects, setProjects] = createSignal<ProjectEntry[]>([]);
   const [err, setErr] = createSignal<string | null>(null);
+
+  let wrapEl: HTMLSpanElement | undefined;
 
   const load = async () => {
     setErr(null);
@@ -28,34 +40,61 @@ export default function ProjectSwitcher(props: { project: string }) {
     }
   };
 
-  const isActive = (p: ProjectEntry) =>
-    (getActiveProjectId() ?? projects().find((x) => x.default)?.id) === p.id;
+  createEffect(() => {
+    if (!open()) return;
+
+    const onPointerDown = (evt: PointerEvent) => {
+      const target = evt.target as Node | null;
+      if (wrapEl && target && !wrapEl.contains(target)) {
+        setOpen(false);
+      }
+    };
+
+    const onKeyDown = (evt: KeyboardEvent) => {
+      if (evt.key === "Escape") {
+        setOpen(false);
+      }
+    };
+
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    onCleanup(() => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    });
+  });
+
+  const activeProjectId = createMemo(
+    () => getActiveProjectId() ?? projects().find((x) => x.default)?.id ?? null
+  );
+
+  const activeProjectRoot = createMemo(() => {
+    const id = activeProjectId();
+    const list = projects();
+    return (
+      list.find((x) => x.id === id)?.root ??
+      list.find((x) => x.default)?.root ??
+      null
+    );
+  });
+
+  const isActive = (p: ProjectEntry) => activeProjectId() === p.id;
 
   const switchTo = (id: string) => {
     setOpen(false);
-    if (id === getActiveProjectId()) return;
+    setPickerOpen(false);
+    if (id === activeProjectId()) return;
     setActiveProjectId(id);
     window.location.reload();
   };
 
-  const addProject = async () => {
-    const path = window.prompt("Path of the project directory on the host:");
-    if (!path?.trim()) return;
-    const resp = await fetch("/api/projects", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: path.trim() }),
-    });
-    if (!resp.ok) {
-      setErr(await resp.text());
-      return;
-    }
-    const created = (await resp.json()) as ProjectEntry | null;
-    if (created?.id) switchTo(created.id);
+  const openPicker = () => {
+    setOpen(false);
+    setPickerOpen(true);
   };
 
   return (
-    <span class="project-switcher">
+    <span ref={wrapEl} class="project-switcher">
       <button
         type="button"
         class="pill pill-btn"
@@ -90,11 +129,18 @@ export default function ProjectSwitcher(props: { project: string }) {
           <Show when={err()}>
             <p class="danger-text mono-small">{err()}</p>
           </Show>
-          <button type="button" class="link-btn" onClick={() => void addProject()}>
+          <button type="button" class="link-btn" onClick={openPicker}>
             + Add Project
           </button>
         </div>
       </Show>
+      <FolderPickerModal
+        open={pickerOpen()}
+        initialPath={parentDirectory(activeProjectRoot())}
+        activeProjectId={activeProjectId()}
+        onClose={() => setPickerOpen(false)}
+        onSelectProject={(id) => switchTo(id)}
+      />
     </span>
   );
 }

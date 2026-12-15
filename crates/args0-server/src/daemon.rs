@@ -26,7 +26,7 @@ use args0_server::preview::PreviewTargetResolver;
 use args0_store::blobs::BlobStore;
 use args0_store::db::Store;
 use axum::extract::connect_info::ConnectInfo;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tower::ServiceExt;
@@ -175,6 +175,19 @@ impl DaemonState {
     fn default_project(&self) -> Option<Arc<ProjectEntry>> {
         let id = self.0.default_project_id.read().unwrap().clone()?;
         self.project(&id)
+    }
+
+    fn browse_snapshot(&self) -> (Option<PathBuf>, HashMap<PathBuf, String>) {
+        let default_root = self.default_project().map(|e| e.root.clone());
+        let loaded_roots = self
+            .0
+            .projects
+            .read()
+            .unwrap()
+            .values()
+            .map(|e| (e.root.clone(), e.id.clone()))
+            .collect();
+        (default_root, loaded_roots)
     }
 
     pub fn project_count(&self) -> usize {
@@ -460,6 +473,7 @@ pub fn daemon_router(d: DaemonState) -> Router {
         .route("/api/pair/start", post(pair_start))
         .route("/api/ws-ticket", post(ws_ticket))
         .route("/api/projects", get(list_projects).post(add_project))
+        .route("/api/projects/browse", get(browse_directories))
         .route("/api/projects/{project_id}", delete(remove_project))
         .route("/api/devices", get(list_devices))
         .route("/api/devices/{id}", delete(revoke_device))
@@ -637,6 +651,295 @@ async fn ws_ticket(
 
 async fn list_projects(State(d): State<DaemonState>) -> Json<Vec<ProjectView>> {
     Json(d.project_views())
+}
+
+const MAX_BROWSE_SCAN_RAW: usize = 10_000;
+const MAX_BROWSE_ENTRIES: usize = 500;
+
+#[derive(Deserialize)]
+struct BrowseDirsQuery {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    show_hidden: bool,
+}
+
+#[derive(Serialize, Debug, PartialEq, Eq)]
+struct BrowseBreadcrumb {
+    name: String,
+    path: String,
+}
+
+#[derive(Serialize, Debug)]
+struct BrowseDirEntry {
+    name: String,
+    path: String,
+    is_git_repo: bool,
+    is_args0_project: bool,
+    is_loaded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loaded_project_id: Option<String>,
+    is_symlink: bool,
+}
+
+#[derive(Serialize, Debug)]
+struct BrowseDirsResponse {
+    path: String,
+    parent: Option<String>,
+    home: Option<String>,
+    breadcrumbs: Vec<BrowseBreadcrumb>,
+    is_git_repo: bool,
+    is_args0_project: bool,
+    is_loaded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loaded_project_id: Option<String>,
+    entries: Vec<BrowseDirEntry>,
+    hidden_count: usize,
+    truncated: bool,
+}
+
+fn resolve_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .and_then(|p| p.canonicalize().ok())
+        .filter(|p| p.is_dir())
+}
+
+fn build_breadcrumbs(path: &std::path::Path) -> Vec<BrowseBreadcrumb> {
+    let mut crumbs = Vec::new();
+    let mut acc = PathBuf::new();
+    let mut pending_prefix: Option<String> = None;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                acc.push(p.as_os_str());
+                pending_prefix = Some(p.as_os_str().to_string_lossy().into_owned());
+            }
+            Component::RootDir => {
+                acc.push(Component::RootDir.as_os_str());
+                let name = match pending_prefix.take() {
+                    Some(prefix) => format!("{prefix}{}", std::path::MAIN_SEPARATOR),
+                    None => "/".to_string(),
+                };
+                crumbs.push(BrowseBreadcrumb {
+                    name,
+                    path: acc.to_string_lossy().into_owned(),
+                });
+            }
+            Component::Normal(seg) => {
+                if let Some(prefix) = pending_prefix.take() {
+                    crumbs.push(BrowseBreadcrumb {
+                        name: prefix,
+                        path: acc.to_string_lossy().into_owned(),
+                    });
+                }
+                acc.push(seg);
+                crumbs.push(BrowseBreadcrumb {
+                    name: seg.to_string_lossy().into_owned(),
+                    path: acc.to_string_lossy().into_owned(),
+                });
+            }
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+    if let Some(prefix) = pending_prefix.take() {
+        crumbs.push(BrowseBreadcrumb {
+            name: prefix,
+            path: acc.to_string_lossy().into_owned(),
+        });
+    }
+    crumbs
+}
+
+fn browse_directories_sync(
+    requested: Option<&str>,
+    default_project_root: Option<&std::path::Path>,
+    loaded_roots: &HashMap<PathBuf, String>,
+    show_hidden: bool,
+    max_entries: usize,
+) -> Result<BrowseDirsResponse, (StatusCode, String)> {
+    let requested_trimmed = requested.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = requested_trimmed {
+        if raw.contains('\0') {
+            return Err((StatusCode::BAD_REQUEST, "invalid path".into()));
+        }
+    }
+    let home = resolve_home_dir();
+    let target = match requested_trimmed {
+        Some(raw) => expand_tilde(std::path::Path::new(raw)),
+        None => default_project_root
+            .and_then(|r| r.parent().map(PathBuf::from))
+            .filter(|p| p.is_dir())
+            .or_else(|| home.clone())
+            .or_else(|| std::env::current_dir().ok().filter(|p| p.is_dir()))
+            .unwrap_or_else(|| PathBuf::from("/")),
+    };
+
+    let canonical = target.canonicalize().map_err(|err| {
+        let status = match err.kind() {
+            std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+            std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        let msg = match err.kind() {
+            std::io::ErrorKind::NotFound => format!("Directory not found: {}", target.display()),
+            std::io::ErrorKind::PermissionDenied => {
+                format!("Permission denied: {}", target.display())
+            }
+            _ => format!("Invalid directory {}: {err}", target.display()),
+        };
+        (status, msg)
+    })?;
+
+    if !canonical.is_dir() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Not a directory: {}", canonical.display()),
+        ));
+    }
+
+    let rd = std::fs::read_dir(&canonical).map_err(|err| {
+        let status = match err.kind() {
+            std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+            std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        let msg = match err.kind() {
+            std::io::ErrorKind::PermissionDenied => {
+                format!("Permission denied: {}", canonical.display())
+            }
+            std::io::ErrorKind::NotFound => {
+                format!("Directory not found: {}", canonical.display())
+            }
+            _ => format!("Failed reading directory {}: {err}", canonical.display()),
+        };
+        (status, msg)
+    })?;
+
+    let mut raw_dirs: Vec<(String, PathBuf, bool)> = Vec::new();
+    let mut hidden_count = 0usize;
+    let mut scan_truncated = false;
+    let mut scanned = 0usize;
+
+    for entry_res in rd {
+        if scanned >= MAX_BROWSE_SCAN_RAW {
+            scan_truncated = true;
+            break;
+        }
+        scanned += 1;
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let entry_path = entry.path();
+        let is_symlink = ft.is_symlink();
+        let is_dir = if ft.is_dir() {
+            true
+        } else if is_symlink {
+            std::fs::metadata(&entry_path).is_ok_and(|m| m.is_dir())
+        } else {
+            false
+        };
+        if !is_dir {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            hidden_count += 1;
+            if !show_hidden {
+                continue;
+            }
+        }
+        raw_dirs.push((name, entry_path, is_symlink));
+    }
+
+    raw_dirs.sort_by(|a, b| {
+        a.0.to_ascii_lowercase()
+            .cmp(&b.0.to_ascii_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let truncated = scan_truncated || raw_dirs.len() > max_entries;
+    if raw_dirs.len() > max_entries {
+        raw_dirs.truncate(max_entries);
+    }
+
+    let entries: Vec<BrowseDirEntry> = raw_dirs
+        .into_iter()
+        .map(|(name, entry_path, is_symlink)| {
+            let is_git_repo = entry_path.join(".git").exists();
+            let is_args0_project = entry_path.join(".args0").join("config.toml").is_file();
+            let lookup_path = if is_symlink {
+                entry_path
+                    .canonicalize()
+                    .unwrap_or_else(|_| entry_path.clone())
+            } else {
+                entry_path.clone()
+            };
+            let loaded_project_id = loaded_roots.get(&lookup_path).cloned();
+            BrowseDirEntry {
+                name,
+                path: entry_path.to_string_lossy().into_owned(),
+                is_git_repo,
+                is_args0_project,
+                is_loaded: loaded_project_id.is_some(),
+                loaded_project_id,
+                is_symlink,
+            }
+        })
+        .collect();
+
+    let current_loaded_id = loaded_roots.get(&canonical).cloned();
+    let parent = canonical
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned());
+    let breadcrumbs = build_breadcrumbs(&canonical);
+
+    Ok(BrowseDirsResponse {
+        path: canonical.to_string_lossy().into_owned(),
+        parent,
+        home: home.map(|p| p.to_string_lossy().into_owned()),
+        breadcrumbs,
+        is_git_repo: canonical.join(".git").exists(),
+        is_args0_project: canonical.join(".args0").join("config.toml").is_file(),
+        is_loaded: current_loaded_id.is_some(),
+        loaded_project_id: current_loaded_id,
+        entries,
+        hidden_count,
+        truncated,
+    })
+}
+
+async fn browse_directories(
+    State(d): State<DaemonState>,
+    Query(query): Query<BrowseDirsQuery>,
+) -> Response {
+    let (default_root, loaded_roots) = d.browse_snapshot();
+    let requested = query.path;
+    let show_hidden = query.show_hidden;
+    let res = tokio::task::spawn_blocking(move || {
+        browse_directories_sync(
+            requested.as_deref(),
+            default_root.as_deref(),
+            &loaded_roots,
+            show_hidden,
+            MAX_BROWSE_ENTRIES,
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err((status, msg))) => (status, msg).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("browse task failed: {err}"),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -937,5 +1240,198 @@ mod tests {
             .collect();
         assert_eq!(found, vec!["a".to_string(), "group/b".to_string()]);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn builds_breadcrumbs_for_root_and_nested_paths() {
+        assert_eq!(
+            build_breadcrumbs(std::path::Path::new("/")),
+            vec![BrowseBreadcrumb {
+                name: "/".into(),
+                path: "/".into(),
+            }]
+        );
+        assert_eq!(
+            build_breadcrumbs(std::path::Path::new("/home/alice/repos")),
+            vec![
+                BrowseBreadcrumb {
+                    name: "/".into(),
+                    path: "/".into(),
+                },
+                BrowseBreadcrumb {
+                    name: "home".into(),
+                    path: "/home".into(),
+                },
+                BrowseBreadcrumb {
+                    name: "alice".into(),
+                    path: "/home/alice".into(),
+                },
+                BrowseBreadcrumb {
+                    name: "repos".into(),
+                    path: "/home/alice/repos".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn browse_directories_filters_sorts_marks_and_truncates() {
+        let root =
+            std::env::temp_dir().join(format!("args0-browse-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+
+        // Plain files should be skipped.
+        std::fs::write(root.join("notes.txt"), "hello").unwrap();
+
+        // Visible subdirectories with mixed case and markers.
+        let beta = root.join("beta");
+        std::fs::create_dir_all(beta.join(".args0")).unwrap();
+        std::fs::write(beta.join(".args0/config.toml"), "project_name = \"beta\"\n").unwrap();
+
+        let alpha = root.join("Alpha");
+        std::fs::create_dir_all(alpha.join(".git")).unwrap();
+
+        // Worktree-style .git file marker.
+        let gamma = root.join("gamma");
+        std::fs::create_dir_all(&gamma).unwrap();
+        std::fs::write(gamma.join(".git"), "gitdir: ../.git/worktrees/gamma\n").unwrap();
+
+        // Hidden directory.
+        let hidden = root.join(".hidden-proj");
+        std::fs::create_dir_all(&hidden).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&beta, root.join("link-to-beta")).unwrap();
+            std::os::unix::fs::symlink(root.join("notes.txt"), root.join("link-to-file")).unwrap();
+            std::os::unix::fs::symlink(root.join("missing-target"), root.join("broken-link"))
+                .unwrap();
+        }
+
+        let mut loaded = HashMap::new();
+        loaded.insert(beta.clone(), "beta-0123456789ab".to_string());
+
+        // Default path falls back to default_project_root.parent().
+        let default_resp = browse_directories_sync(
+            None,
+            Some(&alpha),
+            &loaded,
+            false,
+            MAX_BROWSE_ENTRIES,
+        )
+        .unwrap();
+        assert_eq!(default_resp.path, root.to_string_lossy());
+        assert_eq!(default_resp.hidden_count, 1);
+        assert!(!default_resp.truncated);
+
+        let names: Vec<&str> = default_resp
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        #[cfg(unix)]
+        assert_eq!(names, vec!["Alpha", "beta", "gamma", "link-to-beta"]);
+        #[cfg(not(unix))]
+        assert_eq!(names, vec!["Alpha", "beta", "gamma"]);
+
+        let alpha_entry = default_resp
+            .entries
+            .iter()
+            .find(|e| e.name == "Alpha")
+            .unwrap();
+        assert!(alpha_entry.is_git_repo);
+        assert!(!alpha_entry.is_args0_project);
+        assert!(!alpha_entry.is_loaded);
+
+        let beta_entry = default_resp
+            .entries
+            .iter()
+            .find(|e| e.name == "beta")
+            .unwrap();
+        assert!(!beta_entry.is_git_repo);
+        assert!(beta_entry.is_args0_project);
+        assert!(beta_entry.is_loaded);
+        assert_eq!(
+            beta_entry.loaded_project_id.as_deref(),
+            Some("beta-0123456789ab")
+        );
+
+        let gamma_entry = default_resp
+            .entries
+            .iter()
+            .find(|e| e.name == "gamma")
+            .unwrap();
+        assert!(gamma_entry.is_git_repo);
+
+        #[cfg(unix)]
+        {
+            let link_entry = default_resp
+                .entries
+                .iter()
+                .find(|e| e.name == "link-to-beta")
+                .unwrap();
+            assert!(link_entry.is_symlink);
+            assert!(link_entry.is_args0_project);
+            assert!(link_entry.is_loaded);
+            assert_eq!(
+                link_entry.loaded_project_id.as_deref(),
+                Some("beta-0123456789ab")
+            );
+        }
+
+        // show_hidden=true includes dot-directories.
+        let hidden_resp = browse_directories_sync(
+            Some(root.to_str().unwrap()),
+            None,
+            &loaded,
+            true,
+            MAX_BROWSE_ENTRIES,
+        )
+        .unwrap();
+        assert_eq!(hidden_resp.hidden_count, 1);
+        assert!(hidden_resp.entries.iter().any(|e| e.name == ".hidden-proj"));
+
+        // Truncation at max_entries.
+        let trunc_resp =
+            browse_directories_sync(Some(root.to_str().unwrap()), None, &loaded, false, 2)
+                .unwrap();
+        assert!(trunc_resp.truncated);
+        assert_eq!(trunc_resp.entries.len(), 2);
+
+        // Error cases: missing dir -> 404, file -> 400, null byte -> 400.
+        let missing = root.join("does-not-exist");
+        let err_missing = browse_directories_sync(
+            Some(missing.to_str().unwrap()),
+            None,
+            &loaded,
+            false,
+            MAX_BROWSE_ENTRIES,
+        )
+        .unwrap_err();
+        assert_eq!(err_missing.0, StatusCode::NOT_FOUND);
+
+        let file_path = root.join("notes.txt");
+        let err_file = browse_directories_sync(
+            Some(file_path.to_str().unwrap()),
+            None,
+            &loaded,
+            false,
+            MAX_BROWSE_ENTRIES,
+        )
+        .unwrap_err();
+        assert_eq!(err_file.0, StatusCode::BAD_REQUEST);
+
+        let err_null = browse_directories_sync(
+            Some("bad\0path"),
+            None,
+            &loaded,
+            false,
+            MAX_BROWSE_ENTRIES,
+        )
+        .unwrap_err();
+        assert_eq!(err_null.0, StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

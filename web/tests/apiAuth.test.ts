@@ -172,6 +172,7 @@ test("scopeApiPath prefixes project routes and leaves daemon routes alone", asyn
       "/api/auth/status",
       "/api/pair/exchange",
       "/api/projects",
+      "/api/projects/browse",
       "/api/projects/x",
       "/api/devices/dev_1",
       "/api/ws-ticket",
