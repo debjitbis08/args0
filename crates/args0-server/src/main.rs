@@ -2033,6 +2033,8 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(false),
             runner_node: None,
             standing_discipline: "Be concise.".into(),
+            models: Vec::new(),
+            routing: args0_core::models::RoleRoutingPolicy::default(),
         }];
 
         let store = Store::open(data.join("state.db")).unwrap();
@@ -2147,7 +2149,7 @@ for raw in sys.stdin:
 
         server_task.abort();
         // Shutdown persistent session cleanly before removing temp dir.
-        state.sessions.reset_session("main", "Proposer").await;
+        state.sessions.reset_session("main", "Proposer", None).await;
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6766,6 +6768,8 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(true),
             runner_node: None,
             standing_discipline: "Be concise.".into(),
+            models: Vec::new(),
+            routing: args0_core::models::RoleRoutingPolicy::default(),
         }];
 
         let store = Store::open(data.join("state.db")).unwrap();
@@ -9110,6 +9114,8 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(true),
             runner_node: None,
             standing_discipline: "Be concise.".into(),
+            models: Vec::new(),
+            routing: args0_core::models::RoleRoutingPolicy::default(),
         }];
         cfg.mcp.enabled = false;
 
@@ -9169,7 +9175,11 @@ for raw in sys.stdin:
         let second = turn("@Proposer second").await;
         assert_eq!(second.content, "ok from s-2");
         assert_eq!(sessions_spawned(), "2");
-        let saved = state.store.get_agent_session("main", "Proposer").unwrap().unwrap();
+        let saved = state
+            .store
+            .get_agent_session("main", "Proposer", "default")
+            .unwrap()
+            .unwrap();
         assert_eq!(saved.acp_session_id, "s-2");
 
         // When the fresh session also returns 404, the result carries an actionable hint
@@ -9184,7 +9194,11 @@ for raw in sys.stdin:
             "{}",
             third.content
         );
-        assert!(state.store.get_agent_session("main", "Proposer").unwrap().is_none());
+        assert!(state
+            .store
+            .get_agent_session("main", "Proposer", "default")
+            .unwrap()
+            .is_none());
 
         // The next turn starts a new session instead of reusing the dead one.
         std::fs::remove_file(mock_state.join("always404")).unwrap();
@@ -9266,6 +9280,8 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(true),
             runner_node: None,
             standing_discipline: "Be concise.".into(),
+            models: Vec::new(),
+            routing: args0_core::models::RoleRoutingPolicy::default(),
         }];
         cfg.default_role = "Proposer".into();
 
@@ -9507,6 +9523,8 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(true),
             runner_node: None,
             standing_discipline: "Be concise.".into(),
+            models: Vec::new(),
+            routing: args0_core::models::RoleRoutingPolicy::default(),
         }];
         cfg.default_role = "Proposer".into();
 

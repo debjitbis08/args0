@@ -594,6 +594,8 @@ enum ClientEvent {
     ResetSession {
         conversation_id: String,
         role: String,
+        #[serde(default)]
+        binding_id: Option<String>,
     },
     Authenticate {
         #[serde(default)]
@@ -1226,21 +1228,114 @@ async fn update_roles(
             },
             None => None,
         };
+        if !role.routing.soft_warn_percent.is_finite()
+            || !role.routing.hard_block_percent.is_finite()
+            || role.routing.soft_warn_percent < 0.0
+            || role.routing.soft_warn_percent > role.routing.hard_block_percent
+            || role.routing.hard_block_percent > 100.0
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "role `{}` has invalid routing quota thresholds (must satisfy 0.0 <= soft_warn_percent <= hard_block_percent <= 100.0)",
+                    role.name
+                ),
+            )
+                .into_response();
+        }
+        if !role.models.is_empty() {
+            let mut seen_bindings = HashSet::new();
+            let mut any_enabled = false;
+            for binding in &mut role.models {
+                let valid_id = match args0_core::models::validate_binding_id(&binding.id) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            format!("role `{}`: {err}", role.name),
+                        )
+                            .into_response();
+                    }
+                };
+                if !seen_bindings.insert(valid_id.to_ascii_lowercase()) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "role `{}` has duplicate model binding id `{valid_id}`",
+                            role.name
+                        ),
+                    )
+                        .into_response();
+                }
+                binding.id = valid_id;
+                binding.model = normalize_opt_str(binding.model.take());
+                binding.thinking_level = normalize_opt_str(binding.thinking_level.take());
+                binding.agent_mode = normalize_opt_str(binding.agent_mode.take());
+                binding.family =
+                    normalize_opt_str(binding.family.take()).map(|f| f.to_ascii_lowercase());
+                binding.quota_pool = normalize_opt_str(binding.quota_pool.take());
+                binding.description = normalize_opt_str(binding.description.take());
+                binding.runner_node = match normalize_opt_str(binding.runner_node.take()) {
+                    Some(node) if node.eq_ignore_ascii_case("local") => None,
+                    Some(node) => match validate_runner_id(&node) {
+                        Ok(valid) => Some(valid),
+                        Err(err) => {
+                            return (StatusCode::BAD_REQUEST, err.to_string()).into_response()
+                        }
+                    },
+                    None => None,
+                };
+                if binding.enabled {
+                    any_enabled = true;
+                }
+            }
+            if !any_enabled {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "role `{}` must have at least one enabled model binding",
+                        role.name
+                    ),
+                )
+                    .into_response();
+            }
+        }
         normalized.push(role);
     }
 
-    let (cfg_to_save, reset_names) = {
+    let (cfg_to_save, reset_roles, reset_bindings) = {
         let mut cfg = state.config.write().unwrap();
         let old_roles = cfg.roles.clone();
-        let mut to_reset = Vec::new();
+        let mut to_reset_roles: Vec<String> = Vec::new();
+        let mut to_reset_bindings: Vec<(String, String)> = Vec::new();
         for old in &old_roles {
             let new_match = normalized
                 .iter()
                 .find(|r| r.name.eq_ignore_ascii_case(&old.name));
             match new_match {
-                None => to_reset.push(old.name.clone()),
-                Some(new_r) if new_r != old => to_reset.push(old.name.clone()),
-                _ => {}
+                None => to_reset_roles.push(old.name.clone()),
+                Some(new_r) if !old.role_behavior_key_eq(new_r) => {
+                    to_reset_roles.push(old.name.clone());
+                }
+                Some(new_r) => {
+                    let old_bindings = old.effective_bindings();
+                    let new_bindings = new_r.effective_bindings();
+                    for ob in &old_bindings {
+                        let nb = new_bindings
+                            .iter()
+                            .find(|b| b.id.eq_ignore_ascii_case(&ob.id));
+                        let changed = match nb {
+                            None => true,
+                            Some(nb) => {
+                                nb.config_signature() != ob.config_signature()
+                                    || nb.runner_node != ob.runner_node
+                            }
+                        };
+                        if changed {
+                            to_reset_bindings.push((old.name.clone(), ob.id.clone()));
+                        }
+                    }
+                }
             }
         }
         for new_r in &normalized {
@@ -1248,7 +1343,7 @@ async fn update_roles(
                 .iter()
                 .any(|old| old.name.eq_ignore_ascii_case(&new_r.name))
             {
-                to_reset.push(new_r.name.clone());
+                to_reset_roles.push(new_r.name.clone());
             }
         }
 
@@ -1311,13 +1406,13 @@ async fn update_roles(
         if scope_changed {
             for r in &cfg.roles {
                 if r.worktree_scope.is_none()
-                    && !to_reset.iter().any(|n| n.eq_ignore_ascii_case(&r.name))
+                    && !to_reset_roles.iter().any(|n| n.eq_ignore_ascii_case(&r.name))
                 {
-                    to_reset.push(r.name.clone());
+                    to_reset_roles.push(r.name.clone());
                 }
             }
         }
-        (cfg.clone(), to_reset)
+        (cfg.clone(), to_reset_roles, to_reset_bindings)
     };
 
     let config_path = match cfg_to_save.save(&state.project_root) {
@@ -1331,9 +1426,24 @@ async fn update_roles(
         }
     };
 
-    for role_name in reset_names {
-        state.sessions.reset_all_sessions_for_role(&role_name).await;
-        let _ = state.store.delete_agent_sessions_for_role(&role_name);
+    for role_name in &reset_roles {
+        state.sessions.reset_all_sessions_for_role(role_name).await;
+        let _ = state.store.delete_agent_sessions_for_role(role_name);
+    }
+    for (role_name, binding_id) in &reset_bindings {
+        if reset_roles
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(role_name))
+        {
+            continue;
+        }
+        state
+            .sessions
+            .reset_all_sessions_for_role_binding(role_name, binding_id)
+            .await;
+        let _ = state
+            .store
+            .delete_agent_sessions_for_role_binding(role_name, binding_id);
     }
 
     let effective_verify_role = cfg_to_save.effective_verify_role();
@@ -2190,7 +2300,7 @@ async fn delete_conversation_api(
             }
             let cfg = state.config_snapshot();
             for r in &cfg.roles {
-                state.sessions.reset_session(&id, &r.name).await;
+                state.sessions.reset_session(&id, &r.name, None).await;
             }
             let thread_slug = thread_worktree_slug(&id);
             if !state.has_active_run_in_worktree(&thread_slug) {
@@ -3677,9 +3787,16 @@ async fn handle_client_event(evt: ClientEvent, state: &AppState) {
         ClientEvent::ResetSession {
             conversation_id,
             role,
+            binding_id,
         } => {
-            state.sessions.reset_session(&conversation_id, &role).await;
-            let _ = state.store.delete_agent_session(&conversation_id, &role);
+            let binding_ref = binding_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            state
+                .sessions
+                .reset_session(&conversation_id, &role, binding_ref)
+                .await;
+            let _ = state
+                .store
+                .delete_agent_session(&conversation_id, &role, binding_ref);
             let cfg = state.config_snapshot();
             if let Some(node_id) = cfg
                 .roles
@@ -3689,13 +3806,16 @@ async fn handle_client_event(evt: ClientEvent, state: &AppState) {
                 .filter(|n| !n.trim().is_empty() && !n.eq_ignore_ascii_case("local"))
             {
                 if let Some(runner) = state.runners.get_remote(node_id) {
-                    let _ = runner.reset_session(&conversation_id, &role).await;
+                    let _ = runner
+                        .reset_session(&conversation_id, &role, binding_ref)
+                        .await;
                 }
             }
             state.broadcast_json(&serde_json::json!({
                 "type": "session_reset",
                 "conversation_id": conversation_id,
                 "role": role,
+                "binding_id": binding_ref,
             }));
         }
         ClientEvent::Authenticate { .. } => {}
@@ -5176,6 +5296,8 @@ struct RunnerResetSessionRequest {
     #[serde(default = "default_conv_id")]
     conversation_id: String,
     role: String,
+    #[serde(default)]
+    binding_id: Option<String>,
 }
 
 fn validate_runner_transport(t: &RunnerTransport) -> Result<(), String> {
@@ -5442,20 +5564,28 @@ async fn runner_reset_session_api(
     Path(id): Path<String>,
     Json(req): Json<RunnerResetSessionRequest>,
 ) -> impl IntoResponse {
+    let binding_ref = req
+        .binding_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if id.trim().eq_ignore_ascii_case("local") {
         state
             .sessions
-            .reset_session(&req.conversation_id, &req.role)
+            .reset_session(&req.conversation_id, &req.role, binding_ref)
             .await;
         let _ = state
             .store
-            .delete_agent_session(&req.conversation_id, &req.role);
+            .delete_agent_session(&req.conversation_id, &req.role, binding_ref);
         return StatusCode::NO_CONTENT.into_response();
     }
     let Some(runner) = state.runners.get_remote(&id) else {
         return (StatusCode::NOT_FOUND, format!("runner `{id}` not found")).into_response();
     };
-    match runner.reset_session(&req.conversation_id, &req.role).await {
+    match runner
+        .reset_session(&req.conversation_id, &req.role, binding_ref)
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
     }

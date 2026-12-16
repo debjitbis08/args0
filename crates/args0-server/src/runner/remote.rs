@@ -445,12 +445,14 @@ impl RunnerNode for RemoteRunnerNode {
         &'a self,
         conversation_id: &'a str,
         role: &'a str,
+        binding_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             match self
                 .rpc(RunnerRequest::ResetSession {
                     conversation_id: conversation_id.to_string(),
                     role: role.to_string(),
+                    binding_id: binding_id.map(ToString::to_string),
                 })
                 .await?
             {

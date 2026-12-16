@@ -606,7 +606,7 @@ pub fn is_trivial_docs_diff(diff: &str, max_lines: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AcpProvider, GitPolicy, MessageKind, RoleClass, SessionMode};
+    use crate::models::{AcpProvider, GitPolicy, MessageKind, RoleClass, RoleRoutingPolicy, SessionMode};
 
     fn test_role() -> Role {
         Role {
@@ -629,6 +629,8 @@ mod tests {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: "Verify independently.".into(),
+            models: Vec::new(),
+            routing: RoleRoutingPolicy::default(),
         }
     }
 

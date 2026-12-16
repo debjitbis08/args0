@@ -1,8 +1,8 @@
 use crate::checks::{validate_checks, CheckSpec};
 use crate::services::{validate_services, ServiceSpec};
 use crate::models::{
-    AcpProvider, DelegationPolicy, GitPolicy, McpTransport, Role, RoleClass, SessionMode,
-    TokenUsage, VerdictSchema, WorkspaceProfile, WorktreeScope,
+    AcpProvider, DelegationPolicy, GitPolicy, McpTransport, Role, RoleClass, RoleRoutingPolicy,
+    SessionMode, TokenUsage, VerdictSchema, WorkspaceProfile, WorktreeScope,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -1212,6 +1212,8 @@ pub fn default_roles() -> Vec<Role> {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: "Design principled, domain-general mechanisms. Propose minimal falsifiable experiments and respect the repository's AGENTS.md workflow.".into(),
+            models: Vec::new(),
+            routing: RoleRoutingPolicy::default(),
         },
         Role {
             name: "Runner".into(),
@@ -1233,6 +1235,8 @@ pub fn default_roles() -> Vec<Role> {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: "Implement changes cleanly, run unit tests and startup gates first, record compute costs, and never relax tests or gates.".into(),
+            models: Vec::new(),
+            routing: RoleRoutingPolicy::default(),
         },
         Role {
             name: "Referee".into(),
@@ -1254,6 +1258,8 @@ pub fn default_roles() -> Vec<Role> {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: "Act as a cold, independent reviewer. Check for shortcuts, seed leakage, or artifacts; recompute discriminating nulls on a kernel fork and end with a structured verdict.".into(),
+            models: Vec::new(),
+            routing: RoleRoutingPolicy::default(),
         },
     ]
 }
@@ -1280,6 +1286,8 @@ pub fn default_dev_roles() -> Vec<Role> {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: "Implement clean, idiomatic changes in the shared thread worktree. Write or update tests, run build/test checks before finishing (use the `check_run` tool when [[checks]] are configured), never relax tests or assertions, and never commit or push directly to main.".into(),
+            models: Vec::new(),
+            routing: RoleRoutingPolicy::default(),
         },
         Role {
             name: "Planner".into(),
@@ -1301,6 +1309,8 @@ pub fn default_dev_roles() -> Vec<Role> {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: "Inspect the codebase carefully, clarify ambiguous tradeoffs with ask_user, produce concrete implementation specs and architecture decisions (#IDs), and delegate focused implementation tasks to @Coder.".into(),
+            models: Vec::new(),
+            routing: RoleRoutingPolicy::default(),
         },
         Role {
             name: "Reviewer".into(),
@@ -1322,6 +1332,8 @@ pub fn default_dev_roles() -> Vec<Role> {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: "Act as a cold, independent senior code reviewer in the isolated scratch snapshot. Inspect referenced specs and diffs, run tests and configured checks (`check_list` / `check_run`) when possible, check correctness, security, edge cases, and test coverage, and end with a structured code-review verdict.".into(),
+            models: Vec::new(),
+            routing: RoleRoutingPolicy::default(),
         },
     ]
 }
@@ -2180,5 +2192,58 @@ check_retry_level = "minimal"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_model_and_legacy_role_toml_roundtrip() {
+        use crate::models::{ModelTier, QuotaRoutingMode};
+        let legacy_toml = r#"
+project_name = "legacy"
+default_role = "Coder"
+
+[[roles]]
+name = "Coder"
+provider = "codex"
+model = "gpt-5"
+"#;
+        let legacy: ProjectConfig = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(legacy.roles[0].effective_bindings()[0].id, "default");
+        assert_eq!(
+            legacy.roles[0].effective_bindings()[0].provider,
+            AcpProvider::Codex
+        );
+
+        let multi_toml = r#"
+project_name = "multi"
+default_role = "Coder"
+
+[[roles]]
+name = "Coder"
+role_class = "worker"
+
+[roles.routing]
+default_tier = "light"
+quota_mode = "pacing-aware"
+
+[[roles.models]]
+id = "hydrogen"
+tier = "light"
+provider = "agy"
+model = "gemini-4-hydrogen"
+priority = 0
+
+[[roles.models]]
+id = "opus"
+tier = "standard"
+provider = "claude-code"
+model = "opus"
+priority = 1
+"#;
+        let multi: ProjectConfig = toml::from_str(multi_toml).unwrap();
+        let coder = &multi.roles[0];
+        assert_eq!(coder.models.len(), 2);
+        assert_eq!(coder.routing.default_tier, ModelTier::Light);
+        assert_eq!(coder.routing.quota_mode, QuotaRoutingMode::PacingAware);
+        assert_eq!(coder.default_binding().id, "hydrogen");
     }
 }

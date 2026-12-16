@@ -163,6 +163,8 @@ pub struct RunnerDispatchRequest {
     pub run_id: String,
     pub conversation_id: String,
     pub role: Role,
+    #[serde(default)]
+    pub binding_id: Option<String>,
     pub effective_mode: SessionMode,
     pub wt_slug: String,
     pub packet: ContextPacket,
@@ -361,6 +363,8 @@ pub enum RunnerRequest {
     ResetSession {
         conversation_id: String,
         role: String,
+        #[serde(default)]
+        binding_id: Option<String>,
     },
     ListWorktrees,
     WorktreeStatus {

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -202,9 +203,281 @@ impl Verdict {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelTier {
+    /// 2nd-tier implementation workhorses (e.g., Hydrogen, Sonnet) for well-specified slices backed by checks/tests.
+    Light,
+    /// Design/planning, routine slice review, and first-line escalation (e.g., Opus, Neon).
+    #[default]
+    Standard,
+    /// Tricky/exploratory problems, stubborn escalations, and critical/adversarial reviews (e.g., Carbon, Astra).
+    Heavy,
+}
+
+impl ModelTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Standard => "standard",
+            Self::Heavy => "heavy",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum QuotaRoutingMode {
+    /// Follow binding `priority` while healthy (< `soft_warn_percent`); once pressured,
+    /// prefer the peer binding with the highest remaining quota headroom (or best pacing ratio).
+    #[default]
+    PriorityThenHeadroom,
+    /// Rank by burn-rate pacing against `resets_at` (`remaining_fraction / remaining_window_fraction`),
+    /// preferring abundant or about-to-reset pools over scarce long-window pools.
+    PacingAware,
+    /// Always rank healthy bindings by remaining headroom (10% buckets to prevent oscillation).
+    PreferHeadroom,
+    /// Strictly follow `priority` until a pool is exhausted.
+    StrictPriority,
+    /// Ignore quota status completely when ranking bindings.
+    IgnoreQuota,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CrossFamilyReviewPolicy {
+    /// Prefer reviewer bindings whose family differs from thread author families;
+    /// fall back to same family only if no healthy alternative exists.
+    #[default]
+    PreferDifferentFamily,
+    /// Fail closed with an actionable error if no healthy cross-family binding is available.
+    RequireDifferentFamily,
+    /// Do not consider author families during reviewer selection.
+    Disabled,
+}
+
+fn default_soft_warn_pct() -> f64 {
+    85.0
+}
+
+fn default_hard_block_pct() -> f64 {
+    98.0
+}
+
+fn default_quota_stale_secs() -> u64 {
+    900
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RoleRoutingPolicy {
+    /// Default tier when a dispatch does not specify `tier` or `binding_id`.
+    #[serde(default)]
+    pub default_tier: ModelTier,
+    #[serde(default)]
+    pub quota_mode: QuotaRoutingMode,
+    /// Used-percent threshold at which a pool is considered "pressured" (default: 85.0).
+    #[serde(default = "default_soft_warn_pct")]
+    pub soft_warn_percent: f64,
+    /// Used-percent threshold at which a pool is treated as exhausted (default: 98.0).
+    #[serde(default = "default_hard_block_pct")]
+    pub hard_block_percent: f64,
+    /// Age in seconds after which cached quota data is considered stale (default: 900).
+    #[serde(default = "default_quota_stale_secs")]
+    pub quota_stale_secs: u64,
+    /// If every binding in the requested tier is exhausted/unavailable, fall back to an adjacent tier.
+    #[serde(default = "default_true")]
+    pub allow_tier_fallback_on_exhaustion: bool,
+    /// Opt-in: downgrade `heavy` cold starts to `standard`/`light` when `heavy` is pressured (default: false).
+    #[serde(default)]
+    pub allow_tier_downgrade_under_pressure: bool,
+    /// Auto-retry once on a fallback binding if an ACP turn fails with a quota/rate-limit error
+    /// before producing any text, tool calls, or worktree diff (default: false).
+    #[serde(default)]
+    pub auto_failover_on_zero_progress_rate_limit: bool,
+    /// Force `Light` bindings to start fresh for each new task slice and only `continue` for
+    /// micro-fix retries within the same slice, preventing context drift (default: true).
+    #[serde(default = "default_true")]
+    pub slice_fresh_for_light: bool,
+    /// Cross-family review policy (applied when `role_class == RoleClass::Reviewer`).
+    #[serde(default)]
+    pub cross_family_review: CrossFamilyReviewPolicy,
+}
+
+impl Default for RoleRoutingPolicy {
+    fn default() -> Self {
+        Self {
+            default_tier: ModelTier::Standard,
+            quota_mode: QuotaRoutingMode::PriorityThenHeadroom,
+            soft_warn_percent: default_soft_warn_pct(),
+            hard_block_percent: default_hard_block_pct(),
+            quota_stale_secs: default_quota_stale_secs(),
+            allow_tier_fallback_on_exhaustion: true,
+            allow_tier_downgrade_under_pressure: false,
+            auto_failover_on_zero_progress_rate_limit: false,
+            slice_fresh_for_light: true,
+            cross_family_review: CrossFamilyReviewPolicy::PreferDifferentFamily,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RoleModelBinding {
+    /// Unique identifier within the parent role (ASCII alphanumeric, `-`, `_`, max 48 chars).
+    pub id: String,
+    pub provider: AcpProvider,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub thinking_level: Option<String>,
+    #[serde(default)]
+    pub agent_mode: Option<String>,
+    #[serde(default)]
+    pub acp_config: HashMap<String, serde_json::Value>,
+    /// Cost/capability tier used by tiered delegation and routing.
+    #[serde(default)]
+    pub tier: ModelTier,
+    /// Optional explicit model family tag (e.g., "claude", "gemini", "openai").
+    /// When omitted, inferred deterministically from `model` and `provider`.
+    #[serde(default)]
+    pub family: Option<String>,
+    /// Optional `QuotaPool.pool_id` (or normalized pool label) when a provider exposes multiple pools.
+    #[serde(default)]
+    pub quota_pool: Option<String>,
+    /// Optional per-binding override of `Role.runner_node`.
+    #[serde(default)]
+    pub runner_node: Option<String>,
+    /// Lower value = higher preference within the same tier; ties preserve config array order.
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional short hint surfaced to users and delegating roles (e.g., Planner).
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Infer a canonical lowercase model family string from `model` and `provider`.
+pub fn infer_model_family(provider: &AcpProvider, model: Option<&str>) -> String {
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = m.to_ascii_lowercase();
+        if lower.contains("claude")
+            || lower.contains("opus")
+            || lower.contains("sonnet")
+            || lower.contains("haiku")
+        {
+            return "claude".to_string();
+        }
+        if lower.contains("gemini")
+            || lower.contains("neon")
+            || lower.contains("hydrogen")
+            || lower.contains("carbon")
+            || lower.contains("argon")
+        {
+            return "gemini".to_string();
+        }
+        if lower.contains("gpt")
+            || lower.contains("codex")
+            || lower.contains("astra")
+            || lower.starts_with("o1")
+            || lower.starts_with("o3")
+            || lower.starts_with("o4")
+        {
+            return "openai".to_string();
+        }
+        if lower.contains("deepseek") {
+            return "deepseek".to_string();
+        }
+        if lower.contains("qwen") {
+            return "qwen".to_string();
+        }
+        if lower.contains("llama") {
+            return "llama".to_string();
+        }
+    }
+    match provider {
+        AcpProvider::ClaudeCode => "claude".to_string(),
+        AcpProvider::Codex => "openai".to_string(),
+        AcpProvider::Agy => "gemini".to_string(),
+        AcpProvider::Custom(name) => name.to_ascii_lowercase(),
+    }
+}
+
+/// Validate a `RoleModelBinding::id`: trimmed, non-empty, max 48 chars, ASCII alphanumeric / `-` / `_`.
+pub fn validate_binding_id(id: &str) -> Result<String, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err("binding id cannot be empty".to_string());
+    }
+    if trimmed.len() > 48 {
+        return Err(format!(
+            "binding id `{trimmed}` exceeds maximum length of 48 characters"
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "binding id `{trimmed}` may only contain ASCII alphanumeric characters, `-`, or `_`"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn canonicalize_json_value(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut sorted = BTreeMap::new();
+            for (k, val) in map {
+                sorted.insert(k.clone(), canonicalize_json_value(val));
+            }
+            let out: serde_json::Map<String, serde_json::Value> = sorted.into_iter().collect();
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(canonicalize_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+impl RoleModelBinding {
+    pub fn effective_family(&self) -> String {
+        self.family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| infer_model_family(&self.provider, self.model.as_deref()))
+    }
+
+    /// Deterministic SHA-256 hex digest over `(provider, model, thinking_level, agent_mode, canonical acp_config)`.
+    pub fn config_signature(&self) -> String {
+        let mut sorted_acp = BTreeMap::new();
+        for (k, v) in &self.acp_config {
+            sorted_acp.insert(k.clone(), canonicalize_json_value(v));
+        }
+        let payload = serde_json::json!({
+            "provider": self.provider.as_str(),
+            "model": self.model,
+            "thinking_level": self.thinking_level,
+            "agent_mode": self.agent_mode,
+            "acp_config": sorted_acp,
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+        let digest = Sha256::digest(&bytes);
+        hex::encode(digest)
+    }
+}
+
+fn default_acp_provider() -> AcpProvider {
+    AcpProvider::Agy
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Role {
     pub name: String,
+    #[serde(default = "default_acp_provider")]
     pub provider: AcpProvider,
     /// Optional model ID passed to the ACP agent (`session/set_config_option` / `session/set_model`).
     #[serde(default)]
@@ -247,6 +520,12 @@ pub struct Role {
     pub runner_node: Option<String>,
     #[serde(default)]
     pub standing_discipline: String,
+    /// Multi-model binding pool; when empty, `effective_bindings()` synthesizes `"default"` from top-level fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<RoleModelBinding>,
+    /// Per-role routing policy for multi-model selection and failover.
+    #[serde(default)]
+    pub routing: RoleRoutingPolicy,
 }
 
 impl Role {
@@ -269,6 +548,81 @@ impl Role {
             Some(WorkspaceProfile::Dev) => VerdictSchema::CodeReview,
             Some(WorkspaceProfile::Research) | None => VerdictSchema::Research,
         }
+    }
+
+    /// Return the configured model bindings, or synthesize a single `"default"` binding
+    /// from the legacy top-level fields when `models` is empty.
+    pub fn effective_bindings(&self) -> Vec<RoleModelBinding> {
+        if !self.models.is_empty() {
+            return self.models.clone();
+        }
+        vec![RoleModelBinding {
+            id: "default".to_string(),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            thinking_level: self.thinking_level.clone(),
+            agent_mode: self.agent_mode.clone(),
+            acp_config: self.acp_config.clone(),
+            tier: ModelTier::Standard,
+            family: None,
+            quota_pool: None,
+            runner_node: None,
+            priority: 0,
+            enabled: true,
+            description: None,
+        }]
+    }
+
+    /// Return the first enabled binding (or first binding overall) from `effective_bindings()`.
+    pub fn default_binding(&self) -> RoleModelBinding {
+        let bindings = self.effective_bindings();
+        bindings
+            .iter()
+            .find(|b| b.enabled)
+            .cloned()
+            .unwrap_or_else(|| bindings.into_iter().next().expect("at least one binding"))
+    }
+
+    /// Materialize a `Role` with top-level execution fields populated from `binding`,
+    /// preserving all capability and discipline fields (`SEC-6`).
+    pub fn materialize(&self, binding: &RoleModelBinding) -> Role {
+        let mut out = self.clone();
+        out.provider = binding.provider.clone();
+        out.model = binding.model.clone();
+        out.thinking_level = binding.thinking_level.clone();
+        out.agent_mode = binding.agent_mode.clone();
+        out.acp_config = binding.acp_config.clone();
+        if let Some(ref node) = binding.runner_node {
+            out.runner_node = Some(node.clone());
+        }
+        out
+    }
+
+    /// Compare role-level identity, capability, and discipline fields (excluding `models` and `routing`,
+    /// and excluding legacy top-level model fields when both roles use `models`).
+    pub fn role_behavior_key_eq(&self, other: &Role) -> bool {
+        let same_behavior = self.name.eq_ignore_ascii_case(&other.name)
+            && self.role_class == other.role_class
+            && self.default_mode == other.default_mode
+            && self.git_policy == other.git_policy
+            && self.worktree_scope == other.worktree_scope
+            && self.kernel_access == other.kernel_access
+            && self.want_verdict == other.want_verdict
+            && self.verdict_schema == other.verdict_schema
+            && self.can_record == other.can_record
+            && self.can_search_records == other.can_search_records
+            && self.can_delegate == other.can_delegate
+            && self.auto_approve_permissions == other.auto_approve_permissions
+            && self.runner_node == other.runner_node
+            && self.standing_discipline == other.standing_discipline;
+        if !same_behavior {
+            return false;
+        }
+        // If either uses legacy single-model mode, also check if legacy mode switched to/from multi-model.
+        if self.models.is_empty() != other.models.is_empty() {
+            return false;
+        }
+        true
     }
 }
 
@@ -392,5 +746,146 @@ mod tests {
         assert_eq!(stable_thread_window(&turns[..8], 6, 3)[0].content, "t3");
         assert_eq!(stable_thread_window(&turns[..9], 6, 3)[0].content, "t3");
         assert_eq!(stable_thread_window(&turns[..10], 6, 3)[0].content, "t6");
+    }
+
+    #[test]
+    fn infer_model_family_covers_multi_family_and_fallbacks() {
+        assert_eq!(
+            infer_model_family(&AcpProvider::Agy, Some("claude-sonnet-4-5")),
+            "claude"
+        );
+        assert_eq!(
+            infer_model_family(&AcpProvider::Agy, Some("opus-4")),
+            "claude"
+        );
+        assert_eq!(
+            infer_model_family(&AcpProvider::Agy, Some("gemini-4-hydrogen")),
+            "gemini"
+        );
+        assert_eq!(
+            infer_model_family(&AcpProvider::Agy, Some("gemini-4-neon")),
+            "gemini"
+        );
+        assert_eq!(
+            infer_model_family(&AcpProvider::Agy, Some("gemini-4-carbon")),
+            "gemini"
+        );
+        assert_eq!(
+            infer_model_family(&AcpProvider::Codex, Some("gpt-6.3-astra")),
+            "openai"
+        );
+        assert_eq!(
+            infer_model_family(&AcpProvider::Agy, Some("o3-mini")),
+            "openai"
+        );
+        assert_eq!(
+            infer_model_family(&AcpProvider::Agy, Some("deepseek-r1")),
+            "deepseek"
+        );
+        assert_eq!(
+            infer_model_family(&AcpProvider::Agy, Some("qwen3-coder")),
+            "qwen"
+        );
+        assert_eq!(
+            infer_model_family(&AcpProvider::Agy, Some("llama-4-maverick")),
+            "llama"
+        );
+        assert_eq!(infer_model_family(&AcpProvider::ClaudeCode, None), "claude");
+        assert_eq!(infer_model_family(&AcpProvider::Codex, None), "openai");
+        assert_eq!(infer_model_family(&AcpProvider::Agy, None), "gemini");
+        assert_eq!(
+            infer_model_family(&AcpProvider::Custom("MyLocal".into()), None),
+            "mylocal"
+        );
+    }
+
+    #[test]
+    fn config_signature_is_deterministic_across_json_key_order() {
+        let mut acp_a = HashMap::new();
+        acp_a.insert("z".into(), serde_json::json!({"b": 2, "a": 1}));
+        acp_a.insert("a".into(), serde_json::json!("hello"));
+
+        let mut acp_b = HashMap::new();
+        acp_b.insert("a".into(), serde_json::json!("hello"));
+        acp_b.insert("z".into(), serde_json::json!({"a": 1, "b": 2}));
+
+        let binding_a = RoleModelBinding {
+            id: "hydrogen".into(),
+            provider: AcpProvider::Agy,
+            model: Some("gemini-4-hydrogen".into()),
+            thinking_level: Some("medium".into()),
+            agent_mode: Some("auto".into()),
+            acp_config: acp_a,
+            tier: ModelTier::Light,
+            family: None,
+            quota_pool: None,
+            runner_node: None,
+            priority: 0,
+            enabled: true,
+            description: None,
+        };
+        let mut binding_b = binding_a.clone();
+        binding_b.acp_config = acp_b;
+        // Metadata like priority/description should not change config_signature.
+        binding_b.priority = 99;
+        binding_b.description = Some("changed".into());
+
+        assert_eq!(binding_a.config_signature(), binding_b.config_signature());
+    }
+
+    #[test]
+    fn legacy_role_synthesizes_default_binding_and_materializes_preserving_sec6() {
+        let role = Role {
+            name: "Reviewer".into(),
+            provider: AcpProvider::ClaudeCode,
+            model: Some("opus".into()),
+            thinking_level: Some("medium".into()),
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            role_class: RoleClass::Reviewer,
+            default_mode: SessionMode::Fresh,
+            git_policy: GitPolicy::Scratch,
+            worktree_scope: None,
+            kernel_access: false,
+            want_verdict: true,
+            verdict_schema: Some(VerdictSchema::CodeReview),
+            can_record: false,
+            can_search_records: false,
+            can_delegate: false,
+            auto_approve_permissions: None,
+            runner_node: Some("hub".into()),
+            standing_discipline: "Review cold.".into(),
+            models: Vec::new(),
+            routing: RoleRoutingPolicy::default(),
+        };
+        let bindings = role.effective_bindings();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].id, "default");
+        assert_eq!(bindings[0].tier, ModelTier::Standard);
+        assert_eq!(bindings[0].effective_family(), "claude");
+
+        let astra = RoleModelBinding {
+            id: "astra".into(),
+            provider: AcpProvider::Codex,
+            model: Some("gpt-6.3-astra".into()),
+            thinking_level: None,
+            agent_mode: Some("read-only".into()),
+            acp_config: HashMap::new(),
+            tier: ModelTier::Heavy,
+            family: None,
+            quota_pool: None,
+            runner_node: None,
+            priority: 0,
+            enabled: true,
+            description: None,
+        };
+        let mat = role.materialize(&astra);
+        assert_eq!(mat.provider, AcpProvider::Codex);
+        assert_eq!(mat.model.as_deref(), Some("gpt-6.3-astra"));
+        assert!(!mat.may_git_commit());
+        assert!(!mat.can_delegate);
+        assert_eq!(mat.default_mode, SessionMode::Fresh);
+        assert_eq!(mat.git_policy, GitPolicy::Scratch);
+        assert_eq!(mat.runner_node.as_deref(), Some("hub"));
     }
 }

@@ -3212,6 +3212,8 @@ for raw in sys.stdin:
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: String::new(),
+            models: Vec::new(),
+            routing: args0_core::models::RoleRoutingPolicy::default(),
         };
         let applied = session.apply_role_config(&role).await.unwrap();
         assert_eq!(applied.current_model_id.as_deref(), Some("orchestrator-neon"));

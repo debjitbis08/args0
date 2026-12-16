@@ -165,12 +165,15 @@ pub struct PendingDelegationEntry {
 
 pub struct LiveSessionEntry {
     pub session: AcpSession,
+    pub binding_id: String,
+    pub config_signature: String,
     pub worktree_path: PathBuf,
     pub sent_ref_hashes: HashMap<i64, String>,
     pub last_cache_prefix_hash: Option<String>,
     pub mcp_session_token: Option<String>,
     pub kernel_enabled: bool,
     pub artifacts_enabled: bool,
+    pub last_used_at_ms: i64,
     pub last_turn_finished_at_ms: i64,
     pub last_input_tokens: u64,
     #[allow(dead_code)]
@@ -182,8 +185,20 @@ pub struct LiveSessionEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WarmBindingInfo {
+    pub binding_id: String,
+    pub provider: String,
+    pub last_used_at_ms: i64,
+    pub last_turn_finished_at_ms: i64,
+    pub last_input_tokens: u64,
+    pub turn_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionWarmthInfo {
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<String>,
     pub provider: String,
     pub cache_status: String,
     pub cache_expires_at_ms: Option<i64>,
@@ -193,9 +208,18 @@ pub struct SessionWarmthInfo {
     pub current_thinking_level: Option<String>,
 }
 
+fn normalize_binding_key(binding_id: &str) -> String {
+    let trimmed = binding_id.trim();
+    if trimmed.is_empty() {
+        "default".to_string()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
 #[derive(Default)]
 pub struct SessionPool {
-    slots: Mutex<HashMap<(String, String), Arc<AsyncMutex<Option<LiveSessionEntry>>>>>,
+    slots: Mutex<HashMap<(String, String, String), Arc<AsyncMutex<Option<LiveSessionEntry>>>>>,
     mcp: Mutex<Option<Weak<McpBridgeHub>>>,
 }
 
@@ -220,33 +244,42 @@ impl SessionPool {
         }
     }
 
-    pub fn slot(&self, conversation_id: &str, role: &str) -> Arc<AsyncMutex<Option<LiveSessionEntry>>> {
-        let key = (conversation_id.to_string(), role.to_ascii_lowercase());
+    pub fn slot(
+        &self,
+        conversation_id: &str,
+        role: &str,
+        binding_id: &str,
+    ) -> Arc<AsyncMutex<Option<LiveSessionEntry>>> {
+        let key = (
+            conversation_id.to_string(),
+            role.to_ascii_lowercase(),
+            normalize_binding_key(binding_id),
+        );
         let mut map = self.slots.lock().unwrap();
         map.entry(key)
             .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
             .clone()
     }
 
-    pub async fn reset_session(&self, conversation_id: &str, role: &str) {
-        let slot = self.slot(conversation_id, role);
-        let entry = {
-            let mut guard = slot.lock().await;
-            guard.take()
-        };
-        if let Some(mut live) = entry {
-            self.unregister_entry_mcp(&live);
-            live.session.close_session().await;
-            let _ = live.session.shutdown().await;
+    pub async fn reset_session(&self, conversation_id: &str, role: &str, binding_id: Option<&str>) {
+        if let Some(bid) = binding_id {
+            let slot = self.slot(conversation_id, role, bid);
+            let entry = {
+                let mut guard = slot.lock().await;
+                guard.take()
+            };
+            if let Some(mut live) = entry {
+                self.unregister_entry_mcp(&live);
+                live.session.close_session().await;
+                let _ = live.session.shutdown().await;
+            }
+            return;
         }
-    }
-
-    pub async fn reset_all_sessions_for_role(&self, role: &str) {
         let role_key = role.to_ascii_lowercase();
         let matching_slots: Vec<Arc<AsyncMutex<Option<LiveSessionEntry>>>> = {
             let map = self.slots.lock().unwrap();
             map.iter()
-                .filter(|((_, r), _)| r == &role_key)
+                .filter(|((cid, r, _), _)| cid == conversation_id && r == &role_key)
                 .map(|(_, slot)| Arc::clone(slot))
                 .collect()
         };
@@ -261,6 +294,84 @@ impl SessionPool {
                 let _ = live.session.shutdown().await;
             }
         }
+    }
+
+    pub async fn reset_all_sessions_for_role(&self, role: &str) {
+        let role_key = role.to_ascii_lowercase();
+        let matching_slots: Vec<Arc<AsyncMutex<Option<LiveSessionEntry>>>> = {
+            let map = self.slots.lock().unwrap();
+            map.iter()
+                .filter(|((_, r, _), _)| r == &role_key)
+                .map(|(_, slot)| Arc::clone(slot))
+                .collect()
+        };
+        for slot in matching_slots {
+            let entry = {
+                let mut guard = slot.lock().await;
+                guard.take()
+            };
+            if let Some(mut live) = entry {
+                self.unregister_entry_mcp(&live);
+                live.session.close_session().await;
+                let _ = live.session.shutdown().await;
+            }
+        }
+    }
+
+    pub async fn reset_all_sessions_for_role_binding(&self, role: &str, binding_id: &str) {
+        let role_key = role.to_ascii_lowercase();
+        let binding_key = normalize_binding_key(binding_id);
+        let matching_slots: Vec<Arc<AsyncMutex<Option<LiveSessionEntry>>>> = {
+            let map = self.slots.lock().unwrap();
+            map.iter()
+                .filter(|((_, r, b), _)| r == &role_key && b == &binding_key)
+                .map(|(_, slot)| Arc::clone(slot))
+                .collect()
+        };
+        for slot in matching_slots {
+            let entry = {
+                let mut guard = slot.lock().await;
+                guard.take()
+            };
+            if let Some(mut live) = entry {
+                self.unregister_entry_mcp(&live);
+                live.session.close_session().await;
+                let _ = live.session.shutdown().await;
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn warm_bindings_for_role(&self, conversation_id: &str, role: &str) -> Vec<WarmBindingInfo> {
+        let role_key = role.to_ascii_lowercase();
+        let matching: Vec<(String, Arc<AsyncMutex<Option<LiveSessionEntry>>>)> = {
+            let map = self.slots.lock().unwrap();
+            map.iter()
+                .filter(|((cid, r, _), _)| cid == conversation_id && r == &role_key)
+                .map(|((_, _, b), slot)| (b.clone(), Arc::clone(slot)))
+                .collect()
+        };
+        let mut out = Vec::new();
+        for (_binding_lower, slot) in matching {
+            if let Ok(mut guard) = slot.try_lock() {
+                let Some(live) = guard.as_mut() else {
+                    continue;
+                };
+                if !live.session.is_alive() {
+                    continue;
+                }
+                out.push(WarmBindingInfo {
+                    binding_id: live.binding_id.clone(),
+                    provider: String::new(),
+                    last_used_at_ms: live.last_used_at_ms,
+                    last_turn_finished_at_ms: live.last_turn_finished_at_ms,
+                    last_input_tokens: live.last_input_tokens,
+                    turn_count: live.turn_count,
+                });
+            }
+        }
+        out.sort_by(|a, b| b.last_used_at_ms.cmp(&a.last_used_at_ms));
+        out
     }
 
     pub async fn reset_all_sessions(&self) {
@@ -316,16 +427,18 @@ impl SessionPool {
         cfg: &ProjectConfig,
         now_ms: i64,
     ) -> Vec<SessionWarmthInfo> {
-        let matching: Vec<(String, Arc<AsyncMutex<Option<LiveSessionEntry>>>)> = {
+        let matching: Vec<(String, String, Arc<AsyncMutex<Option<LiveSessionEntry>>>)> = {
             let map = self.slots.lock().unwrap();
             map.iter()
-                .filter(|((cid, _), _)| cid == conversation_id)
-                .map(|((_, role_lower), slot)| (role_lower.clone(), Arc::clone(slot)))
+                .filter(|((cid, _, _), _)| cid == conversation_id)
+                .map(|((_, role_lower, binding_lower), slot)| {
+                    (role_lower.clone(), binding_lower.clone(), Arc::clone(slot))
+                })
                 .collect()
         };
         let sess_cfg = &cfg.optimizer.session;
         let mut out = Vec::new();
-        for (role_lower, slot) in matching {
+        for (role_lower, binding_lower, slot) in matching {
             let role_obj = cfg
                 .roles
                 .iter()
@@ -334,7 +447,13 @@ impl SessionPool {
                 .map(|r| r.name.clone())
                 .unwrap_or_else(|| role_lower.clone());
             let provider = role_obj
-                .map(|r| r.provider.as_str().to_string())
+                .and_then(|r| {
+                    r.effective_bindings()
+                        .into_iter()
+                        .find(|b| b.id.eq_ignore_ascii_case(&binding_lower))
+                        .map(|b| b.provider.as_str().to_string())
+                })
+                .or_else(|| role_obj.map(|r| r.provider.as_str().to_string()))
                 .unwrap_or_default();
             if let Ok(mut guard) = slot.try_lock() {
                 let Some(live) = guard.as_mut() else {
@@ -363,6 +482,7 @@ impl SessionPool {
                         && live.last_input_tokens >= sess_cfg.cold_cache_prefill_threshold_tokens);
                 out.push(SessionWarmthInfo {
                     role: role_name,
+                    binding_id: Some(live.binding_id.clone()),
                     provider,
                     cache_status,
                     cache_expires_at_ms,
@@ -373,7 +493,11 @@ impl SessionPool {
                 });
             }
         }
-        out.sort_by(|a, b| a.role.cmp(&b.role));
+        out.sort_by(|a, b| {
+            a.role
+                .cmp(&b.role)
+                .then_with(|| a.binding_id.cmp(&b.binding_id))
+        });
         out
     }
 }
@@ -1032,5 +1156,24 @@ mod tests {
         unrelated_task.await.unwrap();
         assert!(unrelated_acquired.load(Ordering::SeqCst));
         assert!(!pool.is_locked("thread-main"));
+    }
+
+    #[tokio::test]
+    async fn session_pool_isolates_slots_by_binding_id() {
+        let pool = SessionPool::new();
+        let slot_hydrogen = pool.slot("main", "Coder", "hydrogen");
+        let slot_hydrogen_upper = pool.slot("main", "coder", "HYDROGEN");
+        let slot_opus = pool.slot("main", "Coder", "opus");
+        let slot_default = pool.slot("main", "Coder", "");
+
+        assert!(Arc::ptr_eq(&slot_hydrogen, &slot_hydrogen_upper));
+        assert!(!Arc::ptr_eq(&slot_hydrogen, &slot_opus));
+        assert!(!Arc::ptr_eq(&slot_default, &slot_opus));
+
+        // Locking `opus` does not block resetting `hydrogen`.
+        let _opus_guard = slot_opus.lock().await;
+        pool.reset_all_sessions_for_role_binding("Coder", "hydrogen")
+            .await;
+        pool.reset_session("main", "Coder", Some("hydrogen")).await;
     }
 }

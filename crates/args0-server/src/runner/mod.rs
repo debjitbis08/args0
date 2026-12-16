@@ -105,6 +105,7 @@ pub trait RunnerNode: Send + Sync {
         &'a self,
         conversation_id: &'a str,
         role: &'a str,
+        binding_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<()>>;
     fn list_worktrees(&self) -> BoxFuture<'_, Result<Vec<WorktreeInfo>>>;
     fn worktree_status<'a>(

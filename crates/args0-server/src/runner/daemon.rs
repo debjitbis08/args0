@@ -165,8 +165,12 @@ where
             RunnerRequest::ResetSession {
                 conversation_id,
                 role,
+                binding_id,
             } => {
-                state.sessions.reset_session(&conversation_id, &role).await;
+                state
+                    .sessions
+                    .reset_session(&conversation_id, &role, binding_id.as_deref())
+                    .await;
                 write_frame(&mut writer, &RunnerResponse::Ok).await?;
             }
             RunnerRequest::ListWorktrees => {
@@ -362,8 +366,19 @@ where
         None
     };
 
+    let binding_id = req
+        .binding_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string();
+    let req_config_sig = req.role.default_binding().config_signature();
+
     let mut slot_guard = if req.effective_mode == SessionMode::Continue {
-        let slot = state.sessions.slot(&req.conversation_id, &req.role.name);
+        let slot = state
+            .sessions
+            .slot(&req.conversation_id, &req.role.name, &binding_id);
         Some(slot.lock_owned().await)
     } else {
         None
@@ -475,7 +490,11 @@ where
                 } else {
                     live.mcp_session_token.is_none()
                 };
-                if live.session.is_alive() && live.worktree_path == wt.path && mcp_matches {
+                if live.session.is_alive()
+                    && live.worktree_path == wt.path
+                    && live.config_signature == req_config_sig
+                    && mcp_matches
+                {
                     (live.session, true, live.mcp_session_token, live.turn_count)
                 } else {
                     if let Some(ref old_tok) = live.mcp_session_token {
@@ -667,15 +686,19 @@ where
                     let last_input_tokens = outcome.usage.as_ref().map(|u| u.input_tokens).unwrap_or(0);
                     let last_cached_tokens = outcome.usage.as_ref().map(|u| u.cached_tokens).unwrap_or(0);
                     let current_thinking_level = session.current_thinking_level();
+                    let finished_at_ms = chrono::Utc::now().timestamp_millis();
                     **guard = Some(LiveSessionEntry {
                         session,
+                        binding_id: binding_id.clone(),
+                        config_signature: req_config_sig.clone(),
                         worktree_path: wt.path.clone(),
                         sent_ref_hashes: HashMap::new(),
                         last_cache_prefix_hash: None,
                         mcp_session_token: mcp_token,
                         kernel_enabled: req.kernel_enabled,
                         artifacts_enabled: req.artifacts_enabled,
-                        last_turn_finished_at_ms: chrono::Utc::now().timestamp_millis(),
+                        last_used_at_ms: finished_at_ms,
+                        last_turn_finished_at_ms: finished_at_ms,
                         last_input_tokens,
                         last_cached_tokens,
                         turn_count: prev_turn_count.saturating_add(1),

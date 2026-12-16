@@ -702,6 +702,10 @@ pub fn run_role_dispatch_with_provenance(
     effective_provenance.chain_id = Some(effective_chain_id.clone());
     let run8 = &run_id[..8.min(run_id.len())];
 
+    let active_binding = role.default_binding();
+    let role = role.materialize(&active_binding);
+    let binding_config_sig = active_binding.config_signature();
+
     let target_node = runner_override
         .as_deref()
         .map(str::trim)
@@ -750,6 +754,7 @@ pub fn run_role_dispatch_with_provenance(
             &conversation_id,
             invocation_id,
             &role,
+            &active_binding,
             effective_scope,
             &content,
             &refs,
@@ -775,9 +780,11 @@ pub fn run_role_dispatch_with_provenance(
         None
     };
 
-    // Serialize turns targeting the same persistent `Continue` (conversation, role) session.
+    // Serialize turns targeting the same persistent `Continue` (conversation, role, binding) session.
     let mut slot_guard = if effective_mode == SessionMode::Continue {
-        let slot = state.sessions.slot(&conversation_id, &role.name);
+        let slot = state
+            .sessions
+            .slot(&conversation_id, &role.name, &active_binding.id);
         Some(slot.lock_owned().await)
     } else {
         None
@@ -1037,6 +1044,8 @@ pub fn run_role_dispatch_with_provenance(
             &cfg,
             &conversation_id,
             &role,
+            &active_binding.id,
+            &binding_config_sig,
             &content,
             &effective_mode,
             &spec,
@@ -1382,9 +1391,11 @@ pub fn run_role_dispatch_with_provenance(
                 }
                 session.close_session().await;
                 let _ = session.shutdown().await;
-                let _ = state
-                    .store
-                    .delete_agent_session(&conversation_id, &role.name);
+                let _ = state.store.delete_agent_session(
+                    &conversation_id,
+                    &role.name,
+                    Some(&active_binding.id),
+                );
                 stale_retry_used = true;
                 let reset_view = {
                     let mut runs = state.active_runs.lock().unwrap();
@@ -1479,7 +1490,9 @@ pub fn run_role_dispatch_with_provenance(
                     let _ = state.store.upsert_agent_session(&SavedAgentSession {
                         conversation_id: conversation_id.to_string(),
                         role: role.name.clone(),
+                        binding_id: active_binding.id.clone(),
                         provider: role.provider.as_str().to_string(),
+                        model: role.model.clone(),
                         acp_session_id: sid.clone(),
                         worktree_path: wt.path.to_string_lossy().into_owned(),
                         updated_at: finished_at_ms / 1000,
@@ -1491,12 +1504,15 @@ pub fn run_role_dispatch_with_provenance(
                     let current_thinking_level = session.current_thinking_level();
                     **guard = Some(LiveSessionEntry {
                         session,
+                        binding_id: active_binding.id.clone(),
+                        config_signature: binding_config_sig.clone(),
                         worktree_path: wt.path.clone(),
                         sent_ref_hashes: merged_refs,
                         last_cache_prefix_hash: opt_report.cache_prefix_hash.clone(),
                         mcp_session_token: mcp_token,
                         kernel_enabled: cfg.kernel.enabled,
                         artifacts_enabled: cfg.artifacts.enabled,
+                        last_used_at_ms: finished_at_ms,
                         last_turn_finished_at_ms: finished_at_ms,
                         last_input_tokens,
                         last_cached_tokens,
@@ -1521,9 +1537,11 @@ pub fn run_role_dispatch_with_provenance(
                 session.close_session().await;
                 let _ = session.shutdown().await;
                 if effective_mode == SessionMode::Continue {
-                    let _ = state
-                        .store
-                        .delete_agent_session(&conversation_id, &role.name);
+                    let _ = state.store.delete_agent_session(
+                        &conversation_id,
+                        &role.name,
+                        Some(&active_binding.id),
+                    );
                 }
             }
             let text = if cancelled {
@@ -1544,9 +1562,11 @@ pub fn run_role_dispatch_with_provenance(
             session.close_session().await;
             let _ = session.shutdown().await;
             if effective_mode == SessionMode::Continue {
-                let _ = state
-                    .store
-                    .delete_agent_session(&conversation_id, &role.name);
+                let _ = state.store.delete_agent_session(
+                    &conversation_id,
+                    &role.name,
+                    Some(&active_binding.id),
+                );
             }
             let partial = {
                 let runs = state.active_runs.lock().unwrap();
@@ -1618,6 +1638,7 @@ pub fn run_role_dispatch_with_provenance(
         &conversation_id,
         invocation_id,
         &role,
+        Some(&active_binding),
         &effective_mode,
         &run_id,
         &wt.slug,
@@ -1652,6 +1673,7 @@ async fn run_remote_dispatch(
     conversation_id: &str,
     invocation_id: i64,
     role: &Role,
+    active_binding: &args0_core::models::RoleModelBinding,
     effective_scope: WorktreeScope,
     content: &str,
     refs: &[i64],
@@ -1932,6 +1954,7 @@ async fn run_remote_dispatch(
         run_id: run_id.to_string(),
         conversation_id: conversation_id.to_string(),
         role: role.clone(),
+        binding_id: Some(active_binding.id.clone()),
         effective_mode: effective_mode.clone(),
         wt_slug: wt_slug.to_string(),
         packet: opt_packet,
@@ -1997,6 +2020,7 @@ async fn run_remote_dispatch(
         conversation_id,
         invocation_id,
         role,
+        Some(active_binding),
         effective_mode,
         run_id,
         &effective_wt,
@@ -2152,6 +2176,7 @@ fn finalize_turn_output(
     conversation_id: &str,
     invocation_id: i64,
     role: &Role,
+    active_binding: Option<&args0_core::models::RoleModelBinding>,
     effective_mode: &SessionMode,
     run_id: &str,
     wt_slug: &str,
@@ -2198,6 +2223,14 @@ fn finalize_turn_output(
         Value::String(role.provider.as_str().to_string()),
     );
     meta.insert("runner_node".into(), Value::String(runner_node.to_string()));
+    if let Some(binding) = active_binding {
+        meta.insert("binding_id".into(), Value::String(binding.id.clone()));
+        meta.insert(
+            "tier".into(),
+            Value::String(binding.tier.as_str().to_string()),
+        );
+        meta.insert("family".into(), Value::String(binding.effective_family()));
+    }
     if let Some(ref model) = role.model {
         meta.insert("model".into(), Value::String(model.clone()));
     }
@@ -2444,6 +2477,10 @@ fn finalize_turn_output(
             delegated_by_message_id: provenance.delegated_by_message_id,
             delegation_depth: provenance.delegation_depth,
             chain_id: provenance.chain_id.clone(),
+            binding_id: active_binding.map(|b| b.id.clone()),
+            tier: active_binding.map(|b| b.tier.as_str().to_string()),
+            family: active_binding.map(|b| b.effective_family()),
+            selection_reason: None,
             created_at: msg.created_at,
         };
         if state.store.insert_token_ledger(&ledger_entry).is_ok() {
@@ -2830,6 +2867,8 @@ async fn acquire_or_spawn_session(
     cfg: &ProjectConfig,
     conversation_id: &str,
     role: &Role,
+    binding_id: &str,
+    binding_config_sig: &str,
     current_prompt: &str,
     effective_mode: &SessionMode,
     spec: &args0_core::config::AcpCommandSpec,
@@ -2851,7 +2890,11 @@ async fn acquire_or_spawn_session(
                 } else {
                     live.mcp_session_token.is_none()
                 };
-                if live.session.is_alive() && live.worktree_path == wt_path && mcp_matches {
+                if live.session.is_alive()
+                    && live.worktree_path == wt_path
+                    && live.config_signature == binding_config_sig
+                    && mcp_matches
+                {
                     match evaluate_live_session_hygiene(
                         &cfg.optimizer.session,
                         role.provider.as_str(),
@@ -2965,7 +3008,11 @@ async fn acquire_or_spawn_session(
 
         let wt_str = wt_path.to_string_lossy().into_owned();
         if rotation_reason.is_none() {
-            if let Ok(Some(saved)) = state.store.get_agent_session(conversation_id, &role.name) {
+            if let Ok(Some(saved)) =
+                state
+                    .store
+                    .get_agent_session(conversation_id, &role.name, binding_id)
+            {
                 if should_skip_saved_session_load(
                     &cfg.optimizer.session,
                     role.provider.as_str(),
@@ -3006,7 +3053,9 @@ async fn acquire_or_spawn_session(
                     let _ = state.store.upsert_agent_session(&SavedAgentSession {
                         conversation_id: conversation_id.to_string(),
                         role: role.name.clone(),
+                        binding_id: binding_id.to_string(),
                         provider: role.provider.as_str().to_string(),
+                        model: role.model.clone(),
                         acp_session_id: session
                             .session_id
                             .clone()
@@ -3050,7 +3099,9 @@ async fn acquire_or_spawn_session(
         let _ = state.store.upsert_agent_session(&SavedAgentSession {
             conversation_id: conversation_id.to_string(),
             role: role.name.clone(),
+            binding_id: binding_id.to_string(),
             provider: role.provider.as_str().to_string(),
+            model: role.model.clone(),
             acp_session_id: sid,
             worktree_path: wt_str,
             updated_at: Utc::now().timestamp(),

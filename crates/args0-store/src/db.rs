@@ -47,11 +47,28 @@ pub struct LedgerCounts {
     pub diffs: usize,
 }
 
+fn default_binding_id() -> String {
+    "default".to_string()
+}
+
+fn normalize_binding_key(binding_id: &str) -> String {
+    let trimmed = binding_id.trim();
+    if trimmed.is_empty() {
+        "default".to_string()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedAgentSession {
     pub conversation_id: String,
     pub role: String,
+    #[serde(default = "default_binding_id")]
+    pub binding_id: String,
     pub provider: String,
+    #[serde(default)]
+    pub model: Option<String>,
     pub acp_session_id: String,
     pub worktree_path: String,
     pub updated_at: i64,
@@ -94,6 +111,14 @@ pub struct TokenLedgerEntry {
     pub delegation_depth: usize,
     #[serde(default)]
     pub chain_id: Option<String>,
+    #[serde(default)]
+    pub binding_id: Option<String>,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub selection_reason: Option<String>,
     pub created_at: i64,
 }
 
@@ -165,11 +190,29 @@ pub struct SessionHygieneSummary {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BindingTokenStats {
+    pub role: String,
+    pub binding_id: String,
+    pub tier: Option<String>,
+    pub provider: String,
+    pub model: Option<String>,
+    pub runs: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub saved_tokens_estimate: u64,
+    pub cost_equivalent_usd: f64,
+    pub saved_cost_equivalent_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenMetricsDashboard {
     pub days: u32,
     pub conversation_id: Option<String>,
     pub totals: TokenMetricsTotals,
     pub by_role: Vec<RoleTokenStats>,
+    #[serde(default)]
+    pub by_binding: Vec<BindingTokenStats>,
     pub by_day: Vec<DailyTokenStats>,
     pub by_stage: Vec<StageTokenStats>,
     pub recent_runs: Vec<TokenLedgerEntry>,
@@ -225,13 +268,15 @@ impl Store {
             CREATE TABLE IF NOT EXISTS agent_sessions (
                 conversation_id TEXT NOT NULL,
                 role TEXT NOT NULL,
+                binding_id TEXT NOT NULL DEFAULT 'default',
                 provider TEXT NOT NULL,
+                model TEXT,
                 acp_session_id TEXT NOT NULL,
                 worktree_path TEXT NOT NULL,
                 updated_at INTEGER NOT NULL,
                 last_input_tokens INTEGER,
                 sent_ref_hashes_json TEXT,
-                PRIMARY KEY (conversation_id, role)
+                PRIMARY KEY (conversation_id, role, binding_id)
             );
 
             CREATE TABLE IF NOT EXISTS token_ledger (
@@ -262,6 +307,10 @@ impl Store {
                 delegated_by_message_id INTEGER,
                 delegation_depth INTEGER NOT NULL DEFAULT 0,
                 chain_id TEXT,
+                binding_id TEXT,
+                tier TEXT,
+                family TEXT,
+                selection_reason TEXT,
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_token_ledger_created ON token_ledger(created_at DESC);
@@ -329,6 +378,53 @@ impl Store {
                 cols.push(col?);
             }
         }
+        if !cols.iter().any(|c| c == "binding_id") {
+            let has_last_input = cols.iter().any(|c| c == "last_input_tokens");
+            let has_sent_refs = cols.iter().any(|c| c == "sent_ref_hashes_json");
+            let last_input_expr = if has_last_input {
+                "last_input_tokens"
+            } else {
+                "NULL"
+            };
+            let sent_refs_expr = if has_sent_refs {
+                "sent_ref_hashes_json"
+            } else {
+                "NULL"
+            };
+            let migrate_sql = format!(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE agent_sessions_v2 (
+                     conversation_id TEXT NOT NULL,
+                     role TEXT NOT NULL,
+                     binding_id TEXT NOT NULL DEFAULT 'default',
+                     provider TEXT NOT NULL,
+                     model TEXT,
+                     acp_session_id TEXT NOT NULL,
+                     worktree_path TEXT NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     last_input_tokens INTEGER,
+                     sent_ref_hashes_json TEXT,
+                     PRIMARY KEY (conversation_id, role, binding_id)
+                 );
+                 INSERT INTO agent_sessions_v2 (
+                     conversation_id, role, binding_id, provider, model,
+                     acp_session_id, worktree_path, updated_at,
+                     last_input_tokens, sent_ref_hashes_json
+                 )
+                 SELECT conversation_id, role, 'default', provider, NULL,
+                        acp_session_id, worktree_path, updated_at,
+                        {last_input_expr}, {sent_refs_expr}
+                 FROM agent_sessions;
+                 DROP TABLE agent_sessions;
+                 ALTER TABLE agent_sessions_v2 RENAME TO agent_sessions;
+                 COMMIT;"
+            );
+            conn.execute_batch(&migrate_sql)?;
+            return Ok(());
+        }
+        if !cols.iter().any(|c| c == "model") {
+            conn.execute("ALTER TABLE agent_sessions ADD COLUMN model TEXT", [])?;
+        }
         if !cols.iter().any(|c| c == "last_input_tokens") {
             conn.execute(
                 "ALTER TABLE agent_sessions ADD COLUMN last_input_tokens INTEGER",
@@ -394,6 +490,18 @@ impl Store {
         }
         if !tl_cols.iter().any(|c| c == "chain_id") {
             conn.execute("ALTER TABLE token_ledger ADD COLUMN chain_id TEXT", [])?;
+        }
+        if !tl_cols.iter().any(|c| c == "binding_id") {
+            conn.execute("ALTER TABLE token_ledger ADD COLUMN binding_id TEXT", [])?;
+        }
+        if !tl_cols.iter().any(|c| c == "tier") {
+            conn.execute("ALTER TABLE token_ledger ADD COLUMN tier TEXT", [])?;
+        }
+        if !tl_cols.iter().any(|c| c == "family") {
+            conn.execute("ALTER TABLE token_ledger ADD COLUMN family TEXT", [])?;
+        }
+        if !tl_cols.iter().any(|c| c == "selection_reason") {
+            conn.execute("ALTER TABLE token_ledger ADD COLUMN selection_reason TEXT", [])?;
         }
 
         conn.execute_batch(
@@ -1149,12 +1257,14 @@ impl Store {
     pub fn upsert_agent_session(&self, session: &SavedAgentSession) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let role_key = session.role.to_ascii_lowercase();
+        let binding_key = normalize_binding_key(&session.binding_id);
         let last_input_tokens = session.last_input_tokens.map(|v| v as i64);
         conn.execute(
-            "INSERT INTO agent_sessions (conversation_id, role, provider, acp_session_id, worktree_path, updated_at, last_input_tokens, sent_ref_hashes_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(conversation_id, role) DO UPDATE SET
+            "INSERT INTO agent_sessions (conversation_id, role, binding_id, provider, model, acp_session_id, worktree_path, updated_at, last_input_tokens, sent_ref_hashes_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(conversation_id, role, binding_id) DO UPDATE SET
                  provider = excluded.provider,
+                 model = excluded.model,
                  acp_session_id = excluded.acp_session_id,
                  worktree_path = excluded.worktree_path,
                  updated_at = excluded.updated_at,
@@ -1163,7 +1273,9 @@ impl Store {
             params![
                 session.conversation_id,
                 role_key,
+                binding_key,
                 session.provider,
+                session.model,
                 session.acp_session_id,
                 session.worktree_path,
                 session.updated_at,
@@ -1178,25 +1290,29 @@ impl Store {
         &self,
         conversation_id: &str,
         role: &str,
+        binding_id: &str,
     ) -> Result<Option<SavedAgentSession>> {
         let conn = self.conn.lock().unwrap();
         let role_key = role.to_ascii_lowercase();
+        let binding_key = normalize_binding_key(binding_id);
         let mut stmt = conn.prepare(
-            "SELECT conversation_id, role, provider, acp_session_id, worktree_path, updated_at, last_input_tokens, sent_ref_hashes_json
+            "SELECT conversation_id, role, binding_id, provider, model, acp_session_id, worktree_path, updated_at, last_input_tokens, sent_ref_hashes_json
              FROM agent_sessions
-             WHERE conversation_id = ?1 AND role = ?2",
+             WHERE conversation_id = ?1 AND role = ?2 AND binding_id = ?3",
         )?;
-        match stmt.query_row(params![conversation_id, role_key], |r| {
-            let last_input_tokens: Option<i64> = r.get(6)?;
+        match stmt.query_row(params![conversation_id, role_key, binding_key], |r| {
+            let last_input_tokens: Option<i64> = r.get(8)?;
             Ok(SavedAgentSession {
                 conversation_id: r.get(0)?,
                 role: r.get(1)?,
-                provider: r.get(2)?,
-                acp_session_id: r.get(3)?,
-                worktree_path: r.get(4)?,
-                updated_at: r.get(5)?,
+                binding_id: r.get(2)?,
+                provider: r.get(3)?,
+                model: r.get(4)?,
+                acp_session_id: r.get(5)?,
+                worktree_path: r.get(6)?,
+                updated_at: r.get(7)?,
                 last_input_tokens: last_input_tokens.and_then(|v| u64::try_from(v).ok()),
-                sent_ref_hashes_json: r.get(7)?,
+                sent_ref_hashes_json: r.get(9)?,
             })
         }) {
             Ok(s) => Ok(Some(s)),
@@ -1205,13 +1321,57 @@ impl Store {
         }
     }
 
-    pub fn delete_agent_session(&self, conversation_id: &str, role: &str) -> Result<()> {
+    pub fn list_agent_sessions(
+        &self,
+        conversation_id: &str,
+        role: &str,
+    ) -> Result<Vec<SavedAgentSession>> {
         let conn = self.conn.lock().unwrap();
         let role_key = role.to_ascii_lowercase();
-        conn.execute(
-            "DELETE FROM agent_sessions WHERE conversation_id = ?1 AND role = ?2",
-            params![conversation_id, role_key],
+        let mut stmt = conn.prepare(
+            "SELECT conversation_id, role, binding_id, provider, model, acp_session_id, worktree_path, updated_at, last_input_tokens, sent_ref_hashes_json
+             FROM agent_sessions
+             WHERE conversation_id = ?1 AND role = ?2
+             ORDER BY updated_at DESC",
         )?;
+        let rows = stmt.query_map(params![conversation_id, role_key], |r| {
+            let last_input_tokens: Option<i64> = r.get(8)?;
+            Ok(SavedAgentSession {
+                conversation_id: r.get(0)?,
+                role: r.get(1)?,
+                binding_id: r.get(2)?,
+                provider: r.get(3)?,
+                model: r.get(4)?,
+                acp_session_id: r.get(5)?,
+                worktree_path: r.get(6)?,
+                updated_at: r.get(7)?,
+                last_input_tokens: last_input_tokens.and_then(|v| u64::try_from(v).ok()),
+                sent_ref_hashes_json: r.get(9)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn delete_agent_session(
+        &self,
+        conversation_id: &str,
+        role: &str,
+        binding_id: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let role_key = role.to_ascii_lowercase();
+        if let Some(bid) = binding_id {
+            let binding_key = normalize_binding_key(bid);
+            conn.execute(
+                "DELETE FROM agent_sessions WHERE conversation_id = ?1 AND role = ?2 AND binding_id = ?3",
+                params![conversation_id, role_key, binding_key],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM agent_sessions WHERE conversation_id = ?1 AND role = ?2",
+                params![conversation_id, role_key],
+            )?;
+        }
         Ok(())
     }
 
@@ -1221,6 +1381,17 @@ impl Store {
         conn.execute(
             "DELETE FROM agent_sessions WHERE role = ?1",
             params![role_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_agent_sessions_for_role_binding(&self, role: &str, binding_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let role_key = role.to_ascii_lowercase();
+        let binding_key = normalize_binding_key(binding_id);
+        conn.execute(
+            "DELETE FROM agent_sessions WHERE role = ?1 AND binding_id = ?2",
+            params![role_key, binding_key],
         )?;
         Ok(())
     }
@@ -1630,8 +1801,9 @@ impl Store {
                 cache_prefix_hash, cache_prefix_reused, stages_json,
                 external_plugin_used, external_plugin_fallback,
                 cost_equivalent_usd, saved_cost_equivalent_usd,
-                parent_run_id, delegated_by_message_id, delegation_depth, chain_id, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+                parent_run_id, delegated_by_message_id, delegation_depth, chain_id,
+                binding_id, tier, family, selection_reason, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)",
             params![
                 entry.message_id,
                 entry.conversation_id,
@@ -1659,6 +1831,10 @@ impl Store {
                 entry.delegated_by_message_id,
                 entry.delegation_depth as i64,
                 entry.chain_id,
+                entry.binding_id,
+                entry.tier,
+                entry.family,
+                entry.selection_reason,
                 created_at,
             ],
         )?;
@@ -1726,7 +1902,7 @@ impl Store {
                     external_plugin_fallback, cost_equivalent_usd,
                     saved_cost_equivalent_usd,
                     parent_run_id, delegated_by_message_id, delegation_depth, chain_id,
-                    created_at
+                    binding_id, tier, family, selection_reason, created_at
              FROM token_ledger
              WHERE 1=1",
         );
@@ -1755,6 +1931,7 @@ impl Store {
         let mut cache_tracked_count: u64 = 0;
 
         let mut role_map: HashMap<String, RoleTokenStats> = HashMap::new();
+        let mut binding_map: HashMap<(String, String, Option<String>, String, Option<String>), BindingTokenStats> = HashMap::new();
         let mut day_map: BTreeMap<String, DailyTokenStats> = BTreeMap::new();
         let mut stage_map: HashMap<String, (StageTokenStats, u64)> = HashMap::new();
 
@@ -1796,6 +1973,34 @@ impl Store {
             role_entry.saved_tokens_estimate += entry.saved_tokens_estimate;
             role_entry.cost_equivalent_usd += entry.cost_equivalent_usd;
             role_entry.saved_cost_equivalent_usd += entry.saved_cost_equivalent_usd;
+
+            let bid = entry
+                .binding_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "default".to_string());
+            let b_key = (
+                entry.role.clone(),
+                bid.clone(),
+                entry.tier.clone(),
+                entry.provider.clone(),
+                entry.model.clone(),
+            );
+            let b_entry = binding_map.entry(b_key).or_insert_with(|| BindingTokenStats {
+                role: entry.role.clone(),
+                binding_id: bid,
+                tier: entry.tier.clone(),
+                provider: entry.provider.clone(),
+                model: entry.model.clone(),
+                ..Default::default()
+            });
+            b_entry.runs += 1;
+            b_entry.input_tokens += entry.input_tokens;
+            b_entry.output_tokens += entry.output_tokens;
+            b_entry.cached_tokens += entry.cached_tokens;
+            b_entry.saved_tokens_estimate += entry.saved_tokens_estimate;
+            b_entry.cost_equivalent_usd += entry.cost_equivalent_usd;
+            b_entry.saved_cost_equivalent_usd += entry.saved_cost_equivalent_usd;
 
             let date_key = Utc
                 .timestamp_opt(entry.created_at, 0)
@@ -1877,6 +2082,16 @@ impl Store {
             tot_b.cmp(&tot_a).then_with(|| a.role.cmp(&b.role))
         });
 
+        let mut by_binding: Vec<BindingTokenStats> = binding_map.into_values().collect();
+        by_binding.sort_by(|a, b| {
+            let tot_b = b.input_tokens + b.output_tokens;
+            let tot_a = a.input_tokens + a.output_tokens;
+            tot_b
+                .cmp(&tot_a)
+                .then_with(|| a.role.cmp(&b.role))
+                .then_with(|| a.binding_id.cmp(&b.binding_id))
+        });
+
         let by_day: Vec<DailyTokenStats> = day_map.into_values().collect();
 
         let mut by_stage: Vec<StageTokenStats> = stage_map
@@ -1948,6 +2163,7 @@ impl Store {
             conversation_id: clean_conv,
             totals,
             by_role,
+            by_binding,
             by_day,
             by_stage,
             recent_runs,
@@ -2052,7 +2268,11 @@ fn row_to_token_ledger_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<TokenLed
         delegated_by_message_id: r.get(24)?,
         delegation_depth: r.get::<_, i64>(25)?.max(0) as usize,
         chain_id: r.get(26)?,
-        created_at: r.get(27)?,
+        binding_id: r.get(27)?,
+        tier: r.get(28)?,
+        family: r.get(29)?,
+        selection_reason: r.get(30)?,
+        created_at: r.get(31)?,
     })
 }
 
@@ -2521,7 +2741,9 @@ mod tests {
         let saved = SavedAgentSession {
             conversation_id: "main".into(),
             role: "Runner".into(),
+            binding_id: "default".into(),
             provider: "codex".into(),
+            model: Some("gpt-5".into()),
             acp_session_id: "sess-1".into(),
             worktree_path: "/tmp/wt-1".into(),
             updated_at: 100,
@@ -2529,8 +2751,12 @@ mod tests {
             sent_ref_hashes_json: Some(r#"{"12":"abc"}"#.into()),
         };
         store.upsert_agent_session(&saved).unwrap();
-        let loaded = store.get_agent_session("main", "RUNNER").unwrap().unwrap();
+        let loaded = store
+            .get_agent_session("main", "RUNNER", "default")
+            .unwrap()
+            .unwrap();
         assert_eq!(loaded.acp_session_id, "sess-1");
+        assert_eq!(loaded.model.as_deref(), Some("gpt-5"));
         assert_eq!(loaded.last_input_tokens, Some(42_000));
         assert_eq!(
             loaded.sent_ref_hashes_json.as_deref(),
@@ -2545,7 +2771,10 @@ mod tests {
             ..saved
         };
         store.upsert_agent_session(&updated).unwrap();
-        let reloaded = store.get_agent_session("main", "runner").unwrap().unwrap();
+        let reloaded = store
+            .get_agent_session("main", "runner", "default")
+            .unwrap()
+            .unwrap();
         assert_eq!(reloaded.acp_session_id, "sess-2");
         assert_eq!(reloaded.last_input_tokens, Some(42_000));
         assert_eq!(
@@ -2553,14 +2782,50 @@ mod tests {
             Some(r#"{"12":"abc"}"#)
         );
 
-        store.delete_agent_session("main", "Runner").unwrap();
-        assert!(store.get_agent_session("main", "Runner").unwrap().is_none());
+        // Two bindings for the same (conversation_id, role) coexist cleanly and list ordered by updated_at DESC.
+        store
+            .upsert_agent_session(&SavedAgentSession {
+                conversation_id: "main".into(),
+                role: "Runner".into(),
+                binding_id: "hydrogen".into(),
+                provider: "agy".into(),
+                model: Some("gemini-4-hydrogen".into()),
+                acp_session_id: "sess-h".into(),
+                worktree_path: "/tmp/wt-1".into(),
+                updated_at: 250,
+                last_input_tokens: Some(1_000),
+                sent_ref_hashes_json: None,
+            })
+            .unwrap();
+        let listed = store.list_agent_sessions("main", "Runner").unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].binding_id, "hydrogen");
+        assert_eq!(listed[1].binding_id, "default");
+
+        store
+            .delete_agent_session("main", "Runner", Some("default"))
+            .unwrap();
+        assert!(store
+            .get_agent_session("main", "Runner", "default")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_agent_session("main", "Runner", "hydrogen")
+            .unwrap()
+            .is_some());
+        store.delete_agent_session("main", "Runner", None).unwrap();
+        assert!(store
+            .list_agent_sessions("main", "Runner")
+            .unwrap()
+            .is_empty());
 
         store
             .upsert_agent_session(&SavedAgentSession {
                 conversation_id: "main".into(),
                 role: "Proposer".into(),
+                binding_id: "default".into(),
                 provider: "agy".into(),
+                model: None,
                 acp_session_id: "sess-p".into(),
                 worktree_path: "/tmp/wt-shared".into(),
                 updated_at: 300,
@@ -2572,7 +2837,9 @@ mod tests {
             .upsert_agent_session(&SavedAgentSession {
                 conversation_id: "main".into(),
                 role: "Runner".into(),
+                binding_id: "default".into(),
                 provider: "codex".into(),
+                model: None,
                 acp_session_id: "sess-r".into(),
                 worktree_path: "/tmp/wt-shared".into(),
                 updated_at: 301,
@@ -2583,10 +2850,16 @@ mod tests {
         store
             .delete_agent_sessions_for_worktree_path("/tmp/wt-shared")
             .unwrap();
-        assert!(store.get_agent_session("main", "Proposer").unwrap().is_none());
-        assert!(store.get_agent_session("main", "Runner").unwrap().is_none());
+        assert!(store
+            .get_agent_session("main", "Proposer", "default")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_agent_session("main", "Runner", "default")
+            .unwrap()
+            .is_none());
 
-        // Verify idempotent migration on an older agent_sessions table without the new columns.
+        // Verify idempotent migration on an older 2-col PK agent_sessions table without M10/M11 columns.
         let legacy_path = dir.join("legacy-sessions.db");
         {
             let legacy_conn = Connection::open(&legacy_path).unwrap();
@@ -2606,10 +2879,66 @@ mod tests {
                 .unwrap();
         }
         let migrated = Store::open(&legacy_path).unwrap();
-        let old = migrated.get_agent_session("main", "coder").unwrap().unwrap();
+        let old = migrated
+            .get_agent_session("main", "coder", "default")
+            .unwrap()
+            .unwrap();
         assert_eq!(old.acp_session_id, "old-sid");
+        assert_eq!(old.binding_id, "default");
         assert_eq!(old.last_input_tokens, None);
         assert_eq!(old.sent_ref_hashes_json, None);
+
+        // Verify migration on an M11 2-col PK agent_sessions table preserves last_input_tokens & sent_ref_hashes_json.
+        let m11_path = dir.join("m11-sessions.db");
+        {
+            let m11_conn = Connection::open(&m11_path).unwrap();
+            m11_conn
+                .execute_batch(
+                    "CREATE TABLE agent_sessions (
+                        conversation_id TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        acp_session_id TEXT NOT NULL,
+                        worktree_path TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        last_input_tokens INTEGER,
+                        sent_ref_hashes_json TEXT,
+                        PRIMARY KEY (conversation_id, role)
+                    );
+                    INSERT INTO agent_sessions VALUES ('main', 'coder', 'agy', 'm11-sid', '/tmp/wt', 90, 35000, '{\"1\":\"aa\"}');",
+                )
+                .unwrap();
+        }
+        let migrated_m11 = Store::open(&m11_path).unwrap();
+        let m11_row = migrated_m11
+            .get_agent_session("main", "coder", "default")
+            .unwrap()
+            .unwrap();
+        assert_eq!(m11_row.acp_session_id, "m11-sid");
+        assert_eq!(m11_row.last_input_tokens, Some(35_000));
+        assert_eq!(m11_row.sent_ref_hashes_json.as_deref(), Some("{\"1\":\"aa\"}"));
+        // Now a second binding can be inserted for the same (conversation_id, role).
+        migrated_m11
+            .upsert_agent_session(&SavedAgentSession {
+                conversation_id: "main".into(),
+                role: "coder".into(),
+                binding_id: "opus".into(),
+                provider: "claude-code".into(),
+                model: Some("opus".into()),
+                acp_session_id: "opus-sid".into(),
+                worktree_path: "/tmp/wt".into(),
+                updated_at: 95,
+                last_input_tokens: None,
+                sent_ref_hashes_json: None,
+            })
+            .unwrap();
+        assert_eq!(
+            migrated_m11
+                .list_agent_sessions("main", "coder")
+                .unwrap()
+                .len(),
+            2
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2912,6 +3241,8 @@ mod tests {
         assert_eq!(dash.totals.budget_status, "exceeded");
         assert_eq!(dash.by_role.len(), 2);
         assert_eq!(dash.by_role[0].role, "Runner");
+        assert_eq!(dash.by_binding.len(), 2);
+        assert_eq!(dash.by_binding[0].binding_id, "default");
         assert_eq!(dash.by_stage.len(), 1);
         assert_eq!(dash.by_stage[0].chars_saved, 6000);
 
