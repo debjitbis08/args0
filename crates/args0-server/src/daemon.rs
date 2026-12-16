@@ -285,6 +285,7 @@ impl DaemonState {
             Ok(n) => info!(count = n, "Marked interrupted check runs as errors"),
             Err(err) => warn!(error = %err, "failed recovering interrupted check runs"),
         }
+        crate::checks::deliver_lost_job_followups(&state);
         state
             .services
             .set_preview_origin(cfg.preview_origin.clone());

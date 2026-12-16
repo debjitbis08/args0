@@ -43,6 +43,9 @@ pub struct McpTurnContext {
     pub cancel_rx: watch::Receiver<bool>,
     /// Effective git policy of the turn's worktree (gates `git_commit`).
     pub git_policy: GitPolicy,
+    /// Model binding serving this turn; follow-up messages (e.g. detached check results)
+    /// are routed back to the same binding.
+    pub binding_id: Option<String>,
 }
 
 pub type RemoteMcpProxy = Arc<
@@ -191,7 +194,7 @@ impl McpBridgeHub {
         let endpoint = format!("http://{addr}/mcp");
         if transport == McpTransport::Http && agent_supports_http {
             return Ok(McpServerSpec::http(
-                "args0",
+                ARGS0_MCP_SERVER_NAME,
                 endpoint,
                 vec![McpHttpHeader {
                     name: "Authorization".into(),
@@ -210,7 +213,7 @@ impl McpBridgeHub {
             });
 
         Ok(McpServerSpec::stdio(
-            "args0",
+            ARGS0_MCP_SERVER_NAME,
             bin.to_string_lossy().into_owned(),
             vec!["mcp-bridge".into(), "--endpoint".into(), endpoint],
             vec![McpEnvVar {
@@ -555,6 +558,8 @@ pub fn is_tool_allowed_for_role(
         "check_list" | "check_run" => true,
         // Availability additionally depends on hub `[[services]]` config.
         "service_status" | "service_logs" => true,
+        // Hub-executed ad-hoc commands; every `job_run` call is permission-gated.
+        "job_run" | "job_status" | "job_logs" | "job_cancel" => may_run_jobs(role),
         "delegate_to_role" => role.can_delegate,
         "request_escalation" => role.role_class != args0_core::models::RoleClass::Reviewer,
         "git_commit" => role.may_git_commit(),
@@ -734,6 +739,9 @@ pub fn list_tools_for_role(
     if role.may_git_commit() {
         tools.push(git_commit_tool_spec());
     }
+    if may_run_jobs(role) {
+        tools.extend(job_tool_specs());
+    }
     tools.push(json!({
         "name": "check_user_messages",
         "description": "Pick up messages the user sent while you are working (they are also attached to other args0 tool results automatically). Call it between major steps of a long task; returns an empty list when there is nothing new.",
@@ -824,6 +832,207 @@ pub fn list_tools_for_role(
     tools
 }
 
+/// Name the hub's MCP server is registered under with every agent CLI.
+pub const ARGS0_MCP_SERVER_NAME: &str = "args0";
+
+/// args0 MCP tools whose CLI-side permission prompt is redundant: each is either harmless
+/// or already enforced by args0's own policy (delegation policy, git policy, role flags,
+/// `job_run`'s own approval). `kernel_exec` / `kernel_start` are deliberately absent: they
+/// run arbitrary code or binaries with no other args0 gate, so they keep prompting.
+const SELF_GATED_ARGS0_TOOLS: &[&str] = &[
+    "kernel_status",
+    "kernel_fork",
+    "kernel_inspect",
+    "kernel_promote",
+    "kernel_close_fork",
+    "ledger_search",
+    "ledger_get",
+    "ledger_record",
+    "artifact_list",
+    "artifact_verify",
+    "artifact_link",
+    "check_user_messages",
+    "ask_user",
+    "delegate_to_role",
+    "request_escalation",
+    "check_list",
+    "check_run",
+    "service_status",
+    "service_logs",
+    "git_commit",
+    "job_run",
+    "job_status",
+    "job_logs",
+    "job_cancel",
+];
+
+/// Extracts `(server, tool)` from an ACP permission request's `toolCall`, across agent CLIs:
+/// - codex: `rawInput {server, tool}` (or a guardian `rawInput.action {server, toolName}`)
+/// - agy: `rawInput {ServerName, ToolName}`
+/// - claude-code: title `"<server>: <tool>"` with a non-shell/non-edit kind. The title is
+///   only trusted for such kinds, because shell calls are titled with their command text.
+fn mcp_tool_identity(tool_call: &Value) -> Option<(String, String)> {
+    let raw = tool_call.get("rawInput").or_else(|| tool_call.get("raw_input"));
+    let str_at = |v: Option<&Value>, k: &str| {
+        v.and_then(|v| v.get(k)).and_then(Value::as_str).map(ToString::to_string)
+    };
+    if let (Some(server), Some(tool)) = (str_at(raw, "server"), str_at(raw, "tool")) {
+        return Some((server, tool));
+    }
+    if let (Some(server), Some(tool)) = (str_at(raw, "ServerName"), str_at(raw, "ToolName")) {
+        return Some((server, tool));
+    }
+    let action = raw.and_then(|r| r.get("action"));
+    if let (Some(server), Some(tool)) = (str_at(action, "server"), str_at(action, "toolName")) {
+        return Some((server, tool));
+    }
+    let kind = tool_call.get("kind").and_then(Value::as_str).unwrap_or("other");
+    if matches!(kind, "execute" | "edit" | "delete" | "move") {
+        return None;
+    }
+    let title = tool_call.get("title").and_then(Value::as_str)?;
+    let (server, tool) = title.split_once(": ")?;
+    let tool = tool.trim();
+    if tool.is_empty() || tool.contains(char::is_whitespace) {
+        return None;
+    }
+    Some((server.trim().to_string(), tool.to_string()))
+}
+
+/// True when an agent CLI asks permission to call one of args0's own self-gated MCP tools.
+pub fn is_self_gated_args0_tool_call(tool_call: &Value) -> bool {
+    mcp_tool_identity(tool_call).is_some_and(|(server, tool)| {
+        server == ARGS0_MCP_SERVER_NAME && SELF_GATED_ARGS0_TOOLS.contains(&tool.as_str())
+    })
+}
+
+/// Reviewers stay read-only; every other role may start ad-hoc jobs (subject to approval).
+fn may_run_jobs(role: &Role) -> bool {
+    role.role_class != args0_core::models::RoleClass::Reviewer
+}
+
+/// Default and maximum bytes of output returned by `job_logs`.
+const JOB_LOGS_DEFAULT_BYTES: usize = 4_000;
+const JOB_LOGS_MAX_BYTES: usize = 16_000;
+
+/// MCP tool definitions for ad-hoc long-running jobs executed by args0 (`job_*`).
+pub fn job_tool_specs() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "job_run",
+            "description": "Start a long-running shell command (training, data jobs, long builds/tests, anything likely to take more than a few minutes) in this turn's worktree, executed by args0 in the background. Requires user approval, which is asked in the background (status `awaiting_approval`) so it never blocks your turn. Returns a job id immediately; the result arrives later as an `[args0 job result]` follow-up message, so END YOUR TURN after starting jobs instead of polling. Prefer this over running long commands in your own shell, which keeps the model session idle and forces an expensive uncached resume.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["cmd"],
+                "properties": {
+                    "cmd": { "type": "string", "description": "Shell command (run with `sh -c`)" },
+                    "name": { "type": "string", "description": "Short label (letters, digits, '-', '_', '.')" },
+                    "cwd": { "type": "string", "description": "Worktree-relative working directory (default: worktree root)" },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Extra environment variables" },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "description": "Kill the job after this many seconds (default 21600, max 86400)" }
+                }
+            }
+        }),
+        json!({
+            "name": "job_status",
+            "description": "Status of an args0 job (pass `id`), or list this worktree's running jobs (omit `id`). Includes a bounded output tail.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "job_logs",
+            "description": "Tail of an args0 job's combined stdout/stderr (live while running).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "tail_bytes": { "type": "integer", "minimum": 1, "description": "Bytes from the end (default 4000, max 16000)" }
+                }
+            }
+        }),
+        json!({
+            "name": "job_cancel",
+            "description": "Cancel a running args0 job (kills its process group).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": { "id": { "type": "string" } }
+            }
+        }),
+    ]
+}
+
+/// Everything needed to start an approved `job_run` job and report its result.
+struct JobLaunch {
+    job_id: String,
+    conversation_id: String,
+    role: String,
+    binding_id: Option<String>,
+    worktree: String,
+    worktree_path: PathBuf,
+    cancel_rx: watch::Receiver<bool>,
+    distill: bool,
+    spec: args0_core::checks::CheckSpec,
+}
+
+/// Starts an approved job and arranges its result follow-up (the persisted restart
+/// target was written by the caller). An explicit stop of the originating turn, while it
+/// is still running, also stops the job.
+fn launch_job(
+    state: &AppState,
+    l: JobLaunch,
+) -> std::result::Result<args0_core::checks::CheckRun, String> {
+    let run = crate::checks::enqueue_job(
+        state,
+        &l.worktree,
+        l.worktree_path.clone(),
+        l.spec,
+        &format!("@{}", l.role),
+        Some(l.job_id),
+    )
+    .map_err(|e| e.to_string())?;
+    crate::checks::cancel_owned_on_turn_cancel(state, vec![run.id.clone()], l.cancel_rx.clone());
+    crate::checks::watch_for_followup(
+        state,
+        crate::checks::FollowupTarget {
+            conversation_id: l.conversation_id,
+            role: l.role,
+            binding_id: l.binding_id,
+            worktree_path: l.worktree_path,
+            cancel_rx: l.cancel_rx,
+            distill_failures: l.distill,
+        },
+        vec![run.id.clone()],
+    );
+    Ok(run)
+}
+
+/// Returns the job run `id` if it is an ad-hoc job in `worktree`.
+fn lookup_job(
+    state: &AppState,
+    worktree: &str,
+    id: &str,
+) -> std::result::Result<args0_core::checks::CheckRun, String> {
+    crate::checks::get_run(state, id)
+        .filter(|r| r.worktree == worktree && args0_core::checks::is_job_run_name(&r.name))
+        .ok_or_else(|| format!("no job `{id}` in this worktree"))
+}
+
+/// Last `max_bytes` of `s`, cut on a char boundary.
+fn tail_str(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut start = s.len() - max_bytes;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    (&s[start..], true)
+}
+
 /// MCP tool definitions for deterministic `[[checks]]` (listed only when checks are configured).
 pub fn check_tool_specs() -> Vec<Value> {
     vec![
@@ -834,7 +1043,7 @@ pub fn check_tool_specs() -> Vec<Value> {
         }),
         json!({
             "name": "check_run",
-            "description": "Run configured verification checks (e.g. tests/build) in this turn's worktree and return pass/fail, exit codes, and a bounded output tail. Runs sequentially; omit `names` to run all checks.",
+            "description": "Run configured verification checks (e.g. tests/builds/data jobs) in this turn's worktree and return pass/fail, exit codes, and a bounded output tail. Runs sequentially; omit `names` to run all checks. Prefer this over running long tests/builds/data jobs in your shell. Long runs detach: if the result has `detached: true`, the checks keep running and their results arrive as a follow-up message, so end your turn instead of polling.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -845,7 +1054,12 @@ pub fn check_tool_specs() -> Vec<Value> {
                     },
                     "wait": {
                         "type": "boolean",
-                        "description": "Wait for results (default true). When false, returns queued run ids immediately."
+                        "description": "Wait for results (default true). When false, returns queued run ids immediately and the results arrive later as a follow-up message."
+                    },
+                    "max_wait_secs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Seconds to wait before detaching (capped by the project's check_detach_after_secs)."
                     }
                 }
             }
@@ -902,7 +1116,7 @@ fn compact_service_instance(v: &args0_core::services::ServiceInstanceView) -> Va
 const CHECK_TAIL_FAILED_BYTES: usize = 6_000;
 const CHECK_TAIL_PASSED_BYTES: usize = 1_200;
 
-fn compact_check_run(run: &args0_core::checks::CheckRun, distill_failures: bool) -> Value {
+pub(crate) fn compact_check_run(run: &args0_core::checks::CheckRun, distill_failures: bool) -> Value {
     let tail_budget = if run.status == args0_core::checks::CheckStatus::Passed {
         CHECK_TAIL_PASSED_BYTES
     } else {
@@ -1805,22 +2019,73 @@ pub fn execute_hub_tool<'a>(
             crate::checks::cancel_owned_on_turn_cancel(state, owned, turn.cancel_rx.clone());
             let runs: Vec<args0_core::checks::CheckRun> =
                 enqueued.into_iter().map(|e| e.run).collect();
-            let distill = state.config_snapshot().optimizer.session.distill_check_failures;
+            let session_cfg = state.config_snapshot().optimizer.session;
+            let distill = session_cfg.distill_check_failures;
+            // `check_detach_after_secs = 0` disables detaching and follow-up delivery.
+            let detach_after = session_cfg.check_detach_after_secs;
+            let followup_target = || crate::checks::FollowupTarget {
+                conversation_id: conversation_id.to_string(),
+                role: session_role.name.clone(),
+                binding_id: turn.binding_id.clone(),
+                worktree_path: turn.worktree_path.clone(),
+                cancel_rx: turn.cancel_rx.clone(),
+                distill_failures: distill,
+            };
+            let run_ids: Vec<String> = runs.iter().map(|r| r.id.clone()).collect();
             if !wait {
+                if detach_after > 0 {
+                    crate::checks::watch_for_followup(state, followup_target(), run_ids);
+                }
                 return Ok(json!({
                     "queued": runs.iter().map(|r| compact_check_run(r, distill)).collect::<Vec<_>>(),
                 }));
             }
 
+            let deadline = (detach_after > 0).then(|| {
+                let secs = args
+                    .get("max_wait_secs")
+                    .and_then(Value::as_u64)
+                    .map_or(detach_after, |m| m.min(detach_after));
+                tokio::time::Instant::now() + std::time::Duration::from_secs(secs)
+            });
+            // Claim these runs from earlier follow-up watchers of this role before waiting
+            // (claiming after would race the watcher on the same completion): this call
+            // either returns the results itself or, on detach, registers its own watcher.
+            crate::checks::mark_results_delivered(state, conversation_id, &session_role.name, &run_ids);
             let mut cancel_rx = turn.cancel_rx.clone();
             let mut results = Vec::with_capacity(runs.len());
             for run in &runs {
+                let detach = async {
+                    match deadline {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                };
                 tokio::select! {
+                    biased;
                     done = crate::checks::await_run(state, &run.id) => {
                         results.push(done.unwrap_or_else(|| run.clone()));
                     }
                     _ = crate::checks::wait_for_cancel(&mut cancel_rx) => {
                         return Err("turn cancelled; checks started by this call were cancelled".into());
+                    }
+                    _ = detach => {
+                        // Leave the runs going (turn cancellation still cancels the ones this
+                        // call owns) and report their results in a later turn instead.
+                        crate::checks::watch_for_followup(state, followup_target(), run_ids);
+                        let snapshot: Vec<Value> = runs
+                            .iter()
+                            .map(|r| {
+                                let cur = crate::checks::get_run(state, &r.id).unwrap_or_else(|| r.clone());
+                                let cur = if cur.status.is_terminal() { cur } else { cur.without_output() };
+                                compact_check_run(&cur, distill)
+                            })
+                            .collect();
+                        return Ok(json!({
+                            "detached": true,
+                            "runs": snapshot,
+                            "note": "Checks are still running; results will arrive as a follow-up message. End your turn now instead of polling.",
+                        }));
                     }
                 }
             }
@@ -1838,6 +2103,263 @@ pub fn execute_hub_tool<'a>(
                 "results": results.iter().map(|r| compact_check_run(r, distill)).collect::<Vec<_>>(),
                 "summary": view.summary,
             }))
+        }
+        "job_run" | "job_status" | "job_logs" | "job_cancel" => {
+            if remote_node.is_some() {
+                return Err(format!(
+                    "`{tool_name}` is not available for turns on remote runner `{}`; jobs execute on the hub",
+                    turn.target_node
+                ));
+            }
+            let cfg = state.config_snapshot();
+            let distill = cfg.optimizer.session.distill_check_failures;
+            let id_arg = || {
+                args.get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            };
+            match tool_name {
+                "job_status" => {
+                    let Some(id) = id_arg() else {
+                        let mut jobs: Vec<Value> = state
+                            .checks
+                            .pending_approvals
+                            .lock()
+                            .unwrap()
+                            .values()
+                            .filter(|p| p.worktree == turn.worktree_slug)
+                            .map(|p| p.view())
+                            .collect();
+                        jobs.extend(
+                            state
+                                .checks
+                                .active_runs(Some(&turn.worktree_slug))
+                                .iter()
+                                .filter(|r| args0_core::checks::is_job_run_name(&r.name))
+                                .map(|r| compact_check_run(&r.without_output(), distill)),
+                        );
+                        return Ok(json!({ "jobs": jobs }));
+                    };
+                    if let Some(p) = state.checks.pending_approvals.lock().unwrap().get(&id) {
+                        if p.worktree == turn.worktree_slug {
+                            return Ok(p.view());
+                        }
+                    }
+                    let run = lookup_job(state, &turn.worktree_slug, &id)?;
+                    if run.status.is_terminal() {
+                        // The role has now seen the result; don't deliver it again.
+                        crate::checks::mark_results_delivered(
+                            state,
+                            conversation_id,
+                            &session_role.name,
+                            std::slice::from_ref(&run.id),
+                        );
+                    }
+                    Ok(compact_check_run(&run, distill))
+                }
+                "job_logs" => {
+                    let id = id_arg().ok_or("`id` is required")?;
+                    let run = lookup_job(state, &turn.worktree_slug, &id)?;
+                    let max = args
+                        .get("tail_bytes")
+                        .and_then(Value::as_u64)
+                        .map_or(JOB_LOGS_DEFAULT_BYTES, |n| n as usize)
+                        .clamp(1, JOB_LOGS_MAX_BYTES);
+                    let (tail, cut) = tail_str(&run.output, max);
+                    Ok(json!({
+                        "id": run.id,
+                        "status": run.status,
+                        "output": tail,
+                        "truncated": cut || run.output_truncated,
+                    }))
+                }
+                "job_cancel" => {
+                    let id = id_arg().ok_or("`id` is required")?;
+                    let withdrawn = {
+                        let pending = state.checks.pending_approvals.lock().unwrap();
+                        pending
+                            .get(&id)
+                            .filter(|p| p.worktree == turn.worktree_slug)
+                            .map(|p| p.withdraw_tx.send_replace(true))
+                            .is_some()
+                    };
+                    if withdrawn {
+                        return Ok(json!({ "id": id, "cancelled": true, "status": "withdrawn" }));
+                    }
+                    let run = lookup_job(state, &turn.worktree_slug, &id)?;
+                    if run.status.is_terminal() {
+                        return Ok(json!({ "id": run.id, "cancelled": false, "status": run.status }));
+                    }
+                    Ok(json!({ "id": run.id, "cancelled": state.checks.cancel(&run.id) }))
+                }
+                _ => {
+                    let cmd = args
+                        .get("cmd")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("`cmd` is required")?
+                        .to_string();
+                    let name = match args.get("name").and_then(Value::as_str) {
+                        Some(n) => {
+                            args0_core::checks::validate_check_name(n).map_err(|e| e.to_string())?;
+                            n.to_string()
+                        }
+                        None => Uuid::new_v4().simple().to_string()[..8].to_string(),
+                    };
+                    let mut spec = args0_core::checks::CheckSpec::job(&name, cmd);
+                    spec.cwd = args
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .filter(|s| !s.trim().is_empty());
+                    spec.timeout_secs = args.get("timeout_secs").and_then(Value::as_u64);
+                    if let Some(Value::Object(env)) = args.get("env") {
+                        for (k, v) in env {
+                            let v = v.as_str().ok_or_else(|| format!("env `{k}` must be a string"))?;
+                            spec.env.insert(k.clone(), v.to_string());
+                        }
+                    }
+                    spec.safe_cwd().map_err(|e| e.to_string())?;
+
+                    let auto_approve = session_role
+                        .auto_approve_permissions
+                        .unwrap_or(cfg.acp.auto_approve_permissions);
+                    let job_id = Uuid::new_v4().simple().to_string();
+                    let timeout_secs = spec.effective_timeout_secs();
+                    let launch = JobLaunch {
+                        job_id: job_id.clone(),
+                        conversation_id: conversation_id.to_string(),
+                        role: session_role.name.clone(),
+                        binding_id: turn.binding_id.clone(),
+                        worktree: turn.worktree_slug.clone(),
+                        worktree_path: turn.worktree_path.clone(),
+                        cancel_rx: turn.cancel_rx.clone(),
+                        distill,
+                        spec,
+                    };
+                    // Persist the delivery target first so a restart at any later point
+                    // (awaiting approval or running) still reports back to the role.
+                    let _ = state.store.insert_job_followup(&args0_store::db::JobFollowupRow {
+                        run_id: job_id.clone(),
+                        conversation_id: conversation_id.to_string(),
+                        role: session_role.name.clone(),
+                        binding_id: turn.binding_id.clone(),
+                        created_at: chrono::Utc::now().timestamp_millis(),
+                    });
+                    let end_turn = "End your turn now unless you have other independent work; do not poll.";
+                    if auto_approve {
+                        let run = launch_job(state, launch).map_err(|e| {
+                            let _ = state.store.delete_job_followups(std::slice::from_ref(&job_id));
+                            e
+                        })?;
+                        return Ok(json!({
+                            "job_id": run.id,
+                            "name": run.name,
+                            "status": run.status,
+                            "timeout_secs": timeout_secs,
+                            "note": format!("Job started. Its result will arrive as an `[args0 job result]` follow-up message. {end_turn}"),
+                        }));
+                    }
+
+                    // Not auto-approved: never block the turn on the user (they may be away
+                    // for hours, and the agent CLI may time the call out). Ask in the
+                    // background; approval starts the job, anything else reports back.
+                    let name = launch.spec.name.clone();
+                    let (withdraw_tx, mut withdraw_rx) = tokio::sync::watch::channel(false);
+                    state.checks.pending_approvals.lock().unwrap().insert(
+                        job_id.clone(),
+                        crate::checks::PendingJobApproval {
+                            job_id: job_id.clone(),
+                            worktree: turn.worktree_slug.clone(),
+                            name: name.clone(),
+                            cmd: launch.spec.cmd.clone(),
+                            requested_at: chrono::Utc::now().timestamp_millis(),
+                            withdraw_tx,
+                        },
+                    );
+                    let tool_call = json!({
+                        "toolCallId": format!("args0-job-{job_id}"),
+                        "title": format!("args0 job_run: {}", launch.spec.cmd),
+                        "kind": "execute",
+                        "rawInput": {
+                            "job_id": job_id,
+                            "cmd": launch.spec.cmd,
+                            "cwd": launch.spec.cwd,
+                            "env": launch.spec.env,
+                            "timeout_secs": launch.spec.effective_timeout_secs(),
+                            "worktree": turn.worktree_slug,
+                        },
+                    });
+                    let st = state.clone();
+                    let run_id = turn.run_id.clone();
+                    tokio::spawn(async move {
+                        let approved = tokio::select! {
+                            ok = crate::dispatch::request_mcp_tool_permission(
+                                &st,
+                                &run_id,
+                                &launch.conversation_id,
+                                &launch.role,
+                                false,
+                                tool_call,
+                                launch.cancel_rx.clone(),
+                            ) => Some(ok),
+                            _ = crate::checks::wait_for_cancel(&mut withdraw_rx) => None,
+                        };
+                        st.checks.pending_approvals.lock().unwrap().remove(&launch.job_id);
+                        let turn_cancelled = *launch.cancel_rx.borrow();
+                        let target = (
+                            launch.job_id.clone(),
+                            launch.conversation_id.clone(),
+                            launch.role.clone(),
+                            launch.binding_id.clone(),
+                        );
+                        let report = |text: String| {
+                            let (job_id, conversation_id, role, binding_id) = target.clone();
+                            let _ = st.store.delete_job_followups(std::slice::from_ref(&job_id));
+                            crate::checks::deliver_followup(
+                                &st,
+                                crate::checks::CheckFollowup {
+                                    conversation_id,
+                                    role,
+                                    binding_id,
+                                    content: format!(
+                                        "{}\n{text}\n",
+                                        crate::checks::JOB_FOLLOWUP_HEADER
+                                    ),
+                                },
+                            );
+                        };
+                        match approved {
+                            // Withdrawn by job_cancel, or the turn was stopped: nothing to report.
+                            None => {
+                                let _ = st.store.delete_job_followups(std::slice::from_ref(&launch.job_id));
+                            }
+                            Some(_) if turn_cancelled => {
+                                let _ = st.store.delete_job_followups(std::slice::from_ref(&launch.job_id));
+                            }
+                            Some(true) => {
+                                let (id, name) = (launch.job_id.clone(), launch.spec.name.clone());
+                                if let Err(err) = launch_job(&st, launch) {
+                                    report(format!("job `{name}` ({id}) was approved but could not start: {err}"));
+                                }
+                            }
+                            Some(false) => report(format!(
+                                "job `{}` ({}) was not approved (rejected or the approval prompt expired); it was not started",
+                                launch.spec.name, launch.job_id
+                            )),
+                        }
+                    });
+                    Ok(json!({
+                        "job_id": job_id,
+                        "name": name,
+                        "status": "awaiting_approval",
+                        "note": format!("Waiting for user approval in the background. If approved, the job starts and its result arrives as an `[args0 job result]` follow-up message; if not, a follow-up says so. {end_turn}"),
+                    }))
+                }
+            }
         }
         "service_status" | "service_logs" => {
             if remote_node.is_some() {
@@ -2192,6 +2714,70 @@ pub(crate) fn decode_http_chunked(raw: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn self_gated_args0_tool_calls_are_recognized_per_cli_and_not_spoofable() {
+        use serde_json::json;
+        // claude-code: titled "<server>: <tool>", kind other.
+        assert!(is_self_gated_args0_tool_call(&json!({"title": "args0: git_commit", "kind": "other"})));
+        assert!(is_self_gated_args0_tool_call(&json!({"title": "args0: delegate_to_role"})));
+        // codex: structured rawInput (even though kind is execute), and guardian reviews.
+        assert!(is_self_gated_args0_tool_call(&json!({
+            "title": "args0: check_user_messages", "kind": "execute",
+            "rawInput": {"server": "args0", "tool": "check_user_messages", "arguments": {}}
+        })));
+        assert!(is_self_gated_args0_tool_call(&json!({
+            "title": "Guardian Review", "kind": "think",
+            "rawInput": {"action": {"server": "args0", "toolName": "ask_user", "type": "mcpToolCall"}}
+        })));
+        // agy: ServerName / ToolName.
+        assert!(is_self_gated_args0_tool_call(&json!({
+            "title": "MCP Tool ledger_record", "kind": "execute",
+            "rawInput": {"ServerName": "args0", "ToolName": "ledger_record", "Arguments": {}}
+        })));
+
+        // Code-running kernel tools keep prompting.
+        assert!(!is_self_gated_args0_tool_call(&json!({"title": "args0: kernel_exec", "kind": "other"})));
+        assert!(!is_self_gated_args0_tool_call(&json!({
+            "rawInput": {"ServerName": "args0", "ToolName": "kernel_start"}
+        })));
+        // Other servers, shell commands and edits are never treated as args0 tools, even if
+        // their title imitates one.
+        assert!(!is_self_gated_args0_tool_call(&json!({"title": "github: git_commit", "kind": "other"})));
+        assert!(!is_self_gated_args0_tool_call(&json!({
+            "rawInput": {"server": "other", "tool": "git_commit"}
+        })));
+        assert!(!is_self_gated_args0_tool_call(&json!({"title": "args0: git_commit", "kind": "execute"})));
+        assert!(!is_self_gated_args0_tool_call(&json!({"title": "args0: git_commit", "kind": "edit"})));
+        assert!(!is_self_gated_args0_tool_call(&json!({"title": "args0: rm -rf x", "kind": "other"})));
+        assert!(!is_self_gated_args0_tool_call(&json!({"title": "args0: unknown_tool", "kind": "other"})));
+        assert!(!is_self_gated_args0_tool_call(&json!({"title": "cargo test", "kind": "execute"})));
+    }
+
+    #[test]
+    fn every_args0_tool_is_classified_for_cli_permission_prompts() {
+        // A new MCP tool must be added to SELF_GATED_ARGS0_TOOLS or to the prompting list.
+        const STILL_PROMPTS: &[&str] = &["kernel_exec", "kernel_start"];
+        let mut role = args0_core::config::default_dev_roles()
+            .into_iter()
+            .find(|r| r.role_class != args0_core::models::RoleClass::Reviewer)
+            .unwrap();
+        role.kernel_access = true;
+        role.can_record = true;
+        role.can_search_records = true;
+        role.can_delegate = true;
+        let mut tools = list_tools_for_role(&role, true, true);
+        tools.extend(check_tool_specs());
+        tools.extend(service_tool_specs());
+        tools.push(git_commit_tool_spec());
+        for t in tools {
+            let name = t["name"].as_str().unwrap();
+            assert!(
+                SELF_GATED_ARGS0_TOOLS.contains(&name) ^ STILL_PROMPTS.contains(&name),
+                "tool `{name}` must be in exactly one permission list"
+            );
+        }
+    }
     use super::*;
 
     #[test]

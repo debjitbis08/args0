@@ -2,7 +2,7 @@ use crate::mcp::McpTurnContext;
 use crate::runner::protocol::{RunnerDispatchRequest, RunnerStreamEvent};
 use crate::runner::{McpToolCallback, McpToolReply, PermissionCallback, QuestionCallback, RunnerNode};
 use crate::state::{
-    ActiveRunState, ActiveRunView, AppState, LiveSessionEntry, PendingPermissionEntry,
+    ActiveRunState, ActiveRunView, AppState, ColdResume, LiveSessionEntry, PendingPermissionEntry,
     PendingPermissionView, PendingQuestionEntry, PendingQuestionView, ToolCallState,
 };
 use args0_acp::client::{
@@ -41,6 +41,8 @@ struct PendingPermCleanup {
     state: AppState,
     request_id: String,
     run_id: String,
+    /// Why the prompt went away without a user answer (e.g. `timeout`, `withdrawn`).
+    reason: Option<&'static str>,
 }
 
 impl Drop for PendingPermCleanup {
@@ -57,6 +59,8 @@ impl Drop for PendingPermCleanup {
                 "type": "permission_resolved",
                 "request_id": self.request_id,
                 "run_id": self.run_id,
+                // `withdrawn` = the agent (or turn) gave up on it before the user answered.
+                "reason": self.reason.unwrap_or("withdrawn"),
             }));
         }
     }
@@ -1117,6 +1121,10 @@ pub fn run_role_dispatch_with_provenance(
         family: Some(resolved.effective_family.clone()),
         selection_reason: Some(resolved.selection_reason.as_str().to_string()),
         routing_warnings: resolved.warnings.clone(),
+        cold_resumes: Vec::new(),
+        last_usage_at_ms: None,
+        cache_ttl_ms: cfg.optimizer.session.cache_ttl_ms(role.provider.as_str()),
+        prior_input_tokens: 0,
         started_at: Utc::now().timestamp(),
     };
 
@@ -1220,8 +1228,14 @@ pub fn run_role_dispatch_with_provenance(
             estimated_prefill_avoided,
             cold_cache_warning,
             prev_turn_stepped_down,
+            prev_input_tokens: _,
         } = match session_setup {
-            Ok(res) => res,
+            Ok(res) => {
+                if let Some(run) = state.active_runs.lock().unwrap().get_mut(&run_id) {
+                    run.view.prior_input_tokens = res.prev_input_tokens;
+                }
+                res
+            }
             Err(err) => {
                 remove_active_run(&state, &run_id);
                 if wt.ephemeral {
@@ -1266,6 +1280,7 @@ pub fn run_role_dispatch_with_provenance(
                     provenance: effective_provenance.clone(),
                     cancel_rx: cancel_rx_mcp.clone(),
                     git_policy: role.git_policy.clone(),
+                    binding_id: Some(active_binding.id.clone()),
                 },
             );
         }
@@ -1677,6 +1692,16 @@ pub fn run_role_dispatch_with_provenance(
                             Some("check-retry" | "warm-short-followup" | "mechanical-prompt")
                         ),
                         last_slice_id: effective_provenance.slice_id.clone(),
+                        pending_long_tool_rotation: should_rotate_after_long_tool_calls(
+                            &cfg.optimizer.session,
+                            state
+                                .active_runs
+                                .lock()
+                                .unwrap()
+                                .get(&run_id)
+                                .is_some_and(|r| !r.view.cold_resumes.is_empty()),
+                            last_input_tokens,
+                        ),
                     });
                 } else {
                     if let Some(ref tok) = mcp_token {
@@ -2005,6 +2030,10 @@ async fn run_remote_dispatch(
         family: Some(resolved.effective_family.clone()),
         selection_reason: Some(resolved.selection_reason.as_str().to_string()),
         routing_warnings: resolved.warnings.clone(),
+        cold_resumes: Vec::new(),
+        last_usage_at_ms: None,
+        cache_ttl_ms: cfg.optimizer.session.cache_ttl_ms(role.provider.as_str()),
+        prior_input_tokens: 0,
         started_at: Utc::now().timestamp(),
     };
 
@@ -2096,6 +2125,7 @@ async fn run_remote_dispatch(
     let wt_slug_mcp = wt_slug.to_string();
     let node_mcp = target_node.to_string();
     let prov_mcp = provenance.clone();
+    let binding_mcp = resolved.binding.id.clone();
     let kernel_enabled = cfg.kernel.enabled;
     let artifacts_enabled = cfg.artifacts.enabled;
     let mcp_handler: McpToolCallback = Arc::new(move |tool_name, arguments, worktree_path| {
@@ -2107,6 +2137,7 @@ async fn run_remote_dispatch(
         let node = node_mcp.clone();
         let prov = prov_mcp.clone();
         let crx = cancel_rx_mcp.clone();
+        let binding = binding_mcp.clone();
         Box::pin(async move {
             let turn = McpTurnContext {
                 run_id: rid,
@@ -2117,6 +2148,7 @@ async fn run_remote_dispatch(
                 provenance: prov,
                 cancel_rx: crx,
                 git_policy: role.git_policy.clone(),
+                binding_id: Some(binding),
             };
             let res = crate::mcp::execute_hub_tool(
                 &s,
@@ -2541,6 +2573,11 @@ fn finalize_turn_output(
                 meta.insert("tool_calls".into(), tcs);
             }
         }
+        if !fs.view.cold_resumes.is_empty() {
+            if let Ok(v) = serde_json::to_value(&fs.view.cold_resumes) {
+                meta.insert("cold_resumes".into(), v);
+            }
+        }
         insert_git_commit_meta(&mut meta, &fs.git_commits);
         if !fs.qa_interactions.is_empty() {
             if let Ok(qas) = serde_json::to_value(&fs.qa_interactions) {
@@ -2695,6 +2732,8 @@ fn finalize_turn_output(
             tier: resolved_binding.map(|r| r.binding.tier.as_str().to_string()),
             family: resolved_binding.map(|r| r.effective_family.clone()),
             selection_reason: resolved_binding.map(|r| r.selection_reason.as_str().to_string()),
+            cold_resume_count: cold_resume_totals(&msg.meta).0,
+            cold_resume_est_prefill_tokens: cold_resume_totals(&msg.meta).1,
             created_at: msg.created_at,
         };
         if state.store.insert_token_ledger(&ledger_entry).is_ok() {
@@ -2932,6 +2971,7 @@ fn should_treat_as_check_retry(
 enum SessionRotationReason {
     ColdCacheTtl,
     ContextCeiling,
+    LongToolCall,
 }
 
 impl SessionRotationReason {
@@ -2939,6 +2979,7 @@ impl SessionRotationReason {
         match self {
             Self::ColdCacheTtl => "cold-cache-ttl",
             Self::ContextCeiling => "context-ceiling",
+            Self::LongToolCall => "long-tool-call",
         }
     }
 }
@@ -2972,6 +3013,7 @@ struct AcquiredSession {
     estimated_prefill_avoided: u64,
     cold_cache_warning: Option<String>,
     prev_turn_stepped_down: bool,
+    prev_input_tokens: u64,
 }
 
 fn evaluate_live_session_hygiene(
@@ -3109,14 +3151,22 @@ async fn acquire_or_spawn_session(
                     && live.config_signature == binding_config_sig
                     && mcp_matches
                 {
-                    match evaluate_live_session_hygiene(
-                        &cfg.optimizer.session,
-                        role.provider.as_str(),
-                        live.last_turn_finished_at_ms,
-                        live.last_input_tokens,
-                        now_ms,
-                        is_automated,
-                    ) {
+                    let decision = if live.pending_long_tool_rotation {
+                        SessionHygieneDecision::Rotate {
+                            reason: SessionRotationReason::LongToolCall,
+                            estimated_prefill_avoided: live.last_input_tokens,
+                        }
+                    } else {
+                        evaluate_live_session_hygiene(
+                            &cfg.optimizer.session,
+                            role.provider.as_str(),
+                            live.last_turn_finished_at_ms,
+                            live.last_input_tokens,
+                            now_ms,
+                            is_automated,
+                        )
+                    };
+                    match decision {
                         SessionHygieneDecision::Reuse => {
                             return Ok(AcquiredSession {
                                 session: live.session,
@@ -3130,6 +3180,7 @@ async fn acquire_or_spawn_session(
                                 estimated_prefill_avoided: 0,
                                 cold_cache_warning: None,
                                 prev_turn_stepped_down: live.last_turn_stepped_down,
+                                prev_input_tokens: live.last_input_tokens,
                             });
                         }
                         SessionHygieneDecision::WarnColdCache {
@@ -3154,6 +3205,7 @@ async fn acquire_or_spawn_session(
                                 estimated_prefill_avoided: 0,
                                 cold_cache_warning: Some(warn),
                                 prev_turn_stepped_down: live.last_turn_stepped_down,
+                                prev_input_tokens: live.last_input_tokens,
                             });
                         }
                         SessionHygieneDecision::BlockAutoDispatch {
@@ -3291,6 +3343,7 @@ async fn acquire_or_spawn_session(
                         estimated_prefill_avoided: 0,
                         cold_cache_warning: None,
                         prev_turn_stepped_down: false,
+                        prev_input_tokens: saved.last_input_tokens.unwrap_or(0),
                     });
                 }
             }
@@ -3351,6 +3404,7 @@ async fn acquire_or_spawn_session(
             estimated_prefill_avoided,
             cold_cache_warning: None,
             prev_turn_stepped_down: false,
+            prev_input_tokens: 0,
         });
     }
 
@@ -3403,6 +3457,7 @@ async fn acquire_or_spawn_session(
         estimated_prefill_avoided: 0,
         cold_cache_warning: None,
         prev_turn_stepped_down: false,
+        prev_input_tokens: 0,
     })
 }
 
@@ -3504,19 +3559,54 @@ fn handle_acp_event(state: &AppState, run_id: &str, evt: AcpEvent) {
             output,
         } => {
             let now = now_ms();
-            let snapshot = {
+            let (snapshot, cold_resume) = {
                 let mut runs = state.active_runs.lock().unwrap();
-                runs.get_mut(run_id).map(|run| {
-                    apply_tool_call_update(
-                        &mut run.view.tool_calls,
-                        &tool_call_id,
-                        status.as_deref(),
-                        title.as_deref(),
-                        &output,
-                        now,
-                    )
-                })
+                match runs.get_mut(run_id) {
+                    Some(run) => {
+                        let tc = apply_tool_call_update(
+                            &mut run.view.tool_calls,
+                            &tool_call_id,
+                            status.as_deref(),
+                            title.as_deref(),
+                            &output,
+                            now,
+                        );
+                        let ttl_ms = if tc.finished_at_ms.is_some() {
+                            state
+                                .config_snapshot()
+                                .optimizer
+                                .session
+                                .cache_ttl_ms(&run.view.provider)
+                        } else {
+                            0
+                        };
+                        let recent_input = run.view.usage.as_ref().map(|u| u.input_tokens);
+                        let cold = cold_resume_for(
+                            &tc,
+                            ttl_ms,
+                            recent_input,
+                            run.view.prior_input_tokens,
+                        )
+                        .filter(|c| {
+                            !run.view.cold_resumes.iter().any(|e| {
+                                !c.tool_call_id.is_empty() && e.tool_call_id == c.tool_call_id
+                            })
+                        });
+                        if let Some(ref c) = cold {
+                            run.view.cold_resumes.push(c.clone());
+                        }
+                        (Some(tc), cold)
+                    }
+                    None => (None, None),
+                }
             };
+            if let Some(c) = cold_resume {
+                state.broadcast_json(&serde_json::json!({
+                    "type": "run_cold_resume",
+                    "run_id": run_id,
+                    "cold_resume": c,
+                }));
+            }
             let (started_at_ms, finished_at_ms, duration_ms) = snapshot
                 .map(|t| (t.started_at_ms, t.finished_at_ms, t.duration_ms))
                 .unwrap_or_default();
@@ -3533,13 +3623,16 @@ fn handle_acp_event(state: &AppState, run_id: &str, evt: AcpEvent) {
             }));
         }
         AcpEvent::Usage { usage } => {
+            let now = now_ms();
             if let Some(run) = state.active_runs.lock().unwrap().get_mut(run_id) {
                 run.view.usage = Some(usage.clone());
+                run.view.last_usage_at_ms = Some(now);
             }
             state.broadcast_json(&serde_json::json!({
                 "type": "run_usage",
                 "run_id": run_id,
                 "usage": usage,
+                "last_usage_at_ms": now,
             }));
         }
         AcpEvent::QuotaStatusUpdate { pools } => {
@@ -3561,6 +3654,43 @@ fn handle_acp_event(state: &AppState, run_id: &str, evt: AcpEvent) {
     }
 }
 
+/// Asks for approval of an args0-executed MCP tool call (e.g. `job_run`) through the same
+/// permission flow as agent CLI tool calls. Auto-approving roles skip the prompt. Returns
+/// false on rejection or when the turn is cancelled while the request is pending.
+pub(crate) async fn request_mcp_tool_permission(
+    state: &AppState,
+    run_id: &str,
+    conversation_id: &str,
+    role_name: &str,
+    auto_approve: bool,
+    tool_call: Value,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> bool {
+    if auto_approve {
+        return true;
+    }
+    let req = PermissionRequest {
+        tool_call,
+        options: vec![
+            args0_acp::client::PermissionOption {
+                option_id: "allow_once".into(),
+                name: "Allow".into(),
+                kind: "allow_once".into(),
+            },
+            args0_acp::client::PermissionOption {
+                option_id: "reject_once".into(),
+                name: "Reject".into(),
+                kind: "reject_once".into(),
+            },
+        ],
+    };
+    let decision = tokio::select! {
+        d = resolve_permission(state, run_id, conversation_id, role_name, false, req) => d,
+        _ = crate::checks::wait_for_cancel(&mut cancel_rx) => PermissionDecision::Cancelled,
+    };
+    matches!(decision, PermissionDecision::Selected { option_id } if option_id == "allow_once")
+}
+
 async fn resolve_permission(
     state: &AppState,
     run_id: &str,
@@ -3569,6 +3699,20 @@ async fn resolve_permission(
     auto_approve: bool,
     req: PermissionRequest,
 ) -> PermissionDecision {
+    // args0's own tools are enforced by args0 policy; the CLI-side prompt is redundant.
+    // Prefer a one-time allow so no persistent CLI-side rule is created.
+    if !auto_approve && crate::mcp::is_self_gated_args0_tool_call(&req.tool_call) {
+        if let Some(opt) = req
+            .options
+            .iter()
+            .find(|o| o.kind == "allow_once")
+            .or_else(|| req.options.iter().find(|o| o.kind == "allow_always"))
+        {
+            return PermissionDecision::Selected {
+                option_id: opt.option_id.clone(),
+            };
+        }
+    }
     if auto_approve {
         if let Some(opt) = req
             .options
@@ -3605,10 +3749,11 @@ async fn resolve_permission(
         );
     }
 
-    let _cleanup = PendingPermCleanup {
+    let mut cleanup = PendingPermCleanup {
         state: state.clone(),
         request_id: request_id.clone(),
         run_id: run_id.to_string(),
+        reason: None,
     };
 
     state.broadcast_json(&serde_json::json!({
@@ -3616,7 +3761,20 @@ async fn resolve_permission(
         "permission": view,
     }));
 
-    match rx.await {
+    let timeout_secs = state.config_snapshot().acp.permission_timeout_secs;
+    let answer = if timeout_secs > 0 {
+        match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                cleanup.reason = Some("timeout");
+                tracing::info!(run_id, role = role_name, timeout_secs, "permission prompt timed out");
+                return PermissionDecision::Cancelled;
+            }
+        }
+    } else {
+        rx.await
+    };
+    match answer {
         Ok(decision) => decision,
         Err(_) => PermissionDecision::Cancelled,
     }
@@ -3876,6 +4034,55 @@ fn apply_tool_call_update(
             tc
         }
     }
+}
+
+/// Returns a [`ColdResume`] when a finished tool call ran longer than the provider's
+/// prompt-cache lifetime. `est_prefill_tokens` falls back from the turn's most recent
+/// `Usage` input tokens, to the live session's `last_input_tokens`, to 0.
+fn cold_resume_for(
+    tc: &ToolCallState,
+    ttl_ms: i64,
+    recent_input_tokens: Option<u64>,
+    prior_input_tokens: u64,
+) -> Option<ColdResume> {
+    let duration_ms = tc.duration_ms?;
+    tc.finished_at_ms?;
+    if ttl_ms <= 0 || duration_ms <= ttl_ms as u64 {
+        return None;
+    }
+    let est_prefill_tokens = recent_input_tokens
+        .filter(|t| *t > 0)
+        .unwrap_or(prior_input_tokens);
+    Some(ColdResume {
+        tool_call_id: tc.tool_call_id.clone(),
+        title: tc.title.clone(),
+        duration_ms,
+        est_prefill_tokens,
+    })
+}
+
+/// Under `long_tool_call_action = "rotate"`, a turn that had a cold mid-turn resume and
+/// ended with a context above the cold-cache threshold rotates at the next turn.
+fn should_rotate_after_long_tool_calls(
+    cfg: &args0_core::config::SessionOptimizerConfig,
+    had_cold_resume: bool,
+    last_input_tokens: u64,
+) -> bool {
+    had_cold_resume
+        && cfg.long_tool_call_action == args0_core::config::LongToolCallAction::Rotate
+        && last_input_tokens >= cfg.cold_cache_prefill_threshold_tokens
+}
+
+/// Sums persisted `cold_resumes` meta into (count, estimated prefill tokens).
+fn cold_resume_totals(meta: &HashMap<String, Value>) -> (u64, u64) {
+    let Some(Value::Array(items)) = meta.get("cold_resumes") else {
+        return (0, 0);
+    };
+    let tokens = items
+        .iter()
+        .filter_map(|c| c.get("est_prefill_tokens").and_then(Value::as_u64))
+        .sum();
+    (items.len() as u64, tokens)
 }
 
 /// Closes out any still-open tool calls so persisted durations are complete.
@@ -4232,6 +4439,46 @@ mod tool_timing_tests {
     }
 
     #[test]
+    fn cold_resume_requires_duration_beyond_cache_ttl() {
+        let ttl = 300_000;
+        let mut calls = Vec::new();
+        upsert_tool_call(&mut calls, tc("short", "in_progress"), 0);
+        let short = apply_tool_call_update(&mut calls, "short", Some("completed"), None, &Value::Null, 299_000);
+        assert!(cold_resume_for(&short, ttl, Some(50_000), 0).is_none());
+
+        upsert_tool_call(&mut calls, tc("exact", "in_progress"), 0);
+        let exact = apply_tool_call_update(&mut calls, "exact", Some("completed"), None, &Value::Null, 300_000);
+        assert!(cold_resume_for(&exact, ttl, Some(50_000), 0).is_none());
+
+        upsert_tool_call(&mut calls, tc("long", "in_progress"), 0);
+        let long = apply_tool_call_update(&mut calls, "long", Some("completed"), None, &Value::Null, 300_001);
+        let c = cold_resume_for(&long, ttl, Some(50_000), 0).expect("cold");
+        assert_eq!(c.tool_call_id, "long");
+        assert_eq!(c.duration_ms, 300_001);
+        assert_eq!(c.est_prefill_tokens, 50_000);
+
+        // Still running: never cold yet.
+        upsert_tool_call(&mut calls, tc("open", "in_progress"), 0);
+        assert!(cold_resume_for(&calls[3], ttl, Some(1), 0).is_none());
+    }
+
+    #[test]
+    fn cold_resume_prefill_estimate_fallback_order() {
+        let ttl = 1_000;
+        let mut calls = Vec::new();
+        upsert_tool_call(&mut calls, tc("a", "in_progress"), 0);
+        let done = apply_tool_call_update(&mut calls, "a", Some("completed"), None, &Value::Null, 5_000);
+        // Most recent usage wins over the live session value.
+        assert_eq!(cold_resume_for(&done, ttl, Some(42_000), 90_000).unwrap().est_prefill_tokens, 42_000);
+        // No usage this turn: live session's last_input_tokens.
+        assert_eq!(cold_resume_for(&done, ttl, None, 90_000).unwrap().est_prefill_tokens, 90_000);
+        // Zero usage input counts as unknown.
+        assert_eq!(cold_resume_for(&done, ttl, Some(0), 90_000).unwrap().est_prefill_tokens, 90_000);
+        // Nothing known.
+        assert_eq!(cold_resume_for(&done, ttl, None, 0).unwrap().est_prefill_tokens, 0);
+    }
+
+    #[test]
     fn finalization_closes_out_open_tool_calls() {
         let mut calls = Vec::new();
         upsert_tool_call(&mut calls, tc("open", "in_progress"), 1_000);
@@ -4296,6 +4543,17 @@ mod tool_timing_tests {
             risks: String::new(),
         });
         assert!(!should_inline_ref_diff(&m));
+    }
+
+    #[test]
+    fn long_tool_call_rotation_requires_opt_in_cold_resume_and_threshold() {
+        let mut cfg = args0_core::config::SessionOptimizerConfig::default();
+        assert!(!should_rotate_after_long_tool_calls(&cfg, true, 500_000), "warn is the default");
+        cfg.long_tool_call_action = args0_core::config::LongToolCallAction::Rotate;
+        assert!(should_rotate_after_long_tool_calls(&cfg, true, 30_000));
+        assert!(!should_rotate_after_long_tool_calls(&cfg, true, 29_999), "small contexts keep their session");
+        assert!(!should_rotate_after_long_tool_calls(&cfg, false, 500_000), "no cold resume, no rotation");
+        assert_eq!(SessionRotationReason::LongToolCall.as_str(), "long-tool-call");
     }
 
     #[test]

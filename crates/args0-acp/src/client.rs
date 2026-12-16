@@ -1267,7 +1267,13 @@ impl AcpSession {
 
         let mut full_text = String::new();
         let mut last_usage: Option<TokenUsage> = None;
-        let mut line = String::new();
+        // Raw line buffer: `read_until` keeps partially read bytes when another select
+        // branch wins (unlike `read_line`), so nothing is lost while permissions resolve.
+        let mut buf: Vec<u8> = Vec::new();
+        // Permission requests awaiting the client's decision. They resolve concurrently with
+        // reading, so the agent's stream keeps flowing and an agent that withdraws a request
+        // (e.g. its own approval timeout) is noticed.
+        let mut pending_perms: Vec<PendingPermission<PFut>> = Vec::new();
         let mut cancel_sent = false;
         let mut cancel_deadline: Option<tokio::time::Instant> = None;
 
@@ -1277,10 +1283,15 @@ impl AcpSession {
                 let _ = self.send_cancel(&sid).await;
                 cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
             }
+            if cancel_sent && !pending_perms.is_empty() {
+                for p in pending_perms.drain(..) {
+                    self.write_permission_outcome(p.req_id, PermissionDecision::Cancelled)
+                        .await?;
+                }
+            }
 
-            line.clear();
             let read_res = if let Some(deadline) = cancel_deadline {
-                match tokio::time::timeout_at(deadline, self.stdout.read_line(&mut line)).await {
+                match tokio::time::timeout_at(deadline, self.stdout.read_until(b'\n', &mut buf)).await {
                     Ok(res) => res?,
                     Err(_) => {
                         let stop_reason = "cancelled".to_string();
@@ -1297,13 +1308,18 @@ impl AcpSession {
                 }
             } else {
                 tokio::select! {
-                    res = self.stdout.read_line(&mut line) => res?,
+                    res = self.stdout.read_until(b'\n', &mut buf) => res?,
                     changed = cancel_rx.changed() => {
                         if changed.is_ok() && *cancel_rx.borrow() && !cancel_sent {
                             cancel_sent = true;
                             let _ = self.send_cancel(&sid).await;
                             cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
                         }
+                        continue;
+                    }
+                    (idx, decision) = poll_pending_permissions(&mut pending_perms) => {
+                        let done = pending_perms.swap_remove(idx);
+                        self.write_permission_outcome(done.req_id, decision).await?;
                         continue;
                     }
                 }
@@ -1330,6 +1346,8 @@ impl AcpSession {
                 }
             }
 
+            let line = String::from_utf8_lossy(&buf).into_owned();
+            buf.clear();
             let msg: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(_) => continue,
@@ -1368,40 +1386,21 @@ impl AcpSession {
                     // Agent-to-client JSON-RPC request (must receive a response with matching `req_id`).
                     if method == "session/request_permission" {
                         let perm_req = parse_permission_request(&params);
-                        let decision = if *cancel_rx.borrow() {
-                            PermissionDecision::Cancelled
+                        if cancel_sent || *cancel_rx.borrow() {
+                            self.write_permission_outcome(req_id, PermissionDecision::Cancelled)
+                                .await?;
                         } else {
-                            tokio::select! {
-                                d = on_permission(perm_req) => d,
-                                changed = cancel_rx.changed() => {
-                                    if changed.is_ok() && *cancel_rx.borrow() && !cancel_sent {
-                                        cancel_sent = true;
-                                        let _ = self.send_cancel(&sid).await;
-                                        cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
-                                    }
-                                    PermissionDecision::Cancelled
-                                }
-                            }
-                        };
-                        let outcome = match decision {
-                            PermissionDecision::Selected { option_id } => serde_json::json!({
-                                "outcome": {
-                                    "outcome": "selected",
-                                    "optionId": option_id
-                                }
-                            }),
-                            PermissionDecision::Cancelled => serde_json::json!({
-                                "outcome": {
-                                    "outcome": "cancelled"
-                                }
-                            }),
-                        };
-                        self.write_json(&serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": outcome
-                        }))
-                        .await?;
+                            let tool_call_id = perm_req
+                                .tool_call
+                                .get("toolCallId")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            pending_perms.push(PendingPermission {
+                                req_id,
+                                tool_call_id,
+                                fut: Box::pin(on_permission(perm_req)),
+                            });
+                        }
                     } else if is_acp_question_method(method) {
                         let q_prompt = parse_acp_question_request(method, &params);
                         let q_resp = if *cancel_rx.borrow() {
@@ -1442,6 +1441,18 @@ impl AcpSession {
                 }
 
                 // Notification (no `id`).
+                if let Some(idx) = withdrawn_permission(method, &params, &pending_perms) {
+                    // The agent gave up on this request (explicit `$/cancel_request`, or it
+                    // reported a terminal outcome for the tool call, e.g. after its own
+                    // approval timeout). Dropping the future retracts the client-side prompt.
+                    let gone = pending_perms.swap_remove(idx);
+                    tracing::info!(
+                        tool_call_id = ?gone.tool_call_id,
+                        "ACP agent withdrew a pending permission request"
+                    );
+                    self.write_permission_outcome(gone.req_id, PermissionDecision::Cancelled)
+                        .await?;
+                }
                 if method == "session/update" {
                     handle_session_update(&params, &mut full_text, &mut last_usage, &mut on_event);
                 } else if method == "quota/status_update" {
@@ -1456,6 +1467,27 @@ impl AcpSession {
                 }
             }
         }
+    }
+
+    async fn write_permission_outcome(
+        &mut self,
+        req_id: Value,
+        decision: PermissionDecision,
+    ) -> Result<()> {
+        let outcome = match decision {
+            PermissionDecision::Selected { option_id } => serde_json::json!({
+                "outcome": { "outcome": "selected", "optionId": option_id }
+            }),
+            PermissionDecision::Cancelled => serde_json::json!({
+                "outcome": { "outcome": "cancelled" }
+            }),
+        };
+        self.write_json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": outcome
+        }))
+        .await
     }
 
     async fn rpc_call(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -2608,6 +2640,59 @@ fn extract_update_text(update: &Value) -> Option<String> {
     None
 }
 
+/// A `session/request_permission` the client is still deciding.
+struct PendingPermission<F> {
+    req_id: Value,
+    tool_call_id: Option<String>,
+    fut: std::pin::Pin<Box<F>>,
+}
+
+/// Resolves with the index and decision of the first pending permission that completes;
+/// never resolves while the list is empty. Completed entries must be removed by the caller.
+fn poll_pending_permissions<F: Future<Output = PermissionDecision>>(
+    pending: &mut [PendingPermission<F>],
+) -> impl Future<Output = (usize, PermissionDecision)> + '_ {
+    std::future::poll_fn(move |cx| {
+        for (i, p) in pending.iter_mut().enumerate() {
+            if let std::task::Poll::Ready(d) = p.fut.as_mut().poll(cx) {
+                return std::task::Poll::Ready((i, d));
+            }
+        }
+        std::task::Poll::Pending
+    })
+}
+
+/// Index of a pending permission the agent has withdrawn: a JSON-RPC `$/cancel_request`
+/// naming its request id, or a terminal `tool_call_update` for its tool call (the agent
+/// moved on without our answer, e.g. its own approval timeout auto-rejected it).
+fn withdrawn_permission<F>(
+    method: &str,
+    params: &Value,
+    pending: &[PendingPermission<F>],
+) -> Option<usize> {
+    match method {
+        "$/cancel_request" | "$/cancelRequest" | "notifications/cancelled" => {
+            let id = params.get("id").or_else(|| params.get("requestId"))?;
+            pending.iter().position(|p| &p.req_id == id)
+        }
+        "session/update" => {
+            let update = params.get("update")?;
+            if update.get("sessionUpdate").and_then(Value::as_str) != Some("tool_call_update") {
+                return None;
+            }
+            let status = update.get("status").and_then(Value::as_str)?;
+            if !matches!(status, "completed" | "failed" | "cancelled" | "rejected") {
+                return None;
+            }
+            let tc = update.get("toolCallId").and_then(Value::as_str)?;
+            pending
+                .iter()
+                .position(|p| p.tool_call_id.as_deref() == Some(tc))
+        }
+        _ => None,
+    }
+}
+
 fn parse_permission_request(params: &Value) -> PermissionRequest {
     let tool_call = params.get("toolCall").cloned().unwrap_or(Value::Null);
     let options = params
@@ -3014,6 +3099,36 @@ for raw in sys.stdin:
         sys.stdout.flush()
     elif method == "session/prompt":
         prompt_text = msg["params"]["prompt"][0]["text"]
+        if "WITHDRAW" in prompt_text or "CANCELREQ" in prompt_text:
+            # Ask permission, keep streaming without waiting for the answer, then give up on
+            # the request (agent-side approval timeout) and finish the turn.
+            def emit(obj):
+                sys.stdout.write(json.dumps(obj) + "\n")
+                sys.stdout.flush()
+            emit({"jsonrpc": "2.0", "id": 7, "method": "session/request_permission",
+                  "params": {"sessionId": "mock-sess-1",
+                             "toolCall": {"toolCallId": "call_w", "title": "rm -rf build"},
+                             "options": [{"optionId": "allow_once", "name": "Allow", "kind": "allow_once"}]}})
+            emit({"jsonrpc": "2.0", "method": "session/update",
+                  "params": {"sessionId": "mock-sess-1",
+                             "update": {"sessionUpdate": "agent_message_chunk",
+                                        "content": {"type": "text", "text": "streamed while pending. "}}}})
+            if "WITHDRAW" in prompt_text:
+                emit({"jsonrpc": "2.0", "method": "session/update",
+                      "params": {"sessionId": "mock-sess-1",
+                                 "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_w",
+                                            "status": "failed"}}})
+            else:
+                emit({"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"id": 7}})
+            perm_resp = json.loads(sys.stdin.readline())
+            assert perm_resp["id"] == 7, perm_resp
+            assert perm_resp["result"]["outcome"]["outcome"] == "cancelled", perm_resp
+            emit({"jsonrpc": "2.0", "method": "session/update",
+                  "params": {"sessionId": "mock-sess-1",
+                             "update": {"sessionUpdate": "agent_message_chunk",
+                                        "content": {"type": "text", "text": "moved on."}}}})
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            continue
         if "SLEEP" in prompt_text:
             for cancel_line in sys.stdin:
                 cmsg = json.loads(cancel_line.strip())
@@ -3263,6 +3378,47 @@ for raw in sys.stdin:
             .any(|e| matches!(e, AcpEvent::ToolCallUpdate { .. })));
         assert!(events.iter().any(|e| matches!(e, AcpEvent::TextDelta { .. })));
         assert!(events.iter().any(|e| matches!(e, AcpEvent::Completed { .. })));
+
+        // A pending permission doesn't stall the stream, and an agent that withdraws it
+        // (terminal tool_call_update, or `$/cancel_request`) gets a `cancelled` answer while
+        // the client-side decision future is dropped unresolved.
+        for prompt in ["WITHDRAW", "CANCELREQ"] {
+            let dropped = Arc::new(AtomicBool::new(false));
+            struct DropFlag(Arc<AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let (_keep_tx, keep_rx) = watch::channel(false);
+            let flag = Arc::clone(&dropped);
+            let mut texts = Vec::new();
+            let out = tokio::time::timeout(
+                Duration::from_secs(10),
+                session.prompt(
+                    prompt,
+                    keep_rx,
+                    |e| {
+                        if let AcpEvent::TextDelta { text } = e {
+                            texts.push(text);
+                        }
+                    },
+                    move |_| {
+                        let guard = DropFlag(Arc::clone(&flag));
+                        async move {
+                            let _guard = guard;
+                            std::future::pending::<PermissionDecision>().await
+                        }
+                    },
+                ),
+            )
+            .await
+            .expect("a withdrawn permission must not block the turn")
+            .unwrap();
+            assert_eq!(out.stop_reason, "end_turn", "{prompt}");
+            assert_eq!(out.full_text, "streamed while pending. moved on.", "{prompt}");
+            assert!(dropped.load(Ordering::SeqCst), "{prompt}: client prompt must be retracted");
+        }
 
         // Verify cancellation cleanly interrupts a long-running prompt.
         let (cancel_tx2, cancel_rx2) = watch::channel(false);

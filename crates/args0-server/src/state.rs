@@ -45,6 +45,16 @@ pub struct ToolCallState {
     pub duration_ms: Option<u64>,
 }
 
+/// A tool call that outlasted the provider prompt-cache lifetime, so the agent's next
+/// request after it resumed against a cold cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColdResume {
+    pub tool_call_id: String,
+    pub title: String,
+    pub duration_ms: u64,
+    pub est_prefill_tokens: u64,
+}
+
 fn default_local_node() -> String {
     "local".to_string()
 }
@@ -93,6 +103,18 @@ pub struct ActiveRunView {
     pub selection_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routing_warnings: Vec<String>,
+    /// Tool calls that ran longer than the provider cache lifetime (ADR: long tool calls).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cold_resumes: Vec<ColdResume>,
+    /// Unix epoch ms of the most recent `Usage` event in this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_usage_at_ms: Option<i64>,
+    /// Provider prompt-cache lifetime in ms (0 = unknown); lets the UI render cache warmth.
+    #[serde(default)]
+    pub cache_ttl_ms: i64,
+    /// `last_input_tokens` of the live session this turn resumed from (prefill fallback).
+    #[serde(default, skip_serializing)]
+    pub prior_input_tokens: u64,
     pub started_at: i64,
 }
 
@@ -195,6 +217,9 @@ pub struct LiveSessionEntry {
     pub current_thinking_level: Option<String>,
     pub last_turn_stepped_down: bool,
     pub last_slice_id: Option<String>,
+    /// Set at turn end under `long_tool_call_action = "rotate"`: the next turn starts from
+    /// a compact handoff instead of reusing this session.
+    pub pending_long_tool_rotation: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

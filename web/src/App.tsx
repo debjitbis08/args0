@@ -1,3 +1,4 @@
+import { PermissionBox } from "./components/PermissionBox";
 import {
   batch,
   createEffect,
@@ -96,8 +97,9 @@ import {
   type WorktreeInfo,
   type WorktreeStatusResponse,
   type WorktreeScope,
+  ColdResume,
 } from "./types";
-import { formatWarmthPill } from "./utils/sessionWarmth";
+import { formatColdResumeBadge, formatWarmthPill } from "./utils/sessionWarmth";
 
 type WorkspaceTab =
   | "stream"
@@ -1294,7 +1296,33 @@ export default function App() {
           if (data.usage) {
             setActiveRuns((prev) =>
               prev.map((r) =>
-                r.run_id === data.run_id ? { ...r, usage: data.usage } : r
+                r.run_id === data.run_id
+                  ? {
+                      ...r,
+                      usage: data.usage,
+                      last_usage_at_ms:
+                        data.last_usage_at_ms ?? r.last_usage_at_ms ?? null,
+                    }
+                  : r
+              )
+            );
+          }
+          break;
+        case "run_cold_resume":
+          if (data.cold_resume) {
+            setActiveRuns((prev) =>
+              prev.map((r) =>
+                r.run_id === data.run_id
+                  ? {
+                      ...r,
+                      cold_resumes: [
+                        ...(r.cold_resumes ?? []).filter(
+                          (c) => c.tool_call_id !== data.cold_resume.tool_call_id
+                        ),
+                        data.cold_resume,
+                      ],
+                    }
+                  : r
               )
             );
           }
@@ -3218,6 +3246,20 @@ export default function App() {
                           </div>
                         </Show>
 
+                        <Show
+                          when={formatColdResumeBadge(
+                            m.meta?.cold_resumes as ColdResume[] | undefined
+                          )}
+                        >
+                          {(badge) => (
+                            <div class="provenance-row">
+                              <span class="pill muted" title={badge().title}>
+                                {badge().label}
+                              </span>
+                            </div>
+                          )}
+                        </Show>
+
                         <Show when={displayContent.length > 0}>
                           <MarkdownView content={displayContent} breaks={true} />
                         </Show>
@@ -3415,6 +3457,22 @@ export default function App() {
                       </Show>
                     );
                   }}
+                </For>
+
+                <For
+                  each={pendingPermissions().filter(
+                    (p) =>
+                      p.conversation_id === activeConversationId() &&
+                      !streamActiveRunIds().includes(p.run_id)
+                  )}
+                >
+                  {(perm) => (
+                    <PermissionBox
+                      permission={perm}
+                      detached={true}
+                      onRespond={respondPermission}
+                    />
+                  )}
                 </For>
 
                 <For

@@ -113,6 +113,8 @@ max_turn_tool_calls = 40
 dynamic_thinking_scaling = true
 coalesce_queued_messages = true
 distill_check_failures = true
+check_detach_after_secs = 240     # waiting check_run detaches; results arrive as a follow-up (0 = off)
+long_tool_call_action = "warn"    # or "rotate": after a mid-turn tool call outlived the cache TTL, start the next turn from a compact handoff
 # skip_review_trivial_max_lines = 15
 
 [optimizer.session.provider_cache_ttl_secs]

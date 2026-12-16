@@ -15,6 +15,18 @@ use std::path::{Component, Path};
 pub const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 600;
 /// Upper bound for any configured per-check timeout.
 pub const MAX_CHECK_TIMEOUT_SECS: u64 = 4 * 60 * 60;
+/// Default timeout for ad-hoc `job_run` jobs.
+pub const DEFAULT_JOB_TIMEOUT_SECS: u64 = 6 * 60 * 60;
+/// Upper bound for any ad-hoc job timeout.
+pub const MAX_JOB_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+/// Run-name prefix of ad-hoc jobs. `:` is not allowed in `[[checks]]` names, so job runs
+/// can never collide with (or be summarized as) a configured check.
+pub const JOB_NAME_PREFIX: &str = "job:";
+
+/// True when a run name belongs to an ad-hoc `job_run` job rather than a configured check.
+pub fn is_job_run_name(name: &str) -> bool {
+    name.starts_with(JOB_NAME_PREFIX)
+}
 /// Bytes of leading output retained per run.
 pub const CHECK_LOG_HEAD_BYTES: usize = 8 * 1024;
 /// Bytes of trailing output retained per run.
@@ -55,6 +67,10 @@ pub struct CheckSpec {
     /// Extra environment variables (supports the same `${...}` templates as `[worktree].env`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub env: HashMap<String, String>,
+    /// Ad-hoc `job_run` job (never part of `[[checks]]` config): longer timeouts, runs
+    /// concurrently instead of in the worktree's check queue, and no tree-staleness tracking.
+    #[serde(skip)]
+    pub job: bool,
 }
 
 impl CheckSpec {
@@ -67,14 +83,25 @@ impl CheckSpec {
             timeout_secs: None,
             cwd: None,
             env: HashMap::new(),
+            job: false,
         }
     }
 
+    /// Builds an ad-hoc job spec; the run name is `job:<name>`.
+    pub fn job(name: &str, cmd: impl Into<String>) -> Self {
+        let mut spec = Self::new(format!("{JOB_NAME_PREFIX}{name}"), cmd);
+        spec.required = false;
+        spec.job = true;
+        spec
+    }
+
     pub fn effective_timeout_secs(&self) -> u64 {
-        self.timeout_secs
-            .filter(|t| *t > 0)
-            .unwrap_or(DEFAULT_CHECK_TIMEOUT_SECS)
-            .min(MAX_CHECK_TIMEOUT_SECS)
+        let (default, max) = if self.job {
+            (DEFAULT_JOB_TIMEOUT_SECS, MAX_JOB_TIMEOUT_SECS)
+        } else {
+            (DEFAULT_CHECK_TIMEOUT_SECS, MAX_CHECK_TIMEOUT_SECS)
+        };
+        self.timeout_secs.filter(|t| *t > 0).unwrap_or(default).min(max)
     }
 
     /// Returns the normalized worktree-relative cwd (or `None` for the worktree root).
@@ -744,6 +771,24 @@ mod tests {
         assert_eq!(huge.effective_timeout_secs(), MAX_CHECK_TIMEOUT_SECS);
         huge.timeout_secs = Some(0);
         assert_eq!(huge.effective_timeout_secs(), DEFAULT_CHECK_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn job_specs_have_long_timeouts_and_cannot_collide_with_checks() {
+        let job = CheckSpec::job("train", "python train.py");
+        assert_eq!(job.name, "job:train");
+        assert!(job.job && !job.required && is_job_run_name(&job.name));
+        assert_eq!(job.effective_timeout_secs(), DEFAULT_JOB_TIMEOUT_SECS);
+        let mut long = job.clone();
+        long.timeout_secs = Some(10 * 24 * 60 * 60);
+        assert_eq!(long.effective_timeout_secs(), MAX_JOB_TIMEOUT_SECS);
+        let mut check = CheckSpec::new("test", "x");
+        check.timeout_secs = Some(10 * 60 * 60);
+        assert_eq!(check.effective_timeout_secs(), MAX_CHECK_TIMEOUT_SECS, "checks keep their cap");
+        assert!(!is_job_run_name("test"));
+        assert!(validate_check_name("job:train").is_err(), "configured checks can't use the job prefix");
+        // `job` is runtime-only and never written to config.
+        assert!(!toml::to_string(&job).unwrap().contains("job ="));
     }
 
     #[test]

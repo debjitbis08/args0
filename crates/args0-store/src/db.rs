@@ -119,6 +119,12 @@ pub struct TokenLedgerEntry {
     pub family: Option<String>,
     #[serde(default)]
     pub selection_reason: Option<String>,
+    /// Tool calls in this run that outlasted the provider prompt-cache lifetime.
+    #[serde(default)]
+    pub cold_resume_count: u64,
+    /// Estimated prefill tokens re-sent across those cold resumes.
+    #[serde(default)]
+    pub cold_resume_est_prefill_tokens: u64,
     pub created_at: i64,
 }
 
@@ -203,6 +209,10 @@ pub struct BindingTokenStats {
     pub saved_tokens_estimate: u64,
     pub cost_equivalent_usd: f64,
     pub saved_cost_equivalent_usd: f64,
+    #[serde(default)]
+    pub cold_resume_count: u64,
+    #[serde(default)]
+    pub cold_resume_est_prefill_tokens: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -336,6 +346,14 @@ impl Store {
                 spec_fingerprint TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_check_runs_wt_name ON check_runs(worktree, name, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS job_followups (
+                run_id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                binding_id TEXT,
+                created_at INTEGER NOT NULL
+            );
             ",
         )?;
 
@@ -502,6 +520,18 @@ impl Store {
         }
         if !tl_cols.iter().any(|c| c == "selection_reason") {
             conn.execute("ALTER TABLE token_ledger ADD COLUMN selection_reason TEXT", [])?;
+        }
+        if !tl_cols.iter().any(|c| c == "cold_resume_count") {
+            conn.execute(
+                "ALTER TABLE token_ledger ADD COLUMN cold_resume_count INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !tl_cols.iter().any(|c| c == "cold_resume_est_prefill_tokens") {
+            conn.execute(
+                "ALTER TABLE token_ledger ADD COLUMN cold_resume_est_prefill_tokens INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
 
         conn.execute_batch(
@@ -1896,8 +1926,9 @@ impl Store {
                 external_plugin_used, external_plugin_fallback,
                 cost_equivalent_usd, saved_cost_equivalent_usd,
                 parent_run_id, delegated_by_message_id, delegation_depth, chain_id,
-                binding_id, tier, family, selection_reason, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)",
+                binding_id, tier, family, selection_reason,
+                cold_resume_count, cold_resume_est_prefill_tokens, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)",
             params![
                 entry.message_id,
                 entry.conversation_id,
@@ -1929,6 +1960,8 @@ impl Store {
                 entry.tier,
                 entry.family,
                 entry.selection_reason,
+                entry.cold_resume_count as i64,
+                entry.cold_resume_est_prefill_tokens as i64,
                 created_at,
             ],
         )?;
@@ -2010,7 +2043,8 @@ impl Store {
                     external_plugin_fallback, cost_equivalent_usd,
                     saved_cost_equivalent_usd,
                     parent_run_id, delegated_by_message_id, delegation_depth, chain_id,
-                    binding_id, tier, family, selection_reason, created_at
+                    binding_id, tier, family, selection_reason,
+                    created_at, cold_resume_count, cold_resume_est_prefill_tokens
              FROM token_ledger
              WHERE 1=1",
         );
@@ -2109,6 +2143,8 @@ impl Store {
             b_entry.saved_tokens_estimate += entry.saved_tokens_estimate;
             b_entry.cost_equivalent_usd += entry.cost_equivalent_usd;
             b_entry.saved_cost_equivalent_usd += entry.saved_cost_equivalent_usd;
+            b_entry.cold_resume_count += entry.cold_resume_count;
+            b_entry.cold_resume_est_prefill_tokens += entry.cold_resume_est_prefill_tokens;
 
             let date_key = Utc
                 .timestamp_opt(entry.created_at, 0)
@@ -2381,6 +2417,8 @@ fn row_to_token_ledger_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<TokenLed
         family: r.get(29)?,
         selection_reason: r.get(30)?,
         created_at: r.get(31)?,
+        cold_resume_count: r.get::<_, i64>(32)?.max(0) as u64,
+        cold_resume_est_prefill_tokens: r.get::<_, i64>(33)?.max(0) as u64,
     })
 }
 
@@ -2565,6 +2603,64 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         Ok(conn.execute("DELETE FROM check_runs WHERE worktree = ?1", params![worktree])?)
     }
+
+    /// Records where an ad-hoc job's result must be reported, so a hub restart that kills
+    /// the job can still tell the originating role it was lost.
+    pub fn insert_job_followup(&self, row: &JobFollowupRow) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO job_followups (run_id, conversation_id, role, binding_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![row.run_id, row.conversation_id, row.role, row.binding_id, row.created_at],
+        )?;
+        Ok(())
+    }
+
+    /// Removes follow-up targets once their watcher has delivered (or suppressed) the result.
+    pub fn delete_job_followups(&self, run_ids: &[String]) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        for id in run_ids {
+            conn.execute("DELETE FROM job_followups WHERE run_id = ?1", params![id])?;
+        }
+        Ok(())
+    }
+
+    /// Removes and returns every recorded follow-up target. Called once at hub startup
+    /// (after `fail_interrupted_check_runs`): any row still present belongs to a job whose
+    /// watcher died with the previous process.
+    pub fn take_job_followups(&self) -> Result<Vec<JobFollowupRow>> {
+        let conn = self.conn.lock().unwrap();
+        let rows = {
+            let mut stmt = conn.prepare(
+                "SELECT run_id, conversation_id, role, binding_id, created_at
+                 FROM job_followups ORDER BY created_at",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(JobFollowupRow {
+                        run_id: r.get(0)?,
+                        conversation_id: r.get(1)?,
+                        role: r.get(2)?,
+                        binding_id: r.get(3)?,
+                        created_at: r.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        conn.execute("DELETE FROM job_followups", [])?;
+        Ok(rows)
+    }
+}
+
+/// Persisted delivery target of an ad-hoc job's result follow-up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobFollowupRow {
+    pub run_id: String,
+    pub conversation_id: String,
+    pub role: String,
+    pub binding_id: Option<String>,
+    pub created_at: i64,
 }
 
 
@@ -3364,6 +3460,37 @@ mod tests {
     }
 
     #[test]
+    fn aggregates_cold_resume_telemetry_per_binding() {
+        let dir = std::env::temp_dir().join(format!(
+            "args0-store-cold-resume-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("state.db")).unwrap();
+        for (bid, count, tokens) in [("a", 1u64, 40_000u64), ("a", 2, 100_000), ("b", 0, 0)] {
+            store
+                .insert_token_ledger(&TokenLedgerEntry {
+                    conversation_id: "main".into(),
+                    role: "Coder".into(),
+                    provider: "claude-code".into(),
+                    binding_id: Some(bid.into()),
+                    cold_resume_count: count,
+                    cold_resume_est_prefill_tokens: tokens,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let dash = store.query_token_metrics(0, None, None, 80).unwrap();
+        let a = dash.by_binding.iter().find(|b| b.binding_id == "a").unwrap();
+        assert_eq!(a.cold_resume_count, 3);
+        assert_eq!(a.cold_resume_est_prefill_tokens, 140_000);
+        let b = dash.by_binding.iter().find(|b| b.binding_id == "b").unwrap();
+        assert_eq!(b.cold_resume_count, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn migrates_m5_provenance_tracks_chains_and_patches_delegated_by() {
         let dir = std::env::temp_dir().join(format!(
             "args0-store-m5-test-{}-{}",
@@ -3667,6 +3794,20 @@ mod tests {
         assert_eq!(r3.status, CheckStatus::Error);
         assert!(r3.error.unwrap().contains("interrupted"));
         assert_eq!(store.get_check_run("r2").unwrap().unwrap().status, CheckStatus::Passed);
+        let row = JobFollowupRow {
+            run_id: "j1".into(),
+            conversation_id: "c1".into(),
+            role: "Coder".into(),
+            binding_id: Some("b1".into()),
+            created_at: 7,
+        };
+        store.insert_job_followup(&row).unwrap();
+        store
+            .insert_job_followup(&JobFollowupRow { run_id: "j2".into(), binding_id: None, ..row.clone() })
+            .unwrap();
+        store.delete_job_followups(&["j2".to_string()]).unwrap();
+        assert_eq!(store.take_job_followups().unwrap(), vec![row]);
+        assert!(store.take_job_followups().unwrap().is_empty());
         assert_eq!(store.delete_check_runs_for_worktree("thread-a").unwrap(), 3);
         assert!(store.latest_check_runs("thread-a").unwrap().is_empty());
         assert_eq!(store.latest_check_runs("thread-b").unwrap().len(), 1);

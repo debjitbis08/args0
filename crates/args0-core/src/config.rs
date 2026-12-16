@@ -275,6 +275,11 @@ pub struct AcpConfig {
     /// Global default for whether `session/request_permission` auto-selects an allow option.
     #[serde(default)]
     pub auto_approve_permissions: bool,
+    /// Seconds a permission prompt may wait for the user before args0 answers `cancelled`
+    /// itself (0 = wait indefinitely; the default). Applies to agent CLI requests and to
+    /// args0's own approvals such as `job_run`.
+    #[serde(default)]
+    pub permission_timeout_secs: u64,
 }
 
 impl Default for AcpConfig {
@@ -285,6 +290,7 @@ impl Default for AcpConfig {
             codex: default_codex_cmd(),
             custom: HashMap::new(),
             auto_approve_permissions: false,
+            permission_timeout_secs: 0,
         }
     }
 }
@@ -456,6 +462,20 @@ pub struct OptimizerConfig {
     pub thinking: Option<ThinkingLadderConfig>,
 }
 
+/// What to do after a tool call inside a turn outlived the provider prompt-cache TTL (the
+/// agent CLI already paid one uncached resume of its whole context mid-turn).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LongToolCallAction {
+    /// Record it (`cold_resumes` telemetry + run pill) only.
+    #[default]
+    Warn,
+    /// Also start the role's next turn from a compact handoff in a fresh session when the
+    /// context is at least `cold_cache_prefill_threshold_tokens`, instead of carrying the
+    /// bloated session forward.
+    Rotate,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ColdCacheAction {
@@ -506,6 +526,18 @@ pub struct SessionOptimizerConfig {
     /// may skip `@Reviewer` dispatch.
     #[serde(default)]
     pub skip_review_trivial_max_lines: Option<usize>,
+    /// Seconds a waiting `check_run` MCP call blocks before detaching: the call returns
+    /// `detached: true`, the checks keep running, and their results arrive as a follow-up
+    /// message in a new turn (default: 240, under the shortest provider cache TTL; 0 disables).
+    #[serde(default = "default_check_detach_after_secs")]
+    pub check_detach_after_secs: u64,
+    /// Action after a mid-turn tool call outlived the provider cache TTL (default: warn).
+    #[serde(default)]
+    pub long_tool_call_action: LongToolCallAction,
+}
+
+fn default_check_detach_after_secs() -> u64 {
+    240
 }
 
 fn default_cold_cache_prefill_threshold() -> u64 {
@@ -538,6 +570,8 @@ impl Default for SessionOptimizerConfig {
             distill_check_failures: true,
             prepack_reviewer_diff: true,
             skip_review_trivial_max_lines: None,
+            check_detach_after_secs: default_check_detach_after_secs(),
+            long_tool_call_action: LongToolCallAction::default(),
         }
     }
 }
@@ -1370,7 +1404,7 @@ pub fn default_dev_roles() -> Vec<Role> {
             can_delegate: true,
             auto_approve_permissions: None,
             runner_node: None,
-            standing_discipline: "Implement clean, idiomatic changes in the shared thread worktree. Write or update tests, run build/test checks before finishing (use the `check_run` tool when [[checks]] are configured), never relax tests or assertions, and never commit or push directly to main.".into(),
+            standing_discipline: "Implement clean, idiomatic changes in the shared thread worktree. Write or update tests, run build/test checks before finishing (use the `check_run` tool when [[checks]] are configured), never relax tests or assertions, and never commit or push directly to main. Never run commands likely to take more than a few minutes in your own shell: use `check_run` for configured [[checks]] and `job_run` for anything else, then end your turn and wait for the follow-up result message.".into(),
             models: Vec::new(),
             routing: RoleRoutingPolicy::default(),
         },
@@ -2150,6 +2184,9 @@ worktree_scope = "thread"
         assert!(sess.distill_check_failures);
         assert!(sess.prepack_reviewer_diff);
         assert_eq!(sess.skip_review_trivial_max_lines, None);
+        assert_eq!(sess.check_detach_after_secs, 240);
+        assert_eq!(sess.long_tool_call_action, LongToolCallAction::Warn);
+        assert_eq!(SessionOptimizerConfig::default().check_detach_after_secs, 240);
         assert_eq!(sess.cache_ttl_ms("claude-code"), 300_000);
         assert_eq!(sess.cache_ttl_ms("AGY"), 240_000);
         assert_eq!(sess.cache_ttl_ms("custom-acp"), 300_000);
@@ -2162,6 +2199,8 @@ cold_cache_action = "block-auto-dispatch"
 cold_cache_prefill_threshold_tokens = 45000
 disable_session_load_past_ttl = false
 max_session_context_tokens = 120000
+check_detach_after_secs = 0
+long_tool_call_action = "rotate"
 
 [optimizer.session.provider_cache_ttl_secs]
 agy = 180
@@ -2177,6 +2216,8 @@ agy = 180
         );
         assert!(!parsed.optimizer.session.disable_session_load_past_ttl);
         assert_eq!(parsed.optimizer.session.max_session_context_tokens, 120_000);
+        assert_eq!(parsed.optimizer.session.check_detach_after_secs, 0);
+        assert_eq!(parsed.optimizer.session.long_tool_call_action, LongToolCallAction::Rotate);
         assert_eq!(parsed.optimizer.session.cache_ttl_ms("agy"), 180_000);
 
         let serialized = toml::to_string_pretty(&parsed).unwrap();

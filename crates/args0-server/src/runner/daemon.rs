@@ -706,6 +706,8 @@ where
                         current_thinking_level,
                         last_turn_stepped_down: false,
                         last_slice_id: None,
+                        // Remote runner turns don't record cold resumes.
+                        pending_long_tool_rotation: false,
                     });
                 } else {
                     if let Some(ref tok) = mcp_token {

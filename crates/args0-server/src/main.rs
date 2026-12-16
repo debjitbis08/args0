@@ -7246,6 +7246,7 @@ for raw in sys.stdin:
             provenance: Default::default(),
             cancel_rx,
             git_policy: args0_core::models::GitPolicy::ReviewGated,
+            binding_id: None,
         };
         let listed = mcp::execute_hub_tool(&state, &role, "main", false, false, &turn, "check_list", serde_json::json!({}))
             .await
@@ -7330,6 +7331,425 @@ for raw in sys.stdin:
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         panic!("run {run_id} never reached {want:?}");
+    }
+
+    #[tokio::test]
+    async fn m10_check_run_detaches_and_delivers_results_as_follow_up() {
+        use args0_core::checks::{CheckSpec, CheckStatus};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!("args0-m10-detach-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("README.md"), "# detach\n").unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "init"],
+        );
+        let mut hang = CheckSpec::new("hang", "sleep 30");
+        hang.timeout_secs = Some(120);
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.checks = vec![CheckSpec::new("slow", "sleep 2; echo slow-done"), hang];
+        assert_eq!(cfg.optimizer.session.check_detach_after_secs, 240);
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        let wt = state
+            .worktrees
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+
+        let delivered: Arc<Mutex<Vec<checks::CheckFollowup>>> = Arc::default();
+        {
+            let sink = Arc::clone(&delivered);
+            *state.checks.followup_hook.lock().unwrap() =
+                Some(Box::new(move |f: &checks::CheckFollowup| sink.lock().unwrap().push(f.clone())));
+        }
+        let role = state.config_snapshot().roles[0].clone();
+        let mk_turn = |rx: tokio::sync::watch::Receiver<bool>| mcp::McpTurnContext {
+            run_id: "run-detach".into(),
+            invocation_id: 1,
+            worktree_slug: "thread-main".into(),
+            worktree_path: wt.path.clone(),
+            target_node: "local".into(),
+            provenance: Default::default(),
+            cancel_rx: rx,
+            git_policy: GitPolicy::ReviewGated,
+            binding_id: Some("bind-fast".into()),
+        };
+        let wait_delivered = |n: usize| {
+            let delivered = Arc::clone(&delivered);
+            async move {
+                for _ in 0..250 {
+                    if delivered.lock().unwrap().len() >= n {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                panic!("expected {n} follow-ups, got {:?}", delivered.lock().unwrap());
+            }
+        };
+
+        // 1. The deadline detaches: the call returns while the run keeps going, and the
+        // results are delivered exactly once to the same role and binding.
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let turn = mk_turn(cancel_rx);
+        let started = std::time::Instant::now();
+        let res = mcp::execute_hub_tool(&state, &role, "conv-a", false, false, &turn, "check_run", serde_json::json!({"names": ["slow"], "max_wait_secs": 1}))
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(1900), "must detach at the deadline");
+        assert_eq!(res["detached"], true, "{res}");
+        assert!(res["note"].as_str().unwrap().contains("End your turn"));
+        let slow_id = res["runs"][0]["run_id"].as_str().unwrap().to_string();
+        assert!(matches!(res["runs"][0]["status"].as_str(), Some("running" | "queued")), "{res}");
+        assert!(state.checks.live_run(&slow_id).is_some_and(|r| r.status.is_active()), "detach must not cancel the run");
+        wait_run_status(&state, &slow_id, CheckStatus::Passed).await;
+        wait_delivered(1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        {
+            let got = delivered.lock().unwrap();
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert_eq!(got[0].conversation_id, "conv-a");
+            assert_eq!(got[0].role, role.name);
+            assert_eq!(got[0].binding_id.as_deref(), Some("bind-fast"));
+            assert!(got[0].content.starts_with(checks::CHECK_FOLLOWUP_HEADER), "{}", got[0].content);
+            assert!(got[0].content.contains("all_passed: true"));
+            assert!(got[0].content.contains(&slow_id));
+        }
+
+        // 2. wait:false also gets a follow-up...
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let turn = mk_turn(cancel_rx);
+        let queued = mcp::execute_hub_tool(&state, &role, "conv-a", false, false, &turn, "check_run", serde_json::json!({"names": ["slow"], "wait": false}))
+            .await
+            .unwrap();
+        let queued_id = queued["queued"][0]["run_id"].as_str().unwrap().to_string();
+        wait_run_status(&state, &queued_id, CheckStatus::Passed).await;
+        wait_delivered(2).await;
+        assert!(delivered.lock().unwrap()[1].content.contains(&queued_id));
+
+        // ...unless the same role already got those results from a later waiting call.
+        let queued = mcp::execute_hub_tool(&state, &role, "conv-a", false, false, &turn, "check_run", serde_json::json!({"names": ["slow"], "wait": false}))
+            .await
+            .unwrap();
+        let queued_id = queued["queued"][0]["run_id"].as_str().unwrap().to_string();
+        let waited = mcp::execute_hub_tool(&state, &role, "conv-a", false, false, &turn, "check_run", serde_json::json!({"names": ["slow"]}))
+            .await
+            .unwrap();
+        assert_eq!(waited["all_passed"], true, "{waited}");
+        assert_eq!(waited["results"][0]["run_id"], queued_id.as_str(), "waiting call reuses the active run");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(delivered.lock().unwrap().len(), 2, "already-delivered results must not be re-sent");
+
+        // 3. Explicit turn cancellation after a detach cancels owned runs and sends nothing.
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let turn = mk_turn(cancel_rx);
+        let res = mcp::execute_hub_tool(&state, &role, "conv-a", false, false, &turn, "check_run", serde_json::json!({"names": ["hang"], "max_wait_secs": 0}))
+            .await
+            .unwrap();
+        assert_eq!(res["detached"], true, "{res}");
+        let hang_id = res["runs"][0]["run_id"].as_str().unwrap().to_string();
+        wait_run_status(&state, &hang_id, CheckStatus::Running).await;
+        cancel_tx.send(true).unwrap();
+        wait_run_status(&state, &hang_id, CheckStatus::Cancelled).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(delivered.lock().unwrap().len(), 2, "cancelled turns get no follow-up");
+
+        // 4. check_detach_after_secs = 0 keeps the old behaviour: waits to completion despite
+        // max_wait_secs, and wait:false gets no follow-up.
+        state.config.write().unwrap().optimizer.session.check_detach_after_secs = 0;
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let turn = mk_turn(cancel_rx);
+        let res = mcp::execute_hub_tool(&state, &role, "conv-a", false, false, &turn, "check_run", serde_json::json!({"names": ["slow"], "max_wait_secs": 0}))
+            .await
+            .unwrap();
+        assert!(res.get("detached").is_none(), "{res}");
+        assert_eq!(res["all_passed"], true, "{res}");
+        let queued = mcp::execute_hub_tool(&state, &role, "conv-a", false, false, &turn, "check_run", serde_json::json!({"names": ["slow"], "wait": false}))
+            .await
+            .unwrap();
+        let queued_id = queued["queued"][0]["run_id"].as_str().unwrap().to_string();
+        wait_run_status(&state, &queued_id, CheckStatus::Passed).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(delivered.lock().unwrap().len(), 2, "disabled detach sends no follow-ups");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn job_run_is_permission_gated_detached_and_reports_results() {
+        use args0_acp::client::PermissionDecision;
+        use args0_core::checks::CheckStatus;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!("args0-jobs-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("README.md"), "# jobs\n").unwrap();
+        std::fs::write(repo.join("sub/.keep"), "").unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "init"],
+        );
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.acp.auto_approve_permissions = false;
+        // A configured check must keep its own queue: a running job must not block it.
+        cfg.checks = vec![args0_core::checks::CheckSpec::new("quick", "true")];
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        let wt = state
+            .worktrees
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+
+        let delivered: Arc<Mutex<Vec<checks::CheckFollowup>>> = Arc::default();
+        {
+            let sink = Arc::clone(&delivered);
+            *state.checks.followup_hook.lock().unwrap() =
+                Some(Box::new(move |f: &checks::CheckFollowup| sink.lock().unwrap().push(f.clone())));
+        }
+        let roles = state.config_snapshot().roles.clone();
+        let mut coder = roles
+            .iter()
+            .find(|r| r.role_class != args0_core::models::RoleClass::Reviewer)
+            .unwrap()
+            .clone();
+        coder.auto_approve_permissions = Some(true);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let turn = mcp::McpTurnContext {
+            run_id: "run-job".into(),
+            invocation_id: 1,
+            worktree_slug: "thread-main".into(),
+            worktree_path: wt.path.clone(),
+            target_node: "local".into(),
+            provenance: Default::default(),
+            cancel_rx,
+            git_policy: GitPolicy::ReviewGated,
+            binding_id: Some("bind-1".into()),
+        };
+        let call = |role: &args0_core::models::Role, tool: &'static str, args: serde_json::Value| {
+            let state = state.clone();
+            let role = role.clone();
+            let turn = turn.clone();
+            async move {
+                mcp::execute_hub_tool(&state, &role, "conv-j", false, false, &turn, tool, args).await
+            }
+        };
+
+        // Reviewers can't see or call job tools.
+        if let Some(reviewer) = roles
+            .iter()
+            .find(|r| r.role_class == args0_core::models::RoleClass::Reviewer)
+        {
+            assert!(!mcp::is_tool_allowed_for_role(reviewer, false, false, "job_run"));
+            assert!(call(reviewer, "job_run", serde_json::json!({"cmd": "true"})).await.is_err());
+        }
+        assert!(mcp::list_tools_for_role(&coder, false, false)
+            .iter()
+            .any(|t| t["name"] == "job_run"));
+
+        // 1. Auto-approved role: returns immediately; runs concurrently with checks; the
+        // result arrives once as a job follow-up; the restart record is cleaned up.
+        let started = std::time::Instant::now();
+        let res = call(
+            &coder,
+            "job_run",
+            serde_json::json!({"cmd": "sleep 2; echo job-done-$MARK; pwd", "name": "train", "cwd": "sub", "env": {"MARK": "xyz"}}),
+        )
+        .await
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(1000), "job_run must not wait");
+        let job_id = res["job_id"].as_str().unwrap().to_string();
+        assert_eq!(res["name"], "job:train");
+        assert_eq!(res["timeout_secs"], 6 * 60 * 60);
+        let listed = call(&coder, "job_status", serde_json::json!({})).await.unwrap();
+        assert!(listed["jobs"].as_array().unwrap().iter().any(|j| j["run_id"] == job_id.as_str()), "{listed}");
+        let quick = call(&coder, "check_run", serde_json::json!({"names": ["quick"]})).await.unwrap();
+        assert_eq!(quick["all_passed"], true, "checks must not queue behind a running job: {quick}");
+        wait_run_status(&state, &job_id, CheckStatus::Passed).await;
+        for _ in 0..250 {
+            if !delivered.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        {
+            let got = delivered.lock().unwrap();
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert!(got[0].content.starts_with(checks::JOB_FOLLOWUP_HEADER), "{}", got[0].content);
+            assert!(got[0].content.contains(&job_id));
+            assert_eq!(got[0].binding_id.as_deref(), Some("bind-1"));
+        }
+        let logs = call(&coder, "job_logs", serde_json::json!({"id": job_id})).await.unwrap();
+        let out = logs["output"].as_str().unwrap();
+        assert!(out.contains("job-done-xyz") && out.contains("/sub"), "{logs}");
+        assert!(state.store.take_job_followups().unwrap().is_empty(), "delivered jobs drop their restart record");
+        // Jobs never show up as configured checks or affect readiness.
+        let view = checks::worktree_checks_view(&state, "thread-main", &wt.path).await;
+        assert!(view.checks.iter().all(|c| !args0_core::checks::is_job_run_name(&c.spec.name)));
+
+        // 2. Bad input is rejected before any prompt.
+        assert!(call(&coder, "job_run", serde_json::json!({"cmd": "  "})).await.is_err());
+        assert!(call(&coder, "job_run", serde_json::json!({"cmd": "true", "cwd": "../x"})).await.is_err());
+        assert!(call(&coder, "job_run", serde_json::json!({"cmd": "true", "name": "bad name"})).await.is_err());
+
+        // 3. Non-auto-approving role: job_run returns at once with `awaiting_approval`; the
+        // prompt outlives the call. Rejection reports back; approval starts the job under the
+        // same id; job_cancel withdraws a pending prompt; the args0 timeout expires it.
+        let mut asker = coder.clone();
+        asker.auto_approve_permissions = None; // falls back to acp default (false)
+        let take_prompt = |st: AppState| async move {
+            for _ in 0..250 {
+                let entry = {
+                    let mut perms = st.pending_permissions.lock().unwrap();
+                    let key = perms.keys().next().cloned();
+                    key.and_then(|k| perms.remove(&k))
+                };
+                if let Some(entry) = entry {
+                    return entry;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("no permission request was raised");
+        };
+        let wait_followups = |n: usize| {
+            let delivered = Arc::clone(&delivered);
+            async move {
+                for _ in 0..250 {
+                    if delivered.lock().unwrap().len() >= n {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                panic!("expected {n} follow-ups, got {:?}", delivered.lock().unwrap());
+            }
+        };
+
+        // 3a. Reject.
+        let base = delivered.lock().unwrap().len();
+        let started = std::time::Instant::now();
+        let res = call(&asker, "job_run", serde_json::json!({"cmd": "sleep 30", "name": "nope"})).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(1000), "approval must not block the turn");
+        assert_eq!(res["status"], "awaiting_approval", "{res}");
+        let pending_id = res["job_id"].as_str().unwrap().to_string();
+        let st = call(&asker, "job_status", serde_json::json!({"id": pending_id})).await.unwrap();
+        assert_eq!(st["status"], "awaiting_approval", "{st}");
+        let entry = take_prompt(state.clone()).await;
+        assert_eq!(entry.view.tool_call["kind"], "execute");
+        assert!(entry.view.tool_call["title"].as_str().unwrap().contains("sleep 30"));
+        let _ = entry.tx.send(PermissionDecision::Selected { option_id: "reject_once".into() });
+        wait_followups(base + 1).await;
+        {
+            let got = delivered.lock().unwrap();
+            let last = got.last().unwrap();
+            assert!(last.content.starts_with(checks::JOB_FOLLOWUP_HEADER));
+            assert!(last.content.contains("not approved") && last.content.contains(&pending_id), "{}", last.content);
+        }
+        assert!(checks::get_run(&state, &pending_id).is_none(), "rejected jobs never run");
+
+        // 3b. Approve: the job starts under the announced id and can be cancelled.
+        let res = call(&asker, "job_run", serde_json::json!({"cmd": "sleep 30"})).await.unwrap();
+        let id = res["job_id"].as_str().unwrap().to_string();
+        let entry = take_prompt(state.clone()).await;
+        let _ = entry.tx.send(PermissionDecision::Selected { option_id: "allow_once".into() });
+        wait_run_status(&state, &id, CheckStatus::Running).await;
+        let c = call(&asker, "job_cancel", serde_json::json!({"id": id})).await.unwrap();
+        assert_eq!(c["cancelled"], true, "{c}");
+        wait_run_status(&state, &id, CheckStatus::Cancelled).await;
+        wait_followups(base + 2).await;
+        assert!(delivered.lock().unwrap().last().unwrap().content.contains(&id));
+
+        // 3c. job_cancel while awaiting approval withdraws the prompt; nothing is reported.
+        let res = call(&asker, "job_run", serde_json::json!({"cmd": "sleep 30"})).await.unwrap();
+        let id = res["job_id"].as_str().unwrap().to_string();
+        for _ in 0..250 {
+            if !state.pending_permissions.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let c = call(&asker, "job_cancel", serde_json::json!({"id": id})).await.unwrap();
+        assert_eq!(c["status"], "withdrawn", "{c}");
+        for _ in 0..250 {
+            if state.pending_permissions.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(state.pending_permissions.lock().unwrap().is_empty(), "withdrawn prompt is retracted");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(delivered.lock().unwrap().len(), base + 2, "withdrawn jobs send no follow-up");
+        assert!(call(&asker, "job_status", serde_json::json!({"id": id})).await.is_err());
+
+        // 3d. args0-side permission timeout expires the prompt and reports it.
+        state.config.write().unwrap().acp.permission_timeout_secs = 1;
+        let res = call(&asker, "job_run", serde_json::json!({"cmd": "sleep 30", "name": "slowpoke"})).await.unwrap();
+        let id = res["job_id"].as_str().unwrap().to_string();
+        wait_followups(base + 3).await;
+        assert!(delivered.lock().unwrap().last().unwrap().content.contains(&id));
+        assert!(state.pending_permissions.lock().unwrap().is_empty(), "timed-out prompt is retracted");
+        state.config.write().unwrap().acp.permission_timeout_secs = 0;
+        assert!(state.store.take_job_followups().unwrap().is_empty(), "no stale restart records");
+
+        // Unknown / non-job ids are refused.
+        assert!(call(&coder, "job_status", serde_json::json!({"id": "nope"})).await.is_err());
+        let quick_id = quick["results"][0]["run_id"].as_str().unwrap();
+        assert!(call(&coder, "job_cancel", serde_json::json!({"id": quick_id})).await.is_err());
+
+        // 4. Restart recovery: a job left running by a dead process is reported as lost.
+        let before = delivered.lock().unwrap().len();
+        let mut orphan = state.store.get_check_run(&job_id).unwrap().unwrap();
+        orphan.id = "orphan-job".into();
+        orphan.status = CheckStatus::Running;
+        orphan.finished_at = None;
+        state.store.upsert_check_run(&orphan).unwrap();
+        state
+            .store
+            .insert_job_followup(&args0_store::db::JobFollowupRow {
+                run_id: "orphan-job".into(),
+                conversation_id: "conv-j".into(),
+                role: coder.name.clone(),
+                binding_id: None,
+                created_at: 1,
+            })
+            .unwrap();
+        // ...and one that was still awaiting approval (no run row) is reported as never started.
+        state
+            .store
+            .insert_job_followup(&args0_store::db::JobFollowupRow {
+                run_id: "ghost-job".into(),
+                conversation_id: "conv-j".into(),
+                role: coder.name.clone(),
+                binding_id: None,
+                created_at: 2,
+            })
+            .unwrap();
+        assert_eq!(state.store.fail_interrupted_check_runs().unwrap(), 1);
+        checks::deliver_lost_job_followups(&state);
+        {
+            let got = delivered.lock().unwrap();
+            assert_eq!(got.len(), before + 2);
+            assert!(got.last().unwrap().content.contains("ghost-job") && got.last().unwrap().content.contains("never started"));
+            let got = &got[..before + 1];
+            let last = got.last().unwrap();
+            assert!(last.content.contains("orphan-job") && last.content.contains("server restarted"), "{}", last.content);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -7490,6 +7910,7 @@ for raw in sys.stdin:
             provenance: Default::default(),
             cancel_rx: rx,
             git_policy: args0_core::models::GitPolicy::ReviewGated,
+            binding_id: None,
         };
         let (_, body) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["hang"]}"#)).await;
         let user_hang = run_ids(&body)[0].clone();
@@ -7661,6 +8082,7 @@ for raw in sys.stdin:
             provenance: Default::default(),
             cancel_rx,
             git_policy: args0_core::models::GitPolicy::ReviewGated,
+            binding_id: None,
         };
         let ran = mcp::execute_hub_tool(
             &state,
@@ -10433,6 +10855,7 @@ for raw in sys.stdin:
             provenance: Default::default(),
             cancel_rx,
             git_policy: GitPolicy::ReviewGated,
+            binding_id: None,
         };
         let call = |r: &Role, t: &mcp::McpTurnContext, args: Value| {
             let (state, r, t) = (state.clone(), r.clone(), t.clone());

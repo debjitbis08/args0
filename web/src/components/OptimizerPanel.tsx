@@ -714,6 +714,7 @@ export default function OptimizerPanel(props: {
                             <th>Cache Hit %</th>
                             <th>In / Out</th>
                             <th>Cost-Eq</th>
+                            <th>Cold resumes</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -750,6 +751,13 @@ export default function OptimizerPanel(props: {
                                     {b.output_tokens.toLocaleString()}
                                   </td>
                                   <td>${b.cost_equivalent_usd.toFixed(4)}</td>
+                                  <td class="muted">
+                                    {(b.cold_resume_count ?? 0) > 0
+                                      ? `${b.cold_resume_count} · ~${Math.round(
+                                          (b.cold_resume_est_prefill_tokens ?? 0) / 1000
+                                        )}k prefill`
+                                      : "—"}
+                                  </td>
                                 </tr>
                               );
                             }}

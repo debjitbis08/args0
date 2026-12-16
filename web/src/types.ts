@@ -349,6 +349,14 @@ export interface Message {
   created_at: number;
 }
 
+/** A tool call that outlasted the provider prompt-cache lifetime. */
+export interface ColdResume {
+  tool_call_id: string;
+  title: string;
+  duration_ms: number;
+  est_prefill_tokens: number;
+}
+
 export interface ActiveRunView {
   run_id: string;
   conversation_id: string;
@@ -377,6 +385,11 @@ export interface ActiveRunView {
   family?: string | null;
   selection_reason?: string | null;
   routing_warnings?: string[];
+  cold_resumes?: ColdResume[];
+  /** Unix epoch ms of the most recent usage event in this turn. */
+  last_usage_at_ms?: number | null;
+  /** Provider prompt-cache lifetime in ms (0/absent = unknown). */
+  cache_ttl_ms?: number;
   started_at: number;
 }
 
@@ -1077,6 +1090,8 @@ export interface BindingTokenStats {
   saved_tokens_estimate: number;
   cost_equivalent_usd: number;
   saved_cost_equivalent_usd: number;
+  cold_resume_count?: number;
+  cold_resume_est_prefill_tokens?: number;
 }
 
 export interface TokenMetricsDashboard {

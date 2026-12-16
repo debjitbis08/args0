@@ -1,4 +1,5 @@
-import { createMemo, For, Show } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { PermissionBox } from "./PermissionBox";
 import type {
   ActiveRunView,
   DelegationProposalPatch,
@@ -12,6 +13,7 @@ import {
   extractQuestionBlocksFromText,
   stripProtocolBlocks,
 } from "../utils/markdown";
+import { formatToolCachePill } from "../utils/sessionWarmth";
 import DelegationCard from "./DelegationCard";
 import ToolCallList from "./ToolCallList";
 import MarkdownView from "./MarkdownView";
@@ -48,6 +50,15 @@ export default function RunCard(props: {
     reason?: string
   ) => void;
 }) {
+  const [nowMs, setNowMs] = createSignal(Date.now());
+  const tick = setInterval(() => setNowMs(Date.now()), 5000);
+  onCleanup(() => clearInterval(tick));
+
+  const toolInProgress = () =>
+    props.run.tool_calls.some((t) => !t.finished_at_ms);
+  const cachePill = () =>
+    toolInProgress() ? formatToolCachePill(props.run, nowMs()) : null;
+
   const formatJson = (val: unknown): string => {
     if (val === null || val === undefined) return "";
     if (typeof val === "string") return val;
@@ -131,6 +142,13 @@ export default function RunCard(props: {
           <Show when={props.run.cold_reviewer_enforced}>
             <span class="pill ok-pill">cold review</span>
           </Show>
+          <Show when={cachePill()}>
+            {(p) => (
+              <span class={`warmth-pill ${p().tone}`} title={p().title}>
+                {p().label}
+              </span>
+            )}
+          </Show>
           <Show when={props.run.usage}>
             {(u) => (
               <span class="pill muted">
@@ -161,44 +179,10 @@ export default function RunCard(props: {
 
       <For each={props.permissions}>
         {(perm) => (
-          <div class="perm-box">
-            <div class="perm-title">
-              Permission requested by @{perm.role}
-            </div>
-            <Show when={perm.tool_call}>
-              <pre class="tool-io">{formatJson(perm.tool_call)}</pre>
-            </Show>
-            <div class="perm-actions">
-              <For each={perm.options}>
-                {(opt) => (
-                  <button
-                    type="button"
-                    class={
-                      opt.kind.startsWith("allow") ? "primary" : "secondary"
-                    }
-                    onClick={() =>
-                      props.onRespondPermission(
-                        perm.request_id,
-                        opt.option_id,
-                        false
-                      )
-                    }
-                  >
-                    {opt.name}
-                  </button>
-                )}
-              </For>
-              <button
-                type="button"
-                class="danger-btn"
-                onClick={() =>
-                  props.onRespondPermission(perm.request_id, null, true)
-                }
-              >
-                Deny / Cancel
-              </button>
-            </div>
-          </div>
+          <PermissionBox
+            permission={perm}
+            onRespond={props.onRespondPermission}
+          />
         )}
       </For>
 

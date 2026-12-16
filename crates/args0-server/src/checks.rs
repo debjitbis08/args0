@@ -18,7 +18,7 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -83,7 +83,74 @@ pub struct CheckManager {
     /// `Queued` (after the start snapshot, immediately before the Running transition).
     #[cfg(test)]
     pub(crate) before_start_hook: Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>,
+    /// Pending result follow-ups for detached / `wait: false` MCP `check_run` calls, keyed
+    /// by watch id. Entries are removed when their watcher finishes, so this stays small.
+    followups: Mutex<HashMap<u64, FollowupWatch>>,
+    next_followup_id: AtomicU64,
+    /// `job_run` jobs waiting for user approval, keyed by job id (they have no run yet).
+    pub(crate) pending_approvals: Mutex<HashMap<String, PendingJobApproval>>,
+    /// Test-only sink that receives follow-ups instead of dispatching them to the thread.
+    #[cfg(test)]
+    pub(crate) followup_hook: Mutex<Option<Box<dyn Fn(&CheckFollowup) + Send + Sync>>>,
 }
+
+/// Run ids a follow-up watcher still has to report to `(conversation_id, role)`. A waiting
+/// `check_run` from the same role that returns terminal results removes them from `pending`.
+struct FollowupWatch {
+    conversation_id: String,
+    role: String,
+    pending: HashSet<String>,
+}
+
+/// A `job_run` job whose approval prompt is still open. The calling turn has already
+/// returned; approval starts the job, rejection reports back via a follow-up.
+pub struct PendingJobApproval {
+    pub job_id: String,
+    pub worktree: String,
+    pub name: String,
+    pub cmd: String,
+    pub requested_at: i64,
+    /// `job_cancel` withdraws the approval prompt through this.
+    pub withdraw_tx: watch::Sender<bool>,
+}
+
+impl PendingJobApproval {
+    pub fn view(&self) -> serde_json::Value {
+        json!({
+            "run_id": self.job_id,
+            "name": self.name,
+            "cmd": self.cmd,
+            "status": "awaiting_approval",
+            "created_at": self.requested_at,
+        })
+    }
+}
+
+/// Where a check-result follow-up is delivered once its runs finish.
+#[derive(Clone)]
+pub struct FollowupTarget {
+    pub conversation_id: String,
+    pub role: String,
+    pub binding_id: Option<String>,
+    pub worktree_path: PathBuf,
+    /// The originating turn's cancel signal; a cancelled turn gets no follow-up.
+    pub cancel_rx: watch::Receiver<bool>,
+    pub distill_failures: bool,
+}
+
+/// A follow-up message carrying finished check results back to the role that started them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckFollowup {
+    pub conversation_id: String,
+    pub role: String,
+    pub binding_id: Option<String>,
+    pub content: String,
+}
+
+/// Header line identifying a check-result follow-up message.
+pub const CHECK_FOLLOWUP_HEADER: &str = "[args0 check result]";
+/// Header line identifying a job-result follow-up message.
+pub const JOB_FOLLOWUP_HEADER: &str = "[args0 job result]";
 
 /// A run returned from `enqueue_checks`; `created` is false when an already
 /// queued/running run for the same worktree, check name, and definition fingerprint
@@ -369,6 +436,83 @@ pub fn enqueue_checks(
     }
 
     Ok(result)
+}
+
+/// Registers and immediately starts an ad-hoc `job_run` job. Unlike configured checks,
+/// jobs never reuse an existing run and never wait in the worktree's FIFO check queue: a
+/// multi-hour job must not block (or be blocked by) the worktree's checks.
+pub fn enqueue_job(
+    state: &AppState,
+    worktree: &str,
+    worktree_path: PathBuf,
+    spec: CheckSpec,
+    triggered_by: &str,
+    job_id: Option<String>,
+) -> Result<CheckRun> {
+    debug_assert!(spec.job, "enqueue_job requires a job spec");
+    let worktree = worktree.trim();
+    if worktree.is_empty() {
+        bail!("worktree cannot be empty");
+    }
+    // Validates the cwd shape up front so a bad request fails the tool call, not the run.
+    spec.safe_cwd()?;
+    let worktree_env = state.config_snapshot().worktree.env;
+    let run = {
+        let mut active = state.checks.active.lock().unwrap();
+        if state.checks.closing.lock().unwrap().contains_key(worktree) {
+            bail!("worktree `{worktree}` is being removed; jobs cannot be started");
+        }
+        if !worktree_checkout_exists(&worktree_path) {
+            bail!("worktree `{worktree}` no longer exists; jobs cannot be started");
+        }
+        let run = CheckRun {
+            id: job_id.unwrap_or_else(|| Uuid::new_v4().simple().to_string()),
+            worktree: worktree.to_string(),
+            name: spec.name.clone(),
+            cmd: spec.cmd.clone(),
+            required: false,
+            tree_sha: None,
+            status: CheckStatus::Queued,
+            exit_code: None,
+            created_at: state.checks.next_created_at(),
+            started_at: None,
+            finished_at: None,
+            duration_ms: None,
+            output: String::new(),
+            output_truncated: false,
+            triggered_by: triggered_by.to_string(),
+            spec_fingerprint: Some(check_fingerprint(&spec, &worktree_env)),
+            error: None,
+        };
+        let (cancel_tx, _) = watch::channel(false);
+        let (done_tx, done_rx) = watch::channel(None);
+        state
+            .checks
+            .done_senders
+            .lock()
+            .unwrap()
+            .insert(run.id.clone(), done_tx);
+        active.insert(
+            run.id.clone(),
+            ActiveCheck {
+                run: run.clone(),
+                log: Arc::new(Mutex::new(BoundedLog::default())),
+                cancel_tx,
+                done_rx,
+            },
+        );
+        run
+    };
+    // Persist + broadcast `Queued` before the executor can move the run to `Running`.
+    persist(state, &run);
+    broadcast_run(state, &run);
+    let st = state.clone();
+    let wt = worktree.to_string();
+    let run_id = run.id.clone();
+    tokio::spawn(async move {
+        execute_check(&st, &wt, &worktree_path, &spec, &worktree_env, &run_id).await;
+    });
+    Ok(run)
 }
 
 struct WorktreeWorkerGuard {
@@ -668,7 +812,12 @@ async fn execute_check(
         }
     }
 
-    let start_tree = state.worktrees.snapshot_tree(worktree_path).await.ok();
+    // Jobs don't attest to a tree (they routinely write outputs), so skip both snapshots.
+    let start_tree = if spec.job {
+        None
+    } else {
+        state.worktrees.snapshot_tree(worktree_path).await.ok()
+    };
     #[cfg(test)]
     if let Some(hook) = state.checks.before_start_hook.lock().unwrap().as_ref() {
         hook(run_id);
@@ -712,7 +861,7 @@ async fn execute_check(
         Ok(c) => c,
         Err(err) => {
             run.status = CheckStatus::Error;
-            run.error = Some(format!("failed to spawn check: {err}"));
+            run.error = Some(format!("failed to spawn command: {err}"));
             return finalize(state, run, &log);
         }
     };
@@ -897,6 +1046,157 @@ pub fn cancel_owned_on_turn_cancel(
             }
         }
     });
+}
+
+/// Records that `role` in `conversation_id` gets the results for `run_ids` from a waiting
+/// `check_run` (which either returns them or registers its own watcher on detach), so
+/// earlier pending follow-ups don't deliver them a second time.
+pub fn mark_results_delivered(state: &AppState, conversation_id: &str, role: &str, run_ids: &[String]) {
+    let mut followups = state.checks.followups.lock().unwrap();
+    for watch in followups.values_mut() {
+        if watch.conversation_id == conversation_id && watch.role.eq_ignore_ascii_case(role) {
+            for id in run_ids {
+                watch.pending.remove(id);
+            }
+        }
+    }
+}
+
+/// Formats finished runs as a follow-up message body.
+pub fn format_check_followup(results: &[CheckRun], distill_failures: bool) -> String {
+    let all_passed = results.iter().all(|r| r.status == CheckStatus::Passed);
+    let header = if results.iter().all(|r| args0_core::checks::is_job_run_name(&r.name)) {
+        JOB_FOLLOWUP_HEADER
+    } else {
+        CHECK_FOLLOWUP_HEADER
+    };
+    let mut out = format!("{header}\nall_passed: {all_passed}\n");
+    for run in results {
+        out.push_str(&crate::mcp::compact_check_run(run, distill_failures).to_string());
+        out.push('\n');
+    }
+    out
+}
+
+/// Watches `run_ids` (which keep running after the MCP call returned) and, once all are
+/// terminal, queues their results as a new message to the originating role and binding.
+/// Nothing is delivered if the originating turn was cancelled, the worktree is gone, or the
+/// role already received every result from a later waiting `check_run`. Registration is
+/// synchronous so a `mark_results_delivered` issued right after this call is never missed.
+pub fn watch_for_followup(state: &AppState, target: FollowupTarget, run_ids: Vec<String>) {
+    if run_ids.is_empty() {
+        return;
+    }
+    let watch_id = state.checks.next_followup_id.fetch_add(1, Ordering::Relaxed);
+    state.checks.followups.lock().unwrap().insert(
+        watch_id,
+        FollowupWatch {
+            conversation_id: target.conversation_id.clone(),
+            role: target.role.clone(),
+            pending: run_ids.iter().cloned().collect(),
+        },
+    );
+    let st = state.clone();
+    tokio::spawn(async move {
+        let mut cancel_rx = target.cancel_rx.clone();
+        let all_done = async {
+            let mut results = Vec::with_capacity(run_ids.len());
+            for id in &run_ids {
+                if let Some(run) = await_run(&st, id).await {
+                    results.push(run);
+                }
+            }
+            results
+        };
+        let results = tokio::select! {
+            results = all_done => Some(results),
+            _ = wait_for_cancel(&mut cancel_rx) => None,
+        };
+        let watch = st.checks.followups.lock().unwrap().remove(&watch_id);
+        // Persisted restart targets exist only for jobs; this is a no-op for checks.
+        let _ = st.store.delete_job_followups(&run_ids);
+        let Some(results) = results else { return };
+        let undelivered = watch.is_some_and(|w| !w.pending.is_empty());
+        if !undelivered
+            || *cancel_rx.borrow()
+            || results.is_empty()
+            || !worktree_checkout_exists(&target.worktree_path)
+        {
+            return;
+        }
+        deliver_followup(
+            &st,
+            CheckFollowup {
+                content: format_check_followup(&results, target.distill_failures),
+                conversation_id: target.conversation_id,
+                role: target.role,
+                binding_id: target.binding_id,
+            },
+        );
+    });
+}
+
+/// Hub startup: reports jobs that were still running when the previous process died.
+/// Must run after `fail_interrupted_check_runs`, so each run row already reads `error`.
+pub fn deliver_lost_job_followups(state: &AppState) {
+    let rows = match state.store.take_job_followups() {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed loading interrupted job follow-ups");
+            return;
+        }
+    };
+    let distill = state.config_snapshot().optimizer.session.distill_check_failures;
+    for row in rows {
+        let Ok(Some(run)) = state.store.get_check_run(&row.run_id) else {
+            // No run row: the job was still waiting for approval when args0 stopped.
+            deliver_followup(
+                state,
+                CheckFollowup {
+                    conversation_id: row.conversation_id,
+                    role: row.role,
+                    binding_id: row.binding_id,
+                    content: format!(
+                        "{JOB_FOLLOWUP_HEADER}\njob `{}` was never started: its approval request was lost when the args0 server restarted; call job_run again if still needed\n",
+                        row.run_id
+                    ),
+                },
+            );
+            continue;
+        };
+        let mut content = format_check_followup(std::slice::from_ref(&run), distill);
+        content.push_str(
+            "note: this job was lost because the args0 server restarted while it ran; re-run it if still needed\n",
+        );
+        deliver_followup(
+            state,
+            CheckFollowup {
+                conversation_id: row.conversation_id,
+                role: row.role,
+                binding_id: row.binding_id,
+                content,
+            },
+        );
+    }
+}
+
+pub(crate) fn deliver_followup(state: &AppState, followup: CheckFollowup) {
+    #[cfg(test)]
+    if let Some(hook) = state.checks.followup_hook.lock().unwrap().as_ref() {
+        hook(&followup);
+        return;
+    }
+    crate::dispatch::submit_user_dispatch_with_route(
+        state.clone(),
+        followup.conversation_id,
+        followup.content,
+        Some(vec![followup.role]),
+        None,
+        None,
+        None,
+        followup.binding_id,
+        true,
+    );
 }
 
 /// Keeps a worktree closed to new check runs until dropped. Callers must hold it until the
