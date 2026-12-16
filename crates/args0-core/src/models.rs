@@ -393,6 +393,25 @@ pub fn infer_model_family(provider: &AcpProvider, model: Option<&str>) -> String
         if lower.contains("llama") {
             return "llama".to_string();
         }
+        if lower.contains("nemotron") {
+            return "nvidia".to_string();
+        }
+        if lower.contains("mistral")
+            || lower.contains("devstral")
+            || lower.contains("codestral")
+            || lower.contains("mixtral")
+        {
+            return "mistral".to_string();
+        }
+        if lower.contains("kimi") || lower.contains("moonshot") {
+            return "moonshot".to_string();
+        }
+        if lower.contains("glm") {
+            return "glm".to_string();
+        }
+        if lower.contains("minimax") {
+            return "minimax".to_string();
+        }
     }
     match provider {
         AcpProvider::ClaudeCode => "claude".to_string(),
@@ -827,6 +846,41 @@ mod tests {
         assert_eq!(
             infer_model_family(&AcpProvider::Agy, Some("llama-4-maverick")),
             "llama"
+        );
+        let opencode = AcpProvider::Custom("opencode".into());
+        assert_eq!(
+            infer_model_family(&opencode, Some("nvidia/nemotron-3.5-super-vl")),
+            "nvidia"
+        );
+        assert_eq!(
+            infer_model_family(&opencode, Some("nvidia/devstral-2")),
+            "mistral"
+        );
+        assert_eq!(
+            infer_model_family(&opencode, Some("mistralai/codestral-22b")),
+            "mistral"
+        );
+        assert_eq!(
+            infer_model_family(&opencode, Some("moonshotai/kimi-k2-instruct")),
+            "moonshot"
+        );
+        assert_eq!(infer_model_family(&opencode, Some("z-ai/glm-4.7")), "glm");
+        assert_eq!(
+            infer_model_family(&opencode, Some("minimaxai/minimax-m2")),
+            "minimax"
+        );
+        assert_eq!(
+            infer_model_family(&opencode, Some("nvidia/llama-3.3-70b-instruct")),
+            "llama"
+        );
+        // Llama-based Nemotron fine-tunes resolve to their base family.
+        assert_eq!(
+            infer_model_family(&opencode, Some("nvidia/llama-3.1-nemotron-70b-instruct")),
+            "llama"
+        );
+        assert_eq!(
+            infer_model_family(&opencode, Some("mistralai/mixtral-8x22b")),
+            "mistral"
         );
         assert_eq!(infer_model_family(&AcpProvider::ClaudeCode, None), "claude");
         assert_eq!(infer_model_family(&AcpProvider::Codex, None), "openai");

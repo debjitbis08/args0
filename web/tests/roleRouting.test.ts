@@ -6,6 +6,7 @@ import {
   formatBindingBadge,
   formatQuotaPoolOption,
   formatRoutingTooltip,
+  inferBindingFamily,
   parseComposerRouteValue,
   resetBindingForProviderChange,
   seedModelPoolFromRole,
@@ -269,6 +270,39 @@ describe("roleRouting helpers", () => {
     assert.deepEqual(
       summarizeBindingQuota(mk("o3", "agy", "o3-mini"), agyQuota),
       { label: "exhausted", severity: "danger" }
+    );
+  });
+
+  it("infers binding families for multi-provider models and respects explicit overrides", () => {
+    assert.equal(
+      inferBindingFamily("opencode", "nvidia/nemotron-3.5-super-vl"),
+      "nvidia"
+    );
+    assert.equal(inferBindingFamily("opencode", "nvidia/devstral-2"), "mistral");
+    assert.equal(
+      inferBindingFamily("opencode", "mistralai/codestral-22b"),
+      "mistral"
+    );
+    assert.equal(
+      inferBindingFamily("opencode", "mistralai/mixtral-8x22b"),
+      "mistral"
+    );
+    assert.equal(
+      inferBindingFamily("opencode", "moonshotai/kimi-k2-instruct"),
+      "moonshot"
+    );
+    assert.equal(inferBindingFamily("opencode", "z-ai/glm-4.7"), "glm");
+    assert.equal(
+      inferBindingFamily("opencode", "minimaxai/minimax-m2"),
+      "minimax"
+    );
+    assert.equal(
+      inferBindingFamily("opencode", "nvidia/llama-3.3-70b-instruct"),
+      "llama"
+    );
+    assert.equal(
+      inferBindingFamily("opencode", "nvidia/nemotron-3.5-super-vl", "CustomFam"),
+      "customfam"
     );
   });
 });

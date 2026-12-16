@@ -98,6 +98,7 @@ fn default_dev_ignore_paths() -> Vec<String> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorktreeHydrationConfig {
     /// Environment variables injected into ACP runs inside worktrees (`${REPO_ROOT}`, `${DATA_DIR}`, `${WORKTREE_PATH}`, `${WORKTREE_SLUG}`).
+    /// Remaining `${VAR}` references (here and in `[acp.*].env`) expand from the spawning host's environment.
     #[serde(default)]
     pub env: HashMap<String, String>,
     /// Gitignored paths symlinked from main repo into created/scratch worktrees (e.g. `web/node_modules`, `.venv`).

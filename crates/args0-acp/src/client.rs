@@ -726,12 +726,67 @@ pub enum AcpEvent {
     },
 }
 
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn expand_env_value_with<F: Fn(&str) -> Option<String>>(val: &str, lookup: &F) -> String {
+    let mut out = String::with_capacity(val.len());
+    let mut rest = val;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after_prefix = &rest[start + 2..];
+        if let Some(close) = after_prefix.find('}') {
+            let name = &after_prefix[..close];
+            if is_valid_env_var_name(name) {
+                if let Some(resolved) = lookup(name) {
+                    out.push_str(&resolved);
+                } else {
+                    out.push_str(&rest[start..start + 2 + close + 1]);
+                }
+                rest = &after_prefix[close + 1..];
+                continue;
+            }
+        }
+        out.push_str("${");
+        rest = after_prefix;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn expand_acp_env_with<F: Fn(&str) -> Option<String>>(
+    env_map: &HashMap<String, String>,
+    lookup: F,
+) -> HashMap<String, String> {
+    env_map
+        .iter()
+        .map(|(k, v)| (k.clone(), expand_env_value_with(v, &lookup)))
+        .collect()
+}
+
+/// Expand `${VAR}` references in an ACP command's environment map from the host environment.
+/// Performs a single non-recursive pass and preserves missing or invalid placeholders verbatim.
+///
+/// Variables resolve against the environment of the process that spawns the agent: the
+/// args0 server for local runs, or the runner daemon for remote runs (set keys there).
+/// Values merged in from `[worktree].env` are also expanded (after worktree placeholders).
+/// There is no escape syntax; a literal `${NAME}` is only preserved when `NAME` is unset.
+pub fn expand_acp_env(env_map: &HashMap<String, String>) -> HashMap<String, String> {
+    expand_acp_env_with(env_map, |k| std::env::var(k).ok())
+}
+
 impl AcpSession {
     pub async fn spawn(spec: &AcpCommandSpec, cwd: &Path) -> Result<Self> {
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
             .current_dir(cwd)
-            .envs(&spec.env)
+            .envs(expand_acp_env(&spec.env))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -2008,7 +2063,7 @@ pub async fn probe_agy_cli_usage(
     let mut cmd = Command::new(&spec.program);
     cmd.args(&args)
         .current_dir(cwd)
-        .envs(&spec.env)
+        .envs(expand_acp_env(&spec.env))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -4164,5 +4219,40 @@ for raw in sys.stdin:
         assert!(unsup_q.pools.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_acp_env_substitutes_single_pass_and_preserves_invalid_or_missing() {
+        let mut input = HashMap::new();
+        input.insert("EXACT".into(), "${NVIDIA_API_KEY}".into());
+        input.insert("HEADER".into(), "Bearer ${TOKEN}".into());
+        input.insert("MULTI".into(), "${HOST}:${PORT}/v1".into());
+        input.insert("MISSING".into(), "${DOES_NOT_EXIST}".into());
+        input.insert("EMPTY_BRACES".into(), "${}".into());
+        input.insert("INVALID_NAME".into(), "${1BAD}".into());
+        input.insert("UNCLOSED".into(), "prefix-${OPEN".into());
+        input.insert("NON_RECURSIVE".into(), "${INDIRECT}".into());
+        input.insert("PLAIN".into(), "literal-value".into());
+        input.insert("UTF8".into(), "ключ=${TOKEN}→é".into());
+
+        let expanded = expand_acp_env_with(&input, |key| match key {
+            "NVIDIA_API_KEY" => Some("nvapi-secret".into()),
+            "TOKEN" => Some("tok-123".into()),
+            "HOST" => Some("127.0.0.1".into()),
+            "PORT" => Some("8080".into()),
+            "INDIRECT" => Some("${NVIDIA_API_KEY}".into()),
+            _ => None,
+        });
+
+        assert_eq!(expanded["EXACT"], "nvapi-secret");
+        assert_eq!(expanded["HEADER"], "Bearer tok-123");
+        assert_eq!(expanded["MULTI"], "127.0.0.1:8080/v1");
+        assert_eq!(expanded["MISSING"], "${DOES_NOT_EXIST}");
+        assert_eq!(expanded["EMPTY_BRACES"], "${}");
+        assert_eq!(expanded["INVALID_NAME"], "${1BAD}");
+        assert_eq!(expanded["UNCLOSED"], "prefix-${OPEN");
+        assert_eq!(expanded["NON_RECURSIVE"], "${NVIDIA_API_KEY}");
+        assert_eq!(expanded["PLAIN"], "literal-value");
+        assert_eq!(expanded["UTF8"], "ключ=tok-123→é");
     }
 }

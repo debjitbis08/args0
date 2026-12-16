@@ -182,7 +182,7 @@ function slugifyPoolLabel(s: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-function inferBindingFamily(
+export function inferBindingFamily(
   providerKey: string,
   model?: string | null,
   explicitFamily?: string | null
@@ -221,6 +221,18 @@ function inferBindingFamily(
     if (m.includes("deepseek")) return "deepseek";
     if (m.includes("qwen")) return "qwen";
     if (m.includes("llama")) return "llama";
+    if (m.includes("nemotron")) return "nvidia";
+    if (
+      m.includes("mistral") ||
+      m.includes("devstral") ||
+      m.includes("codestral") ||
+      m.includes("mixtral")
+    ) {
+      return "mistral";
+    }
+    if (m.includes("kimi") || m.includes("moonshot")) return "moonshot";
+    if (m.includes("glm")) return "glm";
+    if (m.includes("minimax")) return "minimax";
   }
   const prov = providerKey.toLowerCase();
   if (prov === "claude-code") return "claude";
