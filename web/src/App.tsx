@@ -101,6 +101,12 @@ import {
   ColdResume,
 } from "./types";
 import { formatColdResumeBadge, formatWarmthPill } from "./utils/sessionWarmth";
+import { unansweredTurnEndQuestions } from "./utils/questionState";
+import {
+  COMPOSER_MIN_HEIGHT_PX,
+  computeComposerLayout,
+  computeComposerMaxHeight,
+} from "./utils/composerHeight";
 
 type WorkspaceTab =
   | "stream"
@@ -359,6 +365,10 @@ export default function App() {
   const BOTTOM_THRESHOLD_PX = 48;
   let ws: WebSocket | undefined;
   let streamEl: HTMLElement | undefined;
+  let composerTextareaEl: HTMLTextAreaElement | undefined;
+  const [composerEl, setComposerEl] = createSignal<
+    HTMLTextAreaElement | undefined
+  >(undefined);
   let workspaceEl: HTMLDivElement | undefined;
   let stopInspectorResize: (() => void) | null = null;
   let lastStreamScrollTop = 0;
@@ -1468,6 +1478,62 @@ export default function App() {
     }
   });
 
+  const syncComposerHeight = (el = composerTextareaEl) => {
+    if (!el || el.clientWidth === 0) return;
+    const maxPx = computeComposerMaxHeight(
+      typeof window !== "undefined" ? window.innerHeight : 0
+    );
+    el.style.height = "0px";
+    const { heightPx, overflowY } = computeComposerLayout(
+      el.scrollHeight,
+      COMPOSER_MIN_HEIGHT_PX,
+      maxPx
+    );
+    el.style.height = `${heightPx}px`;
+    el.style.overflowY = overflowY;
+  };
+
+  const focusComposer = () => {
+    queueMicrotask(() => {
+      const el = composerTextareaEl;
+      if (!el) return;
+      el.focus();
+      const end = el.value.length;
+      el.setSelectionRange(end, end);
+      syncComposerHeight(el);
+    });
+  };
+
+  createEffect(() => {
+    draft();
+    const el = composerEl();
+    if (tab() !== "stream" || !el) return;
+    queueMicrotask(() => syncComposerHeight(el));
+  });
+
+  createEffect(() => {
+    const el = composerEl();
+    if (tab() !== "stream" || !el) return;
+    let lastWidth = el.clientWidth;
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        const w = el.clientWidth;
+        if (Math.abs(w - lastWidth) > 0.5) {
+          lastWidth = w;
+          syncComposerHeight(el);
+        }
+      });
+      ro.observe(el);
+    }
+    const onResize = () => syncComposerHeight(el);
+    window.addEventListener("resize", onResize);
+    onCleanup(() => {
+      ro?.disconnect();
+      window.removeEventListener("resize", onResize);
+    });
+  });
+
   createEffect(() => {
     if (tab() === "review") {
       void refreshReviewData(true);
@@ -1708,14 +1774,20 @@ export default function App() {
     otherText: string | null,
     cancel: boolean
   ) => {
-    sendWs({
-      type: "respond_question",
-      request_id: requestId,
-      selected_ids: selectedIds,
-      selected_labels: selectedLabels,
-      other_text: otherText,
-      cancel,
-    });
+    if (
+      sendWs({
+        type: "respond_question",
+        request_id: requestId,
+        selected_ids: selectedIds,
+        selected_labels: selectedLabels,
+        other_text: otherText,
+        cancel,
+      })
+    ) {
+      setPendingQuestions((prev) =>
+        prev.filter((q) => q.request_id !== requestId)
+      );
+    }
   };
 
   const respondDelegation = (
@@ -1761,6 +1833,13 @@ export default function App() {
         const err = await res.text();
         showNotice(err || `Failed to submit answer (${res.status})`);
         return;
+      }
+      const data = await res.json().catch(() => null);
+      if (data?.message) {
+        const updatedMsg: Message = data.message;
+        setMessages((prev) =>
+          prev.map((x) => (x.id === updatedMsg.id ? updatedMsg : x))
+        );
       }
       setTurnEndAnswers((prev) => ({
         ...prev,
@@ -1917,15 +1996,20 @@ export default function App() {
     if (cur.includes(token)) return;
     const prefix = cur.length > 0 && !/\s$/.test(cur) ? " " : "";
     setDraft(`${cur}${prefix}${token} `);
+    focusComposer();
   };
 
   const insertRoleMention = (roleName: string) => {
     const cleanRole = roleName.trim().replace(/^@+/, "");
     if (!cleanRole) return;
+    const apply = (next: string) => {
+      setDraft(next);
+      focusComposer();
+    };
     const mention = `@${cleanRole}`;
     const trimmedStart = draft().trimStart();
     if (!trimmedStart) {
-      setDraft(`${mention} `);
+      apply(`${mention} `);
       return;
     }
 
@@ -1939,7 +2023,7 @@ export default function App() {
       /^(?:["'`]?@[A-Za-z0-9_-]+["'`]?(?:(?:,\s*|\s+(?:and|&)\s+|\s+)(?=["'`]?@[A-Za-z0-9_-]+["'`]?))*)(?::)?/
     );
     if (!prefixMatch || !prefixMatch[0]) {
-      setDraft(`${mention} ${trimmedStart}`);
+      apply(`${mention} ${trimmedStart}`);
       return;
     }
 
@@ -1956,12 +2040,12 @@ export default function App() {
     const afterPrefix = firstLine.slice(rawPrefix.length);
     const updatedPrefix = `${prefixBody} ${mention}${hasTrailingColon ? ":" : ""}`;
     if (!afterPrefix && !restOfDraft) {
-      setDraft(`${updatedPrefix} `);
+      apply(`${updatedPrefix} `);
       return;
     }
     const spacer =
       afterPrefix.length > 0 && !/^[\s,.:;!?]/.test(afterPrefix) ? " " : "";
-    setDraft(`${updatedPrefix}${spacer}${afterPrefix}${restOfDraft}`);
+    apply(`${updatedPrefix}${spacer}${afterPrefix}${restOfDraft}`);
   };
 
   const inspectMessageDiff = (messageId: number) => {
@@ -3033,6 +3117,13 @@ export default function App() {
 
                     const resolved = resolveMessageDisplay(m);
                     const displayContent = resolved.content;
+                    const pendingTurnEndQuestions = () =>
+                      unansweredTurnEndQuestions(
+                        m.id,
+                        resolved.questions,
+                        m.meta?.qa_interactions,
+                        turnEndAnswers()
+                      );
 
                     return (
                       <article
@@ -3293,29 +3384,17 @@ export default function App() {
                           </div>
                         </Show>
 
-                        <Show when={resolved.questions.length > 0}>
+                        <Show when={pendingTurnEndQuestions().length > 0}>
                           <div class="turn-end-questions">
-                            <For each={resolved.questions}>
+                            <For each={pendingTurnEndQuestions()}>
                               {(q) => {
                                 const qKey = `${m.id}:${q.id}`;
-                                const qaList = () =>
-                                  Array.isArray(m.meta?.qa_interactions)
-                                    ? (m.meta
-                                        ?.qa_interactions as QaInteractionRecord[])
-                                    : [];
-                                const answeredRec = () =>
-                                  qaList().find(
-                                    (qa) => qa.prompt.id === q.id
-                                  ) ??
-                                  turnEndAnswers()[qKey] ??
-                                  null;
                                 return (
                                   <QuestionCard
                                     mode="turn-end"
                                     prompt={q}
                                     role={m.role ?? null}
                                     source="turn_end"
-                                    answered={answeredRec()}
                                     disabled={answeringQuestionKey() === qKey}
                                     onSubmit={(
                                       selectedIds,
@@ -3330,11 +3409,12 @@ export default function App() {
                                         otherText
                                       )
                                     }
-                                    onEditInComposer={(prefill) =>
+                                    onEditInComposer={(prefill) => {
                                       setDraft((cur) =>
                                         cur.trim() ? `${cur}\n${prefill}` : prefill
-                                      )
-                                    }
+                                      );
+                                      focusComposer();
+                                    }}
                                   />
                                 );
                               }}
@@ -3673,41 +3753,59 @@ export default function App() {
                   </Show>
                 </div>
               </div>
-              <textarea
-                rows={2}
-                placeholder={
-                  profile() === "dev"
-                    ? `@${defaultRole()} implement or fix... (Ctrl/Cmd+Enter to dispatch)`
-                    : `@${defaultRole()} verify #1... (Ctrl/Cmd+Enter to dispatch)`
-                }
-                value={draft()}
-                onInput={(e) => setDraft(e.currentTarget.value)}
-                onKeyDown={(e) => {
-                  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                    e.preventDefault();
-                    sendEvent("dispatch");
+              <div class="composer-input-box">
+                <textarea
+                  ref={(el) => {
+                    composerTextareaEl = el;
+                    setComposerEl(el);
+                  }}
+                  class="composer-textarea"
+                  rows={1}
+                  placeholder={
+                    profile() === "dev"
+                      ? `@${defaultRole()} implement or fix...`
+                      : `@${defaultRole()} verify #1...`
                   }
-                }}
-              />
-              <div class="composer-actions">
-                <button
-                  type="button"
-                  class="secondary"
-                  onClick={() => sendEvent("post_note")}
-                >
-                  Note
-                </button>
-                <button
-                  type="submit"
-                  class="primary"
-                  title={
-                    activeThreadBusy()
-                      ? "This thread is busy: the message is queued. If it is for the running role it is handed to the agent at its next args0 tool call; otherwise it runs when the current turn finishes."
-                      : undefined
-                  }
-                >
-                  {activeThreadBusy() ? "Queue" : "Dispatch"}
-                </button>
+                  value={draft()}
+                  onInput={(e) => {
+                    setDraft(e.currentTarget.value);
+                    syncComposerHeight(e.currentTarget);
+                  }}
+                  onKeyDown={(e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      sendEvent("dispatch");
+                    }
+                  }}
+                />
+                <div class="composer-footer">
+                  <span class="composer-hint">
+                    <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Enter</kbd> to{" "}
+                    {activeThreadBusy() ? "queue" : "dispatch"}
+                  </span>
+                  <div class="composer-actions">
+                    <button
+                      type="button"
+                      class="secondary"
+                      disabled={!draft().trim()}
+                      onClick={() => sendEvent("post_note")}
+                    >
+                      Note
+                    </button>
+                    <button
+                      type="submit"
+                      class="primary"
+                      disabled={!draft().trim()}
+                      title={
+                        activeThreadBusy()
+                          ? "This thread is busy: the message is queued. If it is for the running role it is handed to the agent at its next args0 tool call; otherwise it runs when the current turn finishes."
+                          : undefined
+                      }
+                    >
+                      {activeThreadBusy() ? "Queue" : "Dispatch"}
+                    </button>
+                  </div>
+                </div>
               </div>
             </form>
           </Show>

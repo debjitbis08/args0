@@ -157,6 +157,33 @@ function textOfBlock(block: unknown): string | null {
   return null;
 }
 
+const EXIT_CODE_KEYS = ["exit_code", "exitCode", "ExitCode"];
+
+/** Extracts a command exit code from structured tool output when present. */
+export function toolExitCode(output: unknown): number | null {
+  return pickNum(output, EXIT_CODE_KEYS);
+}
+
+/**
+ * Returns the UI status for a tool call, treating `"completed"` calls with a non-zero
+ * exit code or `isError` output flag as `"failed"`.
+ */
+export function effectiveToolStatus(
+  tc: Pick<ToolCallLike, "output"> & { status: string }
+): string {
+  const norm = tc.status.trim().toLowerCase();
+  if (norm === "completed") {
+    const code = toolExitCode(tc.output);
+    if (code !== null && code !== 0) {
+      return "failed";
+    }
+    if (isObj(tc.output) && (tc.output.isError === true || tc.output.is_error === true)) {
+      return "failed";
+    }
+  }
+  return tc.status;
+}
+
 /** Normalizes a tool's output into text + exit code + diffs, falling back to JSON. */
 export function toolOutputView(output: unknown): ToolOutputView {
   const view: ToolOutputView = { text: null, exitCode: null, diffs: [], json: undefined };
@@ -184,14 +211,14 @@ export function toolOutputView(output: unknown): ToolOutputView {
   }
   if (!isObj(output)) return { ...view, json: output };
   if (Object.keys(output).length === 0) return view;
-  view.exitCode = pickNum(output, ["exit_code", "exitCode", "ExitCode"]);
+  view.exitCode = toolExitCode(output);
   const direct = pickStr(output, ["output", "stdout", "result", "text", "content"]);
   const stderr = pickStr(output, ["stderr"]);
   if (direct !== null || stderr !== null) {
     view.text = [direct, stderr ? `[stderr]\n${stderr}` : null].filter(Boolean).join("\n");
     return view;
   }
-  const rest = Object.keys(output).filter((k) => !["exit_code", "exitCode", "ExitCode"].includes(k));
+  const rest = Object.keys(output).filter((k) => !EXIT_CODE_KEYS.includes(k));
   if (rest.length > 0) view.json = output;
   return view;
 }

@@ -17,6 +17,8 @@ import {
 } from "../utils/duration";
 import {
   displayPath,
+  effectiveToolStatus,
+  toolExitCode,
   toolInputView,
   toolOutputView,
   toolPreview,
@@ -249,6 +251,15 @@ function ToolCallItem(props: { tc: ToolCallState; now: () => number }) {
   // Details render lazily so large inputs/outputs cost no DOM until expanded.
   const [open, setOpen] = createSignal(false);
   const preview = createMemo(() => toolPreview(props.tc));
+  const displayStatus = createMemo(() => effectiveToolStatus(props.tc));
+  const exitCode = createMemo(() => toolExitCode(props.tc.output));
+  const statusTitle = () => {
+    const s = displayStatus();
+    const code = exitCode();
+    return s === "failed" && code !== null && code !== 0
+      ? `failed (exit ${code})`
+      : s;
+  };
   const elapsed = () => toolCallElapsedMs(props.tc, props.now());
   return (
     <details
@@ -256,7 +267,7 @@ function ToolCallItem(props: { tc: ToolCallState; now: () => number }) {
       onToggle={(e) => setOpen(e.currentTarget.open)}
     >
       <summary class="tool-summary">
-        <span class={statusClass(props.tc.status)} title={props.tc.status} />
+        <span class={statusClass(displayStatus())} title={statusTitle()} />
         <span class="tool-title" title={props.tc.title}>
           {props.tc.title}
         </span>

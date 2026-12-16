@@ -81,26 +81,20 @@ export default function QuestionCard(props: {
   };
 
   return (
-    <div class={`question-box ${props.mode === "turn-end" ? "turn-end" : ""}`}>
-      <div class="question-hdr">
-        <div class="question-hdr-left">
-          <span class="question-title">
-            <Show when={props.role} fallback="Agent Question">
-              {(r) => `@${r()} asks`}
+    <Show when={!props.answered}>
+      <div class={`question-box ${props.mode === "turn-end" ? "turn-end" : ""}`}>
+        <div class="question-hdr">
+          <div class="question-hdr-left">
+            <span class="question-title">
+              <Show when={props.role} fallback="Agent Question">
+                {(r) => `@${r()} asks`}
+              </Show>
+            </span>
+            <span class="pill model-pill">{sourceLabel()}</span>
+            <Show when={props.prompt.multi_select}>
+              <span class="pill muted">multi-select</span>
             </Show>
-          </span>
-          <span class="pill model-pill">{sourceLabel()}</span>
-          <Show when={props.prompt.multi_select}>
-            <span class="pill muted">multi-select</span>
-          </Show>
-          <Show when={props.answered}>
-            {(ans) => (
-              <span class="pill ok-pill">
-                Answered: {formatQaSummary(ans())}
-              </span>
-            )}
-          </Show>
-        </div>
+          </div>
         <Show when={props.mode === "turn-end" && props.onEditInComposer}>
           <button
             type="button"
@@ -237,6 +231,7 @@ export default function QuestionCard(props: {
           </button>
         </div>
       </Show>
-    </div>
+      </div>
+    </Show>
   );
 }

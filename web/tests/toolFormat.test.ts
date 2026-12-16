@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   displayPath,
+  effectiveToolStatus,
+  toolExitCode,
   toolInputView,
   toolOutputView,
   toolPreview,
@@ -76,4 +78,57 @@ test("truncateLines caps lines and characters", () => {
   const long = truncateLines("x".repeat(500), 10, 100);
   assert.equal(long.shown.length, 100);
   assert.equal(long.truncated, true);
+});
+
+test("effectiveToolStatus treats completed calls with non-zero exit codes or isError as failed", () => {
+  assert.equal(
+    effectiveToolStatus({ status: "completed", output: { exit_code: 128, output: "fatal" } }),
+    "failed"
+  );
+  assert.equal(
+    effectiveToolStatus({ status: "completed", output: { exitCode: 1 } }),
+    "failed"
+  );
+  assert.equal(
+    effectiveToolStatus({ status: "completed", output: { ExitCode: 2 } }),
+    "failed"
+  );
+  assert.equal(
+    effectiveToolStatus({ status: "completed", output: { isError: true } }),
+    "failed"
+  );
+  assert.equal(
+    effectiveToolStatus({ status: "completed", output: { is_error: true } }),
+    "failed"
+  );
+
+  assert.equal(
+    effectiveToolStatus({ status: "completed", output: { exit_code: 0, output: "ok" } }),
+    "completed"
+  );
+  assert.equal(
+    effectiveToolStatus({ status: "completed", output: { isError: false } }),
+    "completed"
+  );
+  assert.equal(effectiveToolStatus({ status: "completed", output: "ok" }), "completed");
+  assert.equal(effectiveToolStatus({ status: "completed", output: null }), "completed");
+
+  assert.equal(
+    effectiveToolStatus({ status: "in_progress", output: { exit_code: 1 } }),
+    "in_progress"
+  );
+  assert.equal(
+    effectiveToolStatus({ status: "pending", output: { exit_code: 128 } }),
+    "pending"
+  );
+  assert.equal(
+    effectiveToolStatus({ status: "cancelled", output: { exit_code: 1 } }),
+    "cancelled"
+  );
+  assert.equal(
+    effectiveToolStatus({ status: "denied", output: { exit_code: 1 } }),
+    "denied"
+  );
+  assert.equal(toolExitCode({ exit_code: 128 }), 128);
+  assert.equal(toolExitCode(null), null);
 });
