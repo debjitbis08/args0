@@ -42,6 +42,11 @@ import {
 import { formatDurationMs, totalToolDurationMs } from "./utils/duration";
 import { formatDocumentTitle } from "./utils/documentTitle";
 import {
+  formatBindingBadge,
+  formatRoutingTooltip,
+  parseComposerRouteValue,
+} from "./utils/roleRouting";
+import {
   countPendingByThread,
   describePendingCounts,
   sumPendingCounts,
@@ -256,6 +261,7 @@ export default function App() {
     "auto"
   );
   const [nodeOverride, setNodeOverride] = createSignal<"auto" | string>("auto");
+  const [composerRoute, setComposerRoute] = createSignal<string>("auto");
   const [runners, setRunners] = createSignal<RunnerNodeView[]>([]);
   const [sessionWarmth, setSessionWarmth] = createSignal<SessionWarmthInfo[]>(
     []
@@ -1574,6 +1580,11 @@ export default function App() {
     }
     if (type === "dispatch" && nodeOverride() !== "auto") {
       payload.runner_node = nodeOverride();
+    }
+    if (type === "dispatch" && composerRoute() !== "auto") {
+      const route = parseComposerRouteValue(composerRoute());
+      if (route.tier) payload.tier = route.tier;
+      if (route.binding_id) payload.binding_id = route.binding_id;
     }
     if (sendWs(payload)) {
       setDraft("");
@@ -3097,6 +3108,26 @@ export default function App() {
                               refs: {m.refs.map((r) => `#${r}`).join(" ")}
                             </span>
                           </Show>
+                          <Show
+                            when={formatBindingBadge(
+                              messageMetaStr(m, "binding_id"),
+                              messageMetaStr(m, "tier")
+                            )}
+                          >
+                            {(badge) => (
+                              <span
+                                class="pill tier-pill"
+                                title={formatRoutingTooltip(
+                                  messageMetaStr(m, "selection_reason"),
+                                  Array.isArray(m.meta?.routing_warnings)
+                                    ? (m.meta?.routing_warnings as string[])
+                                    : undefined
+                                )}
+                              >
+                                {badge()}
+                              </span>
+                            )}
+                          </Show>
                           <Show when={m.usage}>
                             {(u) => (
                               <span class="pill muted">
@@ -3530,6 +3561,39 @@ export default function App() {
                       <option value="fresh">fresh</option>
                     </select>
                   </label>
+                  {(() => {
+                    const m = draft().trimStart().match(/^@([A-Za-z0-9_-]+)/);
+                    const targetName = (m ? m[1] : defaultRole()).toLowerCase();
+                    const roleObj = roles().find(
+                      (r) => r.name.toLowerCase() === targetName
+                    );
+                    const pool = (roleObj?.models ?? []).filter((b) => b.enabled);
+                    if (pool.length === 0) return null;
+                    return (
+                      <label class="mode-select-wrap">
+                        <span class="muted">model</span>
+                        <select
+                          class="composer-route-select"
+                          value={composerRoute()}
+                          onChange={(e) =>
+                            setComposerRoute(e.currentTarget.value)
+                          }
+                        >
+                          <option value="auto">Auto</option>
+                          <option value="tier:light">Tier: light</option>
+                          <option value="tier:standard">Tier: standard</option>
+                          <option value="tier:heavy">Tier: heavy</option>
+                          <For each={pool}>
+                            {(b) => (
+                              <option value={`binding:${b.id}`}>
+                                {b.id} ({b.tier})
+                              </option>
+                            )}
+                          </For>
+                        </select>
+                      </label>
+                    );
+                  })()}
                   <Show when={runners().some((r) => !r.is_local && r.enabled)}>
                     <label class="mode-select-wrap">
                       <span class="muted">node</span>

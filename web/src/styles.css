@@ -6500,3 +6500,44 @@ button.danger-btn {
   cursor: pointer;
 }
 
+.tier-pill {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.35);
+  color: #bae6fd;
+}
+
+.binding-pool {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.binding-pool-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.binding-row {
+  display: grid;
+  grid-template-columns: 1.1fr 0.8fr 0.9fr 1.3fr 0.9fr 0.5fr auto auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.routing-policy-box {
+  margin-top: 4px;
+}
+
+.routing-policy-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+

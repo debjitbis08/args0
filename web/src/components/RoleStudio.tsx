@@ -4,24 +4,35 @@ import {
   toAcpProviderValue,
   type AgentConfigOption,
   type AgentModelInfo,
+  type CrossFamilyReviewPolicy,
   type DelegationConfig,
   type DelegationPolicy,
   type ExternalDefaultEntry,
   type McpBridgeConfig,
   type McpTransport,
+  type ModelTier,
   type ProviderCatalog,
+  type QuotaRoutingMode,
   type Role,
+  type RoleModelBinding,
+  type RoleRoutingPolicy,
   type RunnerNodeView,
   type SessionMode,
   type VerdictSchema,
   type WorkspaceProfile,
   type WorktreeScope,
 } from "../types";
+import {
+  defaultRoleRoutingPolicy,
+  seedModelPoolFromRole,
+} from "../utils/roleRouting";
 
 function cloneRole(r: Role): Role {
   return {
     ...r,
     acp_config: r.acp_config ? { ...r.acp_config } : {},
+    models: r.models ? r.models.map((b) => ({ ...b })) : undefined,
+    routing: r.routing ? { ...r.routing } : undefined,
   };
 }
 
@@ -1643,6 +1654,268 @@ export default function RoleStudio(props: {
                         <span class="pill model-pill">delegate_to_role</span>
                       </Show>
                     </div>
+                  </div>
+
+                  <div class="binding-pool">
+                    <div class="binding-pool-hdr">
+                      <span class="muted">
+                        Model Pool ({(role.models ?? []).length || "single-model"})
+                      </span>
+                      <Show
+                        when={(role.models?.length ?? 0) > 0}
+                        fallback={
+                          <button
+                            type="button"
+                            class="secondary-btn"
+                            onClick={() =>
+                              updateRole(idx(), {
+                                models: seedModelPoolFromRole(role),
+                                routing: role.routing ?? defaultRoleRoutingPolicy(),
+                              })
+                            }
+                          >
+                            + Multi-Model Pool
+                          </button>
+                        }
+                      >
+                        <button
+                          type="button"
+                          class="secondary-btn"
+                          onClick={() => {
+                            const cur = role.models ?? [];
+                            const nextIdx = cur.length + 1;
+                            const nextBinding: RoleModelBinding = {
+                              id: `model-${nextIdx}`,
+                              provider: role.provider,
+                              model: null,
+                              thinking_level: null,
+                              agent_mode: null,
+                              acp_config: {},
+                              tier: "standard",
+                              family: null,
+                              quota_pool: null,
+                              runner_node: null,
+                              priority: cur.length,
+                              enabled: true,
+                              description: null,
+                            };
+                            updateRole(idx(), {
+                              models: [...cur, nextBinding],
+                            });
+                          }}
+                        >
+                          + Add Binding
+                        </button>
+                      </Show>
+                    </div>
+
+                    <Show when={(role.models?.length ?? 0) > 0}>
+                      <For each={role.models ?? []}>
+                        {(binding, bIdx) => {
+                          const updateBinding = (
+                            patch: Partial<RoleModelBinding>
+                          ) => {
+                            const next = (role.models ?? []).map((item, i) =>
+                              i === bIdx() ? { ...item, ...patch } : item
+                            );
+                            updateRole(idx(), { models: next });
+                          };
+                          const cat = () =>
+                            catalogByProvider().get(
+                              formatProvider(binding.provider)
+                            );
+                          return (
+                            <div class="binding-row">
+                              <input
+                                type="text"
+                                placeholder="id (e.g. hydrogen)"
+                                value={binding.id}
+                                onInput={(e) =>
+                                  updateBinding({ id: e.currentTarget.value })
+                                }
+                              />
+                              <select
+                                value={binding.tier}
+                                onChange={(e) =>
+                                  updateBinding({
+                                    tier: e.currentTarget.value as ModelTier,
+                                  })
+                                }
+                              >
+                                <option value="light">light</option>
+                                <option value="standard">standard</option>
+                                <option value="heavy">heavy</option>
+                              </select>
+                              <select
+                                value={formatProvider(binding.provider)}
+                                onChange={(e) =>
+                                  updateBinding({
+                                    provider: toAcpProviderValue(
+                                      e.currentTarget.value
+                                    ),
+                                  })
+                                }
+                              >
+                                <option value="agy">agy</option>
+                                <option value="claude-code">claude-code</option>
+                                <option value="codex">codex</option>
+                              </select>
+                              <input
+                                type="text"
+                                list={`models-${idx()}-${bIdx()}`}
+                                placeholder="model id"
+                                value={binding.model ?? ""}
+                                onInput={(e) =>
+                                  updateBinding({
+                                    model: e.currentTarget.value || null,
+                                  })
+                                }
+                              />
+                              <datalist id={`models-${idx()}-${bIdx()}`}>
+                                <For each={cat()?.models ?? []}>
+                                  {(m) => <option value={m.model_id}>{m.name}</option>}
+                                </For>
+                              </datalist>
+                              <input
+                                type="text"
+                                placeholder="family (auto)"
+                                value={binding.family ?? ""}
+                                onInput={(e) =>
+                                  updateBinding({
+                                    family: e.currentTarget.value || null,
+                                  })
+                                }
+                              />
+                              <input
+                                type="number"
+                                title="Priority (lower = preferred)"
+                                value={binding.priority}
+                                onInput={(e) =>
+                                  updateBinding({
+                                    priority: Number(e.currentTarget.value) || 0,
+                                  })
+                                }
+                              />
+                              <label class="checkbox-inline">
+                                <input
+                                  type="checkbox"
+                                  checked={binding.enabled}
+                                  onChange={(e) =>
+                                    updateBinding({
+                                      enabled: e.currentTarget.checked,
+                                    })
+                                  }
+                                />
+                                <span>on</span>
+                              </label>
+                              <button
+                                type="button"
+                                class="link-btn danger-text"
+                                onClick={() => {
+                                  const rest = (role.models ?? []).filter(
+                                    (_, i) => i !== bIdx()
+                                  );
+                                  updateRole(idx(), {
+                                    models: rest.length > 0 ? rest : undefined,
+                                  });
+                                }}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          );
+                        }}
+                      </For>
+
+                      <details class="routing-policy-box">
+                        <summary class="muted">Routing Policy</summary>
+                        <div class="routing-policy-grid">
+                          <label class="field">
+                            <span>Default Tier</span>
+                            <select
+                              value={
+                                (role.routing ?? defaultRoleRoutingPolicy())
+                                  .default_tier
+                              }
+                              onChange={(e) =>
+                                updateRole(idx(), {
+                                  routing: {
+                                    ...(role.routing ??
+                                      defaultRoleRoutingPolicy()),
+                                    default_tier: e.currentTarget
+                                      .value as ModelTier,
+                                  },
+                                })
+                              }
+                            >
+                              <option value="light">light</option>
+                              <option value="standard">standard</option>
+                              <option value="heavy">heavy</option>
+                            </select>
+                          </label>
+                          <label class="field">
+                            <span>Quota Mode</span>
+                            <select
+                              value={
+                                (role.routing ?? defaultRoleRoutingPolicy())
+                                  .quota_mode
+                              }
+                              onChange={(e) =>
+                                updateRole(idx(), {
+                                  routing: {
+                                    ...(role.routing ??
+                                      defaultRoleRoutingPolicy()),
+                                    quota_mode: e.currentTarget
+                                      .value as QuotaRoutingMode,
+                                  },
+                                })
+                              }
+                            >
+                              <option value="priority-then-headroom">
+                                priority-then-headroom
+                              </option>
+                              <option value="pacing-aware">pacing-aware</option>
+                              <option value="prefer-headroom">
+                                prefer-headroom
+                              </option>
+                              <option value="strict-priority">
+                                strict-priority
+                              </option>
+                              <option value="ignore-quota">ignore-quota</option>
+                            </select>
+                          </label>
+                          <Show when={role.role_class === "reviewer"}>
+                            <label class="field">
+                              <span>Cross-Family Review</span>
+                              <select
+                                value={
+                                  (role.routing ?? defaultRoleRoutingPolicy())
+                                    .cross_family_review
+                                }
+                                onChange={(e) =>
+                                  updateRole(idx(), {
+                                    routing: {
+                                      ...(role.routing ??
+                                        defaultRoleRoutingPolicy()),
+                                      cross_family_review: e.currentTarget
+                                        .value as CrossFamilyReviewPolicy,
+                                    },
+                                  })
+                                }
+                              >
+                                <option value="prefer-different-family">
+                                  prefer-different-family
+                                </option>
+                                <option value="require-different-family">
+                                  require-different-family
+                                </option>
+                                <option value="disabled">disabled</option>
+                              </select>
+                            </label>
+                          </Show>
+                        </div>
+                      </details>
+                    </Show>
                   </div>
 
                   <label class="field full-width">

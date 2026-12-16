@@ -699,6 +699,67 @@ export default function OptimizerPanel(props: {
                   </section>
                 </div>
 
+                <Show when={(dash().by_binding?.length ?? 0) > 0}>
+                  <section class="card opt-section">
+                    <h3>By Role &amp; Tier / Binding</h3>
+                    <div class="table-wrap">
+                      <table class="data-table">
+                        <thead>
+                          <tr>
+                            <th>Role</th>
+                            <th>Binding</th>
+                            <th>Tier</th>
+                            <th>Provider / Model</th>
+                            <th>Runs</th>
+                            <th>Cache Hit %</th>
+                            <th>In / Out</th>
+                            <th>Cost-Eq</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <For each={dash().by_binding ?? []}>
+                            {(b) => {
+                              const hitPct =
+                                b.input_tokens > 0
+                                  ? Math.min(
+                                      100,
+                                      (b.cached_tokens / b.input_tokens) * 100
+                                    )
+                                  : 0;
+                              return (
+                                <tr>
+                                  <td>
+                                    <span class="role">@{b.role}</span>
+                                  </td>
+                                  <td>
+                                    <code>{b.binding_id}</code>
+                                  </td>
+                                  <td>
+                                    <Show when={b.tier} fallback={<span class="muted">—</span>}>
+                                      {(t) => <span class="pill tier-pill">{t()}</span>}
+                                    </Show>
+                                  </td>
+                                  <td class="muted">
+                                    {b.provider}
+                                    {b.model ? ` / ${b.model}` : ""}
+                                  </td>
+                                  <td>{b.runs}</td>
+                                  <td>{hitPct.toFixed(1)}%</td>
+                                  <td>
+                                    {b.input_tokens.toLocaleString()} /{" "}
+                                    {b.output_tokens.toLocaleString()}
+                                  </td>
+                                  <td>${b.cost_equivalent_usd.toFixed(4)}</td>
+                                </tr>
+                              );
+                            }}
+                          </For>
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+                </Show>
+
                 <section class="card opt-section">
                   <h3>Recent Dispatches</h3>
                   <Show

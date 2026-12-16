@@ -16,6 +16,10 @@ import DelegationCard from "./DelegationCard";
 import ToolCallList from "./ToolCallList";
 import MarkdownView from "./MarkdownView";
 import QuestionCard from "./QuestionCard";
+import {
+  formatBindingBadge,
+  formatRoutingTooltip,
+} from "../utils/roleRouting";
 
 export default function RunCard(props: {
   run: ActiveRunView;
@@ -91,6 +95,19 @@ export default function RunCard(props: {
           <span class="dot live" />
           <span class="role">@{props.run.role}</span>
           <span class="pill">{props.run.provider}</span>
+          <Show when={formatBindingBadge(props.run.binding_id, props.run.tier)}>
+            {(badge) => (
+              <span
+                class="pill tier-pill"
+                title={formatRoutingTooltip(
+                  props.run.selection_reason,
+                  props.run.routing_warnings
+                )}
+              >
+                {badge()}
+              </span>
+            )}
+          </Show>
           <Show when={props.run.model}>
             {(m) => <span class="pill model-pill">{m()}</span>}
           </Show>

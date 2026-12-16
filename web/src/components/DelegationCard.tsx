@@ -1,11 +1,14 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
-import type {
-  DelegationProposalPatch,
-  PendingDelegationView,
-  Role,
-  RunnerNodeView,
-  SessionMode,
+import {
+  formatProvider,
+  type DelegationProposalPatch,
+  type ModelTier,
+  type PendingDelegationView,
+  type Role,
+  type RunnerNodeView,
+  type SessionMode,
 } from "../types";
+import { effectiveRoleBindings } from "../utils/roleRouting";
 
 function parseRefsText(raw: string): number[] {
   const out: number[] = [];
@@ -47,6 +50,12 @@ export default function DelegationCard(props: {
   const [runnerNode, setRunnerNode] = createSignal(
     props.delegation.proposal.runner_node ?? ""
   );
+  const [tier, setTier] = createSignal<"" | ModelTier>(
+    props.delegation.proposal.tier ?? ""
+  );
+  const [bindingId, setBindingId] = createSignal(
+    props.delegation.proposal.binding_id ?? ""
+  );
   const [awaitResult, setAwaitResult] = createSignal(
     props.delegation.proposal.await_result
   );
@@ -77,6 +86,8 @@ export default function DelegationCard(props: {
       refs: parseRefsText(refsText()),
       mode: isColdLocked() ? "fresh" : mode(),
       runner_node: runnerNode().trim(),
+      tier: tier() || undefined,
+      binding_id: bindingId().trim(),
       await_result:
         props.delegation.source === "mcp_delegate" ? awaitResult() : false,
     };
@@ -105,6 +116,12 @@ export default function DelegationCard(props: {
           </Show>
           <Show when={props.delegation.proposal.runner_node}>
             {(rn) => <span class="pill muted">node:{rn()}</span>}
+          </Show>
+          <Show when={props.delegation.proposal.tier}>
+            {(t) => <span class="pill tier-pill">tier:{t()}</span>}
+          </Show>
+          <Show when={props.delegation.proposal.binding_id}>
+            {(bid) => <span class="pill model-pill">model:{bid()}</span>}
           </Show>
         </div>
         <button
@@ -189,6 +206,44 @@ export default function DelegationCard(props: {
               <option value="local">local</option>
               <For each={props.runners.filter((rn) => !rn.is_local && rn.enabled)}>
                 {(rn) => <option value={rn.id}>{rn.id}</option>}
+              </For>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Tier Override</span>
+            <select
+              value={tier()}
+              onChange={(e) =>
+                setTier(e.currentTarget.value as "" | ModelTier)
+              }
+            >
+              <option value="">role default</option>
+              <option value="light">light</option>
+              <option value="standard">standard</option>
+              <option value="heavy">heavy</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Model Binding</span>
+            <select
+              value={bindingId()}
+              onChange={(e) => setBindingId(e.currentTarget.value)}
+            >
+              <option value="">auto</option>
+              <For
+                each={
+                  selectedRoleObj()
+                    ? effectiveRoleBindings(selectedRoleObj()!)
+                    : []
+                }
+              >
+                {(b) => (
+                  <option value={b.id}>
+                    {b.id} ({b.tier} · {b.model || formatProvider(b.provider)})
+                  </option>
+                )}
               </For>
             </select>
           </label>

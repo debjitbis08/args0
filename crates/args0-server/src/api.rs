@@ -953,6 +953,7 @@ pub fn project_router(state: AppState) -> Router {
         .route("/api/worktrees/{slug}/sync", post(sync_worktree_api))
         .route("/api/worktrees/{slug}/discard", post(discard_worktree_api))
         .route("/api/roles", get(get_roles).put(update_roles))
+        .route("/api/roles/preview-route", post(preview_role_route_api))
         .route("/api/acp/catalogs", get(list_catalogs))
         .route("/api/acp/probe", post(probe_catalogs))
         .route("/api/acp/quota", get(list_quotas))
@@ -1470,6 +1471,103 @@ async fn update_roles(
         config_path: config_path.to_string_lossy().into_owned(),
     })
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct PreviewRouteRequest {
+    #[serde(default = "default_conv_id")]
+    conversation_id: String,
+    role: String,
+    #[serde(default)]
+    tier: Option<args0_core::models::ModelTier>,
+    #[serde(default)]
+    binding_id: Option<String>,
+    #[serde(default)]
+    mode: Option<SessionMode>,
+}
+
+async fn preview_role_route_api(
+    State(state): State<AppState>,
+    Json(req): Json<PreviewRouteRequest>,
+) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let Some(role) = cfg
+        .roles
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case(req.role.trim()))
+        .cloned()
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("role `{}` not found", req.role.trim()),
+        )
+            .into_response();
+    };
+    let effective_mode = req.mode.unwrap_or_else(|| role.default_mode.clone());
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let warm_bindings = state
+        .sessions
+        .warm_bindings_for_role(&req.conversation_id, &role.name);
+    let author_families = if role.role_class == args0_core::models::RoleClass::Reviewer {
+        let reviewer_roles: Vec<String> = cfg
+            .roles
+            .iter()
+            .filter(|r| r.role_class == args0_core::models::RoleClass::Reviewer)
+            .map(|r| r.name.clone())
+            .collect();
+        state
+            .store
+            .recent_thread_author_families(&req.conversation_id, &reviewer_roles, 8)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let quotas = state.provider_quotas.lock().unwrap().clone();
+    let route_req = crate::routing::RouteRequest {
+        explicit_binding_id: normalize_opt_str(req.binding_id),
+        requested_tier: req.tier,
+        effective_mode,
+        allow_failover_on_explicit: false,
+        slice_id: None,
+        is_new_slice: false,
+        warm_bindings,
+        author_families,
+        now_ms,
+    };
+    match crate::routing::resolve_role_binding(
+        &role,
+        &route_req,
+        |provider, binding_runner| {
+            if role.models.is_empty() {
+                return true;
+            }
+            let effective_runner = binding_runner
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| role.runner_node.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+            if effective_runner.is_some_and(|n| !n.eq_ignore_ascii_case("local")) {
+                return true;
+            }
+            args0_acp::client::resolve_effective_command(&cfg.acp, provider)
+                .is_some_and(|s| binary_exists(&s.program))
+        },
+        &quotas,
+        &cfg.optimizer.session,
+        &crate::routing::DeterministicScorer,
+    ) {
+        Ok(resolved) => Json(serde_json::json!({
+            "binding_id": resolved.binding.id,
+            "provider": resolved.binding.provider,
+            "model": resolved.binding.model,
+            "tier": resolved.binding.tier,
+            "family": resolved.effective_family,
+            "selection_reason": resolved.selection_reason,
+            "quota_health": resolved.quota_health,
+            "warnings": resolved.warnings,
+        }))
+        .into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
+    }
 }
 
 async fn list_catalogs(State(state): State<AppState>) -> Json<Vec<ProviderCatalog>> {

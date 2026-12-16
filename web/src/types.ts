@@ -27,6 +27,67 @@ export interface ProjectProfileResponse {
   worktree: WorktreeHydrationConfig;
 }
 
+export type ModelTier = "light" | "standard" | "heavy";
+
+export type QuotaRoutingMode =
+  | "priority-then-headroom"
+  | "pacing-aware"
+  | "prefer-headroom"
+  | "strict-priority"
+  | "ignore-quota";
+
+export type CrossFamilyReviewPolicy =
+  | "prefer-different-family"
+  | "require-different-family"
+  | "disabled";
+
+export interface RoleModelBinding {
+  id: string;
+  provider: AcpProvider;
+  model?: string | null;
+  thinking_level?: string | null;
+  agent_mode?: string | null;
+  acp_config?: Record<string, unknown>;
+  tier: ModelTier;
+  family?: string | null;
+  quota_pool?: string | null;
+  runner_node?: string | null;
+  priority: number;
+  enabled: boolean;
+  description?: string | null;
+}
+
+export interface RoleRoutingPolicy {
+  default_tier: ModelTier;
+  quota_mode: QuotaRoutingMode;
+  soft_warn_percent: number;
+  hard_block_percent: number;
+  quota_stale_secs: number;
+  allow_tier_fallback_on_exhaustion: boolean;
+  allow_tier_downgrade_under_pressure: boolean;
+  auto_failover_on_zero_progress_rate_limit: boolean;
+  slice_fresh_for_light: boolean;
+  cross_family_review: CrossFamilyReviewPolicy;
+}
+
+export interface PreviewRouteResponse {
+  binding_id: string;
+  provider: AcpProvider;
+  model?: string | null;
+  tier: ModelTier;
+  family: string;
+  selection_reason: string;
+  quota_health?: {
+    state: string;
+    pool_id?: string | null;
+    used_percent?: number | null;
+    pacing_ratio?: number | null;
+    resets_at?: string | null;
+    stale: boolean;
+  };
+  warnings: string[];
+}
+
 export interface Role {
   name: string;
   provider: AcpProvider;
@@ -47,6 +108,8 @@ export interface Role {
   auto_approve_permissions?: boolean | null;
   runner_node?: string | null;
   standing_discipline: string;
+  models?: RoleModelBinding[];
+  routing?: RoleRoutingPolicy;
 }
 
 export interface AgentConfigChoice {
@@ -309,6 +372,11 @@ export interface ActiveRunView {
   delegation_depth?: number;
   chain_id?: string | null;
   cold_reviewer_enforced?: boolean;
+  binding_id?: string | null;
+  tier?: ModelTier | null;
+  family?: string | null;
+  selection_reason?: string | null;
+  routing_warnings?: string[];
   started_at: number;
 }
 
@@ -986,6 +1054,7 @@ export interface SessionHygieneSummary {
 
 export interface SessionWarmthInfo {
   role: string;
+  binding_id?: string | null;
   provider: string;
   cache_status: "warm" | "cold" | "unknown";
   cache_expires_at_ms?: number | null;
@@ -995,11 +1064,27 @@ export interface SessionWarmthInfo {
   current_thinking_level?: string | null;
 }
 
+export interface BindingTokenStats {
+  role: string;
+  binding_id: string;
+  tier?: string | null;
+  provider: string;
+  model?: string | null;
+  runs: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  saved_tokens_estimate: number;
+  cost_equivalent_usd: number;
+  saved_cost_equivalent_usd: number;
+}
+
 export interface TokenMetricsDashboard {
   days: number;
   conversation_id?: string | null;
   totals: TokenMetricsTotals;
   by_role: RoleTokenStats[];
+  by_binding?: BindingTokenStats[];
   by_day: DailyTokenStats[];
   by_stage: StageTokenStats[];
   recent_runs: TokenLedgerEntry[];
@@ -1125,6 +1210,8 @@ export interface DelegationProposal {
   refs: number[];
   mode?: SessionMode | null;
   runner_node?: string | null;
+  tier?: ModelTier | null;
+  binding_id?: string | null;
   await_result: boolean;
   reason?: string | null;
 }
@@ -1135,6 +1222,8 @@ export interface DelegationProposalPatch {
   refs?: number[];
   mode?: SessionMode;
   runner_node?: string;
+  tier?: ModelTier;
+  binding_id?: string;
   await_result?: boolean;
   reason?: string;
 }
