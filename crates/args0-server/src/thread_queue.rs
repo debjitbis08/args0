@@ -115,7 +115,19 @@ impl ThreadQueue {
     /// transmitting claim) and messages are queued, pops the oldest and returns it with the
     /// thread already marked busy for it (the caller must dispatch it and release that count
     /// when its turn ends). While held, settling the claim resumes draining instead.
+    #[allow(dead_code)]
     pub fn exit(&self, conversation_id: &str) -> Option<QueuedMessage> {
+        self.exit_with_coalesce(conversation_id, false)
+    }
+
+    /// Marks one turn finished and pops the next queued message if free.
+    /// When `coalesce` is true, merges consecutive front-of-queue messages targeting
+    /// the same `target_role` (case-insensitive) and `mode` into a single combined turn.
+    pub fn exit_with_coalesce(
+        &self,
+        conversation_id: &str,
+        coalesce: bool,
+    ) -> Option<QueuedMessage> {
         let mut inner = self.inner.lock().unwrap();
         match inner.busy.get_mut(conversation_id) {
             Some(n) if *n > 1 => {
@@ -127,7 +139,53 @@ impl ThreadQueue {
             }
             None => {}
         }
-        Self::take_next_if_free_locked(&mut inner, conversation_id)
+        let mut next = Self::take_next_if_free_locked(&mut inner, conversation_id)?;
+        if coalesce {
+            if let Some(first_role) = Self::single_target_role_key(&next) {
+                let mut merged_any = false;
+                while let Some(queue) = inner.queues.get_mut(conversation_id) {
+                    let matches = queue.front().is_some_and(|cand| {
+                        Self::single_target_role_key(cand).as_deref() == Some(first_role.as_str())
+                            && cand.mode == next.mode
+                            && cand.runner_node == next.runner_node
+                    });
+                    if !matches {
+                        break;
+                    }
+                    if let Some(extra) = queue.pop_front() {
+                        if !extra.content.trim().is_empty() {
+                            if !next.content.trim().is_empty() {
+                                next.content.push_str("\n\n");
+                            }
+                            next.content.push_str(&extra.content);
+                        }
+                        merged_any = true;
+                    }
+                    if queue.is_empty() {
+                        inner.queues.remove(conversation_id);
+                        break;
+                    }
+                }
+                if merged_any {
+                    inner.revision += 1;
+                }
+            }
+        }
+        Some(next)
+    }
+
+    fn single_target_role_key(msg: &QueuedMessage) -> Option<String> {
+        let roles: Vec<String> = match &msg.explicit_roles {
+            Some(r) => r.clone(),
+            None => args0_core::parser::parse_tokens(&msg.content).roles,
+        };
+        if roles.len() == 1 {
+            let r = roles[0].trim().to_ascii_lowercase();
+            if !r.is_empty() {
+                return Some(r);
+            }
+        }
+        None
     }
 
     /// Admits a user message. If the thread is free and nothing is queued ahead of it, it
@@ -827,5 +885,36 @@ mod tests {
         q.remove("b");
         let r5 = q.list("t").0;
         assert!(r0 < r1 && r1 < r2 && r2 < r3 && r3 < r4 && r4 < r5);
+    }
+
+    #[test]
+    fn coalesces_consecutive_same_role_queued_messages_and_stops_on_different_role() {
+        let q = ThreadQueue::default();
+        let mut m0 = msg("running", "t");
+        m0.explicit_roles = Some(vec!["Coder".into()]);
+        q.admit(m0).unwrap();
+
+        let mut m1 = msg("m1", "t");
+        m1.explicit_roles = Some(vec!["Coder".into()]);
+        m1.content = "Fix #10".into();
+        let mut m2 = msg("m2", "t");
+        m2.explicit_roles = Some(vec!["coder".into()]);
+        m2.content = "Also update #11".into();
+        let mut m3 = msg("m3", "t");
+        m3.explicit_roles = Some(vec!["Reviewer".into()]);
+        m3.content = "Review #10".into();
+
+        q.admit(m1);
+        q.admit(m2);
+        q.admit(m3);
+
+        let merged = q.exit_with_coalesce("t", true).unwrap();
+        assert_eq!(merged.id, "m1");
+        assert_eq!(merged.content, "Fix #10\n\nAlso update #11");
+        assert_eq!(ids(&q, "t"), vec!["m3"]);
+
+        let next = q.exit_with_coalesce("t", true).unwrap();
+        assert_eq!(next.id, "m3");
+        assert!(ids(&q, "t").is_empty());
     }
 }

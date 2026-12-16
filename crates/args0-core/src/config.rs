@@ -491,6 +491,19 @@ pub struct SessionOptimizerConfig {
     /// Optional hard per-turn tool-call ceiling before canceling.
     #[serde(default)]
     pub max_turn_tool_calls: Option<u32>,
+    /// Coalesce consecutive queued user messages targeting the same role into one turn (default: false).
+    #[serde(default)]
+    pub coalesce_queued_messages: bool,
+    /// Distill failing `[[checks]]` logs to deduplicated error blocks (default: true).
+    #[serde(default = "default_true")]
+    pub distill_check_failures: bool,
+    /// Pre-attach compacted worktree diff + check summary to cold `@Reviewer` packets (default: true).
+    #[serde(default = "default_true")]
+    pub prepack_reviewer_diff: bool,
+    /// Optional opt-in line threshold below which docs/comment-only diffs with green checks
+    /// may skip `@Reviewer` dispatch.
+    #[serde(default)]
+    pub skip_review_trivial_max_lines: Option<usize>,
 }
 
 fn default_cold_cache_prefill_threshold() -> u64 {
@@ -519,6 +532,10 @@ impl Default for SessionOptimizerConfig {
             max_session_context_tokens: default_max_session_context_tokens(),
             max_turn_tokens: None,
             max_turn_tool_calls: None,
+            coalesce_queued_messages: false,
+            distill_check_failures: true,
+            prepack_reviewer_diff: true,
+            skip_review_trivial_max_lines: None,
         }
     }
 }
@@ -2031,6 +2048,10 @@ worktree_scope = "thread"
         assert_eq!(sess.cold_cache_prefill_threshold_tokens, 30_000);
         assert!(sess.disable_session_load_past_ttl);
         assert_eq!(sess.max_session_context_tokens, 100_000);
+        assert!(!sess.coalesce_queued_messages);
+        assert!(sess.distill_check_failures);
+        assert!(sess.prepack_reviewer_diff);
+        assert_eq!(sess.skip_review_trivial_max_lines, None);
         assert_eq!(sess.cache_ttl_ms("claude-code"), 300_000);
         assert_eq!(sess.cache_ttl_ms("AGY"), 240_000);
         assert_eq!(sess.cache_ttl_ms("custom-acp"), 300_000);

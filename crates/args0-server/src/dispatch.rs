@@ -129,7 +129,17 @@ impl ThreadBusyGuard {
 
 impl Drop for ThreadBusyGuard {
     fn drop(&mut self) {
-        let Some(next) = self.state.thread_queue.exit(&self.conversation_id) else {
+        let coalesce = self
+            .state
+            .config_snapshot()
+            .optimizer
+            .session
+            .coalesce_queued_messages;
+        let Some(next) = self
+            .state
+            .thread_queue
+            .exit_with_coalesce(&self.conversation_id, coalesce)
+        else {
             return;
         };
         let guard = ThreadBusyGuard::adopt(&self.state, &self.conversation_id);
@@ -2064,6 +2074,65 @@ async fn assemble_and_optimize_packet(
     packet.context.session_mode = Some(effective_mode.clone());
     packet.context.already_sent_refs = already_sent_refs;
     packet.context.prev_cache_prefix_hash = prev_cache_prefix_hash;
+
+    if role.role_class == args0_core::models::RoleClass::Reviewer
+        && cfg.optimizer.session.prepack_reviewer_diff
+        && ref_diffs.is_empty()
+    {
+        if let (Some(wt_ctx), Some(wt_root)) = (worktree_ctx, worktree_root) {
+            let mut prepack = args0_core::packet::ReviewerPrepack::default();
+            if let Ok(to_tree) = state.worktrees.snapshot_tree(wt_root).await {
+                let from_ref = wt_ctx
+                    .repo_branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("HEAD");
+                if let Ok(td) = state
+                    .worktrees
+                    .diff_trees_filtered(
+                        wt_root,
+                        from_ref,
+                        &to_tree,
+                        None,
+                        &cfg.ignore_paths,
+                    )
+                    .await
+                {
+                    if !td.files.is_empty() || !td.unified_diff.trim().is_empty() {
+                        prepack.diff_stat = Some(format!(
+                            "{} file(s), +{} / -{} ({})",
+                            td.files.len(),
+                            td.total_additions,
+                            td.total_deletions,
+                            td.files
+                                .iter()
+                                .take(12)
+                                .map(|f| f.path.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                        prepack.unified_diff = Some(td.unified_diff);
+                    }
+                }
+            }
+            let latest_checks = state.store.latest_check_runs(&wt_ctx.slug).unwrap_or_default();
+            if !latest_checks.is_empty() {
+                let summary_lines: Vec<String> = latest_checks
+                    .iter()
+                    .map(|r| format!("{}: {:?}", r.name, r.status))
+                    .collect();
+                prepack.checks_summary = Some(summary_lines.join(", "));
+            }
+            let prepack_md = args0_core::packet::format_reviewer_prepack(
+                &prepack,
+                cfg.optimizer.max_tool_output_chars.saturating_mul(2),
+            );
+            if !prepack_md.is_empty() {
+                packet.user_prompt = format!("{prepack_md}\n{}", packet.user_prompt);
+            }
+        }
+    }
 
     let pipeline = OptimizationPipeline::from_config(&cfg.optimizer);
     let (opt_packet, opt_report) = pipeline.run(packet).await?;

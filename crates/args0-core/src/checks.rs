@@ -636,6 +636,66 @@ pub fn tail_text(text: &str, max_bytes: usize) -> String {
     format!("… [{} bytes omitted] …\n{slice}", text.len() - slice.len())
 }
 
+fn is_diagnostic_anchor(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("error[")
+        || t.starts_with("error:")
+        || t.starts_with("FAILED")
+        || t.contains("panicked at")
+        || t.contains("AssertionError")
+        || t.starts_with("FAIL ")
+        || t.starts_with("--> ")
+        || t.contains(": error TS")
+        || t.starts_with("Error:")
+}
+
+/// Deterministically distills failing `[[checks]]` output down to deduplicated
+/// diagnostic blocks (`error[`, `error:`, `FAILED`, panics, `--> ` locations)
+/// with ±2 lines of surrounding context, falling back to `tail_text` if no
+/// diagnostic anchors are matched.
+pub fn distill_check_output(raw: &str, max_bytes: usize) -> String {
+    let cleaned = strip_ansi(raw);
+    let lines: Vec<&str> = cleaned.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if is_diagnostic_anchor(line) {
+            let start = idx;
+            let end = (idx + 4).min(lines.len());
+            if let Some(last) = windows.last_mut() {
+                if start <= last.1 {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            windows.push((start, end));
+        }
+    }
+
+    if windows.is_empty() {
+        return tail_text(&cleaned, max_bytes);
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut blocks = Vec::new();
+    for (s, e) in windows {
+        let block = lines[s..e].join("\n").trim().to_string();
+        if !block.is_empty() && seen.insert(block.clone()) {
+            blocks.push(block);
+        }
+    }
+
+    let combined = format!(
+        "[args0 distilled check diagnostics — {} unique block(s)]\n{}",
+        blocks.len(),
+        blocks.join("\n---\n")
+    );
+    tail_text(&combined, max_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -887,5 +947,32 @@ mod tests {
         let tail = la.finish().unwrap();
         assert_eq!(tail, format!("zzzzzzzz … (+{} bytes)", (1 << 20) - 8));
         assert!(la.finish().is_none());
+    }
+
+    #[test]
+    fn distill_check_output_extracts_and_deduplicates_diagnostics() {
+        let noisy = "\
+Compiling foo v0.1.0
+Compiling bar v0.1.0
+\x1b[31merror[E0308]\x1b[0m: mismatched types
+ --> src/lib.rs:10:5
+  |
+10|     123
+  |     ^^^ expected `()`, found integer
+Compiling baz v0.1.0
+\x1b[31merror[E0308]\x1b[0m: mismatched types
+ --> src/lib.rs:10:5
+  |
+10|     123
+  |     ^^^ expected `()`, found integer
+warning: unused variable
+";
+        let distilled = distill_check_output(noisy, 4096);
+        assert!(distilled.contains("1 unique block(s)"));
+        assert!(distilled.contains("error[E0308]: mismatched types"));
+        assert!(!distilled.contains("Compiling foo"));
+
+        let no_anchor = "line1\nline2\nline3";
+        assert_eq!(distill_check_output(no_anchor, 4096), no_anchor);
     }
 }

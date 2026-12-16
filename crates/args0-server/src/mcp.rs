@@ -873,7 +873,7 @@ fn compact_service_instance(v: &args0_core::services::ServiceInstanceView) -> Va
 const CHECK_TAIL_FAILED_BYTES: usize = 6_000;
 const CHECK_TAIL_PASSED_BYTES: usize = 1_200;
 
-fn compact_check_run(run: &args0_core::checks::CheckRun) -> Value {
+fn compact_check_run(run: &args0_core::checks::CheckRun, distill_failures: bool) -> Value {
     let tail_budget = if run.status == args0_core::checks::CheckStatus::Passed {
         CHECK_TAIL_PASSED_BYTES
     } else {
@@ -892,10 +892,14 @@ fn compact_check_run(run: &args0_core::checks::CheckRun) -> Value {
             m.insert("error".into(), Value::String(err.clone()));
         }
         if !run.output.is_empty() {
-            m.insert(
-                "output_tail".into(),
-                Value::String(args0_core::checks::tail_text(&run.output, tail_budget)),
-            );
+            let excerpt = if distill_failures
+                && run.status != args0_core::checks::CheckStatus::Passed
+            {
+                args0_core::checks::distill_check_output(&run.output, tail_budget)
+            } else {
+                args0_core::checks::tail_text(&run.output, tail_budget)
+            };
+            m.insert("output_tail".into(), Value::String(excerpt));
         }
     }
     val
@@ -1772,9 +1776,10 @@ pub fn execute_hub_tool<'a>(
             crate::checks::cancel_owned_on_turn_cancel(state, owned, turn.cancel_rx.clone());
             let runs: Vec<args0_core::checks::CheckRun> =
                 enqueued.into_iter().map(|e| e.run).collect();
+            let distill = state.config_snapshot().optimizer.session.distill_check_failures;
             if !wait {
                 return Ok(json!({
-                    "queued": runs.iter().map(compact_check_run).collect::<Vec<_>>(),
+                    "queued": runs.iter().map(|r| compact_check_run(r, distill)).collect::<Vec<_>>(),
                 }));
             }
 
@@ -1801,7 +1806,7 @@ pub fn execute_hub_tool<'a>(
                 .all(|r| r.status == args0_core::checks::CheckStatus::Passed);
             Ok(json!({
                 "all_passed": all_passed,
-                "results": results.iter().map(compact_check_run).collect::<Vec<_>>(),
+                "results": results.iter().map(|r| compact_check_run(r, distill)).collect::<Vec<_>>(),
                 "summary": view.summary,
             }))
         }
@@ -2159,5 +2164,34 @@ mod tests {
         hub.push_system_notice(&tok, "stale notice".into());
         hub.clear_turn_context(&tok);
         assert!(hub.drain_system_notices(&tok).is_empty());
+    }
+
+    #[test]
+    fn list_tools_for_role_prunes_disabled_and_reviewer_capabilities() {
+        let mut reviewer = args0_core::config::ProjectConfig::default_for_project(
+            std::path::Path::new("."),
+        )
+        .roles
+        .into_iter()
+        .next()
+        .unwrap();
+        reviewer.role_class = args0_core::models::RoleClass::Reviewer;
+        reviewer.git_policy = args0_core::models::GitPolicy::Scratch;
+        reviewer.kernel_access = false;
+        reviewer.can_search_records = false;
+        reviewer.can_record = false;
+        reviewer.can_delegate = false;
+
+        let tools: Vec<String> = list_tools_for_role(&reviewer, true, false)
+            .into_iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str).map(String::from))
+            .collect();
+        assert!(!tools.iter().any(|n| n.starts_with("kernel_")));
+        assert!(!tools.iter().any(|n| n.starts_with("artifact_")));
+        assert!(!tools.iter().any(|n| n.starts_with("ledger_")));
+        assert!(!tools.iter().any(|n| n == "delegate_to_role"));
+        assert!(!tools.iter().any(|n| n == "git_commit"));
+        assert!(tools.iter().any(|n| n == "ask_user"));
+        assert!(tools.iter().any(|n| n == "check_user_messages"));
     }
 }

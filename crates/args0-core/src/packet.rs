@@ -88,38 +88,31 @@ const QUESTION_BLOCK_INSTRUCTION: &str = "\nInteractive user choices: when askin
 const DELEGATION_INSTRUCTION: &str = "\nRole delegation: to hand off work to another `@Role`, call MCP `delegate_to_role` or emit a fenced `args0-delegate` JSON block (`{\"target_role\": \"...\", \"instruction\": \"...\", \"refs\": [...]}`). Cold reviewer roles only receive explicitly cited `#ID` references.";
 
 fn build_mcp_workbench_instruction(role: &Role, opts: PacketAssembleOptions) -> String {
-    let mut capabilities = Vec::new();
-    let ledger_name = if opts.profile == Some(WorkspaceProfile::Dev) {
-        "Engineering Ledger"
-    } else {
-        "Research Ledger"
-    };
+    let mut tools = Vec::new();
     if role.kernel_access && opts.kernel_enabled {
-        capabilities.push("Python COW Kernel (`kernel_status`, `kernel_start`, `kernel_fork`, `kernel_exec`, `kernel_inspect`, `kernel_promote`, `kernel_close_fork`)".to_string());
+        tools.push("Kernel (`kernel_status`, `kernel_start`, `kernel_fork`, `kernel_exec`, `kernel_inspect`, `kernel_promote`, `kernel_close_fork`)");
     }
     if role.can_search_records {
-        capabilities.push(format!("{ledger_name} read (`ledger_search`, `ledger_get`)"));
+        tools.push("Ledger read (`ledger_search`, `ledger_get`)");
     }
     if role.can_record {
-        capabilities.push(format!("{ledger_name} write (`ledger_record`)"));
+        tools.push("Ledger write (`ledger_record`)");
     }
     if opts.artifacts_enabled {
-        capabilities.push(
-            "Sealed Artifacts CAS (`artifact_list`, `artifact_verify`, `artifact_link`)".into(),
-        );
+        tools.push("Artifacts (`artifact_list`, `artifact_verify`, `artifact_link`)");
     }
-    capabilities.push("Human Q&A (`ask_user`)".into());
+    tools.push("Q&A (`ask_user`)");
     if role.can_delegate {
-        capabilities.push("Role Delegation (`delegate_to_role`)".into());
+        tools.push("Delegation (`delegate_to_role`)");
     }
     if role.may_git_commit() {
-        capabilities.push("Git (`git_commit`)".into());
+        tools.push("Git (`git_commit`)");
     }
-    capabilities.push("User inbox (`check_user_messages`)".into());
+    tools.push("Inbox (`check_user_messages`)");
     format!(
-        "\n\n## Workbench Tools (MCP)\nAvailable tools for @{}: {}.\nMessages the user sends while you work are delivered inside args0 tool results as `[args0 user message]` blocks; treat them as updated instructions. During long tasks, call `check_user_messages` between major steps.",
+        "\n\n## Workbench Tools (MCP)\n@{}: {}.\nTreat `[args0 user message]` blocks in tool results as updated instructions; call `check_user_messages` between major steps.",
         role.name,
-        capabilities.join("; ")
+        tools.join("; ")
     )
 }
 
@@ -541,6 +534,73 @@ fn truncate_utf8_with_marker(text: &str, max_chars: usize) -> String {
         "{}\n... [diff truncated: {omitted} bytes omitted]",
         &text[..end]
     )
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReviewerPrepack {
+    pub diff_stat: Option<String>,
+    pub unified_diff: Option<String>,
+    pub checks_summary: Option<String>,
+}
+
+/// Formats pre-packed diff, stat, and check results for cold `@Reviewer` turns so
+/// routine reviews avoid exploratory `git status` / `git diff` round trips.
+pub fn format_reviewer_prepack(prepack: &ReviewerPrepack, max_diff_chars: usize) -> String {
+    let mut sections = Vec::new();
+    if let Some(stat) = prepack.diff_stat.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!("### Diff Summary\n{stat}"));
+    }
+    if let Some(checks) = prepack
+        .checks_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sections.push(format!("### Latest Checks\n{checks}"));
+    }
+    if let Some(diff) = prepack
+        .unified_diff
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let bounded = truncate_utf8_with_marker(diff, max_diff_chars);
+        sections.push(format!("### Worktree Diff\n```diff\n{bounded}\n```"));
+    }
+    if sections.is_empty() {
+        return String::new();
+    }
+    format!(
+        "## Pre-Packed Review Context\n{}\n",
+        sections.join("\n\n")
+    )
+}
+
+/// Returns `true` when `diff` touches only documentation/text files and has at most
+/// `max_lines` added/removed lines.
+pub fn is_trivial_docs_diff(diff: &str, max_lines: usize) -> bool {
+    let mut files = Vec::new();
+    let mut changed_lines = 0usize;
+    for line in diff.lines() {
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            files.push(path.trim());
+        } else if (line.starts_with('+') && !line.starts_with("+++"))
+            || (line.starts_with('-') && !line.starts_with("---"))
+        {
+            changed_lines += 1;
+        }
+    }
+    if files.is_empty() || changed_lines > max_lines {
+        return false;
+    }
+    files.into_iter().all(|f| {
+        let lower = f.to_ascii_lowercase();
+        let name = lower.rsplit('/').next().unwrap_or(&lower);
+        lower.ends_with(".md")
+            || lower.ends_with(".txt")
+            || name == "license"
+            || name.starts_with("changelog")
+    })
 }
 
 #[cfg(test)]
@@ -1006,5 +1066,40 @@ mod tests {
             build_worktree_workflow_instruction(&mk(GitPolicy::Scratch, WorktreeScope::Thread));
         assert!(!scratch.contains("git_commit"));
         assert!(scratch.contains("Do not create commits"));
+    }
+
+    #[test]
+    fn reviewer_prepack_bounds_diff_and_detects_trivial_docs_diffs() {
+        let prepack = ReviewerPrepack {
+            diff_stat: Some("src/lib.rs (+10/-2)".into()),
+            unified_diff: Some(format!("+{}", "a".repeat(500))),
+            checks_summary: Some("cargo-test: passed".into()),
+        };
+        let rendered = format_reviewer_prepack(&prepack, 100);
+        assert!(rendered.contains("## Pre-Packed Review Context"));
+        assert!(rendered.contains("src/lib.rs (+10/-2)"));
+        assert!(rendered.contains("cargo-test: passed"));
+        assert!(rendered.contains("diff truncated:"));
+
+        let docs_diff = "\
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1 +1,2 @@
+ # args0
++New line
+";
+        assert!(is_trivial_docs_diff(docs_diff, 5));
+        assert!(!is_trivial_docs_diff(docs_diff, 0));
+
+        let code_diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,2 @@
+ fn a() {}
++fn b() {}
+";
+        assert!(!is_trivial_docs_diff(code_diff, 10));
     }
 }
