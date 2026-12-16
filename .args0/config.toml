@@ -22,6 +22,7 @@ copy_paths = []
 
 [acp]
 auto_approve_permissions = false
+permission_timeout_secs = 0
 
 [acp.agy]
 program = "agy"
@@ -42,7 +43,7 @@ args = []
 [acp.codex.env]
 
 [acp.custom.opencode]
-program = "opencode"
+program = "/home/debjit/.local/share/args0/agents/opencode/2.5.1/opencode"
 args = ["acp"]
 
 [acp.custom.opencode.env]
@@ -78,11 +79,13 @@ max_session_context_tokens = 100000
 coalesce_queued_messages = false
 distill_check_failures = true
 prepack_reviewer_diff = true
+check_detach_after_secs = 240
+long_tool_call_action = "warn"
 
 [optimizer.session.provider_cache_ttl_secs]
-claude-code = 300
 agy = 240
 codex = 300
+claude-code = 300
 
 [artifacts]
 enabled = false
@@ -100,6 +103,7 @@ max_light_cycles = 2
 max_depth = 3
 max_chain_runs = 8
 detect_cycles = true
+allow_peer_delegation = false
 
 [workflow]
 auto_orchestrate = true
@@ -345,7 +349,7 @@ want_verdict = false
 can_record = true
 can_search_records = true
 can_delegate = true
-standing_discipline = 'Inspect the codebase carefully, clarify ambiguous tradeoffs with ask_user, produce concrete implementation specs and architecture decisions (#IDs), and delegate focused implementation tasks to @Coder using tier="light" for well-specified mechanical slices backed by tests/checks, tier="standard" for craft/API/refactoring tasks, and tier="heavy" for tricky or high-risk changes. Delegate routine reviews to @Reviewer (tier="standard") and large or high-risk reviews with tier="heavy".'
+standing_discipline = 'Inspect the codebase carefully, clarify ambiguous tradeoffs with ask_user, produce concrete implementation specs and architecture decisions (#IDs). When you already hold the context, implement the change yourself. Delegate to @Coder only when it buys something: tier="light" for well-specified mechanical slices backed by tests/checks (cheaper model), or tier="heavy" for tricky or high-risk changes (stronger model). Never delegate to @Coder at your own tier; the server rejects it. Delegate routine reviews to @Reviewer (tier="standard") and large or high-risk reviews with tier="heavy".'
 
 [roles.acp_config]
 

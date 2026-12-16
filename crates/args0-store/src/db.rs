@@ -4,7 +4,7 @@ use args0_core::config::OptimizerConfig;
 use args0_core::models::{Conversation, Message, MessageKind, TokenUsage, Turn, Verdict};
 use args0_core::optimizer::{OptimizationReport, StageMetric};
 use chrono::{TimeZone, Utc};
-use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection};
+use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -258,6 +258,11 @@ impl Store {
                 created_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS scratch_generations (
+                slug TEXT PRIMARY KEY,
+                generation INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 conversation_id TEXT NOT NULL,
@@ -350,8 +355,11 @@ impl Store {
             CREATE TABLE IF NOT EXISTS job_followups (
                 run_id TEXT PRIMARY KEY,
                 conversation_id TEXT NOT NULL,
+                conversation_incarnation TEXT NOT NULL DEFAULT '',
                 role TEXT NOT NULL,
                 binding_id TEXT,
+                scratch_slug TEXT,
+                scratch_generation INTEGER,
                 created_at INTEGER NOT NULL
             );
             ",
@@ -363,6 +371,7 @@ impl Store {
         Self::ensure_token_ledger_backfill(&conn)?;
         Self::ensure_check_run_columns(&conn)?;
         Self::ensure_agent_session_columns(&conn)?;
+        Self::ensure_job_followup_columns(&conn)?;
 
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -370,6 +379,30 @@ impl Store {
         };
         store.ensure_default_conversation()?;
         Ok(store)
+    }
+
+    fn ensure_job_followup_columns(conn: &Connection) -> Result<()> {
+        let mut cols = Vec::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(job_followups)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in rows {
+                cols.push(col?);
+            }
+        }
+        if !cols.iter().any(|c| c == "conversation_incarnation") {
+            conn.execute(
+                "ALTER TABLE job_followups ADD COLUMN conversation_incarnation TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        if !cols.iter().any(|c| c == "scratch_slug") {
+            conn.execute("ALTER TABLE job_followups ADD COLUMN scratch_slug TEXT", [])?;
+        }
+        if !cols.iter().any(|c| c == "scratch_generation") {
+            conn.execute("ALTER TABLE job_followups ADD COLUMN scratch_generation INTEGER", [])?;
+        }
+        Ok(())
     }
 
     fn ensure_conversation_columns(conn: &Connection) -> Result<()> {
@@ -383,6 +416,16 @@ impl Store {
         }
         if !conv_cols.iter().any(|c| c == "group_name") {
             conn.execute("ALTER TABLE conversations ADD COLUMN group_name TEXT", [])?;
+        }
+        if !conv_cols.iter().any(|c| c == "incarnation") {
+            conn.execute("ALTER TABLE conversations ADD COLUMN incarnation TEXT NOT NULL DEFAULT ''", [])?;
+        }
+        let mut stmt = conn.prepare("SELECT id FROM conversations WHERE incarnation = ''")?;
+        let ids = stmt.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            conn.execute("UPDATE conversations SET incarnation = ?1 WHERE id = ?2 AND incarnation = ''",
+                params![uuid::Uuid::new_v4().to_string(), id])?;
         }
         Ok(())
     }
@@ -854,8 +897,8 @@ impl Store {
             conn.query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0))?;
         if count == 0 {
             conn.execute(
-                "INSERT INTO conversations (id, title, created_at) VALUES (?1, ?2, ?3)",
-                params!["main", "Main Research Stream", Utc::now().timestamp()],
+                "INSERT INTO conversations (id, title, created_at, incarnation) VALUES (?1, ?2, ?3, ?4)",
+                params!["main", "Main Research Stream", Utc::now().timestamp(), uuid::Uuid::new_v4().to_string()],
             )?;
         }
         Ok(())
@@ -864,10 +907,11 @@ impl Store {
     pub fn list_conversations(&self) -> Result<Vec<Conversation>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, title, group_name, created_at FROM conversations ORDER BY created_at ASC",
+            "SELECT id, title, group_name, created_at, incarnation FROM conversations ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(Conversation {
+                incarnation: r.get(4)?,
                 id: r.get(0)?,
                 title: r.get(1)?,
                 group_name: r.get(2)?,
@@ -880,10 +924,11 @@ impl Store {
     pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, title, group_name, created_at FROM conversations WHERE id = ?1",
+            "SELECT id, title, group_name, created_at, incarnation FROM conversations WHERE id = ?1",
         )?;
         match stmt.query_row(params![id], |r| {
             Ok(Conversation {
+                incarnation: r.get(4)?,
                 id: r.get(0)?,
                 title: r.get(1)?,
                 group_name: r.get(2)?,
@@ -953,11 +998,13 @@ impl Store {
         };
 
         let created_at = Utc::now().timestamp();
+        let incarnation = uuid::Uuid::new_v4().to_string();
         conn.execute(
-            "INSERT INTO conversations (id, title, group_name, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![conv_id, clean_title, clean_group, created_at],
+            "INSERT INTO conversations (id, title, group_name, created_at, incarnation) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![conv_id, clean_title, clean_group, created_at, incarnation],
         )?;
         Ok(Conversation {
+            incarnation,
             id: conv_id,
             title: clean_title.to_string(),
             group_name: clean_group,
@@ -992,10 +1039,11 @@ impl Store {
 
         let conn = self.conn.lock().unwrap();
         let existing = match conn.query_row(
-            "SELECT id, title, group_name, created_at FROM conversations WHERE id = ?1",
+            "SELECT id, title, group_name, created_at, incarnation FROM conversations WHERE id = ?1",
             params![id],
             |r| {
                 Ok(Conversation {
+                    incarnation: r.get(4)?,
                     id: r.get(0)?,
                     title: r.get(1)?,
                     group_name: r.get(2)?,
@@ -1015,6 +1063,7 @@ impl Store {
             params![final_title, final_group, id],
         )?;
         Ok(Some(Conversation {
+            incarnation: existing.incarnation,
             id: existing.id,
             title: final_title,
             group_name: final_group,
@@ -1040,23 +1089,117 @@ impl Store {
         Ok(updated)
     }
 
-    pub fn delete_conversation(&self, id: &str) -> Result<bool> {
+    pub fn get_scratch_generation(&self, slug: &str) -> Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT generation FROM scratch_generations WHERE slug = ?1",
+            params![slug],
+            |row| row.get(0),
+        ).optional()?.unwrap_or(0))
+    }
+
+    pub fn increment_scratch_generation(&self, slug: &str) -> Result<u64> {
+        self.advance_scratch_generation(slug, 1)
+    }
+
+    pub fn advance_scratch_generation(&self, slug: &str, min_next: u64) -> Result<u64> {
+        let min_next = min_next.max(1);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let generation = tx.query_row(
+            "INSERT INTO scratch_generations (slug, generation) VALUES (?1, ?2)
+             ON CONFLICT(slug) DO UPDATE SET generation = MAX(generation + 1, ?2)
+             RETURNING generation",
+            params![slug, min_next],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(generation)
+    }
+
+    pub fn conversation_matches_incarnation(
+        &self,
+        conversation_id: &str,
+        incarnation: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Self::matches_incarnation(&conn, conversation_id, incarnation)
+    }
+
+    fn matches_incarnation(conn: &Connection, conversation_id: &str, incarnation: &str) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1 AND incarnation = ?2)",
+            params![conversation_id, incarnation],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn delete_conversation(&self, id: &str) -> Result<Option<String>> {
         if id == "main" {
             bail!("cannot delete the main conversation");
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        let incarnation = tx.query_row(
+            "SELECT incarnation FROM conversations WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        ).optional()?;
         tx.execute(
             "DELETE FROM agent_sessions WHERE conversation_id = ?1",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM job_followups WHERE conversation_id = ?1",
             params![id],
         )?;
         tx.execute(
             "DELETE FROM messages WHERE conversation_id = ?1",
             params![id],
         )?;
-        let deleted = tx.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
+        tx.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
         tx.commit()?;
-        Ok(deleted > 0)
+        Ok(incarnation)
+    }
+
+    pub fn insert_message_with_incarnation(
+        &self,
+        conversation_id: &str,
+        kind: MessageKind,
+        role: Option<&str>,
+        content: &str,
+        refs: &[i64],
+        verdict: Option<&Verdict>,
+        diff_blob: Option<&str>,
+        usage: Option<&TokenUsage>,
+        meta: &HashMap<String, serde_json::Value>,
+    ) -> Result<Option<(Message, String)>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(incarnation) = tx
+            .query_row(
+                "SELECT incarnation FROM conversations WHERE id = ?1",
+                params![conversation_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let message = Self::insert_message_on(
+            &tx,
+            conversation_id,
+            kind,
+            role,
+            content,
+            refs,
+            verdict,
+            diff_blob,
+            usage,
+            meta,
+        )?;
+        tx.commit()?;
+        Ok(Some((message, incarnation)))
     }
 
     pub fn insert_message(
@@ -1072,6 +1215,44 @@ impl Store {
         meta: &HashMap<String, serde_json::Value>,
     ) -> Result<Message> {
         let conn = self.conn.lock().unwrap();
+        Self::insert_message_on(&conn, conversation_id, kind, role, content, refs, verdict, diff_blob, usage, meta)
+    }
+
+    pub fn insert_message_for_incarnation(
+        &self,
+        conversation_id: &str,
+        incarnation: &str,
+        kind: MessageKind,
+        role: Option<&str>,
+        content: &str,
+        refs: &[i64],
+        verdict: Option<&Verdict>,
+        diff_blob: Option<&str>,
+        usage: Option<&TokenUsage>,
+        meta: &HashMap<String, serde_json::Value>,
+    ) -> Result<Option<Message>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !Self::matches_incarnation(&tx, conversation_id, incarnation)? {
+            return Ok(None);
+        }
+        let message = Self::insert_message_on(&tx, conversation_id, kind, role, content, refs, verdict, diff_blob, usage, meta)?;
+        tx.commit()?;
+        Ok(Some(message))
+    }
+
+    fn insert_message_on(
+        conn: &Connection,
+        conversation_id: &str,
+        kind: MessageKind,
+        role: Option<&str>,
+        content: &str,
+        refs: &[i64],
+        verdict: Option<&Verdict>,
+        diff_blob: Option<&str>,
+        usage: Option<&TokenUsage>,
+        meta: &HashMap<String, serde_json::Value>,
+    ) -> Result<Message> {
         let now = Utc::now().timestamp();
         let kind_str = serde_json::to_value(&kind)?
             .as_str()
@@ -1286,6 +1467,25 @@ impl Store {
 
     pub fn upsert_agent_session(&self, session: &SavedAgentSession) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        Self::upsert_agent_session_on(&conn, session)
+    }
+
+    pub fn upsert_agent_session_for_incarnation(
+        &self,
+        session: &SavedAgentSession,
+        incarnation: &str,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !Self::matches_incarnation(&tx, &session.conversation_id, incarnation)? {
+            return Ok(false);
+        }
+        Self::upsert_agent_session_on(&tx, session)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn upsert_agent_session_on(conn: &Connection, session: &SavedAgentSession) -> Result<()> {
         let role_key = session.role.to_ascii_lowercase();
         let binding_key = normalize_binding_key(&session.binding_id);
         let last_input_tokens = session.last_input_tokens.map(|v| v as i64);
@@ -1389,6 +1589,31 @@ impl Store {
         binding_id: Option<&str>,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        Self::delete_agent_session_on(&conn, conversation_id, role, binding_id)
+    }
+
+    pub fn delete_agent_session_for_incarnation(
+        &self,
+        conversation_id: &str,
+        incarnation: &str,
+        role: &str,
+        binding_id: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if Self::matches_incarnation(&tx, conversation_id, incarnation)? {
+            Self::delete_agent_session_on(&tx, conversation_id, role, binding_id)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn delete_agent_session_on(
+        conn: &Connection,
+        conversation_id: &str,
+        role: &str,
+        binding_id: Option<&str>,
+    ) -> Result<()> {
         let role_key = role.to_ascii_lowercase();
         if let Some(bid) = binding_id {
             let binding_key = normalize_binding_key(bid);
@@ -1911,6 +2136,25 @@ impl Store {
 
     pub fn insert_token_ledger(&self, entry: &TokenLedgerEntry) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
+        Self::insert_token_ledger_on(&conn, entry)
+    }
+
+    pub fn insert_token_ledger_for_incarnation(
+        &self,
+        entry: &TokenLedgerEntry,
+        incarnation: &str,
+    ) -> Result<Option<i64>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !Self::matches_incarnation(&tx, &entry.conversation_id, incarnation)? {
+            return Ok(None);
+        }
+        let id = Self::insert_token_ledger_on(&tx, entry)?;
+        tx.commit()?;
+        Ok(Some(id))
+    }
+
+    fn insert_token_ledger_on(conn: &Connection, entry: &TokenLedgerEntry) -> Result<i64> {
         let stages_json = serde_json::to_string(&entry.stages)?;
         let created_at = if entry.created_at > 0 {
             entry.created_at
@@ -2609,9 +2853,19 @@ impl Store {
     pub fn insert_job_followup(&self, row: &JobFollowupRow) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT OR REPLACE INTO job_followups (run_id, conversation_id, role, binding_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![row.run_id, row.conversation_id, row.role, row.binding_id, row.created_at],
+            "INSERT OR REPLACE INTO job_followups
+             (run_id, conversation_id, conversation_incarnation, role, binding_id, scratch_slug, scratch_generation, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                row.run_id,
+                row.conversation_id,
+                row.conversation_incarnation,
+                row.role,
+                row.binding_id,
+                row.scratch_slug,
+                row.scratch_generation,
+                row.created_at,
+            ],
         )?;
         Ok(())
     }
@@ -2632,7 +2886,8 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let rows = {
             let mut stmt = conn.prepare(
-                "SELECT run_id, conversation_id, role, binding_id, created_at
+                "SELECT run_id, conversation_id, conversation_incarnation, role, binding_id,
+                        scratch_slug, scratch_generation, created_at
                  FROM job_followups ORDER BY created_at",
             )?;
             let rows = stmt
@@ -2640,9 +2895,12 @@ impl Store {
                     Ok(JobFollowupRow {
                         run_id: r.get(0)?,
                         conversation_id: r.get(1)?,
-                        role: r.get(2)?,
-                        binding_id: r.get(3)?,
-                        created_at: r.get(4)?,
+                        conversation_incarnation: r.get(2)?,
+                        role: r.get(3)?,
+                        binding_id: r.get(4)?,
+                        scratch_slug: r.get(5)?,
+                        scratch_generation: r.get(6)?,
+                        created_at: r.get(7)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2658,8 +2916,11 @@ impl Store {
 pub struct JobFollowupRow {
     pub run_id: String,
     pub conversation_id: String,
+    pub conversation_incarnation: String,
     pub role: String,
     pub binding_id: Option<String>,
+    pub scratch_slug: Option<String>,
+    pub scratch_generation: Option<u64>,
     pub created_at: i64,
 }
 
@@ -2846,6 +3107,82 @@ fn sanitize_conv_id(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_generations_survive_reopen_and_conversation_deletion() {
+        let dir = std::env::temp_dir().join(format!("args0-generations-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("state.db");
+        let store = Store::open(&path).unwrap();
+        store.create_conversation(Some("review"), "Review").unwrap();
+        assert_eq!(store.get_scratch_generation("review-snapshot").unwrap(), 0);
+        assert_eq!(store.increment_scratch_generation("review-snapshot").unwrap(), 1);
+        assert_eq!(store.increment_scratch_generation("review-snapshot").unwrap(), 2);
+        assert_eq!(store.increment_scratch_generation("other-snapshot").unwrap(), 1);
+        assert!(store.delete_conversation("review").unwrap().is_some());
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.get_scratch_generation("review-snapshot").unwrap(), 2);
+        assert_eq!(reopened.increment_scratch_generation("review-snapshot").unwrap(), 3);
+        assert_eq!(reopened.get_scratch_generation("other-snapshot").unwrap(), 1);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn incarnation_guarded_writes_reject_deleted_conversations() {
+        let dir = std::env::temp_dir().join(format!("args0-incarnation-writes-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.join("state.db")).unwrap();
+        let first = store.create_conversation(Some("review"), "Review").unwrap();
+        let session = SavedAgentSession {
+            conversation_id: first.id.clone(),
+            role: "Reviewer".into(),
+            binding_id: "opus".into(),
+            provider: "claude-code".into(),
+            model: None,
+            acp_session_id: "acp-session".into(),
+            worktree_path: "/tmp/review".into(),
+            updated_at: 1,
+            last_input_tokens: None,
+            sent_ref_hashes_json: None,
+        };
+        let insert = |incarnation: &str| {
+            store.insert_message_for_incarnation(
+                &first.id, incarnation, MessageKind::Result, Some("Reviewer"),
+                "review result", &[], None, None, None, &HashMap::new(),
+            ).unwrap()
+        };
+        let upsert = |incarnation: &str| {
+            store.upsert_agent_session_for_incarnation(&session, incarnation).unwrap()
+        };
+        let assert_empty = || {
+            assert!(store.list_messages(Some(&first.id), 10).unwrap().is_empty());
+            assert!(store.list_agent_sessions(&first.id, "Reviewer").unwrap().is_empty());
+        };
+
+        assert!(store.conversation_matches_incarnation(&first.id, &first.incarnation).unwrap());
+        assert!(insert(&first.incarnation).is_some());
+        assert!(upsert(&first.incarnation));
+        assert_eq!(store.list_messages(Some(&first.id), 10).unwrap().len(), 1);
+        assert_eq!(store.list_agent_sessions(&first.id, "Reviewer").unwrap().len(), 1);
+        assert_eq!(store.delete_conversation(&first.id).unwrap(), Some(first.incarnation.clone()));
+        assert!(!store.conversation_matches_incarnation(&first.id, &first.incarnation).unwrap());
+        assert!(insert(&first.incarnation).is_none());
+        assert!(!upsert(&first.incarnation));
+        assert_empty();
+
+        let replacement = store.create_conversation(Some(&first.id), "Replacement").unwrap();
+        assert_ne!(first.incarnation, replacement.incarnation);
+        assert!(insert(&first.incarnation).is_none());
+        assert!(!upsert(&first.incarnation));
+        assert_empty();
+        assert!(insert(&replacement.incarnation).is_some());
+        assert!(upsert(&replacement.incarnation));
+        store.delete_agent_session_for_incarnation(&first.id, &first.incarnation, "Reviewer", None).unwrap();
+        assert_eq!(store.list_agent_sessions(&first.id, "Reviewer").unwrap().len(), 1);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn inserts_searches_and_backs_up() {
@@ -3293,7 +3630,8 @@ mod tests {
             .unwrap();
         assert_eq!(renamed.title, "Ablation Study v2");
         assert!(store.delete_conversation("main").is_err());
-        assert!(store.delete_conversation(&conv.id).unwrap());
+        assert_eq!(store.delete_conversation(&conv.id).unwrap(), Some(conv.incarnation.clone()));
+        assert_eq!(store.delete_conversation(&conv.id).unwrap(), None);
         assert!(store.list_messages(Some(&conv.id), 10).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3658,6 +3996,10 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].group_name, None);
 
+        uuid::Uuid::parse_str(&list[0].incarnation).unwrap();
+        let reopened = Store::open(&db_path).unwrap();
+        assert_eq!(reopened.get_conversation("main").unwrap().unwrap().incarnation, list[0].incarnation);
+
         // 2. Create threads with and without groups (validating length limit & trimming).
         let c1 = store
             .create_conversation_in_group(None, "Seed Sweep", Some("  Ablations  "))
@@ -3678,6 +4020,7 @@ mod tests {
             .update_conversation(&c1.id, Some("Seed Sweep v2"), None)
             .unwrap()
             .unwrap();
+        assert_eq!(renamed.incarnation, c1.incarnation);
         assert_eq!(renamed.title, "Seed Sweep v2");
         assert_eq!(renamed.group_name.as_deref(), Some("Ablations"));
 
@@ -3797,8 +4140,11 @@ mod tests {
         let row = JobFollowupRow {
             run_id: "j1".into(),
             conversation_id: "c1".into(),
+            conversation_incarnation: "inc-1".into(),
             role: "Coder".into(),
             binding_id: Some("b1".into()),
+            scratch_slug: Some("scratch-c1-coder".into()),
+            scratch_generation: Some(2),
             created_at: 7,
         };
         store.insert_job_followup(&row).unwrap();

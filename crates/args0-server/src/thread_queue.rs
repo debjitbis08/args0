@@ -49,6 +49,14 @@ pub struct QueuedMessage {
     /// order, including when released claims are merged back.
     #[serde(skip)]
     pub seq: u64,
+    /// Scratch snapshot a check/job follow-up belongs to; a Fresh rotation of that
+    /// snapshot drops the message (see `checks::rotate_scratch_generation`).
+    #[serde(skip)]
+    pub scratch: Option<(String, u64)>,
+    /// Conversation incarnation that admitted this message; if deleted and recreated before
+    /// dispatch, the message is dropped instead of adopting the replacement conversation.
+    #[serde(skip)]
+    pub conversation_incarnation: Option<String>,
 }
 
 /// How a queued message relates to a running turn that could receive it mid-turn.
@@ -94,6 +102,7 @@ pub struct Released {
 
 #[derive(Default)]
 struct Inner {
+    scratch_min_gen: HashMap<String, u64>,
     /// In-flight turn count per conversation; absent means idle.
     busy: HashMap<String, usize>,
     queues: HashMap<String, VecDeque<QueuedMessage>>,
@@ -101,6 +110,12 @@ struct Inner {
     next_claim: u64,
     next_seq: u64,
     revision: u64,
+}
+
+fn is_stale_scratch(min_gen: &HashMap<String, u64>, msg: &QueuedMessage) -> bool {
+    msg.scratch.as_ref().is_some_and(|(slug, generation)| {
+        min_gen.get(slug).is_some_and(|min| generation < min)
+    })
 }
 
 #[derive(Default)]
@@ -154,6 +169,7 @@ impl ThreadQueue {
                             && cand.runner_node == next.runner_node
                             && cand.tier == next.tier
                             && cand.binding_id == next.binding_id
+                            && cand.scratch == next.scratch
                     });
                     if !matches {
                         break;
@@ -260,6 +276,47 @@ impl ThreadQueue {
         Some(conv)
     }
 
+    /// In-flight transports keep their hold until confirmation or release.
+    pub fn invalidate_scratch_generation(&self, conversation_id: &str, slug: &str, new_gen: u64) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let Inner { scratch_min_gen, queues, claims, .. } = &mut *inner;
+        scratch_min_gen.insert(slug.to_owned(), new_gen);
+        let mut removed = 0;
+        let mut restored = Vec::new();
+        claims.retain(|_, claim| {
+            if claim.transmitting || claim.conversation_id != conversation_id
+                || !claim.messages.iter().any(|m| is_stale_scratch(scratch_min_gen, m))
+            {
+                return true;
+            }
+            for msg in claim.messages.drain(..) {
+                if is_stale_scratch(scratch_min_gen, &msg) {
+                    removed += 1;
+                } else {
+                    restored.push(msg);
+                }
+            }
+            false
+        });
+        if !restored.is_empty() {
+            let queue = queues.entry(conversation_id.to_owned()).or_default();
+            queue.extend(restored);
+            queue.make_contiguous().sort_by_key(|m| m.seq);
+        }
+        if let Some(queue) = queues.get_mut(conversation_id) {
+            let before = queue.len();
+            queue.retain(|m| !is_stale_scratch(scratch_min_gen, m));
+            removed += before - queue.len();
+            if queue.is_empty() {
+                queues.remove(conversation_id);
+            }
+        }
+        if removed > 0 {
+            inner.revision += 1;
+        }
+        removed
+    }
+
     /// Removes a queued message (cancel, or "send now" which then dispatches it directly).
     pub fn remove(&self, id: &str) -> Option<QueuedMessage> {
         let mut inner = self.inner.lock().unwrap();
@@ -363,13 +420,14 @@ impl ThreadQueue {
     /// [`release_run_claims`]: ThreadQueue::release_run_claims
     /// [`clear`]: ThreadQueue::clear
     pub fn begin_transmit(&self, claim_id: u64) -> bool {
-        match self.inner.lock().unwrap().claims.get_mut(&claim_id) {
-            Some(claim) => {
-                claim.transmitting = true;
-                true
-            }
-            None => false,
+        let mut inner = self.inner.lock().unwrap();
+        let Inner { claims, scratch_min_gen, .. } = &mut *inner;
+        let Some(claim) = claims.get_mut(&claim_id) else { return false };
+        if claim.messages.iter().any(|m| is_stale_scratch(scratch_min_gen, m)) {
+            return false;
         }
+        claim.transmitting = true;
+        true
     }
 
     /// Finalizes a claim once its messages have gone out. `None` if it was already
@@ -417,10 +475,13 @@ impl ThreadQueue {
     /// any order (or around skipped messages for other roles) restore the original FIFO.
     fn requeue_locked(inner: &mut Inner, claim: Claim) -> Released {
         let conv = claim.conversation_id.clone();
-        let queue = inner.queues.entry(conv.clone()).or_default();
-        let mut merged: Vec<QueuedMessage> = queue.drain(..).chain(claim.messages).collect();
-        merged.sort_by_key(|m| m.seq);
-        queue.extend(merged);
+        let mut messages = claim.messages;
+        messages.retain(|m| !is_stale_scratch(&inner.scratch_min_gen, m));
+        if !messages.is_empty() {
+            let queue = inner.queues.entry(conv.clone()).or_default();
+            queue.extend(messages);
+            queue.make_contiguous().sort_by_key(|m| m.seq);
+        }
         inner.revision += 1;
         let dispatch_now = Self::take_next_if_free_locked(inner, &conv);
         Released {
@@ -488,6 +549,8 @@ mod tests {
             queued_at: 0,
             deliver_mid_turn: true,
             seq: 0,
+            scratch: None,
+            conversation_incarnation: None,
         }
     }
 
@@ -630,6 +693,28 @@ mod tests {
         assert!(!q.claim_is_live(first));
         let (_, taken) = q.claim_for_injection("t", "run", |_| Injection::Deliver).unwrap();
         assert_eq!(taken[0].id, "b");
+    }
+
+    #[test]
+    fn rotation_filters_mixed_claims_before_and_during_transmit() {
+        for transmitting in [false, true] {
+            let q = ThreadQueue::default();
+            q.admit(msg("running", "t")).unwrap();
+            q.admit(msg("before", "t"));
+            let mut stale = msg("stale", "t");
+            stale.scratch = Some(("slug".into(), 0));
+            q.admit(stale);
+            let (claim, _) = q.claim_for_injection("t", "run", |_| Injection::Deliver).unwrap();
+            if transmitting {
+                assert!(q.begin_transmit(claim));
+            }
+            q.admit(msg("after", "t"));
+            q.invalidate_scratch_generation("t", "slug", 1);
+            assert!(!q.begin_transmit(claim));
+            assert_eq!(q.claim_is_live(claim), transmitting);
+            q.release_claim(claim);
+            assert_eq!(ids(&q, "t"), ["before", "after"]);
+        }
     }
 
     #[test]

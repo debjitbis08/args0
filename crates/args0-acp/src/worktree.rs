@@ -209,6 +209,28 @@ pub fn thread_worktree_slug(conversation_id: &str) -> String {
     format!("thread-{}", sanitize_slug(conversation_id))
 }
 
+/// The leading dot reserves a namespace unreachable by sanitized persistent slugs.
+pub fn scratch_worktree_slug(conversation_id: &str, role_name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(conversation_id.as_bytes());
+    h.update([0u8]);
+    h.update(role_name.to_ascii_lowercase().as_bytes());
+    let digest = h.finalize();
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!(".scratch-{hex}")
+}
+
+pub fn is_scratch_slug(slug: &str) -> bool {
+    slug.strip_prefix(".scratch-").is_some_and(|rest| {
+        rest.len() == 16 && rest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+fn scratch_path_component(slug: &str) -> String {
+    if is_scratch_slug(slug) { slug.to_owned() } else { sanitize_slug(slug) }
+}
+
 /// Manages isolated git worktrees and captures per-turn unified diffs
 /// (including modified, deleted, and untracked files without mutating `.git/index`).
 #[derive(Debug, Clone)]
@@ -445,7 +467,7 @@ impl WorktreeManager {
 
     /// Prepares or reuses a worktree according to the configured `GitPolicy`.
     pub async fn prepare_worktree(&self, slug: &str, policy: &GitPolicy) -> Result<WorktreeHandle> {
-        let safe_slug = sanitize_slug(slug);
+        let safe_slug = if matches!(policy, GitPolicy::Scratch) { scratch_path_component(slug) } else { sanitize_slug(slug) };
         std::fs::create_dir_all(&self.worktrees_dir)?;
 
         if matches!(policy, GitPolicy::WorkspaceRepo) {
@@ -455,10 +477,7 @@ impl WorktreeManager {
         if !self.has_valid_head().await {
             if matches!(policy, GitPolicy::Scratch) {
                 let scratch_dir = self.worktrees_dir.join(&safe_slug);
-                if scratch_dir.exists() {
-                    let _ = std::fs::remove_dir_all(&scratch_dir);
-                }
-                std::fs::create_dir_all(&scratch_dir)?;
+                std::fs::create_dir(&scratch_dir)?;
                 return Ok(WorktreeHandle {
                     slug: safe_slug,
                     path: scratch_dir,
@@ -557,8 +576,8 @@ impl WorktreeManager {
                 })
             }
             GitPolicy::Scratch => {
-                if wt_path.exists() {
-                    let _ = self.cleanup_worktree(&wt_path).await;
+                if wt_path.symlink_metadata().is_ok() {
+                    bail!("refusing to overwrite existing scratch path {}", wt_path.display());
                 }
                 self.git_worktree_add_detached(&wt_path).await?;
                 Ok(WorktreeHandle {
@@ -669,7 +688,7 @@ impl WorktreeManager {
                 .await;
         };
 
-        let safe_slug = sanitize_slug(scratch_slug);
+        let safe_slug = scratch_path_component(scratch_slug);
         std::fs::create_dir_all(&self.worktrees_dir)?;
         let _ = Command::new("git")
             .arg("-C")
@@ -679,8 +698,8 @@ impl WorktreeManager {
             .await;
 
         let wt_path = self.worktrees_dir.join(&safe_slug);
-        if wt_path.exists() {
-            let _ = self.cleanup_worktree(&wt_path).await;
+        if wt_path.symlink_metadata().is_ok() {
+            bail!("refusing to overwrite existing scratch path {}", wt_path.display());
         }
         self.git_worktree_add_detached_at(&wt_path, &source_head)
             .await?;
@@ -732,6 +751,59 @@ impl WorktreeManager {
             freshly_created: true,
             snapshot_from_worktree: Some(source_slug.to_string()),
         })
+    }
+
+    pub fn resolve_scratch_worktree_path(&self, slug: &str) -> Result<PathBuf> {
+        if !is_scratch_slug(slug) {
+            bail!("invalid scratch slug {slug}");
+        }
+        let path = self.worktrees_dir.join(slug);
+        if !path.symlink_metadata()?.is_dir()
+            || path.canonicalize()? != self.worktrees_dir.canonicalize()?.join(slug)
+        {
+            bail!("invalid scratch directory {slug}");
+        }
+        Ok(path)
+    }
+
+    pub fn is_scratch_owned_by(&self, slug: &str, conv: &str, role: Option<&str>) -> bool {
+        is_scratch_slug(slug) && self.scratch_owner(slug).is_some_and(|(owner, name)| {
+            owner == conv && role.is_none_or(|r| r.eq_ignore_ascii_case(&name))
+        })
+    }
+
+    pub async fn reuse_existing_scratch(
+        &self,
+        scratch_slug: &str,
+        owner: &str,
+        role: &str,
+        expected_generation: Option<u64>,
+    ) -> Result<Option<WorktreeHandle>> {
+        if !self.is_scratch_owned_by(scratch_slug, owner, Some(role))
+            || expected_generation.is_some_and(|g| self.scratch_owner_generation(scratch_slug) != Some(g))
+        {
+            return Ok(None);
+        }
+        let safe_slug = scratch_slug.to_owned();
+        let wt_path = match self.resolve_scratch_worktree_path(scratch_slug) {
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => return Ok(None),
+            result => result?,
+        };
+        let is_git = wt_path.join(".git").exists();
+        let base_commit = if is_git {
+            head_commit_in(&wt_path).await
+        } else {
+            None
+        };
+        Ok(Some(WorktreeHandle {
+            slug: safe_slug,
+            path: wt_path,
+            base_commit,
+            is_git,
+            ephemeral: true,
+            freshly_created: false,
+            snapshot_from_worktree: None,
+        }))
     }
 
     /// Hydrates a prepared worktree (both persistent thread worktrees and ephemeral
@@ -1275,6 +1347,75 @@ impl WorktreeManager {
         Ok(())
     }
 
+    fn scratch_owner_path(&self, scratch_slug: &str) -> PathBuf {
+        self.worktrees_dir
+            .join(".scratch-owners")
+            .join(scratch_path_component(scratch_slug))
+    }
+
+    /// Records which conversation/role owns a scratch snapshot so cleanup can verify
+    /// ownership exactly instead of inferring it from the slug.
+    pub fn record_scratch_owner(&self, scratch_slug: &str, conversation_id: &str, role_name: &str) -> Result<()> {
+        self.write_scratch_owner(scratch_slug, conversation_id, role_name, None)
+    }
+
+    pub fn record_scratch_owner_with_generation(
+        &self, scratch_slug: &str, owner: &str, role_name: &str, generation: u64,
+    ) -> Result<()> {
+        self.write_scratch_owner(scratch_slug, owner, role_name, Some(generation))
+    }
+
+    pub fn scratch_owner_generation(&self, scratch_slug: &str) -> Option<u64> {
+        std::fs::read_to_string(self.scratch_owner_path(scratch_slug)).ok()?.lines().nth(2)?.parse().ok()
+    }
+
+    fn write_scratch_owner(
+        &self, scratch_slug: &str, conversation_id: &str, role_name: &str, generation: Option<u64>,
+    ) -> Result<()> {
+        let path = self.scratch_owner_path(scratch_slug);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut data = format!("{conversation_id}\n{role_name}\n");
+        if let Some(generation) = generation {
+            data.push_str(&format!("{generation}\n"));
+        }
+        std::fs::write(&path, data)?;
+        Ok(())
+    }
+
+    /// `(conversation_id, role_name)` recorded for a scratch snapshot, if any.
+    pub fn scratch_owner(&self, scratch_slug: &str) -> Option<(String, String)> {
+        let raw = std::fs::read_to_string(self.scratch_owner_path(scratch_slug)).ok()?;
+        let mut lines = raw.lines();
+        let conv = lines.next()?.to_string();
+        let role = lines.next().unwrap_or_default().to_string();
+        Some((conv, role))
+    }
+
+    pub fn clear_scratch_owner(&self, scratch_slug: &str) {
+        let _ = std::fs::remove_file(self.scratch_owner_path(scratch_slug));
+    }
+
+    pub fn list_scratch_worktree_slugs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.worktrees_dir.is_dir() {
+            return out;
+        }
+        let Ok(entries) = std::fs::read_dir(&self.worktrees_dir) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let slug = entry.file_name().to_string_lossy().into_owned();
+            if is_scratch_slug(&slug) && path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                out.push(slug);
+            }
+        }
+        out.sort();
+        out
+    }
+
     pub async fn list_worktrees(&self) -> Result<Vec<WorktreeInfo>> {
         let mut out = Vec::new();
         if !self.worktrees_dir.is_dir() {
@@ -1287,7 +1428,11 @@ impl WorktreeManager {
         for entry in entries.flatten() {
             let path = entry.path();
             let slug = entry.file_name().to_string_lossy().into_owned();
-            if slug.starts_with('.') || !path.is_dir() || !path.join(".git").exists() {
+            if slug.starts_with('.')
+                || is_scratch_slug(&slug)
+                || !path.is_dir()
+                || !path.join(".git").exists()
+            {
                 continue;
             }
             let head = Command::new("git")
@@ -4446,6 +4591,108 @@ mod tests {
         let err = mgr.restore_tree(&repo, &checkpoint).await.unwrap_err();
         assert!(err.to_string().contains("outside managed worktrees"), "{err}");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn scratch_worktree_helpers_hide_scratch_from_list_and_reuse_existing() {
+        let main_rev = scratch_worktree_slug("main", "Reviewer");
+        assert!(is_scratch_slug(&main_rev), "{main_rev}");
+        assert_eq!(main_rev, scratch_worktree_slug("main", "reviewer"));
+        assert_ne!(main_rev, scratch_worktree_slug("main", "Coder"));
+        // Sanitization/prefix ambiguity no longer collides.
+        assert_ne!(
+            scratch_worktree_slug("foo", "bar-x"),
+            scratch_worktree_slug("foo-bar", "x")
+        );
+        // Persistent role-scoped slugs (conversation `scratch-foo`, role Coder) are not scratch.
+        assert!(!is_scratch_slug("scratch-foo-coder"));
+        assert!(!is_scratch_slug("thread-main"));
+        assert!(!is_scratch_slug("scratch-0123abcd"));
+        assert_eq!(scratch_worktree_slug("foo", "Reviewer"), ".scratch-db607c2a3e8c0dba");
+
+        let root = std::env::temp_dir().join(format!("args0-wt-scratch-reuse-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let worktrees_dir = root.join("worktrees");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let mgr = WorktreeManager::new(&repo, &worktrees_dir);
+        let thread_wt = mgr
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+        std::fs::write(thread_wt.path.join("lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+
+        let slug = scratch_worktree_slug("main", "Reviewer");
+        assert!(mgr.reuse_existing_scratch(&slug, "main", "Reviewer", None).await.unwrap().is_none());
+
+        let created = mgr
+            .prepare_scratch_from_worktree(&slug, "thread-main")
+            .await
+            .unwrap();
+        assert!(created.ephemeral);
+        assert!(created.freshly_created);
+        std::fs::write(created.path.join("scratch_note.txt"), "keep\n").unwrap();
+
+        // list_worktrees excludes scratch-* while keeping thread-main; list_scratch_worktree_slugs finds it.
+        let listed = mgr.list_worktrees().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].slug, "thread-main");
+        assert_eq!(mgr.list_scratch_worktree_slugs(), vec![slug.clone()]);
+
+        for persistent in ["scratch-deadbeef", "scratch-db607c2a3e8c0dba"] {
+            assert!(!is_scratch_slug(persistent));
+            mgr.prepare_worktree(persistent, &GitPolicy::ReviewGated).await.unwrap();
+            assert!(mgr.list_worktrees().await.unwrap().iter().any(|wt| wt.slug == persistent));
+        }
+        #[cfg(unix)]
+        {
+            let alias = scratch_worktree_slug("alias", "Reviewer");
+            std::os::unix::fs::symlink(&thread_wt.path, mgr.worktrees_dir.join(&alias)).unwrap();
+            assert!(mgr.resolve_scratch_worktree_path(&alias).is_err());
+            assert_eq!(mgr.list_scratch_worktree_slugs(), vec![slug.clone()]);
+        }
+        assert!(mgr.reuse_existing_scratch(&slug, "main", "Reviewer", None).await.unwrap().is_none());
+        mgr.record_scratch_owner(&slug, "main", "reviewer").unwrap();
+        assert!(mgr.reuse_existing_scratch(&slug, "other", "Reviewer", None).await.unwrap().is_none());
+        assert!(mgr.reuse_existing_scratch(&slug, "main", "Reviewer", Some(0)).await.unwrap().is_none());
+        mgr.record_scratch_owner_with_generation(&slug, "main", "reviewer", 7).unwrap();
+        assert!(mgr.reuse_existing_scratch(&slug, "main", "Reviewer", Some(6)).await.unwrap().is_none());
+        assert!(mgr.reuse_existing_scratch(&slug, "main", "Reviewer", Some(7)).await.unwrap().is_some());
+        // reuse_existing_scratch preserves path & files and marks freshly_created = false.
+        let reused = mgr
+            .reuse_existing_scratch(&slug, "main", "Reviewer", None)
+            .await
+            .unwrap()
+            .expect("existing scratch worktree should be reused");
+        assert_eq!(reused.slug, slug);
+        assert_eq!(reused.path, created.path);
+        assert!(reused.is_git);
+        assert!(reused.ephemeral);
+        assert!(!reused.freshly_created);
+        assert_eq!(
+            std::fs::read_to_string(reused.path.join("scratch_note.txt")).unwrap(),
+            "keep\n"
+        );
+
+        mgr.cleanup_worktree(&created.path).await.unwrap();
+        mgr.remove_worktree("thread-main", false).await.unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

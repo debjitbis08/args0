@@ -12,7 +12,7 @@
 //! * each service runs in its own process group so stop / worktree cleanup / daemon shutdown
 //!   reaps the whole tree (dev servers love to fork watchers);
 //! * output is ANSI-stripped into a bounded ring buffer with per-line and pending caps;
-//! * services never start on closing/removed or ephemeral `scratch-*` worktrees.
+//! * services never start on closing/removed or ephemeral scratch snapshot worktrees (`is_scratch_slug`).
 
 use crate::state::AppState;
 use anyhow::{bail, Result};
@@ -366,7 +366,7 @@ fn worktree_checkout_exists(path: &Path) -> bool {
 
 /// True for ephemeral cold-review snapshots that must never host services.
 pub fn is_scratch_worktree(slug: &str) -> bool {
-    slug.starts_with("scratch-")
+    args0_acp::worktree::is_scratch_slug(slug)
 }
 
 /// Resolves the service's working directory and verifies — after following symlinks — that
@@ -1352,7 +1352,12 @@ mod tests {
     async fn closing_scratch_and_escaping_worktrees_are_refused() {
         let f = fixture();
         let spec = ServiceSpec::new("svc", "sleep 300");
-        let err = start(&f, "scratch-1", &spec).unwrap_err();
+        let scratch = args0_acp::worktree::scratch_worktree_slug("conv", "Reviewer");
+        for persistent in ["scratch-deadbeef", "scratch-db607c2a3e8c0dba"] {
+            start(&f, persistent, &spec).unwrap();
+            stop_service(&f.state, persistent, "svc").await.unwrap();
+        }
+        let err = start(&f, &scratch, &spec).unwrap_err();
         assert!(err.to_string().contains("scratch"));
 
         #[cfg(unix)]
@@ -1544,7 +1549,11 @@ mod tests {
 
     #[test]
     fn scratch_worktrees_are_recognized() {
-        assert!(is_scratch_worktree("scratch-1234"));
+        assert!(is_scratch_worktree(&args0_acp::worktree::scratch_worktree_slug("conv", "Reviewer")));
+        assert!(!is_scratch_worktree("scratch-0123abcd"));
+        assert!(!is_scratch_worktree("scratch-db607c2a3e8c0dba"));
         assert!(!is_scratch_worktree("thread-scratch"));
+        // Persistent role-scoped worktree of conversation `scratch-foo` may host services.
+        assert!(!is_scratch_worktree("scratch-foo-coder"));
     }
 }

@@ -733,6 +733,8 @@ pub struct TokenUsage {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Conversation {
+    #[serde(default)]
+    pub incarnation: String,
     pub id: String,
     pub title: String,
     #[serde(default)]

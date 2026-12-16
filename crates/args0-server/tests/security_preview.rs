@@ -565,9 +565,9 @@ async fn daemon_supervises_service_and_proxies_it_end_to_end() {
     // Unknown services 404; ephemeral scratch worktrees never host services.
     let r = api(&d, Method::POST, "/api/worktrees/thread-e2e/services/nope/start").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
-    let scratch = wt.with_file_name("scratch-0001");
+    let scratch = wt.with_file_name(".scratch-0001abcd0001abcd");
     git(&project, &["worktree", "add", "-q", "--detach", scratch.to_str().unwrap()]);
-    let r = api(&d, Method::POST, "/api/worktrees/scratch-0001/services/echo/start").await;
+    let r = api(&d, Method::POST, "/api/worktrees/.scratch-0001abcd0001abcd/services/echo/start").await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
     assert!(r.body.contains("scratch"));
 

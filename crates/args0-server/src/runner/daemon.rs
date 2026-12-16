@@ -70,6 +70,32 @@ impl RunnerDaemonState {
         }
     }
 
+    async fn delete_conversation(&self, id: &str, incarnation: Option<&str>) -> Result<()> {
+        let target_owner = match incarnation.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(inc) => format!("{id}#{inc}"),
+            None => id.to_owned(),
+        };
+        self.sessions.reset_conversation_sessions(&target_owner, None, None).await;
+        for slug in self.worktrees.list_scratch_worktree_slugs() {
+            let owned = || self.worktrees.scratch_owner(&slug)
+                .is_some_and(|(owner, _)| owner == target_owner);
+            if !owned() {
+                continue;
+            }
+            let _lock = self.worktree_locks.acquire(&slug, &Uuid::new_v4().to_string(), None).await;
+            if owned() {
+                let path = self.worktrees.resolve_scratch_worktree_path(&slug)?;
+                self.sessions.reset_sessions_for_worktree(&path).await;
+                self.worktrees.cleanup_worktree(&path).await?;
+                if path.exists() {
+                    bail!("remote scratch directory still present: {slug}");
+                }
+                self.worktrees.clear_scratch_owner(&slug);
+            }
+        }
+        Ok(())
+    }
+
     fn kernel_ctx(&self) -> KernelHostCtx<'_> {
         KernelHostCtx {
             project_root: &self.project_root,
@@ -162,6 +188,13 @@ where
                 let status = build_daemon_status(&state).await;
                 write_frame(&mut writer, &RunnerResponse::Probe(status)).await?;
             }
+            RunnerRequest::DeleteConversation { conversation_id, conversation_incarnation } => {
+                let response = match state.delete_conversation(&conversation_id, conversation_incarnation.as_deref()).await {
+                    Ok(()) => RunnerResponse::Ok,
+                    Err(err) => RunnerResponse::Error { message: err.to_string() },
+                };
+                write_frame(&mut writer, &response).await?;
+            }
             RunnerRequest::ResetSession {
                 conversation_id,
                 role,
@@ -169,7 +202,7 @@ where
             } => {
                 state
                     .sessions
-                    .reset_session(&conversation_id, &role, binding_id.as_deref())
+                    .reset_all_incarnations(&conversation_id, Some(&role), binding_id.as_deref())
                     .await;
                 write_frame(&mut writer, &RunnerResponse::Ok).await?;
             }
@@ -349,22 +382,26 @@ where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let effective_slug = if req.role.git_policy == GitPolicy::Scratch {
-        format!("scratch-{}", &req.run_id[..8.min(req.run_id.len())])
-    } else {
-        req.wt_slug.clone()
+    // The hub computes the slug (deterministic `scratch_worktree_slug` for Scratch roles),
+    // so hub and runner agree on worktree identity and Fresh -> Continue can resume.
+    let effective_slug = req.wt_slug.clone();
+    let session_conv_key = match req.conversation_incarnation.as_deref() {
+        Some(inc) if !inc.is_empty() => format!("{}#{inc}", req.conversation_id),
+        _ => req.conversation_id.clone(),
     };
+    if req.role.git_policy == GitPolicy::Scratch
+        && effective_slug != args0_acp::worktree::scratch_worktree_slug(&req.conversation_id, &req.role.name)
+    {
+        bail!("invalid remote scratch slug {effective_slug}");
+    }
 
-    let _wt_lock = if req.role.git_policy != GitPolicy::Scratch {
-        Some(
-            state
-                .worktree_locks
-                .acquire(&effective_slug, &req.run_id, req.parent_run_id.as_deref())
-                .await,
-        )
-    } else {
-        None
-    };
+    // Lock order (matches local dispatch): worktree lock, then session reset / slot.
+    let _wt_lock = Some(
+        state
+            .worktree_locks
+            .acquire(&effective_slug, &req.run_id, req.parent_run_id.as_deref())
+            .await,
+    );
 
     let binding_id = req
         .binding_id
@@ -375,16 +412,60 @@ where
         .to_string();
     let req_config_sig = req.role.default_binding().config_signature();
 
-    let mut slot_guard = if req.effective_mode == SessionMode::Continue {
+    let fresh = req.effective_mode == SessionMode::Fresh;
+    if fresh {
+        state.sessions.reset_session(&session_conv_key, &req.role.name, None).await;
+    }
+    if req.role.git_policy == GitPolicy::Scratch {
+        if let Some((owner, role)) = state.worktrees.scratch_owner(&effective_slug) {
+            if !(owner == req.conversation_id || owner.starts_with(&format!("{}#", req.conversation_id)))
+                || !role.eq_ignore_ascii_case(&req.role.name)
+            {
+                bail!("remote scratch ownership mismatch for {effective_slug}");
+            }
+            // A missed deletion must turn even Continue into a cold snapshot.
+            let gen_matches = req.scratch_generation.is_none_or(|expected| {
+                state.worktrees.scratch_owner_generation(&effective_slug) == Some(expected)
+            });
+            if fresh || owner != session_conv_key || !gen_matches {
+                if owner != session_conv_key {
+                    state.sessions.reset_session(&session_conv_key, &req.role.name, None).await;
+                }
+                state.sessions.reset_session(&owner, &req.role.name, None).await;
+                if let Ok(path) = state.worktrees.resolve_scratch_worktree_path(&effective_slug) {
+                    state.worktrees.cleanup_worktree(&path).await?;
+                    if path.exists() {
+                        bail!("remote scratch directory still present: {effective_slug}");
+                    }
+                    state.worktrees.clear_scratch_owner(&effective_slug);
+                }
+            }
+        }
+    }
+
+    // Serialize turns on the same (conversation, role, binding) session; Fresh turns park
+    // their session here too so a later Continue can resume it.
+    let mut slot_guard = {
         let slot = state
             .sessions
-            .slot(&req.conversation_id, &req.role.name, &binding_id);
+            .slot(&session_conv_key, &req.role.name, &binding_id);
         Some(slot.lock_owned().await)
+    };
+
+    let reused_scratch = if req.role.git_policy == GitPolicy::Scratch
+        && req.effective_mode == SessionMode::Continue
+    {
+        state
+            .worktrees
+            .reuse_existing_scratch(&effective_slug, &session_conv_key, &req.role.name, req.scratch_generation)
+            .await?
     } else {
         None
     };
 
-    let wt = if req.role.git_policy == GitPolicy::Scratch {
+    let wt = if let Some(existing) = reused_scratch {
+        Ok(existing)
+    } else if req.role.git_policy == GitPolicy::Scratch {
         if let Some(ref src) = req.scratch_source_worktree {
             state
                 .worktrees
@@ -404,6 +485,19 @@ where
     }
     .with_context(|| format!("failed preparing remote worktree `{effective_slug}`"))?;
 
+    if req.role.git_policy == GitPolicy::Scratch && wt.freshly_created {
+        let recorded = match req.scratch_generation {
+            Some(generation) => state.worktrees.record_scratch_owner_with_generation(
+                &wt.slug, &session_conv_key, &req.role.name, generation,
+            ),
+            None => state.worktrees.record_scratch_owner(&wt.slug, &session_conv_key, &req.role.name),
+        };
+        if let Err(err) = recorded {
+            let _ = state.worktrees.cleanup_worktree(&wt.path).await;
+            return Err(err.context("failed recording remote scratch owner"));
+        }
+    }
+
     let expanded_env = args0_core::config::expand_worktree_env(
         &state.config.worktree.env,
         &state.project_root,
@@ -422,7 +516,7 @@ where
         .hydrate_worktree(&wt, &state.config.worktree, &expanded_env)
         .await
     {
-        if wt.ephemeral {
+        if wt.ephemeral && wt.freshly_created {
             let _ = state.worktrees.cleanup_worktree(&wt.path).await;
         }
         return Err(err.context(format!("failed hydrating remote worktree `{effective_slug}`")));
@@ -451,7 +545,7 @@ where
     let mut spec = match spec_choice {
         Some(s) => s,
         None => {
-            if wt.ephemeral {
+            if wt.ephemeral && wt.freshly_created {
                 let _ = state.worktrees.cleanup_worktree(&wt.path).await;
             }
             bail!(
@@ -463,7 +557,7 @@ where
     };
 
     if !binary_exists(&spec.program) {
-        if wt.ephemeral {
+        if wt.ephemeral && wt.freshly_created {
             let _ = state.worktrees.cleanup_worktree(&wt.path).await;
         }
         bail!(
@@ -490,7 +584,8 @@ where
                 } else {
                     live.mcp_session_token.is_none()
                 };
-                if live.session.is_alive()
+                if !(req.role.git_policy == GitPolicy::Scratch && wt.freshly_created)
+                    && live.session.is_alive()
                     && live.worktree_path == wt.path
                     && live.config_signature == req_config_sig
                     && mcp_matches
@@ -681,13 +776,14 @@ where
     let (full_text, stop_reason, usage, error_str) = match prompt_res {
         Ok(outcome) => {
             let cancelled = outcome.stop_reason == "cancelled";
-            if req.effective_mode == SessionMode::Continue && !cancelled && session.is_alive() {
+            if !cancelled && session.is_alive() {
                 if let Some(guard) = slot_guard.as_mut() {
                     let last_input_tokens = outcome.usage.as_ref().map(|u| u.input_tokens).unwrap_or(0);
                     let last_cached_tokens = outcome.usage.as_ref().map(|u| u.cached_tokens).unwrap_or(0);
                     let current_thinking_level = session.current_thinking_level();
                     let finished_at_ms = chrono::Utc::now().timestamp_millis();
                     **guard = Some(LiveSessionEntry {
+                        conversation_incarnation: req.conversation_incarnation.clone().unwrap_or_default(),
                         session,
                         binding_id: binding_id.clone(),
                         provider: req.role.provider.as_str().to_string(),
@@ -772,9 +868,7 @@ where
         None
     };
 
-    if wt.ephemeral {
-        let _ = state.worktrees.cleanup_worktree(&wt.path).await;
-    }
+    // Scratch snapshots stay parked for Continue / follow-ups; the next Fresh turn rotates them.
 
     Ok(RunnerDispatchOutcome {
         full_text,

@@ -46,6 +46,9 @@ pub struct McpTurnContext {
     /// Model binding serving this turn; follow-up messages (e.g. detached check results)
     /// are routed back to the same binding.
     pub binding_id: Option<String>,
+    /// Conversation incarnation that owns this turn; propagated to follow-ups and jobs so
+    /// deleted conversations cannot deliver notifications to recreated replacements.
+    pub conversation_incarnation: Option<String>,
 }
 
 pub type RemoteMcpProxy = Arc<
@@ -969,6 +972,8 @@ pub fn job_tool_specs() -> Vec<Value> {
 struct JobLaunch {
     job_id: String,
     conversation_id: String,
+    conversation_incarnation: Option<String>,
+    scratch: Option<(String, u64)>,
     role: String,
     binding_id: Option<String>,
     worktree: String,
@@ -999,6 +1004,7 @@ fn launch_job(
         state,
         crate::checks::FollowupTarget {
             conversation_id: l.conversation_id,
+            conversation_incarnation: l.conversation_incarnation,
             role: l.role,
             binding_id: l.binding_id,
             worktree_path: l.worktree_path,
@@ -2041,6 +2047,7 @@ pub fn execute_hub_tool<'a>(
             let detach_after = session_cfg.check_detach_after_secs;
             let followup_target = || crate::checks::FollowupTarget {
                 conversation_id: conversation_id.to_string(),
+                conversation_incarnation: turn.conversation_incarnation.clone(),
                 role: session_role.name.clone(),
                 binding_id: turn.binding_id.clone(),
                 worktree_path: turn.worktree_path.clone(),
@@ -2249,9 +2256,20 @@ pub fn execute_hub_tool<'a>(
                         .unwrap_or(cfg.acp.auto_approve_permissions);
                     let job_id = Uuid::new_v4().simple().to_string();
                     let timeout_secs = spec.effective_timeout_secs();
+                    let conversation_incarnation = turn.conversation_incarnation.clone().or_else(|| {
+                        state
+                            .store
+                            .get_conversation(conversation_id)
+                            .ok()
+                            .flatten()
+                            .map(|c| c.incarnation)
+                    });
+                    let scratch = crate::checks::scratch_generation_of(state, &turn.worktree_path);
                     let launch = JobLaunch {
                         job_id: job_id.clone(),
                         conversation_id: conversation_id.to_string(),
+                        conversation_incarnation: conversation_incarnation.clone(),
+                        scratch: scratch.clone(),
                         role: session_role.name.clone(),
                         binding_id: turn.binding_id.clone(),
                         worktree: turn.worktree_slug.clone(),
@@ -2265,8 +2283,11 @@ pub fn execute_hub_tool<'a>(
                     let _ = state.store.insert_job_followup(&args0_store::db::JobFollowupRow {
                         run_id: job_id.clone(),
                         conversation_id: conversation_id.to_string(),
+                        conversation_incarnation: conversation_incarnation.unwrap_or_default(),
                         role: session_role.name.clone(),
                         binding_id: turn.binding_id.clone(),
+                        scratch_slug: scratch.as_ref().map(|(s, _)| s.clone()),
+                        scratch_generation: scratch.as_ref().map(|(_, g)| *g),
                         created_at: chrono::Utc::now().timestamp_millis(),
                     });
                     let end_turn = "End your turn now unless you have other independent work; do not poll.";
@@ -2335,18 +2356,23 @@ pub fn execute_hub_tool<'a>(
                         let target = (
                             launch.job_id.clone(),
                             launch.conversation_id.clone(),
+                            launch.conversation_incarnation.clone(),
+                            launch.scratch.clone(),
                             launch.role.clone(),
                             launch.binding_id.clone(),
                         );
                         let report = |text: String| {
-                            let (job_id, conversation_id, role, binding_id) = target.clone();
+                            let (job_id, conversation_id, conversation_incarnation, scratch, role, binding_id) =
+                                target.clone();
                             let _ = st.store.delete_job_followups(std::slice::from_ref(&job_id));
                             crate::checks::deliver_followup(
                                 &st,
                                 crate::checks::CheckFollowup {
                                     conversation_id,
+                                    conversation_incarnation,
                                     role,
                                     binding_id,
+                                    scratch,
                                     content: format!(
                                         "{}\n{text}\n",
                                         crate::checks::JOB_FOLLOWUP_HEADER

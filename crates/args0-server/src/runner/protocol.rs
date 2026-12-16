@@ -160,6 +160,10 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerDispatchRequest {
+    #[serde(default)]
+    pub conversation_incarnation: Option<String>,
+    #[serde(default)]
+    pub scratch_generation: Option<u64>,
     pub run_id: String,
     pub conversation_id: String,
     pub role: Role,
@@ -360,6 +364,11 @@ pub enum RunnerKernelReply {
 pub enum RunnerRequest {
     Probe,
     Dispatch(RunnerDispatchRequest),
+    DeleteConversation {
+        conversation_id: String,
+        #[serde(default)]
+        conversation_incarnation: Option<String>,
+    },
     ResetSession {
         conversation_id: String,
         role: String,

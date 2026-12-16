@@ -1267,6 +1267,13 @@ pub struct DelegationConfig {
     pub max_chain_tokens: Option<u64>,
     #[serde(default = "default_true")]
     pub detect_cycles: bool,
+    /// Allow a worker role to delegate to another worker role resolving to the same tier as
+    /// the caller's current binding (e.g. standard Planner -> standard Coder). Off by default:
+    /// such handoffs gain neither a cheaper nor a stronger model and force the target to
+    /// re-read context the caller already holds. Reviewer/fresh targets and explicit
+    /// `binding_id` pins are always allowed.
+    #[serde(default)]
+    pub allow_peer_delegation: bool,
 }
 
 impl Default for DelegationConfig {
@@ -1281,6 +1288,7 @@ impl Default for DelegationConfig {
             max_chain_runs: default_max_chain_runs(),
             max_chain_tokens: None,
             detect_cycles: true,
+            allow_peer_delegation: false,
         }
     }
 }
@@ -1428,7 +1436,7 @@ pub fn default_dev_roles() -> Vec<Role> {
             can_delegate: true,
             auto_approve_permissions: None,
             runner_node: None,
-            standing_discipline: "Inspect the codebase carefully, clarify ambiguous tradeoffs with ask_user, produce concrete implementation specs and architecture decisions (#IDs), and delegate focused implementation tasks to @Coder.".into(),
+            standing_discipline: "Inspect the codebase carefully, clarify ambiguous tradeoffs with ask_user, produce concrete implementation specs and architecture decisions (#IDs). When you already hold the context, implement the change yourself; delegate to @Coder only for a cheaper tier (tier=\"light\" for well-specified mechanical slices backed by checks) or a stronger one (tier=\"heavy\" for tricky or high-risk changes), never to a peer at your own tier.".into(),
             models: Vec::new(),
             routing: RoleRoutingPolicy::default(),
         },

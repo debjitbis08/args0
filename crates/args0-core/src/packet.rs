@@ -85,7 +85,7 @@ const DEV_RECORD_INSTRUCTION: &str = "\n\nOptional engineering ledger recording:
 
 const QUESTION_BLOCK_INSTRUCTION: &str = "\nInteractive user choices: when asking the user to pick between options mid-turn, call MCP `ask_user`; for turn-end follow-up choices, emit a fenced `args0-question` JSON block (`{\"question\": \"...\", \"options\": [{\"id\": \"...\", \"label\": \"...\", \"recommended\": true}], \"multi_select\": false}`). Do not repeat the same question or option list in plain text when using `ask_user` or `args0-question`, because the workbench renders them interactively.";
 
-const DELEGATION_INSTRUCTION: &str = "\nRole delegation: to hand off work to another `@Role`, call MCP `delegate_to_role` or emit a fenced `args0-delegate` JSON block (`{\"target_role\": \"...\", \"instruction\": \"...\", \"refs\": [...]}`). Cold reviewer roles only receive explicitly cited `#ID` references.";
+const DELEGATION_INSTRUCTION: &str = "\nRole delegation: to hand off work to another `@Role`, call MCP `delegate_to_role` or emit a fenced `args0-delegate` JSON block (`{\"target_role\": \"...\", \"instruction\": \"...\", \"refs\": [...]}`). Cold reviewer roles only receive explicitly cited `#ID` references. Delegate only when it gains something (a cheaper tier for a mechanical slice, a stronger tier, or an isolated review); a same-tier worker handoff is rejected, so implement in-thread instead.";
 
 fn build_mcp_workbench_instruction(role: &Role, opts: PacketAssembleOptions) -> String {
     let mut tools = Vec::new();

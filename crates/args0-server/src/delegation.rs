@@ -127,6 +127,69 @@ fn effective_delegated_tier(role: &Role, proposal: &DelegationProposal) -> args0
         .unwrap_or(role.routing.default_tier)
 }
 
+/// Tier of the caller's current binding: the live run if still registered, else the
+/// turn's agent message meta (turn-end `args0-delegate` blocks run after the run is gone).
+pub(crate) fn caller_binding_tier(
+    state: &AppState,
+    parent_run_id: &str,
+    parent_msg: Option<&Message>,
+) -> Option<args0_core::models::ModelTier> {
+    if let Some(tier) = state
+        .active_runs
+        .lock()
+        .unwrap()
+        .get(parent_run_id)
+        .and_then(|r| r.view.tier)
+    {
+        return Some(tier);
+    }
+    parent_msg
+        .and_then(|m| m.meta.get("tier"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
+/// Tier a worker -> worker delegation must not run on: the caller's own tier. Such a
+/// handoff is a cold session on an equivalent model that must re-read context the caller
+/// already holds. `None` when the guard doesn't apply: cheaper/stronger work is the point,
+/// reviewer / fresh targets need isolation, an explicit `binding_id` is a deliberate pin,
+/// or the caller tier is unknown / the config opts out.
+fn peer_excluded_tier(
+    cfg: &ProjectConfig,
+    from_role: &Role,
+    target_role: &Role,
+    proposal: &DelegationProposal,
+    caller_tier: Option<args0_core::models::ModelTier>,
+) -> Option<args0_core::models::ModelTier> {
+    let caller_tier = caller_tier?;
+    let exempt = cfg.delegation.allow_peer_delegation
+        || from_role.role_class == RoleClass::Reviewer
+        || target_role.role_class == RoleClass::Reviewer
+        || target_role.default_mode == SessionMode::Fresh
+        || proposal
+            .binding_id
+            .as_deref()
+            .is_some_and(|b| !b.trim().is_empty());
+    (!exempt).then_some(caller_tier)
+}
+
+fn peer_delegation_error(from_role: &Role, target_role: &Role, tier: args0_core::models::ModelTier) -> anyhow::Error {
+    let alternatives = match tier {
+        args0_core::models::ModelTier::Light => "tier=\"standard\" or tier=\"heavy\" for a stronger model",
+        args0_core::models::ModelTier::Standard => {
+            "tier=\"light\" for a well-specified mechanical slice, or tier=\"heavy\" for a stronger model"
+        }
+        args0_core::models::ModelTier::Heavy => "tier=\"light\" or tier=\"standard\" for a cheaper model",
+    };
+    let tier = tier.as_str();
+    anyhow::anyhow!(
+        "Peer delegation rejected: @{} is already running on a `{tier}` binding and holds this thread's context; \
+         delegating to @{} at the same `{tier}` tier gains neither a cheaper nor a stronger model. \
+         Implement it in-thread yourself, or delegate with {alternatives}.",
+        from_role.name,
+        target_role.name,
+    )
+}
+
 #[derive(Clone)]
 pub struct ValidatedDelegation {
     pub target_role: Role,
@@ -148,6 +211,7 @@ pub fn validate_delegation(
     delegated_by_message_id: Option<i64>,
     raw_proposal: &DelegationProposal,
     is_awaiting: bool,
+    caller_tier: Option<args0_core::models::ModelTier>,
 ) -> Result<ValidatedDelegation> {
     if !from_role.can_delegate {
         bail!("Role @{} does not have `can_delegate` enabled", from_role.name);
@@ -222,14 +286,16 @@ pub fn validate_delegation(
             .unwrap_or_else(|| target_role.default_mode.clone())
     };
 
+    // Both modes contend for the ancestor's session slots: Continue reuses the slot the
+    // awaiting ancestor holds, and Fresh resets every (conversation, role) slot before
+    // starting. Awaiting either would deadlock.
     if is_awaiting
-        && effective_mode == SessionMode::Continue
         && ancestors
             .iter()
             .any(|r| r.eq_ignore_ascii_case(&target_role.name))
     {
         bail!(
-            "Cannot await delegation to ancestor @{} in `continue` mode (would deadlock session)",
+            "Cannot await delegation to ancestor @{} (would deadlock on its session); delegate with await_result=false",
             target_role.name
         );
     }
@@ -283,6 +349,13 @@ pub fn validate_delegation(
         }
     }
 
+    // Reject early when the requested/default tier is the caller's; routing additionally
+    // excludes that tier so affinity or tier fallback can't land on it at dispatch.
+    let excluded_peer_tier = peer_excluded_tier(cfg, from_role, &target_role, raw_proposal, caller_tier);
+    if excluded_peer_tier == Some(effective_tier) {
+        return Err(peer_delegation_error(from_role, &target_role, effective_tier));
+    }
+
     let mut child_ancestors = ancestors;
     child_ancestors.push(target_role.name.clone());
 
@@ -308,6 +381,7 @@ pub fn validate_delegation(
             ancestor_roles: child_ancestors,
             requested_tier: proposal.tier,
             explicit_binding_id: proposal.binding_id.clone(),
+            excluded_peer_tier,
             ..Default::default()
         },
         proposal,
@@ -324,6 +398,7 @@ pub async fn request_mcp_delegation(
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<Value> {
     let cfg = state.config_snapshot();
+    let initial_caller_tier = caller_binding_tier(state, parent_run_id, None);
     let mut validated = validate_delegation(
         state,
         &cfg,
@@ -333,6 +408,7 @@ pub async fn request_mcp_delegation(
         None,
         &proposal,
         proposal.await_result,
+        initial_caller_tier,
     )?;
 
     let effective_tier = effective_delegated_tier(&validated.target_role, &validated.proposal);
@@ -411,7 +487,7 @@ pub async fn request_mcp_delegation(
                     "reason": reason.unwrap_or_else(|| "Rejected by user".into()),
                 }));
             }
-            DelegationDecision::Approved { proposal: edited } => {
+            DelegationDecision::Approved { proposal: edited, tier_overridden } => {
                 let latest_cfg = state.config_snapshot();
                 validated = validate_delegation(
                     state,
@@ -422,6 +498,7 @@ pub async fn request_mcp_delegation(
                     None,
                     &edited,
                     edited.await_result,
+                    if tier_overridden { None } else { initial_caller_tier },
                 )?;
             }
         }
@@ -470,7 +547,7 @@ pub async fn execute_validated_delegation(
         inv_meta.insert("delegation_reason".into(), Value::String(reason.clone()));
     }
 
-    let child_inv = state.store.insert_message(
+    let Some((child_inv, child_incarnation)) = state.store.insert_message_with_incarnation(
         conversation_id,
         MessageKind::Invocation,
         Some(&validated.target_role.name),
@@ -480,7 +557,10 @@ pub async fn execute_validated_delegation(
         None,
         None,
         &inv_meta,
-    )?;
+    )?
+    else {
+        return Err(anyhow::anyhow!("conversation `{conversation_id}` no longer exists"));
+    };
     state.broadcast_json(&json!({
         "type": "message",
         "message": child_inv,
@@ -539,9 +619,10 @@ pub async fn execute_validated_delegation(
             None
         };
 
-        let child_fut = crate::dispatch::run_role_dispatch_with_provenance(
+        let child_fut = crate::dispatch::run_role_dispatch_with_incarnation(
             state.clone(),
             conversation_id.to_string(),
+            Some(child_incarnation),
             child_inv.id,
             validated.target_role.clone(),
             validated.proposal.instruction.clone(),
@@ -737,9 +818,10 @@ pub async fn execute_validated_delegation(
     let parent_run_for_patch = validated.child_provenance.parent_run_id.clone();
 
     // Created before spawning so the thread stays busy (for the user-message queue) from now on.
-    let child_fut = crate::dispatch::run_role_dispatch_with_provenance(
+    let child_fut = crate::dispatch::run_role_dispatch_with_incarnation(
         st.clone(),
         conv,
+        Some(child_incarnation),
         inv_id,
         role,
         instr,
@@ -862,6 +944,7 @@ pub fn handle_turn_end_delegations(
     let mut auto_to_spawn: Vec<ValidatedDelegation> = Vec::new();
 
     for raw in proposals {
+        let caller_tier = caller_binding_tier(state, parent_run_id, Some(parent_msg));
         match validate_delegation(
             state,
             cfg,
@@ -871,6 +954,7 @@ pub fn handle_turn_end_delegations(
             Some(parent_msg.id),
             &raw,
             false,
+            caller_tier,
         ) {
             Ok(mut validated) => {
                 validated.proposal.await_result = false;
@@ -901,6 +985,7 @@ pub fn handle_turn_end_delegations(
                         PendingDelegationEntry {
                             view: view.clone(),
                             action: PendingDelegationAction::TurnEndSpawn {
+                                caller_tier,
                                 from_role: from_role.clone(),
                                 provenance: parent_provenance.clone(),
                             },
@@ -949,6 +1034,13 @@ pub fn handle_turn_end_delegations(
     }
 }
 
+fn patch_overrides_peer_tier(patch: Option<&DelegationProposalPatch>, orig: &DelegationProposal) -> bool {
+    patch.is_some_and(|p| {
+        (p.tier.is_some() && p.tier != orig.tier)
+            || p.binding_id.as_deref().is_some_and(|id| !id.trim().is_empty())
+    })
+}
+
 pub async fn resolve_pending_delegation(
     state: &AppState,
     request_id: &str,
@@ -964,6 +1056,7 @@ pub async fn resolve_pending_delegation(
         .ok_or_else(|| anyhow::anyhow!("Pending delegation `{request_id}` not found"))?;
 
     let view = entry.view;
+    let tier_overridden = patch_overrides_peer_tier(patch.as_ref(), &view.proposal);
     match entry.action {
         PendingDelegationAction::McpAwait(tx) => {
             let decision = if approve {
@@ -971,7 +1064,7 @@ pub async fn resolve_pending_delegation(
                     Some(ref p) => p.apply_to(&view.proposal),
                     None => view.proposal.clone(),
                 };
-                DelegationDecision::Approved { proposal: merged }
+                DelegationDecision::Approved { proposal: merged, tier_overridden }
             } else {
                 DelegationDecision::Rejected {
                     reason: reason.clone(),
@@ -992,6 +1085,7 @@ pub async fn resolve_pending_delegation(
             }))
         }
         PendingDelegationAction::TurnEndSpawn {
+            caller_tier,
             from_role,
             provenance,
         } => {
@@ -1039,6 +1133,7 @@ pub async fn resolve_pending_delegation(
                 view.delegated_by_message_id,
                 &merged,
                 false,
+                if tier_overridden { None } else { caller_tier },
             )?;
             validated.proposal.await_result = false;
 
@@ -1179,7 +1274,7 @@ mod tests {
             await_result: false,
             reason: None,
         };
-        let err = validate_delegation(&state, &cfg, &planner, &parent_prov, "run-p", None, &prop, false)
+        let err = validate_delegation(&state, &cfg, &planner, &parent_prov, "run-p", None, &prop, false, None)
             .err()
             .unwrap();
         assert!(err.to_string().contains("Light tier cycle cap"), "{err}");
@@ -1187,8 +1282,143 @@ mod tests {
         // Escalating to `standard` bypasses the light cycle cap.
         let mut std_prop = prop;
         std_prop.tier = Some(ModelTier::Standard);
-        let ok = validate_delegation(&state, &cfg, &planner, &parent_prov, "run-p", None, &std_prop, false).unwrap();
+        let ok = validate_delegation(&state, &cfg, &planner, &parent_prov, "run-p", None, &std_prop, false, None).unwrap();
         assert_eq!(ok.child_provenance.requested_tier, Some(ModelTier::Standard));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[tokio::test]
+    async fn validate_delegation_rejects_same_tier_worker_handoff() {
+        let root = std::env::temp_dir().join(format!("args0-del-peer-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(root.join("state.db")).unwrap();
+        let blobs = BlobStore::open(root.join("blobs")).unwrap();
+        let wt = WorktreeManager::new(&root, root.join("wt"));
+        let mut cfg = ProjectConfig::default_for_profile(&root, args0_core::models::WorkspaceProfile::Dev);
+        cfg.delegation.max_light_cycles = 0;
+        let state = AppState::new(root.clone(), cfg.clone(), store, blobs, wt);
+        let planner = cfg.roles.iter().find(|r| r.name == "Planner").unwrap().clone();
+        let prov = DelegationProvenance::default();
+        let mut prop = DelegationProposal {
+            target_role: "Coder".into(),
+            instruction: "Implement the spec".into(),
+            refs: Vec::new(),
+            mode: None,
+            runner_node: None,
+            tier: Some(ModelTier::Standard),
+            binding_id: None,
+            await_result: true,
+            reason: None,
+        };
+        let run = |cfg: &ProjectConfig, prop: &DelegationProposal, caller: Option<ModelTier>| {
+            validate_delegation(&state, cfg, &planner, &prov, "run-p", None, prop, false, caller)
+        };
+
+        // Standard Planner -> standard Coder: rejected with in-thread guidance.
+        let err = run(&cfg, &prop, Some(ModelTier::Standard)).err().unwrap().to_string();
+        assert!(err.contains("Peer delegation rejected"), "{err}");
+        assert!(err.contains("in-thread"), "{err}");
+
+        // Tier omitted falls back to the target's default tier (standard): still a peer.
+        prop.tier = None;
+        assert!(run(&cfg, &prop, Some(ModelTier::Standard)).is_err());
+
+        // Cheaper or stronger tier is allowed, and routing is told to keep off the
+        // caller's tier so affinity / tier fallback can't land there at dispatch.
+        prop.tier = Some(ModelTier::Light);
+        let ok = run(&cfg, &prop, Some(ModelTier::Standard)).unwrap();
+        assert_eq!(ok.child_provenance.excluded_peer_tier, Some(ModelTier::Standard));
+        for (edit, overridden) in [
+            (None, false),
+            (Some(json!({"instruction":"edited"})), false),
+            (Some(json!({"tier":"light"})), false),
+            (Some(json!({"tier":"standard"})), true),
+            (Some(json!({"binding_id":"custom"})), true),
+        ] {
+            let patch: Option<DelegationProposalPatch> = edit.map(|e| serde_json::from_value(e).unwrap());
+            let view = PendingDelegationView {
+                request_id: "pending".into(),
+                conversation_id: "main".into(),
+                source: "mcp".into(),
+                parent_run_id: Some("run-p".into()),
+                delegated_by_message_id: None,
+                from_role: planner.name.clone(),
+                proposal: prop.clone(),
+                effective_mode: SessionMode::Continue,
+                cold_reviewer_enforced: false,
+                delegation_depth: 1,
+                chain_id: "run-p".into(),
+                created_at: 0,
+            };
+            let (tx, rx) = oneshot::channel();
+            state.pending_delegations.lock().unwrap().insert("pending".into(), PendingDelegationEntry {
+                view: view.clone(),
+                action: PendingDelegationAction::McpAwait(tx),
+            });
+            resolve_pending_delegation(&state, "pending", true, patch.clone(), None).await.unwrap();
+            let DelegationDecision::Approved { proposal, tier_overridden } = rx.await.unwrap() else {
+                panic!("expected approval");
+            };
+            assert_eq!(tier_overridden, overridden);
+            let approved = run(&cfg, &proposal, (!tier_overridden).then_some(ModelTier::Standard)).unwrap();
+            assert_eq!(approved.child_provenance.excluded_peer_tier, (!overridden).then_some(ModelTier::Standard));
+
+            if !overridden {
+                // Revalidation must still reject a peer on the turn-end path.
+                state.pending_delegations.lock().unwrap().insert("pending".into(), PendingDelegationEntry {
+                    view,
+                    action: PendingDelegationAction::TurnEndSpawn {
+                        caller_tier: Some(ModelTier::Light),
+                        from_role: planner.clone(),
+                        provenance: prov.clone(),
+                    },
+                });
+                let error = resolve_pending_delegation(&state, "pending", true, patch, None).await.unwrap_err();
+                assert!(error.to_string().contains("Peer delegation rejected"), "{error}");
+            }
+        }
+        prop.tier = Some(ModelTier::Heavy);
+        assert!(run(&cfg, &prop, Some(ModelTier::Standard)).is_ok());
+
+        // Explicit binding pin, unknown caller tier, and config opt-out are allowed.
+        prop.tier = Some(ModelTier::Standard);
+        prop.binding_id = Some("opus".into());
+        let ok = run(&cfg, &prop, Some(ModelTier::Standard)).unwrap();
+        assert_eq!(ok.child_provenance.excluded_peer_tier, None);
+        prop.binding_id = None;
+        assert!(run(&cfg, &prop, None).is_ok());
+        let mut open_cfg = cfg.clone();
+        open_cfg.delegation.allow_peer_delegation = true;
+        assert!(run(&open_cfg, &prop, Some(ModelTier::Standard)).is_ok());
+
+        // Reviews keep cold-session isolation at any tier.
+        let review = DelegationProposal {
+            target_role: "Reviewer".into(),
+            ..prop.clone()
+        };
+        assert!(run(&cfg, &review, Some(ModelTier::Standard)).is_ok());
+
+        // Awaiting any delegation back to an ancestor deadlocks on its session slot, in
+        // Fresh mode as well as Continue (Fresh resets every slot of the role first).
+        let mut no_cycles = open_cfg.clone();
+        no_cycles.delegation.detect_cycles = false;
+        let ancestor_prov = DelegationProvenance {
+            ancestor_roles: vec!["Coder".into()],
+            ..Default::default()
+        };
+        for mode in [SessionMode::Fresh, SessionMode::Continue] {
+            let p = DelegationProposal {
+                mode: Some(mode.clone()),
+                ..prop.clone()
+            };
+            let err = validate_delegation(&state, &no_cycles, &planner, &ancestor_prov, "run-p", None, &p, true, None)
+                .err()
+                .unwrap_or_else(|| panic!("awaited {mode:?} ancestor delegation must be rejected"))
+                .to_string();
+            assert!(err.contains("would deadlock"), "{err}");
+            // Not awaiting is fine: the child simply queues behind the ancestor.
+            assert!(validate_delegation(&state, &no_cycles, &planner, &ancestor_prov, "run-p", None, &p, false, None).is_ok());
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
