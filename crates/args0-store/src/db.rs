@@ -1017,7 +1017,14 @@ impl Store {
         let incarnation = uuid::Uuid::new_v4().to_string();
         conn.execute(
             "INSERT INTO conversations (id, title, group_name, created_at, incarnation, auto_title) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![conv_id, clean_title, clean_group, created_at, incarnation, auto_title],
+            params![
+                conv_id,
+                clean_title,
+                clean_group,
+                created_at,
+                incarnation,
+                if auto_title { AUTO_TITLE_UNTITLED } else { AUTO_TITLE_PINNED }
+            ],
         )?;
         Ok(Conversation {
             incarnation,
@@ -1078,8 +1085,8 @@ impl Store {
         // An explicit title edit pins the name; the first prompt no longer renames it.
         conn.execute(
             "UPDATE conversations SET title = ?1, group_name = ?2, \
-             auto_title = CASE WHEN ?4 THEN 0 ELSE auto_title END WHERE id = ?3",
-            params![final_title, final_group, id, title_edited],
+             auto_title = CASE WHEN ?4 THEN ?5 ELSE auto_title END WHERE id = ?3",
+            params![final_title, final_group, id, title_edited, AUTO_TITLE_PINNED],
         )?;
         Ok(Some(Conversation {
             incarnation: existing.incarnation,
@@ -1090,18 +1097,46 @@ impl Store {
         }))
     }
 
-    /// Names a still-untitled conversation from `prompt` (its first user message).
-    /// Returns the updated conversation when the title changed, `None` when the thread
-    /// was already named (by an earlier prompt or by the user) or `prompt` has no text.
-    pub fn auto_title_conversation(&self, id: &str, prompt: &str) -> Result<Option<Conversation>> {
+    /// Gives a still-untitled conversation a provisional title cut from `prompt` (its
+    /// first user message), so the sidebar shows something while the AI title is being
+    /// generated. Returns the updated conversation only on that first transition;
+    /// `None` when the thread is already named or `prompt` has no text.
+    pub fn provisional_title_conversation(&self, id: &str, prompt: &str) -> Result<Option<Conversation>> {
         let Some(title) = derive_conversation_title(prompt) else {
             return Ok(None);
         };
+        self.set_title_where_auto(id, &title, &[AUTO_TITLE_UNTITLED], AUTO_TITLE_PROVISIONAL)
+    }
+
+    /// Stores the AI-generated title unless the user renamed the thread meanwhile.
+    pub fn apply_ai_conversation_title(&self, id: &str, title: &str) -> Result<Option<Conversation>> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Ok(None);
+        }
+        self.set_title_where_auto(
+            id,
+            title,
+            &[AUTO_TITLE_UNTITLED, AUTO_TITLE_PROVISIONAL],
+            AUTO_TITLE_PINNED,
+        )
+    }
+
+    fn set_title_where_auto(
+        &self,
+        id: &str,
+        title: &str,
+        from_states: &[i64],
+        to_state: i64,
+    ) -> Result<Option<Conversation>> {
         let conn = self.conn.lock().unwrap();
-        let updated = conn.execute(
-            "UPDATE conversations SET title = ?1, auto_title = 0 WHERE id = ?2 AND auto_title = 1",
-            params![title, id],
-        )?;
+        let mut updated = 0;
+        for from in from_states {
+            updated += conn.execute(
+                "UPDATE conversations SET title = ?1, auto_title = ?2 WHERE id = ?3 AND auto_title = ?4",
+                params![title, to_state, id, from],
+            )?;
+        }
         if updated == 0 {
             return Ok(None);
         }
@@ -3204,6 +3239,12 @@ fn validate_group_name(raw: Option<&str>) -> Result<Option<String>> {
 /// Placeholder title for threads created without one, until the first prompt names them.
 pub const UNTITLED_CONVERSATION_TITLE: &str = "New thread";
 const AUTO_TITLE_MAX_CHARS: usize = 48;
+/// `conversations.auto_title` states: the title is final (user- or AI-set) …
+const AUTO_TITLE_PINNED: i64 = 0;
+/// … the thread has no title yet …
+const AUTO_TITLE_UNTITLED: i64 = 1;
+/// … or it shows a placeholder cut from the first prompt until the AI title lands.
+const AUTO_TITLE_PROVISIONAL: i64 = 2;
 
 /// Builds a short thread title from a prompt: the first line with text, minus leading
 /// `@Role` mentions and markdown markers, cut at a word boundary.
@@ -3258,7 +3299,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn untitled_conversation_is_named_by_first_prompt_only() {
+    fn untitled_conversation_gets_provisional_then_ai_title() {
         let dir = std::env::temp_dir().join(format!("args0-auto-title-{}", uuid::Uuid::new_v4()));
         let store = Store::open(dir.join("state.db")).unwrap();
         let conv = store.create_conversation_in_group(None, "  ", Some("G")).unwrap();
@@ -3267,24 +3308,30 @@ mod tests {
         let other = store.create_conversation(None, "").unwrap();
         assert_ne!(conv.id, other.id);
 
-        assert!(store.auto_title_conversation(&conv.id, "@Planner  \n").unwrap().is_none());
+        assert!(store.provisional_title_conversation(&conv.id, "@Planner  \n").unwrap().is_none());
         let named = store
-            .auto_title_conversation(&conv.id, "@Planner fix the login bug.\nmore detail")
+            .provisional_title_conversation(&conv.id, "@Planner fix the login bug.\nmore detail")
             .unwrap()
             .unwrap();
         assert_eq!(named.title, "Fix the login bug");
         assert_eq!(named.group_name.as_deref(), Some("G"));
-        // Second prompt does not rename.
-        assert!(store.auto_title_conversation(&conv.id, "something else").unwrap().is_none());
+        // A second prompt does not re-trigger the provisional step.
+        assert!(store.provisional_title_conversation(&conv.id, "something else").unwrap().is_none());
+        // The AI title replaces the provisional one exactly once.
+        let ai = store.apply_ai_conversation_title(&conv.id, "Login bug fix").unwrap().unwrap();
+        assert_eq!(ai.title, "Login bug fix");
+        assert!(store.apply_ai_conversation_title(&conv.id, "Other").unwrap().is_none());
 
-        // A user edit pins the title before any prompt.
+        // A user edit pins the title: neither step overrides it.
+        store.provisional_title_conversation(&other.id, "prompt").unwrap().unwrap();
         store.update_conversation(&other.id, Some("Mine"), None).unwrap();
-        assert!(store.auto_title_conversation(&other.id, "prompt").unwrap().is_none());
+        assert!(store.apply_ai_conversation_title(&other.id, "AI").unwrap().is_none());
 
         // Explicitly titled threads are never auto-renamed.
         let titled = store.create_conversation(None, "Explicit").unwrap();
         assert_eq!(titled.id, "explicit");
-        assert!(store.auto_title_conversation(&titled.id, "prompt").unwrap().is_none());
+        assert!(store.provisional_title_conversation(&titled.id, "prompt").unwrap().is_none());
+        assert!(store.apply_ai_conversation_title(&titled.id, "AI").unwrap().is_none());
     }
 
     #[test]

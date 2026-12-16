@@ -12,6 +12,7 @@ mod runner;
 mod services;
 mod state;
 mod thread_queue;
+mod thread_title;
 mod web_assets;
 mod workflow;
 
