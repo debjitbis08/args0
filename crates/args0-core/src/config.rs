@@ -523,6 +523,11 @@ pub struct SessionOptimizerConfig {
     /// Pre-attach compacted worktree diff + check summary to cold `@Reviewer` packets (default: true).
     #[serde(default = "default_true")]
     pub prepack_reviewer_diff: bool,
+    /// Pre-attach worktree state to worker-role packets (default: true): cold turns get the
+    /// diff stat, check summary and a bounded diff; continue turns get the stat and checks only
+    /// (the session already holds its own edits).
+    #[serde(default = "default_true")]
+    pub prepack_worker_diff: bool,
     /// Optional opt-in line threshold below which docs/comment-only diffs with green checks
     /// may skip `@Reviewer` dispatch.
     #[serde(default)]
@@ -570,6 +575,7 @@ impl Default for SessionOptimizerConfig {
             coalesce_queued_messages: false,
             distill_check_failures: true,
             prepack_reviewer_diff: true,
+            prepack_worker_diff: true,
             skip_review_trivial_max_lines: None,
             check_detach_after_secs: default_check_detach_after_secs(),
             long_tool_call_action: LongToolCallAction::default(),
@@ -2203,6 +2209,7 @@ worktree_scope = "thread"
         assert!(!sess.coalesce_queued_messages);
         assert!(sess.distill_check_failures);
         assert!(sess.prepack_reviewer_diff);
+        assert!(sess.prepack_worker_diff);
         assert_eq!(sess.skip_review_trivial_max_lines, None);
         assert_eq!(sess.check_detach_after_secs, 240);
         assert_eq!(sess.long_tool_call_action, LongToolCallAction::Warn);

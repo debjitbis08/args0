@@ -4,6 +4,7 @@ mod checks;
 mod daemon;
 mod delegation;
 mod dispatch;
+mod git_readonly;
 mod kernel;
 mod mcp;
 mod routing;

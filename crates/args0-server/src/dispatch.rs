@@ -2900,6 +2900,58 @@ async fn run_remote_dispatch(
     )
 }
 
+/// Collects the worktree's diff (vs. the repo branch) and latest check results for packet
+/// pre-packing. With `with_diff == false` only the stat and checks are filled in.
+async fn build_worktree_prepack(
+    state: &AppState,
+    cfg: &ProjectConfig,
+    wt_ctx: &WorktreeContext,
+    wt_root: &Path,
+    with_diff: bool,
+) -> args0_core::packet::ReviewerPrepack {
+    let mut prepack = args0_core::packet::ReviewerPrepack::default();
+    if let Ok(to_tree) = state.worktrees.snapshot_tree(wt_root).await {
+        let from_ref = wt_ctx
+            .repo_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("HEAD");
+        if let Ok(td) = state
+            .worktrees
+            .diff_trees_filtered(wt_root, from_ref, &to_tree, None, &cfg.ignore_paths)
+            .await
+        {
+            if !td.files.is_empty() || !td.unified_diff.trim().is_empty() {
+                prepack.diff_stat = Some(format!(
+                    "{} file(s), +{} / -{} ({})",
+                    td.files.len(),
+                    td.total_additions,
+                    td.total_deletions,
+                    td.files
+                        .iter()
+                        .take(12)
+                        .map(|f| f.path.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                if with_diff {
+                    prepack.unified_diff = Some(td.unified_diff);
+                }
+            }
+        }
+    }
+    let latest_checks = state.store.latest_check_runs(&wt_ctx.slug).unwrap_or_default();
+    if !latest_checks.is_empty() {
+        let summary_lines: Vec<String> = latest_checks
+            .iter()
+            .map(|r| format!("{}: {:?}", r.name, r.status))
+            .collect();
+        prepack.checks_summary = Some(summary_lines.join(", "));
+    }
+    prepack
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn assemble_and_optimize_packet(
     state: &AppState,
@@ -2952,63 +3004,31 @@ async fn assemble_and_optimize_packet(
     packet.context.already_sent_refs = already_sent_refs;
     packet.context.prev_cache_prefix_hash = prev_cache_prefix_hash;
 
-    if role.role_class == args0_core::models::RoleClass::Reviewer
-        && include_system
-        && cfg.optimizer.session.prepack_reviewer_diff
-        && ref_diffs.is_empty()
+    let is_reviewer = role.role_class == args0_core::models::RoleClass::Reviewer;
+    let session_cfg = &cfg.optimizer.session;
+    // Reviewers: cold turns only. Workers: cold turns get the full prepack; continue turns
+    // get stat + checks only, since the live session already holds its own edits.
+    let prepack_mode = if !ref_diffs.is_empty() {
+        None
+    } else if is_reviewer {
+        (include_system && session_cfg.prepack_reviewer_diff)
+            .then_some((true, "Pre-Packed Review Context"))
+    } else if session_cfg.prepack_worker_diff {
+        Some((include_system, "Current Worktree State"))
+    } else {
+        None
+    };
+    if let (Some((with_diff, heading)), Some(wt_ctx), Some(wt_root)) =
+        (prepack_mode, worktree_ctx, worktree_root)
     {
-        if let (Some(wt_ctx), Some(wt_root)) = (worktree_ctx, worktree_root) {
-            let mut prepack = args0_core::packet::ReviewerPrepack::default();
-            if let Ok(to_tree) = state.worktrees.snapshot_tree(wt_root).await {
-                let from_ref = wt_ctx
-                    .repo_branch
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("HEAD");
-                if let Ok(td) = state
-                    .worktrees
-                    .diff_trees_filtered(
-                        wt_root,
-                        from_ref,
-                        &to_tree,
-                        None,
-                        &cfg.ignore_paths,
-                    )
-                    .await
-                {
-                    if !td.files.is_empty() || !td.unified_diff.trim().is_empty() {
-                        prepack.diff_stat = Some(format!(
-                            "{} file(s), +{} / -{} ({})",
-                            td.files.len(),
-                            td.total_additions,
-                            td.total_deletions,
-                            td.files
-                                .iter()
-                                .take(12)
-                                .map(|f| f.path.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ));
-                        prepack.unified_diff = Some(td.unified_diff);
-                    }
-                }
-            }
-            let latest_checks = state.store.latest_check_runs(&wt_ctx.slug).unwrap_or_default();
-            if !latest_checks.is_empty() {
-                let summary_lines: Vec<String> = latest_checks
-                    .iter()
-                    .map(|r| format!("{}: {:?}", r.name, r.status))
-                    .collect();
-                prepack.checks_summary = Some(summary_lines.join(", "));
-            }
-            let prepack_md = args0_core::packet::format_reviewer_prepack(
-                &prepack,
-                cfg.optimizer.max_tool_output_chars.saturating_mul(2),
-            );
-            if !prepack_md.is_empty() {
-                packet.user_prompt = format!("{prepack_md}\n{}", packet.user_prompt);
-            }
+        let prepack = build_worktree_prepack(state, cfg, wt_ctx, wt_root, with_diff).await;
+        let prepack_md = args0_core::packet::format_worktree_prepack(
+            &prepack,
+            cfg.optimizer.max_tool_output_chars.saturating_mul(2),
+            heading,
+        );
+        if !prepack_md.is_empty() {
+            packet.user_prompt = format!("{prepack_md}\n{}", packet.user_prompt);
         }
     }
 
@@ -4486,9 +4506,13 @@ async fn resolve_permission(
     auto_approve: bool,
     req: PermissionRequest,
 ) -> PermissionDecision {
-    // args0's own tools are enforced by args0 policy; the CLI-side prompt is redundant.
-    // Prefer a one-time allow so no persistent CLI-side rule is created.
-    if !auto_approve && crate::mcp::is_self_gated_args0_tool_call(&req.tool_call) {
+    // args0's own tools are enforced by args0 policy, and read-only git commands cannot
+    // change state; the CLI-side prompt is redundant for both. Prefer a one-time allow so
+    // no persistent CLI-side rule is created.
+    if !auto_approve
+        && (crate::mcp::is_self_gated_args0_tool_call(&req.tool_call)
+            || crate::git_readonly::is_readonly_git_tool_call(&req.tool_call))
+    {
         if let Some(opt) = req
             .options
             .iter()

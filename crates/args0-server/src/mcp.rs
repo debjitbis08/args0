@@ -874,7 +874,7 @@ const SELF_GATED_ARGS0_TOOLS: &[&str] = &[
 /// - agy: `rawInput {ServerName, ToolName}`
 /// - claude-code: title `"<server>: <tool>"` with a non-shell/non-edit kind. The title is
 ///   only trusted for such kinds, because shell calls are titled with their command text.
-fn mcp_tool_identity(tool_call: &Value) -> Option<(String, String)> {
+pub(crate) fn mcp_tool_identity(tool_call: &Value) -> Option<(String, String)> {
     let raw = tool_call.get("rawInput").or_else(|| tool_call.get("raw_input"));
     let str_at = |v: Option<&Value>, k: &str| {
         v.and_then(|v| v.get(k)).and_then(Value::as_str).map(ToString::to_string)

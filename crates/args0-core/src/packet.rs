@@ -546,6 +546,17 @@ pub struct ReviewerPrepack {
 /// Formats pre-packed diff, stat, and check results for cold `@Reviewer` turns so
 /// routine reviews avoid exploratory `git status` / `git diff` round trips.
 pub fn format_reviewer_prepack(prepack: &ReviewerPrepack, max_diff_chars: usize) -> String {
+    format_worktree_prepack(prepack, max_diff_chars, "Pre-Packed Review Context")
+}
+
+/// Formats pre-packed worktree state under `heading`. Shared by reviewer turns and worker
+/// turns (cold: stat + checks + bounded diff; continue: stat + checks only), so agents can
+/// skip their opening `git status` / `git diff`.
+pub fn format_worktree_prepack(
+    prepack: &ReviewerPrepack,
+    max_diff_chars: usize,
+    heading: &str,
+) -> String {
     let mut sections = Vec::new();
     if let Some(stat) = prepack.diff_stat.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         sections.push(format!("### Diff Summary\n{stat}"));
@@ -570,10 +581,7 @@ pub fn format_reviewer_prepack(prepack: &ReviewerPrepack, max_diff_chars: usize)
     if sections.is_empty() {
         return String::new();
     }
-    format!(
-        "## Pre-Packed Review Context\n{}\n",
-        sections.join("\n\n")
-    )
+    format!("## {heading}\n{}\n", sections.join("\n\n"))
 }
 
 /// Returns `true` when `diff` touches only documentation/text files and has at most
@@ -1068,6 +1076,20 @@ mod tests {
             build_worktree_workflow_instruction(&mk(GitPolicy::Scratch, WorktreeScope::Thread));
         assert!(!scratch.contains("git_commit"));
         assert!(scratch.contains("Do not create commits"));
+    }
+
+    #[test]
+    fn worker_prepack_uses_heading_and_omits_missing_diff() {
+        let prepack = ReviewerPrepack {
+            diff_stat: Some("1 file(s), +2 / -0 (src/a.rs)".into()),
+            unified_diff: None,
+            checks_summary: Some("test: Passed".into()),
+        };
+        let rendered = format_worktree_prepack(&prepack, 100, "Current Worktree State");
+        assert!(rendered.starts_with("## Current Worktree State\n"));
+        assert!(rendered.contains("### Diff Summary") && rendered.contains("### Latest Checks"));
+        assert!(!rendered.contains("### Worktree Diff"));
+        assert!(format_worktree_prepack(&ReviewerPrepack::default(), 100, "X").is_empty());
     }
 
     #[test]
