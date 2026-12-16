@@ -441,6 +441,29 @@ fn canonicalize_json_value(v: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+fn execution_config_signature(
+    provider: &AcpProvider,
+    model: Option<&str>,
+    thinking_level: Option<&str>,
+    agent_mode: Option<&str>,
+    acp_config: &HashMap<String, serde_json::Value>,
+) -> String {
+    let mut sorted_acp = BTreeMap::new();
+    for (k, v) in acp_config {
+        sorted_acp.insert(k.clone(), canonicalize_json_value(v));
+    }
+    let payload = serde_json::json!({
+        "provider": provider.as_str(),
+        "model": model,
+        "thinking_level": thinking_level,
+        "agent_mode": agent_mode,
+        "acp_config": sorted_acp,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    hex::encode(digest)
+}
+
 impl RoleModelBinding {
     pub fn effective_family(&self) -> String {
         self.family
@@ -453,20 +476,13 @@ impl RoleModelBinding {
 
     /// Deterministic SHA-256 hex digest over `(provider, model, thinking_level, agent_mode, canonical acp_config)`.
     pub fn config_signature(&self) -> String {
-        let mut sorted_acp = BTreeMap::new();
-        for (k, v) in &self.acp_config {
-            sorted_acp.insert(k.clone(), canonicalize_json_value(v));
-        }
-        let payload = serde_json::json!({
-            "provider": self.provider.as_str(),
-            "model": self.model,
-            "thinking_level": self.thinking_level,
-            "agent_mode": self.agent_mode,
-            "acp_config": sorted_acp,
-        });
-        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        let digest = Sha256::digest(&bytes);
-        hex::encode(digest)
+        execution_config_signature(
+            &self.provider,
+            self.model.as_deref(),
+            self.thinking_level.as_deref(),
+            self.agent_mode.as_deref(),
+            &self.acp_config,
+        )
     }
 }
 
@@ -585,17 +601,39 @@ impl Role {
 
     /// Materialize a `Role` with top-level execution fields populated from `binding`,
     /// preserving all capability and discipline fields (`SEC-6`).
+    ///
+    /// When `binding.thinking_level` or `binding.agent_mode` is unset and `binding.provider`
+    /// matches `self.provider`, falls back to the role-level default.
     pub fn materialize(&self, binding: &RoleModelBinding) -> Role {
+        let same_provider = binding.provider == self.provider;
         let mut out = self.clone();
         out.provider = binding.provider.clone();
         out.model = binding.model.clone();
-        out.thinking_level = binding.thinking_level.clone();
-        out.agent_mode = binding.agent_mode.clone();
+        out.thinking_level = binding
+            .thinking_level
+            .clone()
+            .or_else(|| same_provider.then(|| self.thinking_level.clone()).flatten());
+        out.agent_mode = binding
+            .agent_mode
+            .clone()
+            .or_else(|| same_provider.then(|| self.agent_mode.clone()).flatten());
         out.acp_config = binding.acp_config.clone();
         if let Some(ref node) = binding.runner_node {
             out.runner_node = Some(node.clone());
         }
         out
+    }
+
+    /// Deterministic SHA-256 signature of the effective execution config produced by `materialize(binding)`.
+    pub fn materialized_config_signature(&self, binding: &RoleModelBinding) -> String {
+        let mat = self.materialize(binding);
+        execution_config_signature(
+            &mat.provider,
+            mat.model.as_deref(),
+            mat.thinking_level.as_deref(),
+            mat.agent_mode.as_deref(),
+            &mat.acp_config,
+        )
     }
 
     /// Compare role-level identity, capability, and discipline fields (excluding `models` and `routing`,
@@ -887,5 +925,94 @@ mod tests {
         assert_eq!(mat.default_mode, SessionMode::Fresh);
         assert_eq!(mat.git_policy, GitPolicy::Scratch);
         assert_eq!(mat.runner_node.as_deref(), Some("hub"));
+    }
+
+    #[test]
+    fn materialize_inherits_thinking_and_mode_only_for_same_provider() {
+        let mut role = Role {
+            name: "Planner".into(),
+            provider: AcpProvider::Agy,
+            model: Some("gemini-4-neon".into()),
+            thinking_level: Some("medium".into()),
+            agent_mode: Some("auto".into()),
+            acp_config: HashMap::new(),
+            role_class: RoleClass::Worker,
+            default_mode: SessionMode::Continue,
+            git_policy: GitPolicy::ReviewGated,
+            worktree_scope: None,
+            kernel_access: false,
+            want_verdict: false,
+            verdict_schema: None,
+            can_record: true,
+            can_search_records: true,
+            can_delegate: true,
+            auto_approve_permissions: None,
+            runner_node: None,
+            standing_discipline: String::new(),
+            models: Vec::new(),
+            routing: RoleRoutingPolicy::default(),
+        };
+
+        let same_prov_unset = RoleModelBinding {
+            id: "neon".into(),
+            provider: AcpProvider::Agy,
+            model: Some("gemini-4-neon".into()),
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            tier: ModelTier::Standard,
+            family: None,
+            quota_pool: None,
+            runner_node: None,
+            priority: 0,
+            enabled: true,
+            description: None,
+        };
+        let mat_same = role.materialize(&same_prov_unset);
+        assert_eq!(mat_same.thinking_level.as_deref(), Some("medium"));
+        assert_eq!(mat_same.agent_mode.as_deref(), Some("auto"));
+
+        let same_prov_override = RoleModelBinding {
+            thinking_level: Some("high".into()),
+            agent_mode: Some("plan".into()),
+            ..same_prov_unset.clone()
+        };
+        let mat_override = role.materialize(&same_prov_override);
+        assert_eq!(mat_override.thinking_level.as_deref(), Some("high"));
+        assert_eq!(mat_override.agent_mode.as_deref(), Some("plan"));
+
+        let other_prov_unset = RoleModelBinding {
+            id: "opus".into(),
+            provider: AcpProvider::ClaudeCode,
+            model: Some("opus".into()),
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            tier: ModelTier::Standard,
+            family: None,
+            quota_pool: None,
+            runner_node: None,
+            priority: 1,
+            enabled: true,
+            description: None,
+        };
+        let mat_other = role.materialize(&other_prov_unset);
+        assert_eq!(mat_other.thinking_level, None);
+        assert_eq!(mat_other.agent_mode, None);
+
+        let sig_same_before = role.materialized_config_signature(&same_prov_unset);
+        let sig_other_before = role.materialized_config_signature(&other_prov_unset);
+        assert_ne!(sig_same_before, same_prov_unset.config_signature());
+        assert_eq!(sig_other_before, other_prov_unset.config_signature());
+
+        role.thinking_level = Some("high".into());
+        assert_ne!(
+            role.materialized_config_signature(&same_prov_unset),
+            sig_same_before
+        );
+        assert_eq!(
+            role.materialized_config_signature(&other_prov_unset),
+            sig_other_before
+        );
     }
 }

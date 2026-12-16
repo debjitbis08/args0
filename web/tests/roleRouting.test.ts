@@ -2,12 +2,21 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   effectiveRoleBindings,
+  exactModelCatalog,
   formatBindingBadge,
+  formatQuotaPoolOption,
   formatRoutingTooltip,
   parseComposerRouteValue,
+  resetBindingForProviderChange,
   seedModelPoolFromRole,
+  summarizeBindingQuota,
 } from "../src/utils/roleRouting";
-import type { Role } from "../src/types";
+import type {
+  ProviderCatalog,
+  ProviderQuota,
+  Role,
+  RoleModelBinding,
+} from "../src/types";
 
 const baseRole: Role = {
   name: "Coder",
@@ -51,5 +60,215 @@ describe("roleRouting helpers", () => {
     assert.deepEqual(parseComposerRouteValue("binding:hydrogen"), {
       binding_id: "hydrogen",
     });
+  });
+
+  it("resets stale provider-specific fields when switching binding provider", () => {
+    const original: RoleModelBinding = {
+      id: "opus-high",
+      provider: "claude-code",
+      model: "opus",
+      thinking_level: "high",
+      agent_mode: "auto",
+      acp_config: { custom_key: "v" },
+      tier: "heavy",
+      family: "claude",
+      quota_pool: "plan",
+      runner_node: "gpu-1",
+      priority: 1,
+      enabled: true,
+      description: "Heavy fallback",
+    };
+
+    const switched = resetBindingForProviderChange(original, "agy");
+    assert.equal(switched.id, "opus-high");
+    assert.equal(switched.tier, "heavy");
+    assert.equal(switched.priority, 1);
+    assert.equal(switched.enabled, true);
+    assert.equal(switched.runner_node, "gpu-1");
+    assert.equal(switched.description, "Heavy fallback");
+    assert.equal(switched.provider, "agy");
+    assert.equal(switched.model, null);
+    assert.equal(switched.thinking_level, null);
+    assert.equal(switched.agent_mode, null);
+    assert.equal(switched.family, null);
+    assert.equal(switched.quota_pool, null);
+    assert.deepEqual(switched.acp_config, {});
+  });
+
+  it("formats quota pool options with label, id, usage, and exhausted state", () => {
+    assert.equal(
+      formatQuotaPoolOption({
+        pool_id: "plan",
+        label: "Plan usage",
+        state: "exhausted",
+        meters: [{ meter_id: "5h", used_percent: 100 }],
+      }),
+      "Plan usage (plan) · exhausted"
+    );
+    assert.equal(
+      formatQuotaPoolOption({
+        pool_id: "gemini_models",
+        label: "Gemini Models",
+        state: "available",
+        meters: [
+          { meter_id: "5h", used_percent: 23.6 },
+          { meter_id: "7d", used_percent: 41.2 },
+        ],
+      }),
+      "Gemini Models (gemini_models) · 41% used"
+    );
+    assert.equal(
+      formatQuotaPoolOption({
+        pool_id: "codex",
+        label: "Codex",
+        state: "available",
+        meters: [],
+      }),
+      "Codex"
+    );
+  });
+
+  it("returns exact model catalog without falling back to another model's catalog", () => {
+    const makeCat = (model: string, levels: string[]): ProviderCatalog => ({
+      provider: "agy",
+      display_name: "Antigravity",
+      available: true,
+      probed: true,
+      models: [],
+      current_model_id: model,
+      modes: [],
+      thinking_levels: levels.map((v) => ({ value: v, name: v })),
+    });
+    const base = makeCat("gemini-pro-orchestrator-neon", []);
+    const carbon = makeCat("gemini-4-carbon", ["low", "medium", "high"]);
+    const overrides = { "agy:gemini-4-carbon": carbon };
+
+    assert.equal(exactModelCatalog(base, overrides, "agy", null), base);
+    assert.equal(
+      exactModelCatalog(base, overrides, "agy", "gemini-pro-orchestrator-neon"),
+      base
+    );
+    assert.equal(
+      exactModelCatalog(base, overrides, "agy", "gemini-4-carbon"),
+      carbon
+    );
+    assert.equal(
+      exactModelCatalog(base, overrides, "agy", "gemini-4-hydrogen"),
+      undefined
+    );
+  });
+
+  it("summarizes live binding quota across claude-code, codex, agy, warn, and exhausted pools", () => {
+    const claudeQuota: ProviderQuota = {
+      provider: "claude-code",
+      display_name: "Claude Code",
+      available: true,
+      supported: true,
+      source: "acp",
+      loading: false,
+      fetched: true,
+      pools: [
+        {
+          pool_id: "plan",
+          label: "Plan usage",
+          state: "available",
+          meters: [{ meter_id: "5h", used_percent: 53 }],
+        },
+        {
+          pool_id: "extra_usage",
+          label: "Extra usage",
+          state: "available",
+          meters: [{ meter_id: "cap", used_percent: 12 }],
+        },
+      ],
+    };
+    const codexQuota: ProviderQuota = {
+      provider: "codex",
+      display_name: "Codex",
+      available: true,
+      supported: true,
+      source: "acp",
+      loading: false,
+      fetched: true,
+      pools: [
+        {
+          pool_id: "codex",
+          label: "Codex",
+          state: "available",
+          meters: [{ meter_id: "5h", used_percent: 88, status: "warning" }],
+        },
+        {
+          pool_id: "credits",
+          label: "Credits",
+          state: "available",
+          meters: [{ meter_id: "bal", remaining: 500 }],
+        },
+      ],
+    };
+    const agyQuota: ProviderQuota = {
+      provider: "agy",
+      display_name: "Antigravity",
+      available: true,
+      supported: true,
+      source: "cli",
+      loading: false,
+      fetched: true,
+      pools: [
+        {
+          pool_id: "gemini_models",
+          label: "Gemini Models",
+          state: "available",
+          meters: [{ meter_id: "5h", used_percent: 59 }],
+        },
+        {
+          pool_id: "claude_and_gpt_models",
+          label: "Claude and GPT models",
+          state: "exhausted",
+          meters: [{ meter_id: "5h", used_percent: 100, status: "exceeded" }],
+        },
+      ],
+    };
+
+    const mk = (
+      id: string,
+      provider: string,
+      model: string,
+      quota_pool: string | null = null
+    ): RoleModelBinding => ({
+      id,
+      provider,
+      model,
+      tier: "standard",
+      quota_pool,
+      priority: 0,
+      enabled: true,
+    });
+
+    assert.deepEqual(
+      summarizeBindingQuota(mk("opus", "claude-code", "opus"), claudeQuota),
+      { label: "53%", severity: "ok" }
+    );
+    assert.deepEqual(
+      summarizeBindingQuota(
+        mk("opus-extra", "claude-code", "opus", "extra_usage"),
+        claudeQuota
+      ),
+      { label: "12%", severity: "ok" }
+    );
+    assert.deepEqual(
+      summarizeBindingQuota(mk("astra", "codex", "gpt-6.3-astra"), codexQuota),
+      { label: "88%", severity: "warn" }
+    );
+    assert.deepEqual(
+      summarizeBindingQuota(
+        mk("hydrogen", "agy", "gemini-4-hydrogen"),
+        agyQuota
+      ),
+      { label: "59%", severity: "ok" }
+    );
+    assert.deepEqual(
+      summarizeBindingQuota(mk("o3", "agy", "o3-mini"), agyQuota),
+      { label: "exhausted", severity: "danger" }
+    );
   });
 });

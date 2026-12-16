@@ -850,8 +850,8 @@ pub fn run_role_dispatch_with_provenance(
         }
     };
     let active_binding = resolved.binding.clone();
+    let binding_config_sig = role.materialized_config_signature(&active_binding);
     let role = role.materialize(&active_binding);
-    let binding_config_sig = active_binding.config_signature();
 
     let target_node = runner_override
         .as_deref()

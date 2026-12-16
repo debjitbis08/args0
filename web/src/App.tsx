@@ -3783,6 +3783,7 @@ export default function App() {
               worktreeScope={worktreeScope()}
               configPath={configPath()}
               catalogs={catalogs()}
+              providerQuotas={providerQuotas()}
               runners={runners()}
               delegationConfig={delegationConfig()}
               mcpConfig={mcpConfig()}

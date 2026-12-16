@@ -1335,7 +1335,8 @@ async fn update_roles(
                         let changed = match nb {
                             None => true,
                             Some(nb) => {
-                                nb.config_signature() != ob.config_signature()
+                                new_r.materialized_config_signature(nb)
+                                    != old.materialized_config_signature(ob)
                                     || nb.runner_node != ob.runner_node
                             }
                         };

@@ -12,6 +12,7 @@ import {
   type McpTransport,
   type ModelTier,
   type ProviderCatalog,
+  type ProviderQuota,
   type QuotaRoutingMode,
   type Role,
   type RoleModelBinding,
@@ -24,7 +25,11 @@ import {
 } from "../types";
 import {
   defaultRoleRoutingPolicy,
+  exactModelCatalog,
+  formatQuotaPoolOption,
+  resetBindingForProviderChange,
   seedModelPoolFromRole,
+  summarizeBindingQuota,
 } from "../utils/roleRouting";
 
 function cloneRole(r: Role): Role {
@@ -201,6 +206,7 @@ export default function RoleStudio(props: {
   worktreeScope: WorktreeScope;
   configPath: string;
   catalogs: ProviderCatalog[];
+  providerQuotas?: ProviderQuota[];
   runners: RunnerNodeView[];
   delegationConfig: DelegationConfig | null;
   mcpConfig: McpBridgeConfig | null;
@@ -236,6 +242,25 @@ export default function RoleStudio(props: {
   const [overrideCatalogs, setOverrideCatalogs] = createSignal<
     Record<string, ProviderCatalog>
   >({});
+  const [expandedBindings, setExpandedBindings] = createSignal<
+    Record<string, boolean>
+  >({});
+  const bindingExpandKey = (roleIdx: number, bindingIdx: number) =>
+    `${roleIdx}:${bindingIdx}`;
+  const toggleBindingExpanded = (roleIdx: number, bindingIdx: number) => {
+    const key = bindingExpandKey(roleIdx, bindingIdx);
+    setExpandedBindings((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+  const clearRoleExpandedBindings = (roleIdx: number) => {
+    const prefix = `${roleIdx}:`;
+    setExpandedBindings((prev) => {
+      const next: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (!k.startsWith(prefix)) next[k] = v;
+      }
+      return next;
+    });
+  };
   const [draftDelegation, setDraftDelegation] = createSignal<DelegationConfig>({
     policy: "approval-gated",
     max_depth: 3,
@@ -299,6 +324,14 @@ export default function RoleStudio(props: {
     return map;
   });
 
+  const quotaByProvider = createMemo(() => {
+    const map = new Map<string, ProviderQuota>();
+    for (const q of props.providerQuotas ?? []) {
+      map.set(q.provider, q);
+    }
+    return map;
+  });
+
   const effectiveCatalogFor = (
     providerKey: string,
     modelId: string | null | undefined
@@ -316,15 +349,35 @@ export default function RoleStudio(props: {
     const roles = draftRoles();
     const byProv = catalogByProvider();
     const overrides = overrideCatalogs();
+    const targets: { provKey: string; modelId: string }[] = [];
+    const seenTargets = new Set<string>();
+    const pushTarget = (provKey: string, rawModel: string | null | undefined) => {
+      const modelId = rawModel?.trim();
+      if (!modelId) return;
+      const cacheKey = `${provKey}:${modelId}`;
+      if (seenTargets.has(cacheKey)) return;
+      seenTargets.add(cacheKey);
+      targets.push({ provKey, modelId });
+    };
     for (const r of roles) {
-      const modelId = r.model?.trim();
-      if (!modelId) continue;
-      const provKey = formatProvider(r.provider);
+      pushTarget(formatProvider(r.provider), r.model);
+      for (const b of r.models ?? []) {
+        pushTarget(formatProvider(b.provider), b.model);
+      }
+    }
+
+    for (const { provKey, modelId } of targets) {
       const baseCat = byProv.get(provKey);
       if (!baseCat || !baseCat.available || !baseCat.probed || baseCat.error) {
         continue;
       }
       if (modelId === baseCat.current_model_id) continue;
+      if (
+        baseCat.models.length > 0 &&
+        !baseCat.models.some((m) => m.model_id === modelId)
+      ) {
+        continue;
+      }
       const cacheKey = `${provKey}:${modelId}`;
       if (overrides[cacheKey] || autoProbedKeys.has(cacheKey)) continue;
 
@@ -381,6 +434,29 @@ export default function RoleStudio(props: {
     });
   };
 
+  const reconcileExecutionPatch = (
+    thinkingLevel: string | null | undefined,
+    agentMode: string | null | undefined,
+    cat: ProviderCatalog
+  ): { thinking_level?: null; agent_mode?: null } => {
+    const patch: { thinking_level?: null; agent_mode?: null } = {};
+    if (
+      thinkingLevel &&
+      (cat.thinking_levels.length === 0 ||
+        !cat.thinking_levels.some((t) => t.value === thinkingLevel))
+    ) {
+      patch.thinking_level = null;
+    }
+    if (
+      agentMode &&
+      cat.modes.length > 0 &&
+      !cat.modes.some((m) => m.id === agentMode)
+    ) {
+      patch.agent_mode = null;
+    }
+    return patch;
+  };
+
   const reconcileRoleForCatalog = (
     idx: number,
     expectedModel: string | null,
@@ -389,23 +465,35 @@ export default function RoleStudio(props: {
     if (!cat.probed || cat.error) return;
     const cur = draftRoles()[idx];
     if (!cur || (cur.model ?? null) !== expectedModel) return;
-    const patch: Partial<Role> = {};
-    if (
-      cur.thinking_level &&
-      (cat.thinking_levels.length === 0 ||
-        !cat.thinking_levels.some((t) => t.value === cur.thinking_level))
-    ) {
-      patch.thinking_level = null;
-    }
-    if (
-      cur.agent_mode &&
-      cat.modes.length > 0 &&
-      !cat.modes.some((m) => m.id === cur.agent_mode)
-    ) {
-      patch.agent_mode = null;
-    }
+    const patch = reconcileExecutionPatch(cur.thinking_level, cur.agent_mode, cat);
     if (Object.keys(patch).length > 0) {
       updateRole(idx, patch);
+    }
+  };
+
+  const reconcileBindingForCatalog = (
+    idx: number,
+    bIdx: number,
+    expectedProvider: string,
+    expectedModel: string | null,
+    cat: ProviderCatalog
+  ) => {
+    if (!cat.probed || cat.error) return;
+    const role = draftRoles()[idx];
+    const cur = role?.models?.[bIdx];
+    if (
+      !cur ||
+      formatProvider(cur.provider) !== expectedProvider ||
+      (cur.model ?? null) !== expectedModel
+    ) {
+      return;
+    }
+    const patch = reconcileExecutionPatch(cur.thinking_level, cur.agent_mode, cat);
+    if (Object.keys(patch).length > 0) {
+      const nextModels = (role.models ?? []).map((item, i) =>
+        i === bIdx ? { ...item, ...patch } : item
+      );
+      updateRole(idx, { models: nextModels });
     }
   };
 
@@ -443,6 +531,55 @@ export default function RoleStudio(props: {
       if (probed) {
         setOverrideCatalogs((prev) => ({ ...prev, [cacheKey]: probed }));
         reconcileRoleForCatalog(idx, nextModel, probed);
+      }
+    } finally {
+      if (probingKey() === cacheKey) setProbingKey(null);
+    }
+  };
+
+  const handleBindingModelChange = async (
+    idx: number,
+    bIdx: number,
+    providerKey: string,
+    nextModelRaw: string
+  ) => {
+    const nextModel = nextModelRaw.trim() || null;
+    const role = draftRoles()[idx];
+    if (!role?.models) return;
+    updateRole(idx, {
+      models: role.models.map((item, i) =>
+        i === bIdx ? { ...item, model: nextModel } : item
+      ),
+    });
+    const baseCat = catalogByProvider().get(providerKey);
+    if (!nextModel) {
+      if (baseCat) {
+        reconcileBindingForCatalog(idx, bIdx, providerKey, null, baseCat);
+      }
+      return;
+    }
+    if (!baseCat?.available) return;
+    if (nextModel === baseCat.current_model_id) {
+      reconcileBindingForCatalog(idx, bIdx, providerKey, nextModel, baseCat);
+      return;
+    }
+
+    const cacheKey = `${providerKey}:${nextModel}`;
+    const cached = overrideCatalogs()[cacheKey];
+    if (cached?.probed && !cached.error) {
+      reconcileBindingForCatalog(idx, bIdx, providerKey, nextModel, cached);
+      return;
+    }
+
+    const modelConfigId = baseCat.model_config_id ?? "model";
+    setProbingKey(cacheKey);
+    try {
+      const probed = await props.onProbeProvider(providerKey, {
+        [modelConfigId]: nextModel,
+      });
+      if (probed) {
+        setOverrideCatalogs((prev) => ({ ...prev, [cacheKey]: probed }));
+        reconcileBindingForCatalog(idx, bIdx, providerKey, nextModel, probed);
       }
     } finally {
       if (probingKey() === cacheKey) setProbingKey(null);
@@ -546,6 +683,27 @@ export default function RoleStudio(props: {
     setSaveSuccess(null);
     try {
       const sanitized = draftRoles().map((r) => {
+        if (r.models && r.models.length > 0) {
+          const nextModels = r.models.map((b) => {
+            const bProv = formatProvider(b.provider);
+            const bCat = exactModelCatalog(
+              catalogByProvider().get(bProv),
+              overrideCatalogs(),
+              bProv,
+              b.model
+            );
+            if (
+              bCat?.probed &&
+              !bCat.error &&
+              bCat.thinking_levels.length === 0 &&
+              b.thinking_level
+            ) {
+              return { ...b, thinking_level: null };
+            }
+            return b;
+          });
+          return { ...r, models: nextModels };
+        }
         const cat = effectiveCatalogFor(formatProvider(r.provider), r.model);
         if (
           cat?.probed &&
@@ -793,6 +951,7 @@ export default function RoleStudio(props: {
           <Index each={draftRoles()}>
             {(role, idx) => {
               const provKey = () => formatProvider(role().provider);
+              const hasModelPool = () => (role().models?.length ?? 0) > 0;
               const baseCat = () => catalogByProvider().get(provKey());
               const effCat = () => effectiveCatalogFor(provKey(), role().model);
               const grouped = () => groupModels(baseCat()?.models ?? []);
@@ -953,9 +1112,10 @@ export default function RoleStudio(props: {
 
                   <Show
                     when={
-                      effectiveModelLabel() ||
-                      effectiveThinkingLabel() ||
-                      effectiveModeLabel()
+                      !hasModelPool() &&
+                      (effectiveModelLabel() ||
+                        effectiveThinkingLabel() ||
+                        effectiveModeLabel())
                     }
                   >
                     <div class="effective-bar">
@@ -988,8 +1148,9 @@ export default function RoleStudio(props: {
                   </Show>
 
                   <div class="field-grid">
-                    <label class="field">
-                      <span>External Agent</span>
+                    <Show when={!hasModelPool()}>
+                      <label class="field">
+                        <span>External Agent</span>
                       <select
                         value={provKey()}
                         onChange={(e) =>
@@ -1199,6 +1360,7 @@ export default function RoleStudio(props: {
                         </Show>
                       </label>
                     </Show>
+                    </Show>
 
                     <label class="field">
                       <span>Role Class</span>
@@ -1394,7 +1556,8 @@ export default function RoleStudio(props: {
                       </label>
                     </Show>
 
-                    <For each={extraOpts()}>
+                    <Show when={!hasModelPool()}>
+                      <For each={extraOpts()}>
                       {(opt) => {
                         const rawVal = () => role().acp_config?.[opt.id];
                         return (
@@ -1489,9 +1652,10 @@ export default function RoleStudio(props: {
                         );
                       }}
                     </For>
+                    </Show>
                   </div>
 
-                  <Show when={showDefaultsNote() && extDefaults()}>
+                  <Show when={!hasModelPool() && showDefaultsNote() && extDefaults()}>
                     {(ed) => (
                       <div class="defaults-note">
                         <div class="defaults-note-hdr">
@@ -1667,12 +1831,18 @@ export default function RoleStudio(props: {
                           <button
                             type="button"
                             class="secondary-btn"
-                            onClick={() =>
+                            onClick={() => {
                               updateRole(idx, {
                                 models: seedModelPoolFromRole(role()),
                                 routing: role().routing ?? defaultRoleRoutingPolicy(),
-                              })
-                            }
+                                thinking_level: null,
+                                agent_mode: null,
+                              });
+                              setExpandedBindings((prev) => ({
+                                ...prev,
+                                [bindingExpandKey(idx, 0)]: true,
+                              }));
+                            }}
                           >
                             + Multi-Model Pool
                           </button>
@@ -1702,6 +1872,10 @@ export default function RoleStudio(props: {
                             updateRole(idx, {
                               models: [...cur, nextBinding],
                             });
+                            setExpandedBindings((prev) => ({
+                              ...prev,
+                              [bindingExpandKey(idx, cur.length)]: true,
+                            }));
                           }}
                         >
                           + Add Binding
@@ -1710,122 +1884,623 @@ export default function RoleStudio(props: {
                     </div>
 
                     <Show when={(role().models?.length ?? 0) > 0}>
-                      <Index each={role().models ?? []}>
-                        {(binding, bIdx) => {
-                          const updateBinding = (
-                            patch: Partial<RoleModelBinding>
-                          ) => {
-                            const next = (role().models ?? []).map((item, i) =>
-                              i === bIdx ? { ...item, ...patch } : item
+                      <div class="binding-list">
+                        <Index each={role().models ?? []}>
+                          {(binding, bIdx) => {
+                            const updateBinding = (
+                              patch: Partial<RoleModelBinding>
+                            ) => {
+                              const next = (role().models ?? []).map((item, i) =>
+                                i === bIdx ? { ...item, ...patch } : item
+                              );
+                              updateRole(idx, { models: next });
+                            };
+                            const bindingProvKey = () =>
+                              formatProvider(binding().provider);
+                            const bBaseCat = () =>
+                              catalogByProvider().get(bindingProvKey());
+                            const bExactCat = () =>
+                              exactModelCatalog(
+                                bBaseCat(),
+                                overrideCatalogs(),
+                                bindingProvKey(),
+                                binding().model
+                              );
+                            const bModeCat = () => bExactCat() ?? bBaseCat();
+                            const bGrouped = () =>
+                              groupModels(bBaseCat()?.models ?? []);
+                            const hasBindingModelInList = () =>
+                              Boolean(
+                                binding().model &&
+                                  (bBaseCat()?.models ?? []).some(
+                                    (m) => m.model_id === binding().model
+                                  )
+                              );
+                            const bThinkingLevels = () =>
+                              bExactCat()?.thinking_levels ?? [];
+                            const hasBindingThinkingInList = () =>
+                              Boolean(
+                                binding().thinking_level &&
+                                  bThinkingLevels().some(
+                                    (t) => t.value === binding().thinking_level
+                                  )
+                              );
+                            const bModes = () => bModeCat()?.modes ?? [];
+                            const hasBindingModeInList = () =>
+                              Boolean(
+                                binding().agent_mode &&
+                                  bModes().some((m) => m.id === binding().agent_mode)
+                              );
+                            const bindingProviderList = () => {
+                              const seen = new Set<string>();
+                              const list: string[] = [];
+                              for (const p of [
+                                ...providerOptions(),
+                                "agy",
+                                "claude-code",
+                                "codex",
+                                bindingProvKey(),
+                              ]) {
+                                if (p && !seen.has(p)) {
+                                  seen.add(p);
+                                  list.push(p);
+                                }
+                              }
+                              return list;
+                            };
+                            const isBindingOrchestrator = () =>
+                              (
+                                binding().model ||
+                                bExactCat()?.current_model_id ||
+                                bBaseCat()?.current_model_id ||
+                                ""
+                              )
+                                .toLowerCase()
+                                .includes("orchestrator");
+                            const inheritedThinking = () =>
+                              !binding().thinking_level &&
+                              bindingProvKey() === formatProvider(role().provider)
+                                ? (role().thinking_level ?? null)
+                                : null;
+                            const inheritedMode = () =>
+                              !binding().agent_mode &&
+                              bindingProvKey() === formatProvider(role().provider)
+                                ? (role().agent_mode ?? null)
+                                : null;
+                            const bQuotaPools = () =>
+                              quotaByProvider().get(bindingProvKey())?.pools ?? [];
+                            const hasQuotaPoolInList = () =>
+                              Boolean(
+                                binding().quota_pool &&
+                                  bQuotaPools().some(
+                                    (p) => p.pool_id === binding().quota_pool
+                                  )
+                              );
+                            const isExpanded = () =>
+                              Boolean(
+                                expandedBindings()[bindingExpandKey(idx, bIdx)]
+                              );
+                            const quotaSummary = () =>
+                              summarizeBindingQuota(
+                                binding(),
+                                quotaByProvider().get(bindingProvKey())
+                              );
+                            const summaryModelName = () =>
+                              friendlyModelName(bBaseCat(), binding().model) ||
+                              (bBaseCat()?.current_model_id
+                                ? `Default (${friendlyModelName(bBaseCat(), bBaseCat()?.current_model_id)})`
+                                : "Agent Default");
+                            const summaryThinking = () =>
+                              binding().thinking_level || inheritedThinking();
+                            const summaryMode = () =>
+                              binding().agent_mode || inheritedMode();
+                            return (
+                              <div
+                                class={`binding-card ${isExpanded() ? "is-expanded" : ""} ${!binding().enabled ? "is-disabled" : ""}`}
+                              >
+                                <div class="binding-summary">
+                                  <div
+                                    class="binding-summary-main"
+                                    role="button"
+                                    tabIndex={0}
+                                    aria-expanded={isExpanded()}
+                                    onClick={() =>
+                                      toggleBindingExpanded(idx, bIdx)
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter" || e.key === " ") {
+                                        e.preventDefault();
+                                        toggleBindingExpanded(idx, bIdx);
+                                      }
+                                    }}
+                                  >
+                                    <span
+                                      class={`tier-badge tier-${binding().tier}`}
+                                    >
+                                      {binding().tier}
+                                    </span>
+                                    <span class="binding-id mono-small">
+                                      {binding().id || "(unnamed)"}
+                                    </span>
+                                    <span class="binding-model-name">
+                                      {summaryModelName()}
+                                    </span>
+                                    <div class="binding-meta">
+                                      <span class="binding-chip">
+                                        {bindingProvKey()}
+                                      </span>
+                                      <Show when={summaryThinking()}>
+                                        {(t) => (
+                                          <span class="binding-chip chip-thinking">
+                                            think:{" "}
+                                            {friendlyThinkingName(
+                                              bExactCat(),
+                                              t()
+                                            )}
+                                          </span>
+                                        )}
+                                      </Show>
+                                      <Show when={summaryMode()}>
+                                        {(m) => (
+                                          <span class="binding-chip">
+                                            {friendlyModeName(bModeCat(), m())}
+                                          </span>
+                                        )}
+                                      </Show>
+                                      <Show when={quotaSummary()}>
+                                        {(qs) => (
+                                          <span
+                                            class={`binding-chip chip-quota-${qs().severity}`}
+                                          >
+                                            {qs().label}
+                                          </span>
+                                        )}
+                                      </Show>
+                                    </div>
+                                  </div>
+                                  <div class="binding-actions">
+                                    <span
+                                      class="binding-prio"
+                                      title="Priority (lower = preferred)"
+                                    >
+                                      p{binding().priority}
+                                    </span>
+                                    <label
+                                      class="binding-toggle"
+                                      title="Enable/disable binding"
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={binding().enabled}
+                                        onChange={(e) =>
+                                          updateBinding({
+                                            enabled: e.currentTarget.checked,
+                                          })
+                                        }
+                                      />
+                                    </label>
+                                    <button
+                                      type="button"
+                                      class="binding-chevron"
+                                      aria-expanded={isExpanded()}
+                                      title={
+                                        isExpanded()
+                                          ? "Collapse"
+                                          : "Edit binding"
+                                      }
+                                      onClick={() =>
+                                        toggleBindingExpanded(idx, bIdx)
+                                      }
+                                    >
+                                      {isExpanded() ? "▴" : "▾"}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="binding-remove-btn danger-text"
+                                      title="Remove binding"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        clearRoleExpandedBindings(idx);
+                                        const rest = (
+                                          role().models ?? []
+                                        ).filter((_, i) => i !== bIdx);
+                                        updateRole(idx, {
+                                          models:
+                                            rest.length > 0 ? rest : undefined,
+                                        });
+                                      }}
+                                    >
+                                      ×
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <Show when={isExpanded()}>
+                                  <div class="binding-editor">
+                                    <div class="binding-form-grid binding-form-primary">
+                                      <label class="binding-field">
+                                        <span>Binding ID</span>
+                                        <input
+                                          type="text"
+                                          placeholder="id (e.g. hydrogen)"
+                                          value={binding().id}
+                                          onInput={(e) =>
+                                            updateBinding({
+                                              id: e.currentTarget.value,
+                                            })
+                                          }
+                                        />
+                                      </label>
+                                      <label class="binding-field">
+                                        <span>Tier</span>
+                                        <select
+                                          value={binding().tier}
+                                          onChange={(e) =>
+                                            updateBinding({
+                                              tier: e.currentTarget
+                                                .value as ModelTier,
+                                            })
+                                          }
+                                        >
+                                          <option value="light">light</option>
+                                          <option value="standard">
+                                            standard
+                                          </option>
+                                          <option value="heavy">heavy</option>
+                                        </select>
+                                      </label>
+                                      <label class="binding-field">
+                                        <span>Provider</span>
+                                        <select
+                                          value={bindingProvKey()}
+                                          onChange={(e) => {
+                                            const switched =
+                                              resetBindingForProviderChange(
+                                                binding(),
+                                                toAcpProviderValue(
+                                                  e.currentTarget.value
+                                                )
+                                              );
+                                            const next = (
+                                              role().models ?? []
+                                            ).map((item, i) =>
+                                              i === bIdx ? switched : item
+                                            );
+                                            updateRole(idx, { models: next });
+                                          }}
+                                        >
+                                          <For each={bindingProviderList()}>
+                                            {(p) => (
+                                              <option value={p}>{p}</option>
+                                            )}
+                                          </For>
+                                        </select>
+                                      </label>
+                                      <label class="binding-field">
+                                        <span>Model</span>
+                                        <Show
+                                          when={
+                                            (bBaseCat()?.models.length ?? 0) > 0
+                                          }
+                                          fallback={
+                                            <input
+                                              type="text"
+                                              placeholder="model id"
+                                              value={binding().model ?? ""}
+                                              onInput={(e) =>
+                                                updateBinding({
+                                                  model:
+                                                    e.currentTarget.value.trim() ||
+                                                    null,
+                                                })
+                                              }
+                                            />
+                                          }
+                                        >
+                                          <select
+                                            value={binding().model ?? ""}
+                                            onChange={(e) =>
+                                              void handleBindingModelChange(
+                                                idx,
+                                                bIdx,
+                                                bindingProvKey(),
+                                                e.currentTarget.value
+                                              )
+                                            }
+                                          >
+                                            <option value="">
+                                              Agent Default
+                                              {bBaseCat()?.current_model_id
+                                                ? ` — ${friendlyModelName(bBaseCat(), bBaseCat()?.current_model_id)}`
+                                                : ""}
+                                            </option>
+                                            <For each={bGrouped().ungrouped}>
+                                              {(m) => (
+                                                <option value={m.model_id}>
+                                                  {m.name}
+                                                </option>
+                                              )}
+                                            </For>
+                                            <For each={bGrouped().groups}>
+                                              {(g) => (
+                                                <optgroup label={g.label}>
+                                                  <For each={g.items}>
+                                                    {(m) => (
+                                                      <option
+                                                        value={m.model_id}
+                                                      >
+                                                        {m.name}
+                                                      </option>
+                                                    )}
+                                                  </For>
+                                                </optgroup>
+                                              )}
+                                            </For>
+                                            <Show
+                                              when={
+                                                binding().model &&
+                                                !hasBindingModelInList()
+                                              }
+                                            >
+                                              <option
+                                                value={binding().model ?? ""}
+                                              >
+                                                {binding().model} (configured)
+                                              </option>
+                                            </Show>
+                                          </select>
+                                        </Show>
+                                      </label>
+                                    </div>
+                                    <div class="binding-form-grid binding-form-secondary">
+                                      <label class="binding-field">
+                                        <span>Thinking Level</span>
+                                        <Show
+                                          when={bThinkingLevels().length > 0}
+                                          fallback={
+                                            <Show
+                                              when={
+                                                bExactCat()?.probed &&
+                                                !bExactCat()?.error &&
+                                                !binding().thinking_level
+                                              }
+                                              fallback={
+                                                <input
+                                                  type="text"
+                                                  placeholder={
+                                                    inheritedThinking()
+                                                      ? `Role: ${inheritedThinking()}`
+                                                      : bExactCat()
+                                                            ?.current_thinking_level
+                                                        ? `Default (${bExactCat()?.current_thinking_level})`
+                                                        : "default (e.g. medium)"
+                                                  }
+                                                  value={
+                                                    binding().thinking_level ??
+                                                    ""
+                                                  }
+                                                  onInput={(e) =>
+                                                    updateBinding({
+                                                      thinking_level:
+                                                        e.currentTarget.value.trim() ||
+                                                        null,
+                                                    })
+                                                  }
+                                                />
+                                              }
+                                            >
+                                              <span class="binding-static muted">
+                                                {isBindingOrchestrator()
+                                                  ? "Managed in CLI"
+                                                  : "Not configurable"}
+                                              </span>
+                                            </Show>
+                                          }
+                                        >
+                                          <select
+                                            value={
+                                              binding().thinking_level ?? ""
+                                            }
+                                            onChange={(e) =>
+                                              updateBinding({
+                                                thinking_level:
+                                                  e.currentTarget.value.trim() ||
+                                                  null,
+                                              })
+                                            }
+                                          >
+                                            <option value="">
+                                              {inheritedThinking()
+                                                ? `Role Default (${friendlyThinkingName(bExactCat(), inheritedThinking())})`
+                                                : bExactCat()
+                                                      ?.current_thinking_level
+                                                  ? `Default — ${friendlyThinkingName(bExactCat(), bExactCat()?.current_thinking_level)}`
+                                                  : "Default"}
+                                            </option>
+                                            <For each={bThinkingLevels()}>
+                                              {(t) => (
+                                                <option value={t.value}>
+                                                  {t.name}
+                                                </option>
+                                              )}
+                                            </For>
+                                            <Show
+                                              when={
+                                                binding().thinking_level &&
+                                                !hasBindingThinkingInList()
+                                              }
+                                            >
+                                              <option
+                                                value={
+                                                  binding().thinking_level ?? ""
+                                                }
+                                              >
+                                                {binding().thinking_level}{" "}
+                                                (configured)
+                                              </option>
+                                            </Show>
+                                          </select>
+                                        </Show>
+                                      </label>
+                                      <label class="binding-field">
+                                        <span>Agent Mode</span>
+                                        <Show
+                                          when={bModes().length > 0}
+                                          fallback={
+                                            <input
+                                              type="text"
+                                              placeholder={
+                                                inheritedMode()
+                                                  ? `Role: ${inheritedMode()}`
+                                                  : "default (e.g. auto)"
+                                              }
+                                              value={binding().agent_mode ?? ""}
+                                              onInput={(e) =>
+                                                updateBinding({
+                                                  agent_mode:
+                                                    e.currentTarget.value.trim() ||
+                                                    null,
+                                                })
+                                              }
+                                            />
+                                          }
+                                        >
+                                          <select
+                                            value={binding().agent_mode ?? ""}
+                                            onChange={(e) =>
+                                              updateBinding({
+                                                agent_mode:
+                                                  e.currentTarget.value.trim() ||
+                                                  null,
+                                              })
+                                            }
+                                          >
+                                            <option value="">
+                                              {inheritedMode()
+                                                ? `Role Default (${friendlyModeName(bModeCat(), inheritedMode())})`
+                                                : bModeCat()?.current_mode_id
+                                                  ? `Default — ${friendlyModeName(bModeCat(), bModeCat()?.current_mode_id)}`
+                                                  : "Default"}
+                                            </option>
+                                            <For each={bModes()}>
+                                              {(m) => (
+                                                <option value={m.id}>
+                                                  {m.name}
+                                                </option>
+                                              )}
+                                            </For>
+                                            <Show
+                                              when={
+                                                binding().agent_mode &&
+                                                !hasBindingModeInList()
+                                              }
+                                            >
+                                              <option
+                                                value={
+                                                  binding().agent_mode ?? ""
+                                                }
+                                              >
+                                                {binding().agent_mode}{" "}
+                                                (configured)
+                                              </option>
+                                            </Show>
+                                          </select>
+                                        </Show>
+                                      </label>
+                                      <label class="binding-field">
+                                        <span>Quota Pool</span>
+                                        <Show
+                                          when={bQuotaPools().length > 0}
+                                          fallback={
+                                            <input
+                                              type="text"
+                                              placeholder="auto"
+                                              value={binding().quota_pool ?? ""}
+                                              onInput={(e) =>
+                                                updateBinding({
+                                                  quota_pool:
+                                                    e.currentTarget.value.trim() ||
+                                                    null,
+                                                })
+                                              }
+                                            />
+                                          }
+                                        >
+                                          <select
+                                            value={binding().quota_pool ?? ""}
+                                            onChange={(e) =>
+                                              updateBinding({
+                                                quota_pool:
+                                                  e.currentTarget.value.trim() ||
+                                                  null,
+                                              })
+                                            }
+                                          >
+                                            <option value="">Auto</option>
+                                            <For each={bQuotaPools()}>
+                                              {(p) => (
+                                                <option value={p.pool_id}>
+                                                  {formatQuotaPoolOption(p)}
+                                                </option>
+                                              )}
+                                            </For>
+                                            <Show
+                                              when={
+                                                binding().quota_pool &&
+                                                !hasQuotaPoolInList()
+                                              }
+                                            >
+                                              <option
+                                                value={
+                                                  binding().quota_pool ?? ""
+                                                }
+                                              >
+                                                {binding().quota_pool}{" "}
+                                                (configured)
+                                              </option>
+                                            </Show>
+                                          </select>
+                                        </Show>
+                                      </label>
+                                      <label class="binding-field">
+                                        <span>Family</span>
+                                        <input
+                                          type="text"
+                                          placeholder="auto"
+                                          value={binding().family ?? ""}
+                                          onInput={(e) =>
+                                            updateBinding({
+                                              family:
+                                                e.currentTarget.value.trim() ||
+                                                null,
+                                            })
+                                          }
+                                        />
+                                      </label>
+                                      <label class="binding-field">
+                                        <span>Priority</span>
+                                        <input
+                                          type="number"
+                                          title="Priority (lower = preferred)"
+                                          value={binding().priority}
+                                          onInput={(e) =>
+                                            updateBinding({
+                                              priority:
+                                                Number(e.currentTarget.value) ||
+                                                0,
+                                            })
+                                          }
+                                        />
+                                      </label>
+                                    </div>
+                                  </div>
+                                </Show>
+                              </div>
                             );
-                            updateRole(idx, { models: next });
-                          };
-                          const cat = () =>
-                            catalogByProvider().get(
-                              formatProvider(binding().provider)
-                            );
-                          return (
-                            <div class="binding-row">
-                              <input
-                                type="text"
-                                placeholder="id (e.g. hydrogen)"
-                                value={binding().id}
-                                onInput={(e) =>
-                                  updateBinding({ id: e.currentTarget.value })
-                                }
-                              />
-                              <select
-                                value={binding().tier}
-                                onChange={(e) =>
-                                  updateBinding({
-                                    tier: e.currentTarget.value as ModelTier,
-                                  })
-                                }
-                              >
-                                <option value="light">light</option>
-                                <option value="standard">standard</option>
-                                <option value="heavy">heavy</option>
-                              </select>
-                              <select
-                                value={formatProvider(binding().provider)}
-                                onChange={(e) =>
-                                  updateBinding({
-                                    provider: toAcpProviderValue(
-                                      e.currentTarget.value
-                                    ),
-                                  })
-                                }
-                              >
-                                <option value="agy">agy</option>
-                                <option value="claude-code">claude-code</option>
-                                <option value="codex">codex</option>
-                              </select>
-                              <input
-                                type="text"
-                                list={`models-${idx}-${bIdx}`}
-                                placeholder="model id"
-                                value={binding().model ?? ""}
-                                onInput={(e) =>
-                                  updateBinding({
-                                    model: e.currentTarget.value || null,
-                                  })
-                                }
-                              />
-                              <datalist id={`models-${idx}-${bIdx}`}>
-                                <For each={cat()?.models ?? []}>
-                                  {(m) => <option value={m.model_id}>{m.name}</option>}
-                                </For>
-                              </datalist>
-                              <input
-                                type="text"
-                                placeholder="family (auto)"
-                                value={binding().family ?? ""}
-                                onInput={(e) =>
-                                  updateBinding({
-                                    family: e.currentTarget.value || null,
-                                  })
-                                }
-                              />
-                              <input
-                                type="number"
-                                title="Priority (lower = preferred)"
-                                value={binding().priority}
-                                onInput={(e) =>
-                                  updateBinding({
-                                    priority: Number(e.currentTarget.value) || 0,
-                                  })
-                                }
-                              />
-                              <label class="checkbox-inline">
-                                <input
-                                  type="checkbox"
-                                  checked={binding().enabled}
-                                  onChange={(e) =>
-                                    updateBinding({
-                                      enabled: e.currentTarget.checked,
-                                    })
-                                  }
-                                />
-                                <span>on</span>
-                              </label>
-                              <button
-                                type="button"
-                                class="link-btn danger-text"
-                                onClick={() => {
-                                  const rest = (role().models ?? []).filter(
-                                    (_, i) => i !== bIdx
-                                  );
-                                  updateRole(idx, {
-                                    models: rest.length > 0 ? rest : undefined,
-                                  });
-                                }}
-                              >
-                                ×
-                              </button>
-                            </div>
-                          );
-                        }}
-                      </Index>
+                          }}
+                        </Index>
+                      </div>
 
                       <details class="routing-policy-box">
                         <summary class="muted">Routing Policy</summary>

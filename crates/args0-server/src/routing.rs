@@ -259,8 +259,12 @@ fn match_quota_pool<'a>(
     effective_family: &str,
     pools: &'a [QuotaPool],
 ) -> (Option<&'a QuotaPool>, Option<String>) {
-    if let Some(ref explicit_pool) = binding.quota_pool {
-        let needle = explicit_pool.trim();
+    if let Some(needle) = binding
+        .quota_pool
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let needle_slug = slugify_label(needle);
         let found = pools
             .iter()
@@ -272,7 +276,21 @@ fn match_quota_pool<'a>(
                         .is_some_and(|l| slugify_label(l) == needle_slug)
                 })
             });
-        return (found, None);
+        if let Some(pool) = found {
+            return (Some(pool), None);
+        }
+        let available_list = pools
+            .iter()
+            .map(|p| p.pool_id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return (
+            None,
+            Some(format!(
+                "Binding `{}` references unknown quota pool `{}` (available: {}); treating quota health as unknown",
+                binding.id, needle, available_list
+            )),
+        );
     }
     if pools.len() == 1 {
         return (Some(&pools[0]), None);
@@ -288,31 +306,84 @@ fn match_quota_pool<'a>(
     }
     if !effective_family.is_empty() {
         tokens.push(effective_family.to_ascii_lowercase());
+        if effective_family.eq_ignore_ascii_case("openai") {
+            tokens.push("gpt".to_string());
+        }
     }
-    let matches: Vec<&QuotaPool> = pools
+    let pool_tokens = |p: &QuotaPool| -> Vec<String> {
+        let mut out = Vec::new();
+        for part in p
+            .pool_id
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| !s.is_empty())
+        {
+            out.push(part.to_ascii_lowercase());
+        }
+        if let Some(ref lbl) = p.label {
+            for part in lbl
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|s| !s.is_empty())
+            {
+                out.push(part.to_ascii_lowercase());
+            }
+        }
+        out
+    };
+    let exact_matches: Vec<&QuotaPool> = pools
         .iter()
         .filter(|p| {
-            let pid = p.pool_id.to_ascii_lowercase();
-            let lbl = p
-                .label
-                .as_deref()
-                .map(|l| l.to_ascii_lowercase())
-                .unwrap_or_default();
-            tokens.iter().any(|t| pid.contains(t) || lbl.contains(t))
+            let p_words = pool_tokens(p);
+            tokens.iter().any(|t| p_words.iter().any(|w| w == t))
         })
         .collect();
-    if matches.len() == 1 {
-        (Some(matches[0]), None)
+    let matches: Vec<&QuotaPool> = if !exact_matches.is_empty() {
+        exact_matches
     } else {
-        (
-            None,
-            Some(format!(
-                "Binding `{}` has ambiguous quota pool across {} provider pools; treating quota health as unknown",
-                binding.id,
-                pools.len()
-            )),
-        )
+        pools
+            .iter()
+            .filter(|p| {
+                let pid = p.pool_id.to_ascii_lowercase();
+                let lbl = p
+                    .label
+                    .as_deref()
+                    .map(|l| l.to_ascii_lowercase())
+                    .unwrap_or_default();
+                tokens.iter().any(|t| pid.contains(t) || lbl.contains(t))
+            })
+            .collect()
+    };
+    if matches.len() == 1 {
+        return (Some(matches[0]), None);
     }
+    if matches.is_empty() {
+        let default_match = match &binding.provider {
+            AcpProvider::ClaudeCode => pools.iter().find(|p| {
+                p.pool_id.eq_ignore_ascii_case("plan")
+                    || p.label
+                        .as_deref()
+                        .is_some_and(|l| slugify_label(l) == "plan-usage")
+            }),
+            AcpProvider::Codex => pools.iter().find(|p| p.pool_id.eq_ignore_ascii_case("codex")),
+            AcpProvider::Custom(name) => {
+                let target = name.trim();
+                (!target.is_empty())
+                    .then(|| pools.iter().find(|p| p.pool_id.eq_ignore_ascii_case(target)))
+                    .flatten()
+            }
+            AcpProvider::Agy => None,
+        };
+        if let Some(pool) = default_match {
+            return (Some(pool), None);
+        }
+    }
+    (
+        None,
+        Some(format!(
+            "Binding `{}` has ambiguous quota pool across {} provider pools; treating quota health as unknown",
+            binding.id,
+            pools.len()
+        )),
+    )
 }
 
 pub fn evaluate_binding_quota_health(
@@ -1251,5 +1322,148 @@ mod tests {
         let new_res = resolve_role_binding(&role, &new_slice_req, |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap();
         assert_eq!(new_res.binding.id, "sonnet");
         assert_eq!(new_res.selection_reason, SelectionReason::QuotaHeadroom);
+    }
+
+    fn make_multi_pool_quota(provider: &str, pools: Vec<QuotaPool>, now_ms: i64) -> ProviderQuota {
+        ProviderQuota {
+            provider: provider.to_string(),
+            display_name: provider.to_string(),
+            available: true,
+            supported: true,
+            source: "acp".to_string(),
+            loading: false,
+            fetched: true,
+            updated_at_ms: Some(now_ms),
+            error: None,
+            pools,
+        }
+    }
+
+    fn simple_pool(pool_id: &str, label: Option<&str>, used_pct: f64, state: Option<&str>, status: Option<&str>) -> QuotaPool {
+        QuotaPool {
+            pool_id: pool_id.to_string(),
+            label: label.map(ToString::to_string),
+            description: None,
+            url: None,
+            state: state.map(ToString::to_string),
+            meters: vec![QuotaMeter {
+                meter_id: "m1".to_string(),
+                label: None,
+                used_percent: Some(used_pct),
+                used: None,
+                limit: None,
+                remaining: None,
+                unit: None,
+                window: Some("PT5H".to_string()),
+                resets_at: Some("2099-01-01T00:00:00Z".to_string()),
+                status: status.map(ToString::to_string),
+            }],
+        }
+    }
+
+    #[test]
+    fn match_quota_pool_uses_primary_defaults_and_multi_family_tokens() {
+        let now_ms = 1_000_000_000i64;
+        let policy = RoleRoutingPolicy::default();
+
+        // 1. claude-code with ["plan", "extra_usage"] defaults to "plan" without warnings.
+        let mut claude_quotas = HashMap::new();
+        claude_quotas.insert(
+            "claude-code".to_string(),
+            make_multi_pool_quota(
+                "claude-code",
+                vec![
+                    simple_pool("plan", Some("Plan usage"), 100.0, Some("exhausted"), Some("exceeded")),
+                    simple_pool("extra_usage", Some("Extra usage"), 16.0, Some("available"), None),
+                ],
+                now_ms,
+            ),
+        );
+        let opus_auto = make_binding("opus", ModelTier::Standard, AcpProvider::ClaudeCode, "opus", 0);
+        let (health_plan, warn_plan) =
+            evaluate_binding_quota_health(&opus_auto, "claude", &policy, &claude_quotas, now_ms);
+        assert_eq!(warn_plan, None);
+        assert_eq!(health_plan.pool_id.as_deref(), Some("plan"));
+        assert_eq!(health_plan.state, QuotaHealthState::Exhausted);
+
+        // Explicit override to "extra_usage" selects that pool instead.
+        let mut opus_extra = opus_auto.clone();
+        opus_extra.quota_pool = Some("extra_usage".into());
+        let (health_extra, warn_extra) =
+            evaluate_binding_quota_health(&opus_extra, "claude", &policy, &claude_quotas, now_ms);
+        assert_eq!(warn_extra, None);
+        assert_eq!(health_extra.pool_id.as_deref(), Some("extra_usage"));
+        assert_eq!(health_extra.state, QuotaHealthState::Healthy);
+
+        // 2. codex with ["codex", "credits"] defaults to "codex" without warnings.
+        let mut codex_quotas = HashMap::new();
+        codex_quotas.insert(
+            "codex".to_string(),
+            make_multi_pool_quota(
+                "codex",
+                vec![
+                    simple_pool("codex", Some("Codex"), 90.0, Some("available"), Some("warning")),
+                    simple_pool("credits", Some("Credits"), 0.0, Some("available"), None),
+                ],
+                now_ms,
+            ),
+        );
+        let astra_auto = make_binding("astra", ModelTier::Heavy, AcpProvider::Codex, "gpt-6.3-astra", 0);
+        let (health_codex, warn_codex) =
+            evaluate_binding_quota_health(&astra_auto, "openai", &policy, &codex_quotas, now_ms);
+        assert_eq!(warn_codex, None);
+        assert_eq!(health_codex.pool_id.as_deref(), Some("codex"));
+        assert_eq!(health_codex.state, QuotaHealthState::Pressured);
+
+        // 3. agy with ["gemini_models", "claude_and_gpt_models"] matches both Gemini and OpenAI/o3-mini.
+        let mut agy_quotas = HashMap::new();
+        agy_quotas.insert(
+            "agy".to_string(),
+            make_multi_pool_quota(
+                "agy",
+                vec![
+                    simple_pool("gemini_models", Some("Gemini Models"), 20.0, Some("available"), None),
+                    simple_pool("claude_and_gpt_models", Some("Claude and GPT models"), 92.0, Some("available"), Some("warning")),
+                ],
+                now_ms,
+            ),
+        );
+        let carbon = make_binding("carbon", ModelTier::Heavy, AcpProvider::Agy, "gemini-4-carbon", 0);
+        let (health_gem, warn_gem) =
+            evaluate_binding_quota_health(&carbon, "gemini", &policy, &agy_quotas, now_ms);
+        assert_eq!(warn_gem, None);
+        assert_eq!(health_gem.pool_id.as_deref(), Some("gemini_models"));
+
+        let o3 = make_binding("o3", ModelTier::Standard, AcpProvider::Agy, "o3-mini", 1);
+        let (health_o3, warn_o3) =
+            evaluate_binding_quota_health(&o3, "openai", &policy, &agy_quotas, now_ms);
+        assert_eq!(warn_o3, None);
+        assert_eq!(health_o3.pool_id.as_deref(), Some("claude_and_gpt_models"));
+        assert_eq!(health_o3.state, QuotaHealthState::Pressured);
+
+        // 4. Truly ambiguous pools fail open with warning, and unknown explicit quota_pool warns.
+        let mut ambig_quotas = HashMap::new();
+        ambig_quotas.insert(
+            "agy".to_string(),
+            make_multi_pool_quota(
+                "agy",
+                vec![
+                    simple_pool("pool_a", Some("Pool A"), 10.0, None, None),
+                    simple_pool("pool_b", Some("Pool B"), 20.0, None, None),
+                ],
+                now_ms,
+            ),
+        );
+        let (health_ambig, warn_ambig) =
+            evaluate_binding_quota_health(&carbon, "gemini", &policy, &ambig_quotas, now_ms);
+        assert_eq!(health_ambig.state, QuotaHealthState::Unknown);
+        assert!(warn_ambig.is_some_and(|w| w.contains("ambiguous quota pool")));
+
+        let mut bad_explicit = opus_auto;
+        bad_explicit.quota_pool = Some("nonexistent".into());
+        let (health_bad, warn_bad) =
+            evaluate_binding_quota_health(&bad_explicit, "claude", &policy, &claude_quotas, now_ms);
+        assert_eq!(health_bad.state, QuotaHealthState::Unknown);
+        assert!(warn_bad.is_some_and(|w| w.contains("unknown quota pool `nonexistent`")));
     }
 }

@@ -6,6 +6,7 @@ import type {
   McpBridgeConfig,
   ProjectProfileResponse,
   ProviderCatalog,
+  ProviderQuota,
   Role,
   RunnerNodeView,
   WorkspaceProfile,
@@ -62,6 +63,7 @@ export default function SettingsPanel(props: {
   worktreeScope: WorktreeScope;
   configPath: string;
   catalogs: ProviderCatalog[];
+  providerQuotas?: ProviderQuota[];
   runners: RunnerNodeView[];
   delegationConfig: DelegationConfig | null;
   mcpConfig: McpBridgeConfig | null;
@@ -539,6 +541,7 @@ export default function SettingsPanel(props: {
             worktreeScope={props.worktreeScope}
             configPath={props.configPath}
             catalogs={props.catalogs}
+            providerQuotas={props.providerQuotas}
             runners={props.runners}
             delegationConfig={props.delegationConfig}
             mcpConfig={props.mcpConfig}
