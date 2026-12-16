@@ -540,6 +540,46 @@ fn extract_trailing_raw_json(text: &str) -> Option<&str> {
     None
 }
 
+/// Returns the turn-end question prompts recorded on a message (`meta.questions`) that have no
+/// answer in `meta.qa_interactions` yet. Answers match on `turn_end_block` records by prompt
+/// ID, or on legacy records without a `source` by ID and question text, so mid-turn
+/// `ask_user` answers with colliding IDs (such as `"q1"`) do not count. Keep in sync with
+/// `findTurnEndAnswer` in `web/src/utils/questionState.ts`.
+pub fn unanswered_turn_end_questions(
+    meta: &std::collections::HashMap<String, Value>,
+) -> Vec<QuestionPrompt> {
+    let prompts: Vec<QuestionPrompt> = meta
+        .get("questions")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    if prompts.is_empty() {
+        return prompts;
+    }
+    let answers: &[Value] = meta
+        .get("qa_interactions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let answered = |p: &QuestionPrompt| {
+        answers.iter().any(|qa| {
+            let source = qa.get("source").and_then(Value::as_str).unwrap_or("");
+            let qa_prompt = qa.get("prompt");
+            let id_matches =
+                qa_prompt.and_then(|q| q.get("id")).and_then(Value::as_str) == Some(p.id.as_str());
+            match source {
+                "turn_end_block" => id_matches,
+                "" => {
+                    id_matches
+                        && qa_prompt.and_then(|q| q.get("question")).and_then(Value::as_str)
+                            == Some(p.question.as_str())
+                }
+                _ => false,
+            }
+        })
+    };
+    prompts.into_iter().filter(|p| !answered(p)).collect()
+}
+
 /// Extracts question prompts from agent output via explicit `args0-question`/`question`
 /// blocks, falling back to generic `json`/untagged blocks or trailing raw JSON with options.
 pub fn extract_question_blocks(text: &str) -> Vec<QuestionPrompt> {
@@ -747,6 +787,46 @@ pub fn extract_delegation_blocks(text: &str) -> Vec<DelegationProposal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unanswered_turn_end_questions_ignores_mid_turn_answers_with_same_id() {
+        let mut meta = std::collections::HashMap::new();
+        meta.insert(
+            "questions".to_string(),
+            serde_json::json!([
+                {"id": "q1", "question": "Pick one", "options": [{"id": "a", "label": "A"}]},
+                {"id": "q2", "question": "Pick two", "options": [{"id": "b", "label": "B"}]},
+                {"id": "q3", "question": "Pick three", "options": [{"id": "c", "label": "C"}]}
+            ]),
+        );
+        assert_eq!(unanswered_turn_end_questions(&meta).len(), 3);
+
+        meta.insert(
+            "qa_interactions".to_string(),
+            serde_json::json!([
+                // Mid-turn ask_user answer with a colliding id: must not count.
+                {"source": "mcp_ask_user", "prompt": {"id": "q1", "question": "Pick one"}},
+                // Turn-end answer for q2.
+                {"source": "turn_end_block", "prompt": {"id": "q2", "question": "other text"}},
+                // Legacy record: matches only when id and question both match.
+                {"prompt": {"id": "q3", "question": "Different"}}
+            ]),
+        );
+        let left: Vec<String> =
+            unanswered_turn_end_questions(&meta).into_iter().map(|p| p.id).collect();
+        assert_eq!(left, vec!["q1".to_string(), "q3".to_string()]);
+
+        meta.insert(
+            "qa_interactions".to_string(),
+            serde_json::json!([
+                {"source": "turn_end_block", "prompt": {"id": "q1"}},
+                {"source": "turn_end_block", "prompt": {"id": "q2"}},
+                {"prompt": {"id": "q3", "question": "Pick three"}}
+            ]),
+        );
+        assert!(unanswered_turn_end_questions(&meta).is_empty());
+        assert!(unanswered_turn_end_questions(&std::collections::HashMap::new()).is_empty());
+    }
 
     #[test]
     fn extracts_single_and_multi_select_question_blocks() {

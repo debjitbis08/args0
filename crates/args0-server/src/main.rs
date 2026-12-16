@@ -4453,6 +4453,21 @@ for raw in sys.stdin:
         assert_eq!(qa_list.len(), 2);
         let q_blocks = msg1.meta["questions"].as_array().unwrap();
         assert_eq!(q_blocks.len(), 1);
+        // The unanswered turn-end block is reported as waiting on the thread, despite the
+        // turn's answered mid-turn questions.
+        let waiting = state.snapshot_turn_end_questions();
+        let entry = waiting
+            .iter()
+            .find(|q| q.message_id == msg1.id)
+            .expect("turn-end question waiting");
+        assert_eq!(entry.conversation_id, "main");
+        assert_eq!(entry.question_ids, vec!["turn_end_q1".to_string()]);
+        let sync = api::build_sync_pending_event(&state, false);
+        assert!(sync["pending_turn_end_questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|q| q["message_id"] == msg1.id));
 
         // Answer turn-end question -> triggers follow-up Continue turn on same live ACP session!
         let mut rx2 = state.tx.subscribe();
@@ -4464,6 +4479,10 @@ for raw in sys.stdin:
         )
         .await;
         assert_eq!(code, 200, "answer-question body: {ans_body}");
+        assert!(
+            !state.snapshot_turn_end_questions().iter().any(|q| q.message_id == msg1.id),
+            "answered turn-end question still waiting"
+        );
 
         let mut saw_followup = false;
         let deadline2 = tokio::time::Instant::now() + Duration::from_secs(10);

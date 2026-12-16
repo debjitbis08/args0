@@ -156,6 +156,18 @@ pub struct PendingQuestionView {
     pub created_at: i64,
 }
 
+/// A turn-end `args0-question` block that still awaits the user's answer. Only the result
+/// messages posted since the thread's latest human invocation count, so a thread stops
+/// showing it once the user answers or moves on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnEndQuestionView {
+    pub conversation_id: String,
+    pub message_id: i64,
+    pub role: Option<String>,
+    pub question_ids: Vec<String>,
+    pub created_at: i64,
+}
+
 pub struct PendingQuestionEntry {
     pub view: PendingQuestionView,
     pub tx: oneshot::Sender<QuestionResponse>,
@@ -1241,6 +1253,32 @@ impl AppState {
         let mut out: Vec<PendingQuestionView> = qs.values().map(|q| q.view.clone()).collect();
         out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         out
+    }
+
+    pub fn snapshot_turn_end_questions(&self) -> Vec<TurnEndQuestionView> {
+        let msgs = match self.store.list_turn_end_question_messages_since_human() {
+            Ok(msgs) => msgs,
+            Err(err) => {
+                tracing::warn!("failed to list turn-end questions: {err}");
+                return Vec::new();
+            }
+        };
+        msgs.into_iter()
+            .filter_map(|m| {
+                let question_ids: Vec<String> =
+                    args0_core::interaction::unanswered_turn_end_questions(&m.meta)
+                        .into_iter()
+                        .map(|q| q.id)
+                        .collect();
+                (!question_ids.is_empty()).then(|| TurnEndQuestionView {
+                    conversation_id: m.conversation_id,
+                    message_id: m.id,
+                    role: m.role,
+                    question_ids,
+                    created_at: m.created_at,
+                })
+            })
+            .collect()
     }
 
     pub fn snapshot_pending_delegations(&self) -> Vec<PendingDelegationView> {

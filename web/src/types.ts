@@ -1203,6 +1203,18 @@ export interface PendingQuestionView {
   created_at: number;
 }
 
+/**
+ * A turn-end `args0-question` block still awaiting an answer: unanswered prompts on a result
+ * message posted since its thread's latest human invocation.
+ */
+export interface TurnEndQuestionView {
+  conversation_id: string;
+  message_id: number;
+  role: string | null;
+  question_ids: string[];
+  created_at: number;
+}
+
 export type DelegationPolicy = "approval-gated" | "auto";
 export type McpTransport = "stdio" | "http";
 

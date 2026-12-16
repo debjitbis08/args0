@@ -2224,6 +2224,34 @@ impl Store {
         Ok((runs.max(0) as usize, tokens.max(0) as u64))
     }
 
+    /// Lists result messages carrying turn-end question prompts (`meta.questions`) that were
+    /// posted after their conversation's latest human invocation, oldest first. Human
+    /// invocations follow the same rule as [`Self::role_pair_delegations_since_human`]. Whether
+    /// each prompt is still unanswered (`meta.qa_interactions`) is left to the caller.
+    pub fn list_turn_end_question_messages_since_human(&self) -> Result<Vec<Message>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "WITH last_human AS (
+                 SELECT conversation_id, MAX(id) AS id FROM messages
+                 WHERE kind = 'invocation'
+                   AND json_extract(meta_json, '$.delegated_by_role') IS NULL
+                   AND content NOT LIKE '[args0 %'
+                 GROUP BY conversation_id
+             )
+             SELECT m.id, m.conversation_id, m.kind, m.role, m.content, m.refs_json, m.verdict_json,
+                    m.diff_blob, m.usage_json, m.meta_json, m.created_at, m.parent_run_id,
+                    m.delegated_by_message_id, m.delegation_depth
+             FROM messages m
+             LEFT JOIN last_human h ON h.conversation_id = m.conversation_id
+             WHERE m.kind = 'result'
+               AND json_array_length(json_extract(m.meta_json, '$.questions')) > 0
+               AND m.id > COALESCE(h.id, 0)
+             ORDER BY m.id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_message)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     /// Counts delegated invocations between roles `a` and `b` (either direction) in a
     /// conversation since its latest human invocation. Human invocations are those without
     /// `delegated_by_role` that are not args0-generated follow-ups (`[args0 ...]` header).
@@ -3142,6 +3170,60 @@ fn sanitize_conv_id(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_end_question_messages_reset_at_latest_human_invocation() {
+        let dir = std::env::temp_dir().join(format!("args0-turn-end-q-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.join("state.db")).unwrap();
+        store.create_conversation(Some("t1"), "T1").unwrap();
+        store.create_conversation(Some("t2"), "T2").unwrap();
+        let none = HashMap::new();
+        let mut with_q = HashMap::new();
+        with_q.insert(
+            "questions".to_string(),
+            serde_json::json!([{"id": "q1", "question": "Next?", "options": []}]),
+        );
+        let mut delegated = HashMap::new();
+        delegated.insert("delegated_by_role".to_string(), serde_json::json!("Planner"));
+        let insert = |conv: &str, kind: MessageKind, content: &str, meta: &HashMap<String, Value>| {
+            store
+                .insert_message(conv, kind, Some("Coder"), content, &[], None, None, None, meta)
+                .unwrap()
+        };
+
+        insert("t1", MessageKind::Invocation, "@Coder go", &none);
+        let stale = insert("t1", MessageKind::Result, "pick", &with_q);
+        insert("t1", MessageKind::Invocation, "@Coder something else", &none);
+        let fresh = insert("t1", MessageKind::Result, "pick again", &with_q);
+        // Delegated and args0-generated invocations do not count as the human moving on.
+        insert("t1", MessageKind::Invocation, "@Referee check", &delegated);
+        insert("t1", MessageKind::Invocation, "[args0 delegation result] done", &none);
+        insert("t1", MessageKind::Result, "no questions", &none);
+        // A thread with no human invocation at all still reports its questions.
+        let t2 = insert("t2", MessageKind::Result, "pick", &with_q);
+        // Invocations carrying question meta are not turn-end prompts.
+        insert("t2", MessageKind::Invocation, "[args0 note]", &with_q);
+
+        let ids: Vec<i64> = store
+            .list_turn_end_question_messages_since_human()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec![fresh.id, t2.id]);
+        assert!(!ids.contains(&stale.id));
+
+        insert("t1", MessageKind::Invocation, "@Coder answered", &none);
+        let ids: Vec<i64> = store
+            .list_turn_end_question_messages_since_human()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec![t2.id]);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn scratch_generations_survive_reopen_and_conversation_deletion() {

@@ -83,6 +83,7 @@ import {
   type QueuedMessageView,
   type PendingPermissionView,
   type PendingQuestionView,
+  type TurnEndQuestionView,
   type ProjectProfileResponse,
   type ProviderCatalog,
   type ProviderQuota,
@@ -101,7 +102,10 @@ import {
   ColdResume,
 } from "./types";
 import { formatColdResumeBadge, formatWarmthPill } from "./utils/sessionWarmth";
-import { unansweredTurnEndQuestions } from "./utils/questionState";
+import {
+  applyTurnEndQuestionEvent,
+  unansweredTurnEndQuestions,
+} from "./utils/questionState";
 import {
   COMPOSER_MIN_HEIGHT_PX,
   computeComposerLayout,
@@ -236,6 +240,10 @@ export default function App() {
   const [pendingDelegations, setPendingDelegations] = createSignal<
     PendingDelegationView[]
   >([]);
+  // Unanswered turn-end `args0-question` blocks in every thread (not just the open one).
+  const [pendingTurnEndQuestions, setPendingTurnEndQuestions] = createSignal<
+    TurnEndQuestionView[]
+  >([]);
   // User messages waiting in each thread's server-side FIFO queue.
   const [queuedMessages, setQueuedMessages] = createSignal<QueuedMessageView[]>(
     []
@@ -253,8 +261,14 @@ export default function App() {
     countPendingByThread(
       pendingPermissions(),
       pendingQuestions(),
-      pendingDelegations()
+      pendingDelegations(),
+      pendingTurnEndQuestions()
     )
+  );
+  const totalPendingQuestions = createMemo(
+    () =>
+      pendingQuestions().length +
+      pendingTurnEndQuestions().reduce((n, q) => n + q.question_ids.length, 0)
   );
   const [delegationConfig, setDelegationConfig] =
     createSignal<DelegationConfig | null>(null);
@@ -969,6 +983,7 @@ export default function App() {
           setPendingPermissions(data.pending_permissions ?? []);
           setPendingQuestions(data.pending_questions ?? []);
           setPendingDelegations(data.pending_delegations ?? []);
+          setPendingTurnEndQuestions(data.pending_turn_end_questions ?? []);
           applyQueueSnapshot(data.queued_messages ?? [], data.queue_revision);
           if (data.delegation_config) {
             setDelegationConfig(data.delegation_config);
@@ -1023,6 +1038,12 @@ export default function App() {
         case "conversations_updated":
           if (Array.isArray(data.conversations)) {
             setConversations(data.conversations);
+          }
+          if (typeof data.deleted_id === "string") {
+            const deleted: string = data.deleted_id;
+            setPendingTurnEndQuestions((prev) =>
+              prev.filter((q) => q.conversation_id !== deleted)
+            );
           }
           if (data.deleted_id && data.deleted_id === activeConversationId()) {
             void switchConversation("main");
@@ -1109,6 +1130,9 @@ export default function App() {
         case "message":
           if (data.message) {
             const msg: Message = data.message;
+            setPendingTurnEndQuestions((prev) =>
+              applyTurnEndQuestionEvent(prev, "created", msg)
+            );
             if (msg.conversation_id === activeConversationId()) {
               setMessages((prev) =>
                 prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
@@ -1130,6 +1154,9 @@ export default function App() {
         case "message_updated":
           if (data.message) {
             const updated: Message = data.message;
+            setPendingTurnEndQuestions((prev) =>
+              applyTurnEndQuestionEvent(prev, "updated", updated)
+            );
             setMessages((prev) =>
               prev.map((m) => (m.id === updated.id ? updated : m))
             );
@@ -1140,7 +1167,11 @@ export default function App() {
           break;
         case "message_deleted":
           if (typeof data.id === "number") {
-            setMessages((prev) => prev.filter((m) => m.id !== data.id));
+            const id: number = data.id;
+            setPendingTurnEndQuestions((prev) =>
+              applyTurnEndQuestionEvent(prev, "deleted", { id })
+            );
+            setMessages((prev) => prev.filter((m) => m.id !== id));
             void refreshReviewData(false);
           }
           break;
@@ -1156,6 +1187,9 @@ export default function App() {
           }
           if (Array.isArray(data.pending_delegations)) {
             setPendingDelegations(data.pending_delegations);
+          }
+          if (Array.isArray(data.pending_turn_end_questions)) {
+            setPendingTurnEndQuestions(data.pending_turn_end_questions);
           }
           if (Array.isArray(data.queued_messages)) {
             applyQueueSnapshot(data.queued_messages, data.queue_revision);
@@ -1840,6 +1874,9 @@ export default function App() {
         setMessages((prev) =>
           prev.map((x) => (x.id === updatedMsg.id ? updatedMsg : x))
         );
+        setPendingTurnEndQuestions((prev) =>
+          applyTurnEndQuestionEvent(prev, "updated", updatedMsg)
+        );
       }
       setTurnEndAnswers((prev) => ({
         ...prev,
@@ -2456,12 +2493,13 @@ export default function App() {
           <Show when={activeRuns().length > 0}>
             <span class="pill running">{activeRuns().length} live</span>
           </Show>
-          <Show when={pendingQuestions().length > 0}>
+          <Show when={totalPendingQuestions() > 0}>
             <button
               type="button"
               class="pill warning pill-btn"
               onClick={() => {
-                const first = pendingQuestions()[0];
+                const first =
+                  pendingQuestions()[0] ?? pendingTurnEndQuestions()[0];
                 if (first && first.conversation_id !== activeConversationId()) {
                   void switchConversation(first.conversation_id);
                 }
@@ -2469,8 +2507,8 @@ export default function App() {
               }}
               title="Jump to pending agent question(s)"
             >
-              {pendingQuestions().length} question
-              {pendingQuestions().length === 1 ? "" : "s"}
+              {totalPendingQuestions()} question
+              {totalPendingQuestions() === 1 ? "" : "s"}
             </button>
           </Show>
           <Show when={pendingDelegations().length > 0}>

@@ -51,3 +51,24 @@ test("describePendingCounts builds a pluralized breakdown", () => {
     ""
   );
 });
+
+test("countPendingByThread counts each unanswered turn-end prompt as a question", () => {
+  const counts = countPendingByThread(
+    [],
+    [{ conversation_id: "a" }],
+    [],
+    [
+      { conversation_id: "a", question_ids: ["q1", "q2"] },
+      { conversation_id: "b", question_ids: ["q1"] },
+      { conversation_id: "c", question_ids: [] },
+    ]
+  );
+  assert.deepEqual(counts.get("a"), {
+    permissions: 0,
+    questions: 3,
+    delegations: 0,
+    total: 3,
+  });
+  assert.equal(counts.get("b")?.questions, 1);
+  assert.equal(counts.has("c"), false);
+});

@@ -1,8 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { QaInteractionRecord, QuestionPrompt } from "../src/types.ts";
+import type {
+  Message,
+  QaInteractionRecord,
+  QuestionPrompt,
+} from "../src/types.ts";
 import {
+  applyTurnEndQuestionEvent,
   findTurnEndAnswer,
+  isHumanInvocation,
+  turnEndQuestionFromMessage,
   unansweredTurnEndQuestions,
 } from "../src/utils/questionState.ts";
 
@@ -122,4 +129,124 @@ test("legacy record without source matches only when both id and question match"
 
   assert.equal(findTurnEndAnswer(5, prompt, [legacySame], {}), legacySame);
   assert.equal(findTurnEndAnswer(5, prompt, [legacyDiff], {}), null);
+});
+
+function makeMessage(
+  id: number,
+  conversation_id: string,
+  kind: string,
+  content: string,
+  meta: Record<string, unknown> = {}
+): Message {
+  return {
+    id,
+    conversation_id,
+    kind,
+    role: "Coder",
+    content,
+    refs: [],
+    meta,
+    created_at: id,
+  };
+}
+
+test("turnEndQuestionFromMessage lists only unanswered prompts on result messages", () => {
+  const questions = [makePrompt("q1", "First?"), makePrompt("q2", "Second?")];
+  const result = makeMessage(10, "t1", "result", "pick", { questions });
+  assert.deepEqual(turnEndQuestionFromMessage(result)?.question_ids, ["q1", "q2"]);
+
+  const partly = makeMessage(10, "t1", "result", "pick", {
+    questions,
+    qa_interactions: [
+      { source: "mcp_ask_user", prompt: { id: "q1", question: "First?" } },
+      { source: "turn_end_block", prompt: { id: "q2", question: "Second?" } },
+    ],
+  });
+  assert.deepEqual(turnEndQuestionFromMessage(partly)?.question_ids, ["q1"]);
+
+  assert.equal(
+    turnEndQuestionFromMessage(
+      makeMessage(11, "t1", "invocation", "x", { questions })
+    ),
+    null
+  );
+  assert.equal(turnEndQuestionFromMessage(makeMessage(12, "t1", "result", "x")), null);
+});
+
+test("isHumanInvocation excludes handoffs and args0 follow-ups", () => {
+  assert.equal(isHumanInvocation(makeMessage(1, "t", "invocation", "@Coder go")), true);
+  assert.equal(
+    isHumanInvocation(
+      makeMessage(2, "t", "invocation", "@Referee check", {
+        delegated_by_role: "Planner",
+      })
+    ),
+    false
+  );
+  assert.equal(
+    isHumanInvocation(makeMessage(3, "t", "invocation", "[args0 delegation result] ok")),
+    false
+  );
+  assert.equal(isHumanInvocation(makeMessage(4, "t", "result", "@Coder go")), false);
+});
+
+test("applyTurnEndQuestionEvent tracks turn-end questions across message events", () => {
+  const questions = [makePrompt("q1", "First?")];
+  let state = applyTurnEndQuestionEvent(
+    [],
+    "created",
+    makeMessage(10, "t1", "result", "pick", { questions })
+  );
+  state = applyTurnEndQuestionEvent(
+    state,
+    "created",
+    makeMessage(11, "t2", "result", "pick", { questions })
+  );
+  assert.deepEqual(
+    state.map((q) => q.message_id),
+    [10, 11]
+  );
+
+  // Handoffs and unrelated results keep the question waiting.
+  const before = state;
+  state = applyTurnEndQuestionEvent(
+    state,
+    "created",
+    makeMessage(12, "t1", "invocation", "@Referee", { delegated_by_role: "Coder" })
+  );
+  state = applyTurnEndQuestionEvent(
+    state,
+    "updated",
+    makeMessage(99, "t1", "result", "other", { questions })
+  );
+  assert.deepEqual(state, before);
+
+  // Answering drops the entry.
+  state = applyTurnEndQuestionEvent(
+    state,
+    "updated",
+    makeMessage(11, "t2", "result", "pick", {
+      questions,
+      qa_interactions: [{ source: "turn_end_block", prompt: { id: "q1" } }],
+    })
+  );
+  assert.deepEqual(
+    state.map((q) => q.message_id),
+    [10]
+  );
+
+  // A new human message in the thread supersedes it.
+  state = applyTurnEndQuestionEvent(
+    state,
+    "created",
+    makeMessage(13, "t1", "invocation", "@Coder something else")
+  );
+  assert.deepEqual(state, []);
+
+  state = applyTurnEndQuestionEvent(
+    [],
+    "created",
+    makeMessage(14, "t3", "result", "pick", { questions })
+  );
+  assert.deepEqual(applyTurnEndQuestionEvent(state, "deleted", { id: 14 }), []);
 });

@@ -1,5 +1,6 @@
 // Per-thread counts of agent turns blocked on a human (tool permission, ask_user
-// question, or role-handoff approval), used for sidebar "waiting" indicators.
+// question, turn-end question block, or role-handoff approval), used for sidebar
+// "waiting" indicators.
 
 export interface ThreadPendingCounts {
   permissions: number;
@@ -9,6 +10,7 @@ export interface ThreadPendingCounts {
 }
 
 type HasConversation = { conversation_id: string };
+type HasQuestionIds = HasConversation & { question_ids: readonly string[] };
 
 const empty = (): ThreadPendingCounts => ({
   permissions: 0,
@@ -17,30 +19,37 @@ const empty = (): ThreadPendingCounts => ({
   total: 0,
 });
 
-/** Groups pending approvals by `conversation_id`. Threads with nothing pending are absent. */
+/**
+ * Groups pending approvals by `conversation_id`. Turn-end question blocks count one per
+ * unanswered prompt, alongside mid-turn questions. Threads with nothing pending are absent.
+ */
 export function countPendingByThread(
   permissions: readonly HasConversation[],
   questions: readonly HasConversation[],
-  delegations: readonly HasConversation[]
+  delegations: readonly HasConversation[],
+  turnEndQuestions: readonly HasQuestionIds[] = []
 ): Map<string, ThreadPendingCounts> {
   const out = new Map<string, ThreadPendingCounts>();
   const bump = (
-    items: readonly HasConversation[],
-    key: "permissions" | "questions" | "delegations"
+    conversationId: string,
+    key: "permissions" | "questions" | "delegations",
+    n = 1
   ) => {
-    for (const item of items) {
-      let entry = out.get(item.conversation_id);
-      if (!entry) {
-        entry = empty();
-        out.set(item.conversation_id, entry);
-      }
-      entry[key] += 1;
-      entry.total += 1;
+    if (n <= 0) return;
+    let entry = out.get(conversationId);
+    if (!entry) {
+      entry = empty();
+      out.set(conversationId, entry);
     }
+    entry[key] += n;
+    entry.total += n;
   };
-  bump(permissions, "permissions");
-  bump(questions, "questions");
-  bump(delegations, "delegations");
+  for (const p of permissions) bump(p.conversation_id, "permissions");
+  for (const q of questions) bump(q.conversation_id, "questions");
+  for (const q of turnEndQuestions) {
+    bump(q.conversation_id, "questions", q.question_ids.length);
+  }
+  for (const d of delegations) bump(d.conversation_id, "delegations");
   return out;
 }
 
