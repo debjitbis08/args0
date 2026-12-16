@@ -43,6 +43,11 @@ pub struct ToolCallState {
     pub finished_at_ms: Option<i64>,
     #[serde(default)]
     pub duration_ms: Option<u64>,
+    /// Length of the run's streamed text (in UTF-16 code units, matching JS string
+    /// indexing) when the call was first observed; lets the UI interleave text and tool
+    /// calls in arrival order. Absent on calls recorded before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_offset: Option<usize>,
 }
 
 /// A tool call that outlasted the provider prompt-cache lifetime, so the agent's next

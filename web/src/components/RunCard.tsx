@@ -15,8 +15,7 @@ import {
 } from "../utils/markdown";
 import { formatToolCachePill } from "../utils/sessionWarmth";
 import DelegationCard from "./DelegationCard";
-import ToolCallList from "./ToolCallList";
-import MarkdownView from "./MarkdownView";
+import TurnTimeline from "./TurnTimeline";
 import QuestionCard from "./QuestionCard";
 import {
   formatBindingBadge,
@@ -69,17 +68,19 @@ export default function RunCard(props: {
     }
   };
 
-  const cleanedText = createMemo(() => {
-    const hasQuestions =
+  const stripOptions = createMemo(() => ({
+    stripIncomplete: true,
+    hasQuestions:
       props.questions.length > 0 ||
-      extractQuestionBlocksFromText(props.run.text).length > 0;
-    return stripProtocolBlocks(props.run.text, {
-      stripIncomplete: true,
-      hasQuestions,
-      stripLedgerBlocks: true,
-      forceAllProtocol: true,
-    });
-  });
+      extractQuestionBlocksFromText(props.run.text).length > 0,
+    stripLedgerBlocks: true,
+    forceAllProtocol: true,
+  }));
+  const cleanedText = createMemo(() =>
+    stripProtocolBlocks(props.run.text, stripOptions())
+  );
+  const cleanSlice = (slice: string) =>
+    stripProtocolBlocks(slice, stripOptions()).text;
 
   const pendingProtocolLabel = () => {
     switch (cleanedText().pendingProtocolTag) {
@@ -173,9 +174,12 @@ export default function RunCard(props: {
         </details>
       </Show>
 
-      <Show when={props.run.tool_calls.length > 0}>
-        <ToolCallList calls={props.run.tool_calls} live={true} />
-      </Show>
+      <TurnTimeline
+        text={props.run.text}
+        calls={props.run.tool_calls}
+        live={true}
+        clean={cleanSlice}
+      />
 
       <For each={props.permissions}>
         {(perm) => (
@@ -215,20 +219,15 @@ export default function RunCard(props: {
       </For>
 
       <Show
-        when={cleanedText().text.length > 0}
-        fallback={
-          <Show
-            when={
-              props.questions.length === 0 &&
-              !cleanedText().pendingProtocolTag &&
-              cleanedText().strippedCount === 0
-            }
-          >
-            <pre class="card-body muted">Waiting for agent response...</pre>
-          </Show>
+        when={
+          cleanedText().text.length === 0 &&
+          props.run.tool_calls.length === 0 &&
+          props.questions.length === 0 &&
+          !cleanedText().pendingProtocolTag &&
+          cleanedText().strippedCount === 0
         }
       >
-        <MarkdownView content={cleanedText().text} breaks={true} />
+        <pre class="card-body muted">Waiting for agent response...</pre>
       </Show>
 
       <Show when={pendingProtocolLabel()}>

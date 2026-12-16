@@ -6961,3 +6961,8 @@ button.danger-btn {
   gap: 6px;
   flex-shrink: 0;
 }
+
+/* Turn body: text and collapsible tool-call groups in arrival order. */
+.turn-timeline > .tool-log {
+  margin: 6px 0;
+}

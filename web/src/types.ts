@@ -287,6 +287,8 @@ export interface ToolCallState {
   /** Unix epoch ms when the call reached a terminal status. */
   finished_at_ms?: number | null;
   duration_ms?: number | null;
+  /** Run text length (UTF-16 units) when the call first appeared; orders text vs. tools. */
+  text_offset?: number | null;
 }
 
 export type VerdictKind =

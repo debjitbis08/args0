@@ -857,25 +857,38 @@ export function resolveMessageDisplay(m: {
         ? extractQuestionBlocksFromText(m.content)
         : [];
 
+  return { content: cleanMessageSlice(m, m.content, questions), questions };
+}
+
+/**
+ * Strips rendered/extracted protocol blocks from `slice` (the whole message content or a
+ * text segment of it) using the message's display rules.
+ */
+export function cleanMessageSlice(
+  m: {
+    kind: string;
+    verdict?: unknown;
+    meta?: Record<string, unknown>;
+  },
+  slice: string,
+  questions: QuestionPrompt[]
+): string {
   const hasVerdict = Boolean(m.verdict);
   const hasQuestions = questions.length > 0;
   const hasDelegations =
     Array.isArray(m.meta?.delegation_proposals) &&
     m.meta.delegation_proposals.length > 0;
-
-  const content =
-    m.kind === "result" || hasVerdict || hasQuestions || hasDelegations
-      ? stripProtocolBlocks(m.content, {
-          hasVerdict,
-          hasQuestions,
-          hasDelegations,
-          stripLedgerBlocks: m.kind === "result",
-          stripIncomplete: m.kind === "result",
-          forceAllProtocol: m.kind === "result",
-        }).text
-      : m.content;
-
-  return { content, questions };
+  if (!(m.kind === "result" || hasVerdict || hasQuestions || hasDelegations)) {
+    return slice;
+  }
+  return stripProtocolBlocks(slice, {
+    hasVerdict,
+    hasQuestions,
+    hasDelegations,
+    stripLedgerBlocks: m.kind === "result",
+    stripIncomplete: m.kind === "result",
+    forceAllProtocol: m.kind === "result",
+  }).text;
 }
 
 /**

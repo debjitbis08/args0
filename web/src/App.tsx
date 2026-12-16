@@ -22,14 +22,14 @@ import ProjectSwitcher from "./components/ProjectSwitcher";
 import QuestionCard, { formatQaSummary } from "./components/QuestionCard";
 import ReviewConsole, { type ReviewSubTab } from "./components/ReviewConsole";
 import RunCard from "./components/RunCard";
-import ToolCallList from "./components/ToolCallList";
+import TurnTimeline from "./components/TurnTimeline";
 import SettingsPanel, { type SettingsSection } from "./components/SettingsPanel";
 import UsageDropdown from "./components/UsageDropdown";
 import VaultPanel from "./components/VaultPanel";
 import VerdictCard from "./components/VerdictCard";
 import QueuedMessages from "./components/QueuedMessages";
 import BackgroundTasks from "./components/BackgroundTasks";
-import { resolveMessageDisplay } from "./utils/markdown";
+import { cleanMessageSlice, resolveMessageDisplay } from "./utils/markdown";
 import { emitServerEvent } from "./utils/serverEvents";
 import { conversationOwningWorktree } from "./utils/worktreeOwner";
 import {
@@ -41,7 +41,6 @@ import {
   reconcileTurnSelection,
   type LiveDiffKind,
 } from "./utils/inspectorSelection";
-import { formatDurationMs, totalToolDurationMs } from "./utils/duration";
 import { formatDocumentTitle } from "./utils/documentTitle";
 import {
   formatBindingBadge,
@@ -1266,10 +1265,14 @@ export default function App() {
                               ...tc,
                               started_at_ms:
                                 t.started_at_ms ?? tc.started_at_ms,
+                              text_offset: t.text_offset ?? tc.text_offset,
                             }
                           : t
                       )
-                    : [...r.tool_calls, tc];
+                    : [
+                        ...r.tool_calls,
+                        { ...tc, text_offset: tc.text_offset ?? r.text.length },
+                      ];
                 return { ...r, tool_calls: nextCalls };
               })
             );
@@ -1322,6 +1325,7 @@ export default function App() {
                       started_at_ms: data.started_at_ms ?? null,
                       finished_at_ms: data.finished_at_ms ?? null,
                       duration_ms: data.duration_ms ?? null,
+                      text_offset: r.text.length,
                     },
                   ];
               return { ...r, tool_calls: nextCalls };
@@ -3148,7 +3152,6 @@ export default function App() {
                     const hasError =
                       Boolean(m.meta?.error) || stopReason === "error";
                     const toolCalls = messageToolCalls(m);
-                    const toolTotalMs = totalToolDurationMs(toolCalls);
                     const diffFiles = messageDiffFiles(m);
                     const adds = messageMetaNum(m, "diff_additions");
                     const dels = messageMetaNum(m, "diff_deletions");
@@ -3307,22 +3310,6 @@ export default function App() {
                           </Show>
                         </div>
 
-                        <Show when={toolCalls.length > 0}>
-                          <details class="tool-log">
-                            <summary>
-                              {toolCalls.length} tool call
-                              {toolCalls.length === 1 ? "" : "s"}
-                              <Show when={toolTotalMs !== null}>
-                                <span class="tool-duration">
-                                  {" · "}
-                                  {formatDurationMs(toolTotalMs ?? 0)}
-                                </span>
-                              </Show>
-                            </summary>
-                            <ToolCallList calls={toolCalls} />
-                          </details>
-                        </Show>
-
                         <Show when={m.verdict}>
                           {(v) => (
                             <VerdictCard
@@ -3390,8 +3377,24 @@ export default function App() {
                           )}
                         </Show>
 
-                        <Show when={displayContent.length > 0}>
-                          <MarkdownView content={displayContent} breaks={true} />
+                        <Show
+                          when={toolCalls.length > 0}
+                          fallback={
+                            <Show when={displayContent.length > 0}>
+                              <MarkdownView
+                                content={displayContent}
+                                breaks={true}
+                              />
+                            </Show>
+                          }
+                        >
+                          <TurnTimeline
+                            text={m.content}
+                            calls={toolCalls}
+                            clean={(slice) =>
+                              cleanMessageSlice(m, slice, resolved.questions)
+                            }
+                          />
                         </Show>
 
                         <Show
