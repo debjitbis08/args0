@@ -464,35 +464,37 @@ where
         spec.env.entry(k).or_insert(v);
     }
 
-    let (mut session, reused_live_session, mcp_token) = if req.effective_mode == SessionMode::Continue {
-        let existing = slot_guard.as_mut().and_then(|g| g.take());
-        if let Some(mut live) = existing {
-            let mcp_matches = if req.mcp_enabled {
-                live.mcp_session_token.is_some()
-                    && live.kernel_enabled == req.kernel_enabled
-                    && live.artifacts_enabled == req.artifacts_enabled
-            } else {
-                live.mcp_session_token.is_none()
-            };
-            if live.session.is_alive() && live.worktree_path == wt.path && mcp_matches {
-                (live.session, true, live.mcp_session_token)
-            } else {
-                if let Some(ref old_tok) = live.mcp_session_token {
-                    state.mcp.unregister_session(old_tok);
+    let (mut session, reused_live_session, mcp_token, prev_turn_count) =
+        if req.effective_mode == SessionMode::Continue {
+            let existing = slot_guard.as_mut().and_then(|g| g.take());
+            if let Some(mut live) = existing {
+                let mcp_matches = if req.mcp_enabled {
+                    live.mcp_session_token.is_some()
+                        && live.kernel_enabled == req.kernel_enabled
+                        && live.artifacts_enabled == req.artifacts_enabled
+                } else {
+                    live.mcp_session_token.is_none()
+                };
+                if live.session.is_alive() && live.worktree_path == wt.path && mcp_matches {
+                    (live.session, true, live.mcp_session_token, live.turn_count)
+                } else {
+                    if let Some(ref old_tok) = live.mcp_session_token {
+                        state.mcp.unregister_session(old_tok);
+                    }
+                    live.session.close_session().await;
+                    let _ = live.session.shutdown().await;
+                    let (sess, tok) =
+                        spawn_daemon_acp_session(state, &req, &spec, &wt.path).await?;
+                    (sess, false, tok, 0)
                 }
-                live.session.close_session().await;
-                let _ = live.session.shutdown().await;
+            } else {
                 let (sess, tok) = spawn_daemon_acp_session(state, &req, &spec, &wt.path).await?;
-                (sess, false, tok)
+                (sess, false, tok, 0)
             }
         } else {
             let (sess, tok) = spawn_daemon_acp_session(state, &req, &spec, &wt.path).await?;
-            (sess, false, tok)
-        }
-    } else {
-        let (sess, tok) = spawn_daemon_acp_session(state, &req, &spec, &wt.path).await?;
-        (sess, false, tok)
-    };
+            (sess, false, tok, 0)
+        };
 
     let prompt_text = if reused_live_session {
         req.packet.user_prompt.clone()
@@ -662,6 +664,9 @@ where
             let cancelled = outcome.stop_reason == "cancelled";
             if req.effective_mode == SessionMode::Continue && !cancelled && session.is_alive() {
                 if let Some(guard) = slot_guard.as_mut() {
+                    let last_input_tokens = outcome.usage.as_ref().map(|u| u.input_tokens).unwrap_or(0);
+                    let last_cached_tokens = outcome.usage.as_ref().map(|u| u.cached_tokens).unwrap_or(0);
+                    let current_thinking_level = session.current_thinking_level();
                     **guard = Some(LiveSessionEntry {
                         session,
                         worktree_path: wt.path.clone(),
@@ -670,6 +675,12 @@ where
                         mcp_session_token: mcp_token,
                         kernel_enabled: req.kernel_enabled,
                         artifacts_enabled: req.artifacts_enabled,
+                        last_turn_finished_at_ms: chrono::Utc::now().timestamp_millis(),
+                        last_input_tokens,
+                        last_cached_tokens,
+                        turn_count: prev_turn_count.saturating_add(1),
+                        current_thinking_level,
+                        last_turn_stepped_down: false,
                     });
                 } else {
                     if let Some(ref tok) = mcp_token {

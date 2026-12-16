@@ -55,6 +55,10 @@ pub struct SavedAgentSession {
     pub acp_session_id: String,
     pub worktree_path: String,
     pub updated_at: i64,
+    #[serde(default)]
+    pub last_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub sent_ref_hashes_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -214,6 +218,8 @@ impl Store {
                 acp_session_id TEXT NOT NULL,
                 worktree_path TEXT NOT NULL,
                 updated_at INTEGER NOT NULL,
+                last_input_tokens INTEGER,
+                sent_ref_hashes_json TEXT,
                 PRIMARY KEY (conversation_id, role)
             );
 
@@ -278,6 +284,7 @@ impl Store {
         Self::ensure_fts_schema(&conn)?;
         Self::ensure_token_ledger_backfill(&conn)?;
         Self::ensure_check_run_columns(&conn)?;
+        Self::ensure_agent_session_columns(&conn)?;
 
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -298,6 +305,30 @@ impl Store {
         }
         if !conv_cols.iter().any(|c| c == "group_name") {
             conn.execute("ALTER TABLE conversations ADD COLUMN group_name TEXT", [])?;
+        }
+        Ok(())
+    }
+
+    fn ensure_agent_session_columns(conn: &Connection) -> Result<()> {
+        let mut cols = Vec::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(agent_sessions)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in rows {
+                cols.push(col?);
+            }
+        }
+        if !cols.iter().any(|c| c == "last_input_tokens") {
+            conn.execute(
+                "ALTER TABLE agent_sessions ADD COLUMN last_input_tokens INTEGER",
+                [],
+            )?;
+        }
+        if !cols.iter().any(|c| c == "sent_ref_hashes_json") {
+            conn.execute(
+                "ALTER TABLE agent_sessions ADD COLUMN sent_ref_hashes_json TEXT",
+                [],
+            )?;
         }
         Ok(())
     }
@@ -1107,14 +1138,17 @@ impl Store {
     pub fn upsert_agent_session(&self, session: &SavedAgentSession) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let role_key = session.role.to_ascii_lowercase();
+        let last_input_tokens = session.last_input_tokens.map(|v| v as i64);
         conn.execute(
-            "INSERT INTO agent_sessions (conversation_id, role, provider, acp_session_id, worktree_path, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO agent_sessions (conversation_id, role, provider, acp_session_id, worktree_path, updated_at, last_input_tokens, sent_ref_hashes_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(conversation_id, role) DO UPDATE SET
                  provider = excluded.provider,
                  acp_session_id = excluded.acp_session_id,
                  worktree_path = excluded.worktree_path,
-                 updated_at = excluded.updated_at",
+                 updated_at = excluded.updated_at,
+                 last_input_tokens = COALESCE(excluded.last_input_tokens, agent_sessions.last_input_tokens),
+                 sent_ref_hashes_json = COALESCE(excluded.sent_ref_hashes_json, agent_sessions.sent_ref_hashes_json)",
             params![
                 session.conversation_id,
                 role_key,
@@ -1122,6 +1156,8 @@ impl Store {
                 session.acp_session_id,
                 session.worktree_path,
                 session.updated_at,
+                last_input_tokens,
+                session.sent_ref_hashes_json,
             ],
         )?;
         Ok(())
@@ -1135,11 +1171,12 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let role_key = role.to_ascii_lowercase();
         let mut stmt = conn.prepare(
-            "SELECT conversation_id, role, provider, acp_session_id, worktree_path, updated_at
+            "SELECT conversation_id, role, provider, acp_session_id, worktree_path, updated_at, last_input_tokens, sent_ref_hashes_json
              FROM agent_sessions
              WHERE conversation_id = ?1 AND role = ?2",
         )?;
         match stmt.query_row(params![conversation_id, role_key], |r| {
+            let last_input_tokens: Option<i64> = r.get(6)?;
             Ok(SavedAgentSession {
                 conversation_id: r.get(0)?,
                 role: r.get(1)?,
@@ -1147,6 +1184,8 @@ impl Store {
                 acp_session_id: r.get(3)?,
                 worktree_path: r.get(4)?,
                 updated_at: r.get(5)?,
+                last_input_tokens: last_input_tokens.and_then(|v| u64::try_from(v).ok()),
+                sent_ref_hashes_json: r.get(7)?,
             })
         }) {
             Ok(s) => Ok(Some(s)),
@@ -2427,24 +2466,32 @@ mod tests {
             acp_session_id: "sess-1".into(),
             worktree_path: "/tmp/wt-1".into(),
             updated_at: 100,
+            last_input_tokens: Some(42_000),
+            sent_ref_hashes_json: Some(r#"{"12":"abc"}"#.into()),
         };
         store.upsert_agent_session(&saved).unwrap();
         let loaded = store.get_agent_session("main", "RUNNER").unwrap().unwrap();
         assert_eq!(loaded.acp_session_id, "sess-1");
+        assert_eq!(loaded.last_input_tokens, Some(42_000));
+        assert_eq!(
+            loaded.sent_ref_hashes_json.as_deref(),
+            Some(r#"{"12":"abc"}"#)
+        );
 
         let updated = SavedAgentSession {
             acp_session_id: "sess-2".into(),
             updated_at: 200,
+            last_input_tokens: None,
+            sent_ref_hashes_json: None,
             ..saved
         };
         store.upsert_agent_session(&updated).unwrap();
+        let reloaded = store.get_agent_session("main", "runner").unwrap().unwrap();
+        assert_eq!(reloaded.acp_session_id, "sess-2");
+        assert_eq!(reloaded.last_input_tokens, Some(42_000));
         assert_eq!(
-            store
-                .get_agent_session("main", "runner")
-                .unwrap()
-                .unwrap()
-                .acp_session_id,
-            "sess-2"
+            reloaded.sent_ref_hashes_json.as_deref(),
+            Some(r#"{"12":"abc"}"#)
         );
 
         store.delete_agent_session("main", "Runner").unwrap();
@@ -2458,6 +2505,8 @@ mod tests {
                 acp_session_id: "sess-p".into(),
                 worktree_path: "/tmp/wt-shared".into(),
                 updated_at: 300,
+                last_input_tokens: None,
+                sent_ref_hashes_json: None,
             })
             .unwrap();
         store
@@ -2468,6 +2517,8 @@ mod tests {
                 acp_session_id: "sess-r".into(),
                 worktree_path: "/tmp/wt-shared".into(),
                 updated_at: 301,
+                last_input_tokens: None,
+                sent_ref_hashes_json: None,
             })
             .unwrap();
         store
@@ -2475,6 +2526,31 @@ mod tests {
             .unwrap();
         assert!(store.get_agent_session("main", "Proposer").unwrap().is_none());
         assert!(store.get_agent_session("main", "Runner").unwrap().is_none());
+
+        // Verify idempotent migration on an older agent_sessions table without the new columns.
+        let legacy_path = dir.join("legacy-sessions.db");
+        {
+            let legacy_conn = Connection::open(&legacy_path).unwrap();
+            legacy_conn
+                .execute_batch(
+                    "CREATE TABLE agent_sessions (
+                        conversation_id TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        acp_session_id TEXT NOT NULL,
+                        worktree_path TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (conversation_id, role)
+                    );
+                    INSERT INTO agent_sessions VALUES ('main', 'coder', 'agy', 'old-sid', '/tmp/wt', 50);",
+                )
+                .unwrap();
+        }
+        let migrated = Store::open(&legacy_path).unwrap();
+        let old = migrated.get_agent_session("main", "coder").unwrap().unwrap();
+        assert_eq!(old.acp_session_id, "old-sid");
+        assert_eq!(old.last_input_tokens, None);
+        assert_eq!(old.sent_ref_hashes_json, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

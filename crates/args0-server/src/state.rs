@@ -171,6 +171,14 @@ pub struct LiveSessionEntry {
     pub mcp_session_token: Option<String>,
     pub kernel_enabled: bool,
     pub artifacts_enabled: bool,
+    pub last_turn_finished_at_ms: i64,
+    pub last_input_tokens: u64,
+    #[allow(dead_code)]
+    pub last_cached_tokens: u64,
+    pub turn_count: u32,
+    #[allow(dead_code)]
+    pub current_thinking_level: Option<String>,
+    pub last_turn_stepped_down: bool,
 }
 
 #[derive(Default)]

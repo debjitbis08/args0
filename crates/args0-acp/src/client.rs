@@ -1030,6 +1030,57 @@ impl AcpSession {
         }
     }
 
+    /// Returns the thinking levels advertised by the active ACP session, if any.
+    pub fn available_thinking_levels(&self) -> Vec<String> {
+        self.init_info
+            .as_ref()
+            .and_then(|info| extract_thinking_option(&info.config_options))
+            .map(|opt| opt.options.iter().map(|o| o.value.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Returns the active session's current thinking level, if known.
+    pub fn current_thinking_level(&self) -> Option<String> {
+        self.init_info.as_ref().and_then(|info| {
+            extract_thinking_option(&info.config_options)
+                .and_then(|opt| value_as_option_str(&opt.current_value))
+        })
+    }
+
+    /// Updates the live session's thinking level via `session/set_config_option`
+    /// without respawning the session. Returns `true` if applied.
+    pub async fn apply_thinking_level(&mut self, level: &str) -> bool {
+        let level = level.trim();
+        if level.is_empty() {
+            return false;
+        }
+        let Some(cid) = self
+            .init_info
+            .as_ref()
+            .and_then(|info| extract_thinking_option(&info.config_options))
+            .map(|opt| opt.id.clone())
+        else {
+            return false;
+        };
+        match self
+            .set_config_option(&cid, Value::String(level.to_string()))
+            .await
+        {
+            Ok(_) => {
+                if let Some(ref mut info) = self.init_info {
+                    if let Some(opt) = info.config_options.iter_mut().find(|o| o.id == cid) {
+                        opt.current_value = Value::String(level.to_string());
+                    }
+                }
+                true
+            }
+            Err(err) => {
+                tracing::warn!(config_id = %cid, level = %level, error = %err, "ACP dynamic thinking level update failed");
+                false
+            }
+        }
+    }
+
     /// Applies a `Role`'s `model`, `agent_mode`, `thinking_level`, and `acp_config`
     /// overrides via ACP `session/set_config_option` (falling back to
     /// `session/set_model` / `session/set_mode` when needed).

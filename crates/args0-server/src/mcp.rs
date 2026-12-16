@@ -58,6 +58,7 @@ pub struct McpBridgeSession {
     pub artifacts_enabled: bool,
     pub turn_ctx: Mutex<Option<McpTurnContext>>,
     pub remote_proxy: Mutex<Option<RemoteMcpProxy>>,
+    pub pending_system_notices: Mutex<Vec<String>>,
 }
 
 enum McpBridgeMode {
@@ -133,6 +134,7 @@ impl McpBridgeHub {
             artifacts_enabled,
             turn_ctx: Mutex::new(None),
             remote_proxy: Mutex::new(None),
+            pending_system_notices: Mutex::new(Vec::new()),
         });
         self.sessions.write().unwrap().insert(token.clone(), session);
         token
@@ -141,6 +143,7 @@ impl McpBridgeHub {
     pub fn update_turn_context(&self, token: &str, ctx: McpTurnContext) {
         if let Some(sess) = self.sessions.read().unwrap().get(token).cloned() {
             *sess.turn_ctx.lock().unwrap() = Some(ctx);
+            sess.pending_system_notices.lock().unwrap().clear();
         }
     }
 
@@ -154,6 +157,23 @@ impl McpBridgeHub {
         if let Some(sess) = self.sessions.read().unwrap().get(token).cloned() {
             *sess.turn_ctx.lock().unwrap() = None;
             *sess.remote_proxy.lock().unwrap() = None;
+            sess.pending_system_notices.lock().unwrap().clear();
+        }
+    }
+
+    pub fn push_system_notice(&self, token: &str, notice: String) {
+        if let Some(sess) = self.sessions.read().unwrap().get(token).cloned() {
+            sess.pending_system_notices.lock().unwrap().push(notice);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn drain_system_notices(&self, token: &str) -> Vec<String> {
+        if let Some(sess) = self.sessions.read().unwrap().get(token).cloned() {
+            let mut guard = sess.pending_system_notices.lock().unwrap();
+            std::mem::take(&mut *guard)
+        } else {
+            Vec::new()
         }
     }
 
@@ -369,6 +389,18 @@ async fn handle_mcp_http(
                         }
                     }
                 };
+
+                let sys_notices = {
+                    let mut guard = session.pending_system_notices.lock().unwrap();
+                    std::mem::take(&mut *guard)
+                };
+                if !sys_notices.is_empty() {
+                    let joined = sys_notices.join("\n\n");
+                    mid_turn_notice = Some(match mid_turn_notice {
+                        Some(existing) => format!("{existing}\n\n{joined}"),
+                        None => joined,
+                    });
+                }
 
                 let reply = jsonrpc_ok(req_id.clone(), tool_call_payload(call_result, mid_turn_notice));
                 if let (Some(d), Some(plain)) = (delivery, plain_result) {
@@ -2102,4 +2134,30 @@ pub(crate) fn decode_http_chunked(raw: &[u8]) -> Result<Vec<u8>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_notices_drain_once_and_clear_with_turn_context() {
+        let hub = McpBridgeHub::new_hub();
+        let role = args0_core::config::ProjectConfig::default_for_project(std::path::Path::new("."))
+            .roles
+            .into_iter()
+            .next()
+            .unwrap();
+        let tok = hub.register_session(role, "main".into(), false, false);
+        hub.push_system_notice(&tok, "budget at 80%".into());
+        assert_eq!(
+            hub.drain_system_notices(&tok),
+            vec!["budget at 80%".to_string()]
+        );
+        assert!(hub.drain_system_notices(&tok).is_empty());
+
+        hub.push_system_notice(&tok, "stale notice".into());
+        hub.clear_turn_context(&tok);
+        assert!(hub.drain_system_notices(&tok).is_empty());
+    }
 }

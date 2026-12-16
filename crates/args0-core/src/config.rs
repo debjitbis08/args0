@@ -446,6 +446,406 @@ pub struct OptimizerConfig {
     /// Custom pricing table keyed by model name, provider name, or `"default"`.
     #[serde(default)]
     pub pricing: HashMap<String, TokenPricing>,
+    /// Cache-TTL and live-session context ceiling hygiene settings.
+    #[serde(default)]
+    pub session: SessionOptimizerConfig,
+    /// Optional project-level override for the dynamic thinking decision ladder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ThinkingLadderConfig>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ColdCacheAction {
+    /// Surface a cold-cache warning in UI/telemetry, but still dispatch on `Continue`.
+    Warn,
+    /// Automatically rotate to a fresh session seeded with a compact handoff packet
+    /// when `idle > ttl` and `last_input_tokens >= cold_cache_prefill_threshold_tokens`.
+    #[default]
+    AutoRotate,
+    /// Pause automated/background dispatches when the cache expired above threshold.
+    BlockAutoDispatch,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionOptimizerConfig {
+    /// Action when a `Continue` session exceeds provider cache TTL and `last_input_tokens` threshold.
+    #[serde(default)]
+    pub cold_cache_action: ColdCacheAction,
+    /// Minimum `last_input_tokens` before cold-cache rotation/blocking triggers (default: 30_000).
+    #[serde(default = "default_cold_cache_prefill_threshold")]
+    pub cold_cache_prefill_threshold_tokens: u64,
+    /// Per-provider prompt-cache TTL in seconds (defaults: claude-code=300, codex=300, agy=240).
+    #[serde(default = "default_provider_cache_ttl_secs")]
+    pub provider_cache_ttl_secs: HashMap<String, u64>,
+    /// Skip `session/load` on saved sessions older than provider cache TTL (default: true).
+    #[serde(default = "default_true")]
+    pub disable_session_load_past_ttl: bool,
+    /// Soft ceiling on `last_input_tokens` in a live `Continue` session before rotating to a
+    /// compact handoff packet at the next turn boundary (default: 100_000; 0 disables).
+    #[serde(default = "default_max_session_context_tokens")]
+    pub max_session_context_tokens: u64,
+    /// Optional hard per-turn token ceiling (input + output) enforced via streaming `AcpEvent::Usage`.
+    #[serde(default)]
+    pub max_turn_tokens: Option<u64>,
+    /// Optional hard per-turn tool-call ceiling before canceling.
+    #[serde(default)]
+    pub max_turn_tool_calls: Option<u32>,
+}
+
+fn default_cold_cache_prefill_threshold() -> u64 {
+    30_000
+}
+
+fn default_max_session_context_tokens() -> u64 {
+    100_000
+}
+
+fn default_provider_cache_ttl_secs() -> HashMap<String, u64> {
+    let mut map = HashMap::new();
+    map.insert("claude-code".into(), 300);
+    map.insert("codex".into(), 300);
+    map.insert("agy".into(), 240);
+    map
+}
+
+impl Default for SessionOptimizerConfig {
+    fn default() -> Self {
+        Self {
+            cold_cache_action: ColdCacheAction::default(),
+            cold_cache_prefill_threshold_tokens: default_cold_cache_prefill_threshold(),
+            provider_cache_ttl_secs: default_provider_cache_ttl_secs(),
+            disable_session_load_past_ttl: true,
+            max_session_context_tokens: default_max_session_context_tokens(),
+            max_turn_tokens: None,
+            max_turn_tool_calls: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThinkingLadderConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub default_level: Option<String>,
+    #[serde(default)]
+    pub max_level: Option<String>,
+    #[serde(default = "default_min_warm_thinking_level")]
+    pub min_warm_level: String,
+    #[serde(default = "default_low_level")]
+    pub check_retry_level: Option<String>,
+    #[serde(default = "default_low_level")]
+    pub warm_short_followup_level: Option<String>,
+    #[serde(default = "default_low_level")]
+    pub mechanical_prompt_level: Option<String>,
+    #[serde(default)]
+    pub planner_initial_level: Option<String>,
+    #[serde(default)]
+    pub reviewer_level: Option<String>,
+    #[serde(default)]
+    pub escalation_level: Option<String>,
+    #[serde(default)]
+    pub complex_prompt_level: Option<String>,
+    #[serde(default = "default_short_prompt_max_chars")]
+    pub short_prompt_max_chars: usize,
+    #[serde(default = "default_complex_ref_count")]
+    pub complex_ref_count: usize,
+    #[serde(default = "default_mechanical_keywords")]
+    pub mechanical_keywords: Vec<String>,
+    #[serde(default = "default_complex_keywords")]
+    pub complex_keywords: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_restore_on_retry_failure: bool,
+}
+
+fn default_min_warm_thinking_level() -> String {
+    "low".into()
+}
+
+fn default_low_level() -> Option<String> {
+    Some("low".into())
+}
+
+fn default_short_prompt_max_chars() -> usize {
+    200
+}
+
+fn default_complex_ref_count() -> usize {
+    3
+}
+
+fn default_mechanical_keywords() -> Vec<String> {
+    [
+        "typo", "format", "fmt", "lint", "clippy", "rename", "docs", "comment", "changelog",
+        "commit",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn default_complex_keywords() -> Vec<String> {
+    [
+        "design",
+        "architecture",
+        "race",
+        "deadlock",
+        "security",
+        "refactor",
+        "debug",
+        "investigate",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+impl Default for ThinkingLadderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_level: None,
+            max_level: None,
+            min_warm_level: default_min_warm_thinking_level(),
+            check_retry_level: default_low_level(),
+            warm_short_followup_level: default_low_level(),
+            mechanical_prompt_level: default_low_level(),
+            planner_initial_level: None,
+            reviewer_level: None,
+            escalation_level: None,
+            complex_prompt_level: None,
+            short_prompt_max_chars: default_short_prompt_max_chars(),
+            complex_ref_count: default_complex_ref_count(),
+            mechanical_keywords: default_mechanical_keywords(),
+            complex_keywords: default_complex_keywords(),
+            auto_restore_on_retry_failure: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct UserOptimizerConfig {
+    #[serde(default)]
+    pub thinking: Option<ThinkingLadderConfig>,
+}
+
+/// User-level configuration loaded from `$XDG_CONFIG_HOME/args0/config.toml`
+/// (or `~/.config/args0/config.toml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct UserConfig {
+    #[serde(default)]
+    pub optimizer: UserOptimizerConfig,
+}
+
+pub fn args0_user_config_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from(".args0-config"));
+    base.join("args0").join("config.toml")
+}
+
+impl UserConfig {
+    pub fn load_or_default() -> Self {
+        Self::load_from_path(&args0_user_config_path())
+    }
+
+    pub fn load_from_path(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => toml::from_str(&raw).unwrap_or_else(|err| {
+                eprintln!(
+                    "args0: failed parsing user config {}: {err}; using defaults",
+                    path.display()
+                );
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ThinkingResolutionInput<'a> {
+    pub role_name: &'a str,
+    pub role_class: RoleClass,
+    pub role_thinking_level: Option<&'a str>,
+    pub explicit_override: Option<&'a str>,
+    pub is_warm: bool,
+    pub prev_turn_count: u32,
+    pub is_check_retry: bool,
+    pub is_escalation: bool,
+    pub prompt: &'a str,
+    pub ref_count: usize,
+    pub available_levels: &'a [String],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedThinkingLevel {
+    pub level: Option<String>,
+    pub reason: &'static str,
+}
+
+fn thinking_rank(level: &str) -> Option<u8> {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some(0),
+        "minimal" | "min" => Some(1),
+        "low" => Some(2),
+        "medium" | "med" => Some(3),
+        "high" => Some(4),
+        "max" | "xhigh" => Some(5),
+        _ => None,
+    }
+}
+
+fn clamp_level_to_available(target: &str, available: &[String]) -> String {
+    if available.is_empty() {
+        return target.to_string();
+    }
+    if let Some(exact) = available.iter().find(|a| a.eq_ignore_ascii_case(target)) {
+        return exact.clone();
+    }
+    let Some(target_rank) = thinking_rank(target) else {
+        return available[0].clone();
+    };
+    available
+        .iter()
+        .min_by_key(|cand| {
+            let r = thinking_rank(cand).unwrap_or(3);
+            (r.abs_diff(target_rank), r)
+        })
+        .cloned()
+        .unwrap_or_else(|| target.to_string())
+}
+
+fn contains_any_keyword(prompt_lower: &str, keywords: &[String]) -> bool {
+    keywords
+        .iter()
+        .filter(|k| !k.trim().is_empty())
+        .any(|k| prompt_lower.contains(&k.trim().to_ascii_lowercase()))
+}
+
+/// Resolves the effective `thinking_level` for a turn using the configurable decision ladder:
+/// `explicit_override > project .args0/config.toml > user ~/.config/args0/config.toml > defaults`.
+pub fn resolve_thinking_level(
+    cfg: &ThinkingLadderConfig,
+    input: &ThinkingResolutionInput<'_>,
+) -> ResolvedThinkingLevel {
+    let clean = |opt: Option<&str>| {
+        opt.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+
+    if let Some(ov) = clean(input.explicit_override) {
+        return ResolvedThinkingLevel {
+            level: Some(clamp_level_to_available(&ov, input.available_levels)),
+            reason: "explicit-override",
+        };
+    }
+
+    let role_or_default =
+        clean(input.role_thinking_level).or_else(|| clean(cfg.default_level.as_deref()));
+
+    if !cfg.enabled {
+        return ResolvedThinkingLevel {
+            level: role_or_default
+                .map(|l| clamp_level_to_available(&l, input.available_levels)),
+            reason: "ladder-disabled",
+        };
+    }
+
+    let prompt_lower = input.prompt.to_ascii_lowercase();
+    let is_planner = input.role_name.eq_ignore_ascii_case("planner");
+    let is_complex = input.ref_count >= cfg.complex_ref_count
+        || contains_any_keyword(&prompt_lower, &cfg.complex_keywords);
+    let is_short = input.prompt.trim().len() <= cfg.short_prompt_max_chars;
+    let is_mechanical = is_short
+        && input.ref_count <= 1
+        && contains_any_keyword(&prompt_lower, &cfg.mechanical_keywords);
+
+    let (mut chosen, reason) = if input.role_class == RoleClass::Reviewer {
+        (
+            clean(cfg.reviewer_level.as_deref()).or(role_or_default),
+            "reviewer",
+        )
+    } else if input.is_escalation {
+        (
+            clean(cfg.escalation_level.as_deref()).or(role_or_default),
+            "escalation",
+        )
+    } else if is_planner && input.prev_turn_count == 0 {
+        (
+            clean(cfg.planner_initial_level.as_deref()).or(role_or_default),
+            "planner-initial",
+        )
+    } else if input.is_check_retry {
+        (
+            clean(cfg.check_retry_level.as_deref()).or(role_or_default),
+            "check-retry",
+        )
+    } else if is_complex {
+        (
+            clean(cfg.complex_prompt_level.as_deref()).or(role_or_default),
+            "complex-prompt",
+        )
+    } else if input.is_warm
+        && input.prev_turn_count >= 1
+        && is_short
+        && input.ref_count == 0
+    {
+        (
+            clean(cfg.warm_short_followup_level.as_deref()).or(role_or_default),
+            "warm-short-followup",
+        )
+    } else if is_mechanical {
+        (
+            clean(cfg.mechanical_prompt_level.as_deref()).or(role_or_default),
+            "mechanical-prompt",
+        )
+    } else {
+        (role_or_default, "role-default")
+    };
+
+    if let (Some(ref curr), Some(max_l)) = (&chosen, clean(cfg.max_level.as_deref())) {
+        if let (Some(cr), Some(mr)) = (thinking_rank(curr), thinking_rank(&max_l)) {
+            if cr > mr {
+                chosen = Some(max_l);
+            }
+        }
+    }
+
+    if input.is_warm {
+        let floor = cfg.min_warm_level.trim();
+        if !floor.is_empty() {
+            if let (Some(ref curr), Some(fr)) = (&chosen, thinking_rank(floor)) {
+                if let Some(cr) = thinking_rank(curr) {
+                    if cr < fr {
+                        chosen = Some(floor.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    ResolvedThinkingLevel {
+        level: chosen.map(|l| clamp_level_to_available(&l, input.available_levels)),
+        reason,
+    }
+}
+
+impl SessionOptimizerConfig {
+    /// Returns the configured prompt-cache TTL in milliseconds for `provider`,
+    /// falling back to 300s (5 minutes) when the provider is not explicitly listed.
+    pub fn cache_ttl_ms(&self, provider: &str) -> i64 {
+        let secs = self
+            .provider_cache_ttl_secs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(provider))
+            .map(|(_, v)| *v)
+            .unwrap_or(300);
+        (secs.min((i64::MAX as u64) / 1000) as i64) * 1000
+    }
 }
 
 impl Default for OptimizerConfig {
@@ -467,11 +867,19 @@ impl Default for OptimizerConfig {
             daily_token_budget: None,
             budget_warn_pct: default_budget_warn_pct(),
             pricing: HashMap::new(),
+            session: SessionOptimizerConfig::default(),
+            thinking: None,
         }
     }
 }
 
 impl OptimizerConfig {
+    pub fn effective_thinking_config(&self, user: &UserConfig) -> ThinkingLadderConfig {
+        self.thinking
+            .clone()
+            .or_else(|| user.optimizer.thinking.clone())
+            .unwrap_or_default()
+    }
     pub fn effective_max_packet_chars(&self) -> usize {
         if self.max_packet_chars > 0 {
             self.max_packet_chars
@@ -1613,5 +2021,143 @@ worktree_scope = "thread"
         let err = ProjectConfig::load_or_default(&root).unwrap_err();
         assert!(format!("{err:#}").contains("[[services]]"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_optimizer_config_defaults_and_roundtrips() {
+        let minimal: ProjectConfig = toml::from_str(r#"project_name = "x""#).unwrap();
+        let sess = &minimal.optimizer.session;
+        assert_eq!(sess.cold_cache_action, ColdCacheAction::AutoRotate);
+        assert_eq!(sess.cold_cache_prefill_threshold_tokens, 30_000);
+        assert!(sess.disable_session_load_past_ttl);
+        assert_eq!(sess.max_session_context_tokens, 100_000);
+        assert_eq!(sess.cache_ttl_ms("claude-code"), 300_000);
+        assert_eq!(sess.cache_ttl_ms("AGY"), 240_000);
+        assert_eq!(sess.cache_ttl_ms("custom-acp"), 300_000);
+
+        let custom_toml = r#"
+project_name = "x"
+
+[optimizer.session]
+cold_cache_action = "block-auto-dispatch"
+cold_cache_prefill_threshold_tokens = 45000
+disable_session_load_past_ttl = false
+max_session_context_tokens = 120000
+
+[optimizer.session.provider_cache_ttl_secs]
+agy = 180
+"#;
+        let parsed: ProjectConfig = toml::from_str(custom_toml).unwrap();
+        assert_eq!(
+            parsed.optimizer.session.cold_cache_action,
+            ColdCacheAction::BlockAutoDispatch
+        );
+        assert_eq!(
+            parsed.optimizer.session.cold_cache_prefill_threshold_tokens,
+            45_000
+        );
+        assert!(!parsed.optimizer.session.disable_session_load_past_ttl);
+        assert_eq!(parsed.optimizer.session.max_session_context_tokens, 120_000);
+        assert_eq!(parsed.optimizer.session.cache_ttl_ms("agy"), 180_000);
+
+        let serialized = toml::to_string_pretty(&parsed).unwrap();
+        let roundtrip: ProjectConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip.optimizer.session, parsed.optimizer.session);
+    }
+
+    #[test]
+    fn user_config_thinking_ladder_precedence_cap_and_clamping() {
+        let dir = std::env::temp_dir().join(format!("args0-user-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[optimizer.thinking]
+max_level = "medium"
+default_level = "medium"
+check_retry_level = "minimal"
+"#,
+        )
+        .unwrap();
+
+        let user = UserConfig::load_from_path(&path);
+        let mut proj = OptimizerConfig::default();
+        let eff = proj.effective_thinking_config(&user);
+        assert_eq!(eff.max_level.as_deref(), Some("medium"));
+        assert_eq!(eff.check_retry_level.as_deref(), Some("minimal"));
+
+        // max_level = "medium" caps a role configured with "high".
+        let available = vec!["low".into(), "medium".into(), "high".into()];
+        let capped = resolve_thinking_level(
+            &eff,
+            &ThinkingResolutionInput {
+                role_name: "Coder",
+                role_class: RoleClass::Worker,
+                role_thinking_level: Some("high"),
+                explicit_override: None,
+                is_warm: false,
+                prev_turn_count: 0,
+                is_check_retry: false,
+                is_escalation: false,
+                prompt: "Implement feature",
+                ref_count: 1,
+                available_levels: &available,
+            },
+        );
+        assert_eq!(capped.level.as_deref(), Some("medium"));
+        assert_eq!(capped.reason, "role-default");
+
+        // Warm session enforces min_warm_level ("low"), clamping "minimal" up to "low".
+        let warm_retry = resolve_thinking_level(
+            &eff,
+            &ThinkingResolutionInput {
+                role_name: "Coder",
+                role_class: RoleClass::Worker,
+                role_thinking_level: Some("high"),
+                explicit_override: None,
+                is_warm: true,
+                prev_turn_count: 1,
+                is_check_retry: true,
+                is_escalation: false,
+                prompt: "Fix cargo test error",
+                ref_count: 0,
+                available_levels: &available,
+            },
+        );
+        assert_eq!(warm_retry.level.as_deref(), Some("low"));
+        assert_eq!(warm_retry.reason, "check-retry");
+
+        // Explicit override bypasses max_level cap.
+        let explicit = resolve_thinking_level(
+            &eff,
+            &ThinkingResolutionInput {
+                role_name: "Coder",
+                role_class: RoleClass::Worker,
+                role_thinking_level: Some("medium"),
+                explicit_override: Some("high"),
+                is_warm: false,
+                prev_turn_count: 0,
+                is_check_retry: false,
+                is_escalation: false,
+                prompt: "Fix typo",
+                ref_count: 0,
+                available_levels: &available,
+            },
+        );
+        assert_eq!(explicit.level.as_deref(), Some("high"));
+        assert_eq!(explicit.reason, "explicit-override");
+
+        // Project override beats user config.
+        proj.thinking = Some(ThinkingLadderConfig {
+            max_level: Some("high".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            proj.effective_thinking_config(&user).max_level.as_deref(),
+            Some("high")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

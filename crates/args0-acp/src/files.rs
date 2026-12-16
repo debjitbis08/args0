@@ -434,16 +434,47 @@ fn collect_matching_files(
     Ok(())
 }
 
+const NOISY_GENERATED_PREVIEW_CAP_BYTES: usize = 4096;
+
+/// Returns `true` for lockfiles, build outputs, and minified/sourcemap bundles
+/// that waste context tokens when read in full.
+pub fn is_noisy_generated_path(rel_path: &str) -> bool {
+    let norm = rel_path.trim().trim_start_matches("./").replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    if matches!(
+        file_name,
+        "cargo.lock" | "pnpm-lock.yaml" | "package-lock.json" | "yarn.lock"
+    ) {
+        return true;
+    }
+    if file_name.ends_with(".min.js")
+        || file_name.ends_with(".min.css")
+        || file_name.ends_with(".map")
+    {
+        return true;
+    }
+    lower.starts_with("target/")
+        || lower.contains("/target/")
+        || lower.starts_with("web/dist/")
+        || lower.contains("/web/dist/")
+        || lower.starts_with("dist/")
+        || lower.contains("/dist/")
+}
+
 pub fn read_file_preview(
     root: &Path,
     rel_path: &str,
     max_text_bytes: usize,
 ) -> Result<FileContentResponse> {
-    let cap = if max_text_bytes == 0 {
+    let mut cap = if max_text_bytes == 0 {
         DEFAULT_MAX_PREVIEW_BYTES
     } else {
         max_text_bytes
     };
+    if is_noisy_generated_path(rel_path) && cap > NOISY_GENERATED_PREVIEW_CAP_BYTES {
+        cap = NOISY_GENERATED_PREVIEW_CAP_BYTES;
+    }
     let canonical = resolve_safe_path(root, rel_path)?;
     let meta = std::fs::metadata(&canonical)?;
     if !meta.is_file() {
@@ -1220,6 +1251,27 @@ mod tests {
             status.files.get("src/new_file.rs").map(String::as_str),
             Some("??")
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn noisy_generated_paths_are_detected_and_preview_capped() {
+        assert!(is_noisy_generated_path("Cargo.lock"));
+        assert!(is_noisy_generated_path("web/pnpm-lock.yaml"));
+        assert!(is_noisy_generated_path("target/debug/foo.d"));
+        assert!(is_noisy_generated_path("web/dist/assets/index.min.js"));
+        assert!(is_noisy_generated_path("bundle.js.map"));
+        assert!(!is_noisy_generated_path("src/main.rs"));
+
+        let base = std::env::temp_dir().join(format!("args0-lock-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let big_lock = "# Cargo.lock\n".repeat(1000);
+        std::fs::write(base.join("Cargo.lock"), &big_lock).unwrap();
+
+        let preview = read_file_preview(&base, "Cargo.lock", 0).unwrap();
+        assert!(preview.truncated);
+        assert!(preview.content.unwrap().len() <= NOISY_GENERATED_PREVIEW_CAP_BYTES);
 
         let _ = std::fs::remove_dir_all(&base);
     }

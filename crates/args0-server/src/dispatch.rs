@@ -951,6 +951,7 @@ pub fn run_role_dispatch_with_provenance(
         started_at: Utc::now().timestamp(),
     };
 
+    let cb_cancel_tx = cancel_tx.clone();
     let cancelled_before_start = state.register_active_run(
         &run_id,
         ActiveRunState {
@@ -1010,7 +1011,16 @@ pub fn run_role_dispatch_with_provenance(
         packet_blob,
         prompt_result,
         stale_hint,
+        prev_turn_count,
+        rotation_reason,
+        estimated_prefill_avoided,
+        cold_cache_warning,
+        effective_thinking_level,
+        thinking_scale_reason,
+        circuit_breaker_reason,
     ) = loop {
+        let is_automated = effective_provenance.delegation_depth > 0
+            || effective_provenance.parent_run_id.is_some();
         // Acquire live session (Continue) or spawn fresh session (with role-gated MCP servers).
         let session_setup = acquire_or_spawn_session(
             &state,
@@ -1022,17 +1032,23 @@ pub fn run_role_dispatch_with_provenance(
             &spec,
             &wt.path,
             slot_guard.as_mut(),
+            is_automated,
         )
         .await;
 
-        let (
+        let AcquiredSession {
             mut session,
             include_system,
             raw_prior_turns,
             already_sent_refs,
-            live_cache_hash,
+            live_cache_prefix_hash: live_cache_hash,
             mcp_token,
-        ) = match session_setup {
+            prev_turn_count,
+            rotation_reason,
+            estimated_prefill_avoided,
+            cold_cache_warning,
+            prev_turn_stepped_down,
+        } = match session_setup {
             Ok(res) => res,
             Err(err) => {
                 remove_active_run(&state, &run_id);
@@ -1167,6 +1183,71 @@ pub fn run_role_dispatch_with_provenance(
             .auto_approve_permissions
             .unwrap_or(cfg.acp.auto_approve_permissions);
 
+        // Apply user/project-configured dynamic thinking decision ladder.
+        let user_cfg = args0_core::config::UserConfig::load_or_default();
+        let thinking_cfg = cfg.optimizer.effective_thinking_config(&user_cfg);
+        let has_failed_check = if !cfg.checks.is_empty() && wt.is_git {
+            state
+                .store
+                .latest_check_runs(&wt.slug)
+                .unwrap_or_default()
+                .iter()
+                .any(|r| {
+                    matches!(
+                        r.status,
+                        args0_core::checks::CheckStatus::Failed
+                            | args0_core::checks::CheckStatus::TimedOut
+                    )
+                })
+        } else {
+            false
+        };
+        let is_check_retry = should_treat_as_check_retry(
+            prev_turn_count,
+            has_failed_check,
+            prev_turn_stepped_down,
+            thinking_cfg.auto_restore_on_retry_failure,
+        );
+        let avail_levels = session.available_thinking_levels();
+        let resolved_thinking = args0_core::config::resolve_thinking_level(
+            &thinking_cfg,
+            &args0_core::config::ThinkingResolutionInput {
+                role_name: &role.name,
+                role_class: role.role_class.clone(),
+                role_thinking_level: role.thinking_level.as_deref(),
+                explicit_override: None,
+                is_warm: !include_system,
+                prev_turn_count,
+                is_check_retry,
+                is_escalation: effective_provenance.delegation_depth > 0,
+                prompt: &content,
+                ref_count: refs.len(),
+                available_levels: &avail_levels,
+            },
+        );
+        if let Some(ref target_level) = resolved_thinking.level {
+            let current = session.current_thinking_level();
+            if current.as_deref().map(|s| !s.eq_ignore_ascii_case(target_level)).unwrap_or(true) {
+                let _ = session.apply_thinking_level(target_level).await;
+            }
+        }
+        let eff_thinking_level = resolved_thinking
+            .level
+            .clone()
+            .or_else(|| session.current_thinking_level());
+        let thinking_reason = Some(resolved_thinking.reason.to_string());
+
+        let turn_tool_calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let soft_warn_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let breaker_reason_cell: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let cb_tool_calls = std::sync::Arc::clone(&turn_tool_calls);
+        let cb_soft_warn = std::sync::Arc::clone(&soft_warn_sent);
+        let cb_reason_evt = std::sync::Arc::clone(&breaker_reason_cell);
+        let cb_cancel = cb_cancel_tx.clone();
+        let cb_mcp_token = mcp_token.clone();
+        let session_opt_cfg = cfg.optimizer.session.clone();
+
         let run_id_evt = run_id.clone();
         let state_evt = state.clone();
         let run_id_perm = run_id.clone();
@@ -1182,7 +1263,40 @@ pub fn run_role_dispatch_with_provenance(
             .prompt_with_callbacks(
                 &prompt_text,
                 cancel_rx.clone(),
-                |evt| handle_acp_event(&state_evt, &run_id_evt, evt),
+                move |evt| {
+                    let status = match &evt {
+                        AcpEvent::ToolCall { .. } => {
+                            let count = cb_tool_calls
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                            evaluate_turn_budget(&session_opt_cfg, 0, count)
+                        }
+                        AcpEvent::Usage { usage } => {
+                            let total = usage.input_tokens.saturating_add(usage.output_tokens);
+                            let count = cb_tool_calls.load(std::sync::atomic::Ordering::Relaxed);
+                            evaluate_turn_budget(&session_opt_cfg, total, count)
+                        }
+                        _ => TurnBudgetStatus::Ok,
+                    };
+                    match status {
+                        TurnBudgetStatus::Ok => {}
+                        TurnBudgetStatus::SoftWarn80(notice) => {
+                            if !cb_soft_warn.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                if let Some(ref tok) = cb_mcp_token {
+                                    state_evt.mcp.push_system_notice(tok, notice);
+                                }
+                            }
+                        }
+                        TurnBudgetStatus::HardLimit(reason) => {
+                            let mut guard = cb_reason_evt.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(reason);
+                                let _ = cb_cancel.send(true);
+                            }
+                        }
+                    }
+                    handle_acp_event(&state_evt, &run_id_evt, evt);
+                },
                 |req| {
                     let state_c = state_perm.clone();
                     let run_id_c = run_id_perm.clone();
@@ -1280,6 +1394,7 @@ pub fn run_role_dispatch_with_provenance(
                 continue;
             }
             StaleSessionAction::Hint => {
+                let breaker_reason = breaker_reason_cell.lock().unwrap().clone();
                 break (
                     session,
                     already_sent_refs,
@@ -1293,9 +1408,17 @@ pub fn run_role_dispatch_with_provenance(
                         role.name,
                         role.model.as_deref().unwrap_or("provider default")
                     )),
+                    prev_turn_count,
+                    rotation_reason,
+                    estimated_prefill_avoided,
+                    cold_cache_warning,
+                    eff_thinking_level,
+                    thinking_reason,
+                    breaker_reason,
                 );
             }
             StaleSessionAction::Evict | StaleSessionAction::None => {
+                let breaker_reason = breaker_reason_cell.lock().unwrap().clone();
                 break (
                     session,
                     already_sent_refs,
@@ -1305,6 +1428,13 @@ pub fn run_role_dispatch_with_provenance(
                     packet_blob,
                     prompt_result,
                     None,
+                    prev_turn_count,
+                    rotation_reason,
+                    estimated_prefill_avoided,
+                    cold_cache_warning,
+                    eff_thinking_level,
+                    thinking_reason,
+                    breaker_reason,
                 );
             }
         }
@@ -1328,11 +1458,27 @@ pub fn run_role_dispatch_with_provenance(
                 && !evict_stale
                 && session.is_alive()
             {
+                let finished_at_ms = Utc::now().timestamp_millis();
+                let last_input_tokens = outcome.usage.as_ref().map(|u| u.input_tokens).unwrap_or(0);
+                let last_cached_tokens = outcome.usage.as_ref().map(|u| u.cached_tokens).unwrap_or(0);
+                let mut merged_refs = already_sent_refs;
+                for (id, fp) in &opt_packet.context.ref_fingerprints {
+                    merged_refs.insert(*id, fp.clone());
+                }
+                if let Some(ref sid) = session.session_id {
+                    let _ = state.store.upsert_agent_session(&SavedAgentSession {
+                        conversation_id: conversation_id.to_string(),
+                        role: role.name.clone(),
+                        provider: role.provider.as_str().to_string(),
+                        acp_session_id: sid.clone(),
+                        worktree_path: wt.path.to_string_lossy().into_owned(),
+                        updated_at: finished_at_ms / 1000,
+                        last_input_tokens: Some(last_input_tokens),
+                        sent_ref_hashes_json: serde_json::to_string(&merged_refs).ok(),
+                    });
+                }
                 if let Some(guard) = slot_guard.as_mut() {
-                    let mut merged_refs = already_sent_refs;
-                    for (id, fp) in &opt_packet.context.ref_fingerprints {
-                        merged_refs.insert(*id, fp.clone());
-                    }
+                    let current_thinking_level = session.current_thinking_level();
                     **guard = Some(LiveSessionEntry {
                         session,
                         worktree_path: wt.path.clone(),
@@ -1341,6 +1487,15 @@ pub fn run_role_dispatch_with_provenance(
                         mcp_session_token: mcp_token,
                         kernel_enabled: cfg.kernel.enabled,
                         artifacts_enabled: cfg.artifacts.enabled,
+                        last_turn_finished_at_ms: finished_at_ms,
+                        last_input_tokens,
+                        last_cached_tokens,
+                        turn_count: prev_turn_count.saturating_add(1),
+                        current_thinking_level,
+                        last_turn_stepped_down: matches!(
+                            thinking_scale_reason.as_deref(),
+                            Some("check-retry" | "warm-short-followup" | "mechanical-prompt")
+                        ),
                     });
                 } else {
                     if let Some(ref tok) = mcp_token {
@@ -1398,9 +1553,13 @@ pub fn run_role_dispatch_with_provenance(
         }
     };
 
-    let final_text = match stale_hint {
-        Some(hint) => format!("{}\n\n{hint}", final_text.trim_end()),
-        None => final_text,
+    let final_text = match (&stale_hint, &circuit_breaker_reason) {
+        (Some(hint), _) => format!("{}\n\n{hint}", final_text.trim_end()),
+        (None, Some(cb)) => format!(
+            "{}\n\n[args0 circuit breaker: {cb}]",
+            final_text.trim_end()
+        ),
+        (None, None) => final_text,
     };
 
     let finished_state = remove_active_run(&state, &run_id);
@@ -1466,6 +1625,12 @@ pub fn run_role_dispatch_with_provenance(
         finished_state,
         &effective_provenance,
         cold_reviewer_enforced,
+        rotation_reason,
+        estimated_prefill_avoided,
+        cold_cache_warning.as_deref(),
+        effective_thinking_level.as_deref(),
+        thinking_scale_reason.as_deref(),
+        circuit_breaker_reason.as_deref(),
     )
     })
 }
@@ -1839,6 +2004,12 @@ async fn run_remote_dispatch(
         finished_state,
         provenance,
         cold_reviewer_enforced,
+        None,
+        0,
+        None,
+        None,
+        None,
+        None,
     )
 }
 
@@ -1929,6 +2100,12 @@ fn finalize_turn_output(
     finished_state: Option<ActiveRunState>,
     provenance: &DelegationProvenance,
     cold_reviewer_enforced: bool,
+    rotation_reason: Option<SessionRotationReason>,
+    estimated_prefill_avoided: u64,
+    cold_cache_warning: Option<&str>,
+    effective_thinking_level: Option<&str>,
+    thinking_scale_reason: Option<&str>,
+    circuit_breaker_reason: Option<&str>,
 ) -> Option<Message> {
     let (diff_blob, diff_meta) = extract_diff_blob(state, turn_diff.as_ref());
 
@@ -2017,6 +2194,39 @@ fn finalize_turn_output(
     }
     if cold_reviewer_enforced {
         meta.insert("cold_reviewer_enforced".into(), Value::Bool(true));
+    }
+    if let Some(reason) = rotation_reason {
+        meta.insert(
+            "session_rotation_reason".into(),
+            Value::String(reason.as_str().to_string()),
+        );
+    }
+    if estimated_prefill_avoided > 0 {
+        meta.insert(
+            "estimated_uncached_prefill_avoided".into(),
+            Value::from(estimated_prefill_avoided),
+        );
+    }
+    if let Some(warn) = cold_cache_warning {
+        meta.insert("cold_cache_warning".into(), Value::String(warn.to_string()));
+    }
+    if let Some(level) = effective_thinking_level {
+        meta.insert(
+            "effective_thinking_level".into(),
+            Value::String(level.to_string()),
+        );
+    }
+    if let Some(reason) = thinking_scale_reason {
+        meta.insert(
+            "thinking_scale_reason".into(),
+            Value::String(reason.to_string()),
+        );
+    }
+    if let Some(cb) = circuit_breaker_reason {
+        meta.insert(
+            "circuit_breaker_reason".into(),
+            Value::String(cb.to_string()),
+        );
     }
 
     let mut child_message_ids: Vec<i64> = Vec::new();
@@ -2344,6 +2554,208 @@ pub(crate) fn stale_session_action(c: StaleSessionCheck) -> StaleSessionAction {
     StaleSessionAction::Evict
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TurnBudgetStatus {
+    Ok,
+    SoftWarn80(String),
+    HardLimit(String),
+}
+
+fn evaluate_turn_budget(
+    cfg: &args0_core::config::SessionOptimizerConfig,
+    total_tokens: u64,
+    tool_calls: u32,
+) -> TurnBudgetStatus {
+    if let Some(max_tok) = cfg.max_turn_tokens {
+        if max_tok > 0 && total_tokens >= max_tok {
+            return TurnBudgetStatus::HardLimit(format!(
+                "Turn token ceiling reached ({total_tokens} >= {max_tok} tokens)"
+            ));
+        }
+    }
+    if let Some(max_calls) = cfg.max_turn_tool_calls {
+        if max_calls > 0 && tool_calls >= max_calls {
+            return TurnBudgetStatus::HardLimit(format!(
+                "Turn tool-call ceiling reached ({tool_calls} >= {max_calls} calls)"
+            ));
+        }
+    }
+    if let Some(max_tok) = cfg.max_turn_tokens {
+        if max_tok > 0 && total_tokens.saturating_mul(5) >= max_tok.saturating_mul(4) {
+            return TurnBudgetStatus::SoftWarn80(format!(
+                "[args0 system notice: turn token budget at >=80% ({total_tokens}/{max_tok} tokens); wrap up or call request_escalation]"
+            ));
+        }
+    }
+    if let Some(max_calls) = cfg.max_turn_tool_calls {
+        if max_calls > 0 && tool_calls.saturating_mul(5) >= max_calls.saturating_mul(4) {
+            return TurnBudgetStatus::SoftWarn80(format!(
+                "[args0 system notice: turn tool-call budget at >=80% ({tool_calls}/{max_calls} calls); wrap up or call request_escalation]"
+            ));
+        }
+    }
+    TurnBudgetStatus::Ok
+}
+
+fn should_treat_as_check_retry(
+    prev_turn_count: u32,
+    has_failed_check: bool,
+    prev_turn_stepped_down: bool,
+    auto_restore_on_retry_failure: bool,
+) -> bool {
+    prev_turn_count >= 1
+        && has_failed_check
+        && !(prev_turn_stepped_down && auto_restore_on_retry_failure)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionRotationReason {
+    ColdCacheTtl,
+    ContextCeiling,
+}
+
+impl SessionRotationReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ColdCacheTtl => "cold-cache-ttl",
+            Self::ContextCeiling => "context-ceiling",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionHygieneDecision {
+    Reuse,
+    WarnColdCache {
+        idle_ms: i64,
+        last_input_tokens: u64,
+    },
+    Rotate {
+        reason: SessionRotationReason,
+        estimated_prefill_avoided: u64,
+    },
+    BlockAutoDispatch {
+        idle_ms: i64,
+        last_input_tokens: u64,
+    },
+}
+
+struct AcquiredSession {
+    session: AcpSession,
+    include_system: bool,
+    raw_prior_turns: Vec<Turn>,
+    already_sent_refs: HashMap<i64, String>,
+    live_cache_prefix_hash: Option<String>,
+    mcp_token: Option<String>,
+    prev_turn_count: u32,
+    rotation_reason: Option<SessionRotationReason>,
+    estimated_prefill_avoided: u64,
+    cold_cache_warning: Option<String>,
+    prev_turn_stepped_down: bool,
+}
+
+fn evaluate_live_session_hygiene(
+    cfg: &args0_core::config::SessionOptimizerConfig,
+    provider: &str,
+    last_turn_finished_at_ms: i64,
+    last_input_tokens: u64,
+    now_ms: i64,
+    is_automated: bool,
+) -> SessionHygieneDecision {
+    if cfg.max_session_context_tokens > 0 && last_input_tokens >= cfg.max_session_context_tokens {
+        return SessionHygieneDecision::Rotate {
+            reason: SessionRotationReason::ContextCeiling,
+            estimated_prefill_avoided: last_input_tokens,
+        };
+    }
+
+    let idle_ms = now_ms.saturating_sub(last_turn_finished_at_ms);
+    let ttl_ms = cfg.cache_ttl_ms(provider);
+    if last_turn_finished_at_ms > 0
+        && idle_ms > ttl_ms
+        && last_input_tokens >= cfg.cold_cache_prefill_threshold_tokens
+    {
+        return match cfg.cold_cache_action {
+            args0_core::config::ColdCacheAction::AutoRotate => SessionHygieneDecision::Rotate {
+                reason: SessionRotationReason::ColdCacheTtl,
+                estimated_prefill_avoided: last_input_tokens,
+            },
+            args0_core::config::ColdCacheAction::Warn => SessionHygieneDecision::WarnColdCache {
+                idle_ms,
+                last_input_tokens,
+            },
+            args0_core::config::ColdCacheAction::BlockAutoDispatch => {
+                if is_automated {
+                    SessionHygieneDecision::BlockAutoDispatch {
+                        idle_ms,
+                        last_input_tokens,
+                    }
+                } else {
+                    SessionHygieneDecision::WarnColdCache {
+                        idle_ms,
+                        last_input_tokens,
+                    }
+                }
+            }
+        };
+    }
+
+    SessionHygieneDecision::Reuse
+}
+
+fn should_skip_saved_session_load(
+    cfg: &args0_core::config::SessionOptimizerConfig,
+    provider: &str,
+    saved_updated_at_secs: i64,
+    now_ms: i64,
+) -> bool {
+    cfg.disable_session_load_past_ttl
+        && now_ms.saturating_sub(saved_updated_at_secs.saturating_mul(1000))
+            > cfg.cache_ttl_ms(provider)
+}
+
+fn build_compact_handoff_turns(
+    turns: &[Turn],
+    reason: SessionRotationReason,
+    prev_input_tokens: u64,
+) -> Vec<Turn> {
+    if turns.is_empty() {
+        return Vec::new();
+    }
+    let last_user = turns
+        .iter()
+        .rev()
+        .find(|t| t.role == "user")
+        .map(|t| args0_core::optimizer::compact_head_tail(&t.content, 1_500, "handoff user"));
+    let last_assistant = turns
+        .iter()
+        .rev()
+        .find(|t| t.role != "user")
+        .map(|t| args0_core::optimizer::compact_head_tail(&t.content, 2_000, "handoff assistant"));
+
+    let mut sections = vec![format!(
+        "Session rotated ({}, previous context ~{} input tokens). Continue seamlessly from this compact handoff:",
+        reason.as_str(),
+        prev_input_tokens
+    )];
+    if let Some(u) = last_user {
+        sections.push(format!("Last user request:\n{u}"));
+    }
+    if let Some(a) = last_assistant {
+        sections.push(format!("Last assistant outcome:\n{a}"));
+    }
+    let combined = args0_core::optimizer::compact_head_tail(
+        &sections.join("\n\n"),
+        4_000,
+        "compact session handoff",
+    );
+    vec![Turn {
+        role: "system".into(),
+        content: combined,
+    }]
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn acquire_or_spawn_session(
     state: &AppState,
     cfg: &ProjectConfig,
@@ -2354,14 +2766,12 @@ async fn acquire_or_spawn_session(
     spec: &args0_core::config::AcpCommandSpec,
     wt_path: &std::path::Path,
     slot_guard: Option<&mut tokio::sync::OwnedMutexGuard<Option<LiveSessionEntry>>>,
-) -> anyhow::Result<(
-    AcpSession,
-    bool,
-    Vec<Turn>,
-    HashMap<i64, String>,
-    Option<String>,
-    Option<String>,
-)> {
+    is_automated: bool,
+) -> anyhow::Result<AcquiredSession> {
+    let now_ms = Utc::now().timestamp_millis();
+    let mut rotation_reason: Option<SessionRotationReason> = None;
+    let mut estimated_prefill_avoided: u64 = 0;
+
     if *effective_mode == SessionMode::Continue {
         if let Some(guard) = slot_guard {
             if let Some(mut live) = guard.take() {
@@ -2373,14 +2783,79 @@ async fn acquire_or_spawn_session(
                     live.mcp_session_token.is_none()
                 };
                 if live.session.is_alive() && live.worktree_path == wt_path && mcp_matches {
-                    return Ok((
-                        live.session,
-                        false,
-                        Vec::new(),
-                        live.sent_ref_hashes,
-                        live.last_cache_prefix_hash,
-                        live.mcp_session_token,
-                    ));
+                    match evaluate_live_session_hygiene(
+                        &cfg.optimizer.session,
+                        role.provider.as_str(),
+                        live.last_turn_finished_at_ms,
+                        live.last_input_tokens,
+                        now_ms,
+                        is_automated,
+                    ) {
+                        SessionHygieneDecision::Reuse => {
+                            return Ok(AcquiredSession {
+                                session: live.session,
+                                include_system: false,
+                                raw_prior_turns: Vec::new(),
+                                already_sent_refs: live.sent_ref_hashes,
+                                live_cache_prefix_hash: live.last_cache_prefix_hash,
+                                mcp_token: live.mcp_session_token,
+                                prev_turn_count: live.turn_count,
+                                rotation_reason: None,
+                                estimated_prefill_avoided: 0,
+                                cold_cache_warning: None,
+                                prev_turn_stepped_down: live.last_turn_stepped_down,
+                            });
+                        }
+                        SessionHygieneDecision::WarnColdCache {
+                            idle_ms,
+                            last_input_tokens,
+                        } => {
+                            let warn = format!(
+                                "Prompt cache likely expired (idle {}s, ~{} input tokens); continuing session",
+                                idle_ms / 1000,
+                                last_input_tokens
+                            );
+                            tracing::warn!(role = %role.name, %warn);
+                            return Ok(AcquiredSession {
+                                session: live.session,
+                                include_system: false,
+                                raw_prior_turns: Vec::new(),
+                                already_sent_refs: live.sent_ref_hashes,
+                                live_cache_prefix_hash: live.last_cache_prefix_hash,
+                                mcp_token: live.mcp_session_token,
+                                prev_turn_count: live.turn_count,
+                                rotation_reason: None,
+                                estimated_prefill_avoided: 0,
+                                cold_cache_warning: Some(warn),
+                                prev_turn_stepped_down: live.last_turn_stepped_down,
+                            });
+                        }
+                        SessionHygieneDecision::BlockAutoDispatch {
+                            idle_ms,
+                            last_input_tokens,
+                        } => {
+                            **guard = Some(live);
+                            anyhow::bail!(
+                                "Automated dispatch paused for @{}: prompt cache expired (idle {}s, ~{} tokens would re-prefill uncached). Start fresh with `#ID` or continue manually.",
+                                role.name,
+                                idle_ms / 1000,
+                                last_input_tokens
+                            );
+                        }
+                        SessionHygieneDecision::Rotate {
+                            reason,
+                            estimated_prefill_avoided: avoided,
+                        } => {
+                            tracing::info!(
+                                role = %role.name,
+                                reason = reason.as_str(),
+                                avoided_tokens = avoided,
+                                "Rotating live Continue session to compact handoff"
+                            );
+                            rotation_reason = Some(reason);
+                            estimated_prefill_avoided = avoided;
+                        }
+                    }
                 }
                 if let Some(ref tok) = live.mcp_session_token {
                     state.mcp.unregister_session(tok);
@@ -2420,35 +2895,72 @@ async fn acquire_or_spawn_session(
         };
 
         let wt_str = wt_path.to_string_lossy().into_owned();
-        if let Ok(Some(saved)) = state.store.get_agent_session(conversation_id, &role.name) {
-            if saved.worktree_path == wt_str
-                && saved.provider == role.provider.as_str()
-                && session.supports_load_session()
-                && session
-                    .load_session_with_mcp(&saved.acp_session_id, wt_path, &mcp_servers)
-                    .await
-                    .unwrap_or(false)
-            {
-                let applied = session.apply_role_config(role).await;
-                maybe_update_catalog_from_session(
-                    state,
-                    role,
-                    &spec.program,
-                    &session,
-                    applied.as_ref(),
-                );
-                let _ = state.store.upsert_agent_session(&SavedAgentSession {
-                    conversation_id: conversation_id.to_string(),
-                    role: role.name.clone(),
-                    provider: role.provider.as_str().to_string(),
-                    acp_session_id: session
-                        .session_id
-                        .clone()
-                        .unwrap_or(saved.acp_session_id),
-                    worktree_path: wt_str,
-                    updated_at: Utc::now().timestamp(),
-                });
-                return Ok((session, false, Vec::new(), HashMap::new(), None, mcp_token));
+        if rotation_reason.is_none() {
+            if let Ok(Some(saved)) = state.store.get_agent_session(conversation_id, &role.name) {
+                if should_skip_saved_session_load(
+                    &cfg.optimizer.session,
+                    role.provider.as_str(),
+                    saved.updated_at,
+                    now_ms,
+                ) {
+                    tracing::info!(
+                        role = %role.name,
+                        provider = role.provider.as_str(),
+                        "Skipping stale ACP session/load past provider cache TTL"
+                    );
+                    let saved_tokens = saved.last_input_tokens.unwrap_or(0);
+                    if saved_tokens >= cfg.optimizer.session.cold_cache_prefill_threshold_tokens {
+                        rotation_reason = Some(SessionRotationReason::ColdCacheTtl);
+                        estimated_prefill_avoided = saved_tokens;
+                    }
+                } else if saved.worktree_path == wt_str
+                    && saved.provider == role.provider.as_str()
+                    && session.supports_load_session()
+                    && session
+                        .load_session_with_mcp(&saved.acp_session_id, wt_path, &mcp_servers)
+                        .await
+                        .unwrap_or(false)
+                {
+                    let applied = session.apply_role_config(role).await;
+                    maybe_update_catalog_from_session(
+                        state,
+                        role,
+                        &spec.program,
+                        &session,
+                        applied.as_ref(),
+                    );
+                    let restored_refs: HashMap<i64, String> = saved
+                        .sent_ref_hashes_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str(raw).ok())
+                        .unwrap_or_default();
+                    let _ = state.store.upsert_agent_session(&SavedAgentSession {
+                        conversation_id: conversation_id.to_string(),
+                        role: role.name.clone(),
+                        provider: role.provider.as_str().to_string(),
+                        acp_session_id: session
+                            .session_id
+                            .clone()
+                            .unwrap_or(saved.acp_session_id),
+                        worktree_path: wt_str,
+                        updated_at: Utc::now().timestamp(),
+                        last_input_tokens: saved.last_input_tokens,
+                        sent_ref_hashes_json: saved.sent_ref_hashes_json,
+                    });
+                    return Ok(AcquiredSession {
+                        session,
+                        include_system: false,
+                        raw_prior_turns: Vec::new(),
+                        already_sent_refs: restored_refs,
+                        live_cache_prefix_hash: None,
+                        mcp_token,
+                        prev_turn_count: 0,
+                        rotation_reason: None,
+                        estimated_prefill_avoided: 0,
+                        cold_cache_warning: None,
+                        prev_turn_stepped_down: false,
+                    });
+                }
             }
         }
 
@@ -2473,6 +2985,8 @@ async fn acquire_or_spawn_session(
             acp_session_id: sid,
             worktree_path: wt_str,
             updated_at: Utc::now().timestamp(),
+            last_input_tokens: None,
+            sent_ref_hashes_json: None,
         });
 
         let mut turns = state
@@ -2485,8 +2999,25 @@ async fn acquire_or_spawn_session(
         {
             turns.pop();
         }
+        let prior_turns = if let Some(reason) = rotation_reason {
+            build_compact_handoff_turns(&turns, reason, estimated_prefill_avoided)
+        } else {
+            turns
+        };
 
-        return Ok((session, true, turns, HashMap::new(), None, mcp_token));
+        return Ok(AcquiredSession {
+            session,
+            include_system: true,
+            raw_prior_turns: prior_turns,
+            already_sent_refs: HashMap::new(),
+            live_cache_prefix_hash: None,
+            mcp_token,
+            prev_turn_count: 0,
+            rotation_reason,
+            estimated_prefill_avoided,
+            cold_cache_warning: None,
+            prev_turn_stepped_down: false,
+        });
     }
 
     let mut session = AcpSession::spawn(spec, wt_path).await?;
@@ -2526,7 +3057,19 @@ async fn acquire_or_spawn_session(
     }
     let applied = session.apply_role_config(role).await;
     maybe_update_catalog_from_session(state, role, &spec.program, &session, applied.as_ref());
-    Ok((session, true, Vec::new(), HashMap::new(), None, mcp_token))
+    Ok(AcquiredSession {
+        session,
+        include_system: true,
+        raw_prior_turns: Vec::new(),
+        already_sent_refs: HashMap::new(),
+        live_cache_prefix_hash: None,
+        mcp_token,
+        prev_turn_count: 0,
+        rotation_reason: None,
+        estimated_prefill_avoided: 0,
+        cold_cache_warning: None,
+        prev_turn_stepped_down: false,
+    })
 }
 
 fn maybe_update_catalog_from_session(
@@ -3419,5 +3962,136 @@ mod tool_timing_tests {
             risks: String::new(),
         });
         assert!(!should_inline_ref_diff(&m));
+    }
+
+    #[test]
+    fn evaluates_live_session_hygiene_across_ttl_ceiling_and_actions() {
+        use args0_core::config::{ColdCacheAction, SessionOptimizerConfig};
+
+        let mut cfg = SessionOptimizerConfig::default();
+        let now = 1_000_000_i64;
+
+        // Warm session below ceiling -> Reuse
+        assert_eq!(
+            evaluate_live_session_hygiene(&cfg, "claude-code", now - 60_000, 50_000, now, false),
+            SessionHygieneDecision::Reuse
+        );
+
+        // Cold session below prefill threshold -> Reuse
+        assert_eq!(
+            evaluate_live_session_hygiene(&cfg, "claude-code", now - 400_000, 10_000, now, false),
+            SessionHygieneDecision::Reuse
+        );
+
+        // Cold session above threshold with AutoRotate -> Rotate(ColdCacheTtl)
+        assert_eq!(
+            evaluate_live_session_hygiene(&cfg, "agy", now - 250_000, 45_000, now, false),
+            SessionHygieneDecision::Rotate {
+                reason: SessionRotationReason::ColdCacheTtl,
+                estimated_prefill_avoided: 45_000,
+            }
+        );
+
+        // Warm session exceeding context ceiling -> Rotate(ContextCeiling)
+        assert_eq!(
+            evaluate_live_session_hygiene(&cfg, "claude-code", now - 10_000, 105_000, now, false),
+            SessionHygieneDecision::Rotate {
+                reason: SessionRotationReason::ContextCeiling,
+                estimated_prefill_avoided: 105_000,
+            }
+        );
+
+        // Warn mode
+        cfg.cold_cache_action = ColdCacheAction::Warn;
+        assert_eq!(
+            evaluate_live_session_hygiene(&cfg, "claude-code", now - 400_000, 50_000, now, true),
+            SessionHygieneDecision::WarnColdCache {
+                idle_ms: 400_000,
+                last_input_tokens: 50_000,
+            }
+        );
+
+        // BlockAutoDispatch blocks automated turns, warns on interactive turns
+        cfg.cold_cache_action = ColdCacheAction::BlockAutoDispatch;
+        assert_eq!(
+            evaluate_live_session_hygiene(&cfg, "claude-code", now - 400_000, 50_000, now, true),
+            SessionHygieneDecision::BlockAutoDispatch {
+                idle_ms: 400_000,
+                last_input_tokens: 50_000,
+            }
+        );
+        assert_eq!(
+            evaluate_live_session_hygiene(&cfg, "claude-code", now - 400_000, 50_000, now, false),
+            SessionHygieneDecision::WarnColdCache {
+                idle_ms: 400_000,
+                last_input_tokens: 50_000,
+            }
+        );
+    }
+
+    #[test]
+    fn skips_saved_session_load_past_ttl_and_builds_compact_handoff() {
+        use args0_core::config::SessionOptimizerConfig;
+
+        let cfg = SessionOptimizerConfig::default();
+        let now_ms = 1_000_000_i64;
+        assert!(!should_skip_saved_session_load(&cfg, "claude-code", 900, now_ms));
+        assert!(should_skip_saved_session_load(&cfg, "claude-code", 600, now_ms));
+
+        assert!(
+            build_compact_handoff_turns(&[], SessionRotationReason::ColdCacheTtl, 50_000)
+                .is_empty()
+        );
+        let turns = vec![
+            Turn {
+                role: "user".into(),
+                content: "Implement #12".into(),
+            },
+            Turn {
+                role: "assistant".into(),
+                content: "Updated dispatch.rs and tests pass.".into(),
+            },
+        ];
+        let handoff =
+            build_compact_handoff_turns(&turns, SessionRotationReason::ContextCeiling, 110_000);
+        assert_eq!(handoff.len(), 1);
+        assert_eq!(handoff[0].role, "system");
+        assert!(handoff[0].content.contains("context-ceiling"));
+        assert!(handoff[0].content.contains("Implement #12"));
+        assert!(handoff[0].content.contains("Updated dispatch.rs"));
+    }
+
+    #[test]
+    fn turn_budget_evaluates_80pct_soft_warn_100pct_hard_limit_and_check_retry_restore() {
+        use args0_core::config::SessionOptimizerConfig;
+
+        let mut cfg = SessionOptimizerConfig::default();
+        assert_eq!(evaluate_turn_budget(&cfg, 500_000, 100), TurnBudgetStatus::Ok);
+
+        cfg.max_turn_tokens = Some(100_000);
+        cfg.max_turn_tool_calls = Some(25);
+        assert_eq!(evaluate_turn_budget(&cfg, 79_999, 19), TurnBudgetStatus::Ok);
+        assert!(matches!(
+            evaluate_turn_budget(&cfg, 80_000, 5),
+            TurnBudgetStatus::SoftWarn80(_)
+        ));
+        assert!(matches!(
+            evaluate_turn_budget(&cfg, 10_000, 20),
+            TurnBudgetStatus::SoftWarn80(_)
+        ));
+        assert!(matches!(
+            evaluate_turn_budget(&cfg, 100_000, 5),
+            TurnBudgetStatus::HardLimit(_)
+        ));
+        assert!(matches!(
+            evaluate_turn_budget(&cfg, 1_000, 25),
+            TurnBudgetStatus::HardLimit(_)
+        ));
+
+        // First check retry steps down; consecutive retry after stepped-down turn auto-restores.
+        assert!(!should_treat_as_check_retry(0, true, false, true));
+        assert!(should_treat_as_check_retry(1, true, false, true));
+        assert!(!should_treat_as_check_retry(2, true, true, true));
+        assert!(should_treat_as_check_retry(2, true, true, false));
     }
 }
