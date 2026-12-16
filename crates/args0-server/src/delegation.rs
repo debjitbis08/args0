@@ -58,6 +58,10 @@ pub struct DelegationProposalPatch {
     #[serde(default)]
     pub runner_node: Option<String>,
     #[serde(default)]
+    pub tier: Option<args0_core::models::ModelTier>,
+    #[serde(default)]
+    pub binding_id: Option<String>,
+    #[serde(default)]
     pub await_result: Option<bool>,
     #[serde(default)]
     pub reason: Option<String>,
@@ -91,10 +95,36 @@ impl DelegationProposalPatch {
                 }
                 None => orig.runner_node.clone(),
             },
+            tier: self.tier.or(orig.tier),
+            binding_id: match &self.binding_id {
+                Some(b) => {
+                    let trimmed = b.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                None => orig.binding_id.clone(),
+            },
             await_result: self.await_result.unwrap_or(orig.await_result),
             reason: self.reason.clone().or_else(|| orig.reason.clone()),
         }
     }
+}
+
+fn effective_delegated_tier(role: &Role, proposal: &DelegationProposal) -> args0_core::models::ModelTier {
+    proposal
+        .tier
+        .or_else(|| {
+            proposal.binding_id.as_deref().and_then(|bid| {
+                role.effective_bindings()
+                    .into_iter()
+                    .find(|b| b.id.eq_ignore_ascii_case(bid))
+                    .map(|b| b.tier)
+            })
+        })
+        .unwrap_or(role.routing.default_tier)
 }
 
 #[derive(Clone)]
@@ -236,6 +266,23 @@ pub fn validate_delegation(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
+    let effective_tier = effective_delegated_tier(&target_role, raw_proposal);
+    if effective_tier == args0_core::models::ModelTier::Light
+        && cfg.delegation.max_light_cycles > 0
+    {
+        let light_cycles = state
+            .store
+            .chain_light_cycles_for_role(&chain_id, &target_role.name)?;
+        if light_cycles >= cfg.delegation.max_light_cycles {
+            bail!(
+                "Light tier cycle cap ({}) reached for @{} in chain `{}` (used={light_cycles}); escalate to `standard` or `heavy`",
+                cfg.delegation.max_light_cycles,
+                target_role.name,
+                chain_id
+            );
+        }
+    }
+
     let mut child_ancestors = ancestors;
     child_ancestors.push(target_role.name.clone());
 
@@ -259,7 +306,8 @@ pub fn validate_delegation(
             delegated_by_role: Some(from_role.name.clone()),
             delegation_depth: next_depth,
             ancestor_roles: child_ancestors,
-            ..Default::default()
+            requested_tier: proposal.tier,
+            explicit_binding_id: proposal.binding_id.clone(),
         },
         proposal,
     })
@@ -286,7 +334,12 @@ pub async fn request_mcp_delegation(
         proposal.await_result,
     )?;
 
-    if cfg.delegation.policy == DelegationPolicy::ApprovalGated {
+    let effective_tier = effective_delegated_tier(&validated.target_role, &validated.proposal);
+    let scoped_auto_approved = (cfg.delegation.auto_approve_reviews
+        && validated.target_role.role_class == RoleClass::Reviewer)
+        || cfg.delegation.auto_approve_tiers.contains(&effective_tier);
+
+    if cfg.delegation.policy == DelegationPolicy::ApprovalGated && !scoped_auto_approved {
         let request_id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         let view = PendingDelegationView {
@@ -592,6 +645,49 @@ pub async fn execute_validated_delegation(
         } else {
             truncate_utf8(&msg.content, MAX_AWAIT_RESULT_CHARS)
         };
+        let resolved_binding = msg.meta.get("binding_id").and_then(Value::as_str).map(|bid| {
+            json!({
+                "binding_id": bid,
+                "provider": msg.meta.get("provider"),
+                "model": msg.meta.get("model"),
+                "tier": msg.meta.get("tier"),
+                "family": msg.meta.get("family"),
+                "selection_reason": msg.meta.get("selection_reason"),
+            })
+        });
+        let chain_id_for_cycles = validated
+            .child_provenance
+            .chain_id
+            .as_deref()
+            .unwrap_or("");
+        let cycle_count = if !chain_id_for_cycles.is_empty() {
+            state
+                .store
+                .chain_light_cycles_for_role(chain_id_for_cycles, &validated.target_role.name)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let cfg = state.config_snapshot();
+        let checks_summary = if !cfg.checks.is_empty() {
+            let wt_slug = msg
+                .meta
+                .get("worktree")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !wt_slug.is_empty() {
+                if let Ok(wt_path) = state.worktrees.resolve_worktree_path(wt_slug) {
+                    let view = crate::checks::worktree_checks_view(state, wt_slug, &wt_path).await;
+                    Some(serde_json::to_value(view.summary).unwrap_or(Value::Null))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         return Ok(json!({
             "status": "completed",
             "target_role": validated.target_role.name,
@@ -604,6 +700,10 @@ pub async fn execute_validated_delegation(
                 "additions": msg.meta.get("diff_additions"),
                 "deletions": msg.meta.get("diff_deletions"),
             })),
+            "checks_summary": checks_summary,
+            "resolved_binding": resolved_binding,
+            "cycle_count": cycle_count,
+            "max_light_cycles": cfg.delegation.max_light_cycles,
             "delegation_depth": validated.child_provenance.delegation_depth,
             "cold_reviewer_enforced": validated.cold_reviewer_enforced,
         }));
@@ -1005,4 +1105,90 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
         &s[..end],
         s.len()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use args0_core::models::{AcpProvider, ModelTier, RoleModelBinding, RoleRoutingPolicy};
+    use args0_store::blobs::BlobStore;
+    use args0_store::db::{Store, TokenLedgerEntry};
+    use args0_acp::worktree::WorktreeManager;
+
+    #[test]
+    fn validate_delegation_enforces_max_light_cycles_and_advises_escalation() {
+        let root = std::env::temp_dir().join(format!("args0-del-cycles-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(root.join("state.db")).unwrap();
+        let blobs = BlobStore::open(root.join("blobs")).unwrap();
+        let wt = WorktreeManager::new(&root, root.join("wt"));
+        let mut cfg = ProjectConfig::default_for_profile(&root, args0_core::models::WorkspaceProfile::Dev);
+        cfg.delegation.max_light_cycles = 2;
+        if let Some(coder) = cfg.roles.iter_mut().find(|r| r.name == "Coder") {
+            coder.routing = RoleRoutingPolicy {
+                default_tier: ModelTier::Light,
+                ..Default::default()
+            };
+            coder.models = vec![RoleModelBinding {
+                id: "hydrogen".into(),
+                provider: AcpProvider::Agy,
+                model: Some("gemini-4-hydrogen".into()),
+                thinking_level: None,
+                agent_mode: None,
+                acp_config: HashMap::new(),
+                tier: ModelTier::Light,
+                family: None,
+                quota_pool: None,
+                runner_node: None,
+                priority: 0,
+                enabled: true,
+                description: None,
+            }];
+        }
+        let state = AppState::new(root.clone(), cfg.clone(), store, blobs, wt);
+
+        for _ in 0..2 {
+            state
+                .store
+                .insert_token_ledger(&TokenLedgerEntry {
+                    conversation_id: "main".into(),
+                    role: "Coder".into(),
+                    provider: "agy".into(),
+                    session_mode: "fresh".into(),
+                    chain_id: Some("chain-1".into()),
+                    tier: Some("light".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let planner = cfg.roles.iter().find(|r| r.name == "Planner").unwrap().clone();
+        let parent_prov = DelegationProvenance {
+            chain_id: Some("chain-1".into()),
+            ..Default::default()
+        };
+        let prop = DelegationProposal {
+            target_role: "Coder".into(),
+            instruction: "Retry light".into(),
+            refs: Vec::new(),
+            mode: None,
+            runner_node: None,
+            tier: Some(ModelTier::Light),
+            binding_id: None,
+            await_result: false,
+            reason: None,
+        };
+        let err = validate_delegation(&state, &cfg, &planner, &parent_prov, "run-p", None, &prop, false)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("Light tier cycle cap"), "{err}");
+
+        // Escalating to `standard` bypasses the light cycle cap.
+        let mut std_prop = prop;
+        std_prop.tier = Some(ModelTier::Standard);
+        let ok = validate_delegation(&state, &cfg, &planner, &parent_prov, "run-p", None, &std_prop, false).unwrap();
+        assert_eq!(ok.child_provenance.requested_tier, Some(ModelTier::Standard));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

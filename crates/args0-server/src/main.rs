@@ -9732,6 +9732,7 @@ for raw in sys.stdin:
                 child_message_ids: Vec::new(),
                 before_tree: None,
                 git_commits: Vec::new(),
+                escalation_request: None,
             },
         ));
         ret

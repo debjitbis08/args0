@@ -1947,6 +1947,20 @@ impl Store {
         Ok((runs.max(0) as usize, tokens.max(0) as u64))
     }
 
+    pub fn chain_light_cycles_for_role(&self, chain_id: &str, role: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*)
+             FROM token_ledger
+             WHERE chain_id = ?1
+               AND LOWER(role) = LOWER(?2)
+               AND LOWER(COALESCE(tier, '')) = 'light'",
+            params![chain_id, role],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
     pub fn last_cache_prefix_hash(
         &self,
         conversation_id: &str,

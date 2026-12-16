@@ -72,9 +72,86 @@ pub struct DelegationProposal {
     #[serde(default)]
     pub runner_node: Option<String>,
     #[serde(default)]
+    pub tier: Option<ModelTier>,
+    #[serde(default)]
+    pub binding_id: Option<String>,
+    #[serde(default)]
     pub await_result: bool,
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SliceKind {
+    #[default]
+    Mechanical,
+    Craft,
+    Tricky,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SliceRisk {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SliceContract {
+    pub slice_id: String,
+    pub goal: String,
+    #[serde(default)]
+    pub slice_kind: SliceKind,
+    #[serde(default)]
+    pub risk: SliceRisk,
+    #[serde(default)]
+    pub allowed_files: Vec<String>,
+    #[serde(default)]
+    pub symbols_and_invariants: Vec<String>,
+    #[serde(default)]
+    pub exemplars: Vec<String>,
+    #[serde(default)]
+    pub expected_diff_lines: Option<usize>,
+    #[serde(default)]
+    pub acceptance_checks: Vec<String>,
+    #[serde(default)]
+    pub formal_invariants: Vec<String>,
+    #[serde(default)]
+    pub test_first_notes: Option<String>,
+    #[serde(default)]
+    pub max_light_retries: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EscalationCategory {
+    SpecContradiction,
+    MissingContext,
+    ComplexInvariant,
+    #[default]
+    Blocked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EscalationRequest {
+    pub reason: String,
+    #[serde(default)]
+    pub category: EscalationCategory,
+    #[serde(default = "default_suggested_tier")]
+    pub suggested_tier: ModelTier,
+    #[serde(default = "default_true_bool")]
+    pub revert_worktree: bool,
+}
+
+fn default_suggested_tier() -> ModelTier {
+    ModelTier::Standard
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -570,15 +647,63 @@ pub fn delegation_proposal_from_object(
         .find_map(|k| map.get(*k).map(json_value_to_text))
         .filter(|s| !s.is_empty());
 
+    let tier = map
+        .get("tier")
+        .map(json_value_to_text)
+        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "light" => Some(ModelTier::Light),
+            "standard" => Some(ModelTier::Standard),
+            "heavy" => Some(ModelTier::Heavy),
+            _ => None,
+        });
+
+    let binding_id = map
+        .get("binding_id")
+        .or_else(|| map.get("bindingId"))
+        .map(json_value_to_text)
+        .filter(|s| !s.is_empty());
+
     Some(DelegationProposal {
         target_role,
         instruction,
         refs,
         mode,
         runner_node,
+        tier,
+        binding_id,
         await_result,
         reason,
     })
+}
+
+/// Extracts optional fenced `args0-slice` JSON blocks (`SliceContract`) from agent output.
+pub fn extract_slice_contracts(text: &str) -> Vec<SliceContract> {
+    let mut out = Vec::new();
+    for b in extract_fenced_blocks(text) {
+        if b.tag != "args0-slice" {
+            continue;
+        }
+        let Some(val) = parse_lenient_json(&b.body) else {
+            continue;
+        };
+        let push_if_valid = |v: Value, dst: &mut Vec<SliceContract>| {
+            if let Ok(c) = serde_json::from_value::<SliceContract>(v) {
+                if !c.slice_id.trim().is_empty() && !c.goal.trim().is_empty() {
+                    dst.push(c);
+                }
+            }
+        };
+        match val {
+            Value::Array(arr) => {
+                for item in arr {
+                    push_if_valid(item, &mut out);
+                }
+            }
+            obj @ Value::Object(_) => push_if_valid(obj, &mut out),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Extracts optional fenced `args0-delegate` JSON blocks from agent output.
@@ -773,5 +898,36 @@ Done.~~~args0-question
         let q5 = extract_question_blocks(trailing_raw);
         assert_eq!(q5.len(), 1);
         assert_eq!(q5[0].question, "Run ablation next?");
+    }
+
+    #[test]
+    fn extracts_and_validates_slice_contracts() {
+        let text = r#"
+Here is the slice plan:
+```args0-slice
+{
+  "slice_id": "S1",
+  "goal": "Wire WorkflowConfig",
+  "slice_kind": "mechanical",
+  "risk": "low",
+  "allowed_files": ["crates/args0-core/src/config.rs"],
+  "symbols_and_invariants": ["WorkflowConfig::default()"],
+  "exemplars": ["crates/args0-core/src/config.rs:1143"],
+  "expected_diff_lines": 45,
+  "acceptance_checks": ["cargo-test"],
+  "formal_invariants": ["0 <= max_light_bloat_ratio"]
+}
+```
+```args0-slice
+{"slice_id": "", "goal": "invalid empty id"}
+```
+"#;
+        let slices = extract_slice_contracts(text);
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].slice_id, "S1");
+        assert_eq!(slices[0].slice_kind, SliceKind::Mechanical);
+        assert_eq!(slices[0].risk, SliceRisk::Low);
+        assert_eq!(slices[0].expected_diff_lines, Some(45));
+        assert_eq!(slices[0].exemplars, vec!["crates/args0-core/src/config.rs:1143"]);
     }
 }

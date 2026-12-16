@@ -105,6 +105,7 @@ pub struct ActiveRunState {
     pub before_tree: Option<String>,
     /// Commits made during this turn via the MCP `git_commit` tool.
     pub git_commits: Vec<Value>,
+    pub escalation_request: Option<args0_core::interaction::EscalationRequest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

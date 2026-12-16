@@ -556,6 +556,7 @@ pub fn is_tool_allowed_for_role(
         // Availability additionally depends on hub `[[services]]` config.
         "service_status" | "service_logs" => true,
         "delegate_to_role" => role.can_delegate,
+        "request_escalation" => role.role_class != args0_core::models::RoleClass::Reviewer,
         "git_commit" => role.may_git_commit(),
         _ => false,
     }
@@ -784,10 +785,38 @@ pub fn list_tools_for_role(
                     "refs": { "type": "array", "items": { "type": "integer" } },
                     "mode": { "type": "string", "enum": ["fresh", "continue"] },
                     "runner_node": { "type": "string" },
+                    "tier": { "type": "string", "enum": ["light", "standard", "heavy"] },
+                    "binding_id": { "type": "string", "description": "Optional explicit model binding ID within target_role" },
                     "await_result": { "type": "boolean", "description": "Block until the child run finishes and return its result (default false)." },
                     "reason": { "type": "string" }
                 },
                 "required": ["target_role", "instruction"]
+            }
+        }));
+    }
+
+    if role.role_class != args0_core::models::RoleClass::Reviewer {
+        tools.push(json!({
+            "name": "request_escalation",
+            "description": "Bail out cleanly and request escalation to a higher model tier (standard or heavy) when the spec contradicts code, context is missing, or invariants are too complex.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "reason": { "type": "string" },
+                    "category": {
+                        "type": "string",
+                        "enum": ["spec_contradiction", "missing_context", "complex_invariant", "blocked"]
+                    },
+                    "suggested_tier": {
+                        "type": "string",
+                        "enum": ["standard", "heavy"]
+                    },
+                    "revert_worktree": {
+                        "type": "boolean",
+                        "description": "Whether to revert the worktree to the pre-slice checkpoint on escalation (default true)."
+                    }
+                },
+                "required": ["reason", "category", "suggested_tier"]
             }
         }));
     }
@@ -1894,6 +1923,26 @@ pub fn execute_hub_tool<'a>(
             .await
             .map_err(|e| e.to_string())
         }
+        "request_escalation" => {
+            let esc: args0_core::interaction::EscalationRequest =
+                serde_json::from_value(args.clone())
+                    .map_err(|e| format!("invalid request_escalation arguments: {e}"))?;
+            if esc.reason.trim().is_empty() {
+                return Err("request_escalation requires a non-empty `reason`".to_string());
+            }
+            {
+                let mut runs = state.active_runs.lock().unwrap();
+                if let Some(run) = runs.get_mut(&turn.run_id) {
+                    run.escalation_request = Some(esc.clone());
+                }
+            }
+            Ok(json!({
+                "status": "escalation_recorded",
+                "suggested_tier": esc.suggested_tier,
+                "category": esc.category,
+                "revert_worktree": esc.revert_worktree,
+            }))
+        }
         other => Err(format!("Unknown MCP tool `{other}`")),
     }
     })
@@ -2190,8 +2239,19 @@ mod tests {
         assert!(!tools.iter().any(|n| n.starts_with("artifact_")));
         assert!(!tools.iter().any(|n| n.starts_with("ledger_")));
         assert!(!tools.iter().any(|n| n == "delegate_to_role"));
+        assert!(!tools.iter().any(|n| n == "request_escalation"));
         assert!(!tools.iter().any(|n| n == "git_commit"));
         assert!(tools.iter().any(|n| n == "ask_user"));
         assert!(tools.iter().any(|n| n == "check_user_messages"));
+
+        // Non-reviewer worker without `can_delegate` still gets `request_escalation`.
+        let mut worker = reviewer;
+        worker.role_class = args0_core::models::RoleClass::Worker;
+        let worker_tools: Vec<String> = list_tools_for_role(&worker, false, false)
+            .into_iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str).map(String::from))
+            .collect();
+        assert!(!worker_tools.iter().any(|n| n == "delegate_to_role"));
+        assert!(worker_tools.iter().any(|n| n == "request_escalation"));
     }
 }

@@ -664,9 +664,15 @@ fn spawn_dispatch_inner(
             let mode = mode_override.clone();
             let runner = runner_override.clone();
             let inv_id = inv_msg.id;
+            let parsed_target = parsed
+                .role_targets
+                .iter()
+                .find(|t| t.role.eq_ignore_ascii_case(&role.name));
             let prov = DelegationProvenance {
-                requested_tier,
-                explicit_binding_id: explicit_binding_id.clone(),
+                requested_tier: requested_tier.or_else(|| parsed_target.and_then(|t| t.tier)),
+                explicit_binding_id: explicit_binding_id
+                    .clone()
+                    .or_else(|| parsed_target.and_then(|t| t.binding_id.clone())),
                 ..Default::default()
             };
             let busy = ThreadBusyGuard::enter(&state, &conversation_id);
@@ -1125,6 +1131,7 @@ pub fn run_role_dispatch_with_provenance(
             child_message_ids: Vec::new(),
             before_tree: before_tree.clone(),
             git_commits: Vec::new(),
+            escalation_request: None,
         },
     );
     state.broadcast_json(&serde_json::json!({
@@ -1988,6 +1995,7 @@ async fn run_remote_dispatch(
             child_message_ids: Vec::new(),
             before_tree: None,
             git_commits: Vec::new(),
+            escalation_request: None,
         },
     );
     state.broadcast_json(&serde_json::json!({
@@ -2513,6 +2521,11 @@ fn finalize_turn_output(
         }
         if !fs.delegations.is_empty() {
             meta.insert("delegations".into(), Value::Array(fs.delegations));
+        }
+        if let Some(ref esc) = fs.escalation_request {
+            if let Ok(val) = serde_json::to_value(esc) {
+                meta.insert("escalation_request".into(), val);
+            }
         }
         child_message_ids = fs.child_message_ids;
     }

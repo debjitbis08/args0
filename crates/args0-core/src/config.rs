@@ -1,8 +1,8 @@
 use crate::checks::{validate_checks, CheckSpec};
 use crate::services::{validate_services, ServiceSpec};
 use crate::models::{
-    AcpProvider, DelegationPolicy, GitPolicy, McpTransport, Role, RoleClass, RoleRoutingPolicy,
-    SessionMode, TokenUsage, VerdictSchema, WorkspaceProfile, WorktreeScope,
+    AcpProvider, DelegationPolicy, GitPolicy, McpTransport, ModelTier, Role, RoleClass,
+    RoleRoutingPolicy, SessionMode, TokenUsage, VerdictSchema, WorkspaceProfile, WorktreeScope,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,8 @@ pub struct ProjectConfig {
     pub backup: BackupConfig,
     #[serde(default)]
     pub delegation: DelegationConfig,
+    #[serde(default)]
+    pub workflow: WorkflowConfig,
     #[serde(default)]
     pub mcp: McpBridgeConfig,
     /// Deterministic verification commands (`[[checks]]`) runnable per worktree.
@@ -1139,10 +1141,89 @@ fn default_keep_snapshots() -> usize {
     14
 }
 
+fn default_one() -> usize {
+    1
+}
+
+fn default_max_light_bloat_ratio() -> f64 {
+    2.5
+}
+
+fn default_critical_diff_lines() -> usize {
+    300
+}
+
+fn default_critical_diff_files() -> usize {
+    8
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorkflowConfig {
+    /// Enable the server-driven 3-tier orchestration state machine (default: true).
+    #[serde(default = "default_true")]
+    pub auto_orchestrate: bool,
+    /// Maximum automatic in-slice retries on `Light` before escalating (default: 1).
+    #[serde(default = "default_one")]
+    pub max_light_retries: usize,
+    /// Automatically restore the pre-light worktree checkpoint when escalating after failed checks or scope violations (default: true).
+    #[serde(default = "default_true")]
+    pub auto_rollback_on_light_escalation: bool,
+    /// Reject or auto-escalate `Light` edits that touch files outside the Slice Contract's `allowed_files` (default: true).
+    #[serde(default = "default_true")]
+    pub enforce_slice_file_fence: bool,
+    /// Require at least one configured `[[checks]]` command before routing a slice to `Light` (default: true).
+    #[serde(default = "default_true")]
+    pub require_checks_for_light: bool,
+    /// Diff-bloat multiplier over `SliceContract.expected_diff_lines` above which Gate 0 escalates `Light` to `Standard` (default: 2.5).
+    #[serde(default = "default_max_light_bloat_ratio")]
+    pub max_light_bloat_ratio: f64,
+    /// Glob patterns that bypass `Light` directly to `Heavy` implementation and trigger critical `@Reviewer:heavy` review.
+    #[serde(default)]
+    pub critical_paths: Vec<String>,
+    /// Diff line threshold above which a critical `@Reviewer:heavy` review is triggered automatically (default: 300).
+    #[serde(default = "default_critical_diff_lines")]
+    pub critical_diff_lines: usize,
+    /// Diff file-count threshold above which a critical `@Reviewer:heavy` review is triggered automatically (default: 8).
+    #[serde(default = "default_critical_diff_files")]
+    pub critical_diff_files: usize,
+}
+
+impl Default for WorkflowConfig {
+    fn default() -> Self {
+        Self {
+            auto_orchestrate: true,
+            max_light_retries: default_one(),
+            auto_rollback_on_light_escalation: true,
+            enforce_slice_file_fence: true,
+            require_checks_for_light: true,
+            max_light_bloat_ratio: default_max_light_bloat_ratio(),
+            critical_paths: Vec::new(),
+            critical_diff_lines: default_critical_diff_lines(),
+            critical_diff_files: default_critical_diff_files(),
+        }
+    }
+}
+
+fn default_max_light_cycles() -> usize {
+    2
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DelegationConfig {
     #[serde(default)]
     pub policy: DelegationPolicy,
+    /// Tiers that may auto-dispatch without human approval even when `policy = "approval-gated"`.
+    #[serde(default)]
+    pub auto_approve_tiers: Vec<ModelTier>,
+    /// Allow server-driven tier escalations (`light` -> `standard` -> `heavy`) to dispatch without stalling for approval.
+    #[serde(default)]
+    pub auto_approve_escalations: bool,
+    /// Allow routine and critical `@Reviewer` dispatches without manual approval.
+    #[serde(default)]
+    pub auto_approve_reviews: bool,
+    /// Maximum `ModelTier::Light` delegations to the same role within one delegation chain (default: 2; 0 disables).
+    #[serde(default = "default_max_light_cycles")]
+    pub max_light_cycles: usize,
     #[serde(default = "default_max_delegation_depth")]
     pub max_depth: usize,
     #[serde(default = "default_max_chain_runs")]
@@ -1157,6 +1238,10 @@ impl Default for DelegationConfig {
     fn default() -> Self {
         Self {
             policy: DelegationPolicy::ApprovalGated,
+            auto_approve_tiers: Vec::new(),
+            auto_approve_escalations: false,
+            auto_approve_reviews: false,
+            max_light_cycles: default_max_light_cycles(),
             max_depth: default_max_delegation_depth(),
             max_chain_runs: default_max_chain_runs(),
             max_chain_tokens: None,
@@ -1362,6 +1447,7 @@ impl ProjectConfig {
             artifacts: ArtifactConfig::default(),
             backup: BackupConfig::default(),
             delegation: DelegationConfig::default(),
+            workflow: WorkflowConfig::default(),
             mcp: McpBridgeConfig::default(),
             checks: Vec::new(),
             services: Vec::new(),
@@ -2196,7 +2282,7 @@ check_retry_level = "minimal"
 
     #[test]
     fn multi_model_and_legacy_role_toml_roundtrip() {
-        use crate::models::{ModelTier, QuotaRoutingMode};
+        use crate::models::QuotaRoutingMode;
         let legacy_toml = r#"
 project_name = "legacy"
 default_role = "Coder"
@@ -2245,5 +2331,39 @@ priority = 1
         assert_eq!(coder.routing.default_tier, ModelTier::Light);
         assert_eq!(coder.routing.quota_mode, QuotaRoutingMode::PacingAware);
         assert_eq!(coder.default_binding().id, "hydrogen");
+    }
+
+    #[test]
+    fn workflow_and_delegation_guardrails_roundtrip() {
+        let raw = r#"
+project_name = "wf"
+
+[workflow]
+auto_orchestrate = true
+max_light_retries = 2
+auto_rollback_on_light_escalation = true
+enforce_slice_file_fence = true
+require_checks_for_light = true
+max_light_bloat_ratio = 3.0
+critical_paths = ["crates/args0-server/src/auth.rs", "**/migrations/**"]
+critical_diff_lines = 250
+critical_diff_files = 6
+
+[delegation]
+policy = "approval-gated"
+auto_approve_tiers = ["light"]
+auto_approve_escalations = true
+auto_approve_reviews = true
+max_light_cycles = 3
+"#;
+        let cfg: ProjectConfig = toml::from_str(raw).unwrap();
+        assert!(cfg.workflow.auto_orchestrate);
+        assert_eq!(cfg.workflow.max_light_retries, 2);
+        assert!((cfg.workflow.max_light_bloat_ratio - 3.0).abs() < 1e-6);
+        assert_eq!(cfg.workflow.critical_diff_lines, 250);
+        assert_eq!(cfg.delegation.auto_approve_tiers, vec![ModelTier::Light]);
+        assert!(cfg.delegation.auto_approve_escalations);
+        assert!(cfg.delegation.auto_approve_reviews);
+        assert_eq!(cfg.delegation.max_light_cycles, 3);
     }
 }

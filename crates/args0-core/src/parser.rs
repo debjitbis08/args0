@@ -1,7 +1,18 @@
+use crate::models::{validate_binding_id, ModelTier};
+
+/// Structured `@Role` mention target, with optional `:tier` or `[binding_id]` selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRoleTarget {
+    pub role: String,
+    pub tier: Option<ModelTier>,
+    pub binding_id: Option<String>,
+}
+
 /// Parses `@Role` mentions and `#123` message references from user input.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedInput {
     pub roles: Vec<String>,
+    pub role_targets: Vec<ParsedRoleTarget>,
     pub refs: Vec<i64>,
 }
 
@@ -14,15 +25,61 @@ fn trim_token_punctuation(token: &str) -> &str {
     })
 }
 
-fn extract_role_token(token: &str) -> Option<&str> {
-    let cleaned = trim_token_punctuation(token);
-    let role = cleaned.strip_prefix('@')?;
-    if !role.is_empty()
-        && role
+fn extract_role_target(token: &str) -> Option<(ParsedRoleTarget, bool)> {
+    let outer = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | '.' | ';' | '(' | ')' | '?' | '!' | '`' | '\'' | '"'
+        )
+    });
+    let ended_with_colon = outer.ends_with(':');
+    let body = if ended_with_colon {
+        outer
+            .strip_suffix(':')?
+            .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | '.' | ';' | '(' | ')' | '?' | '!'))
+    } else {
+        outer
+    };
+    let rest = body.strip_prefix('@')?;
+    if rest.is_empty() {
+        return None;
+    }
+
+    let (role_part, tier, binding_id) = if let Some(open_idx) = rest.find('[') {
+        if !rest.ends_with(']') {
+            return None;
+        }
+        let role_str = &rest[..open_idx];
+        let bid_raw = &rest[open_idx + 1..rest.len() - 1];
+        let valid_bid = validate_binding_id(bid_raw).ok()?;
+        (role_str, None, Some(valid_bid))
+    } else if let Some(colon_idx) = rest.find(':') {
+        let role_str = &rest[..colon_idx];
+        let tier_str = &rest[colon_idx + 1..];
+        let tier = match tier_str.to_ascii_lowercase().as_str() {
+            "light" => ModelTier::Light,
+            "standard" => ModelTier::Standard,
+            "heavy" => ModelTier::Heavy,
+            _ => return None,
+        };
+        (role_str, Some(tier), None)
+    } else {
+        (rest, None, None)
+    };
+
+    if !role_part.is_empty()
+        && role_part
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        Some(role)
+        Some((
+            ParsedRoleTarget {
+                role: role_part.to_string(),
+                tier,
+                binding_id,
+            },
+            ended_with_colon,
+        ))
     } else {
         None
     }
@@ -30,6 +87,7 @@ fn extract_role_token(token: &str) -> Option<&str> {
 
 pub fn parse_tokens(text: &str) -> ParsedInput {
     let mut roles: Vec<String> = Vec::new();
+    let mut role_targets: Vec<ParsedRoleTarget> = Vec::new();
     let mut refs = Vec::new();
 
     let first_line = text.trim_start().lines().next().unwrap_or("");
@@ -37,14 +95,12 @@ pub fn parse_tokens(text: &str) -> ParsedInput {
     let mut i = 0;
     while i < tokens.len() {
         let token = tokens[i];
-        if let Some(role) = extract_role_token(token) {
-            if !roles.iter().any(|r| r.eq_ignore_ascii_case(role)) {
-                roles.push(role.to_string());
+        if let Some((target, ended_with_colon)) = extract_role_target(token) {
+            if !roles.iter().any(|r| r.eq_ignore_ascii_case(&target.role)) {
+                roles.push(target.role.clone());
+                role_targets.push(target);
             }
-            if token
-                .trim_end_matches(|c: char| matches!(c, '`' | '\'' | '"'))
-                .ends_with(':')
-            {
+            if ended_with_colon {
                 break;
             }
             i += 1;
@@ -54,7 +110,7 @@ pub fn parse_tokens(text: &str) -> ParsedInput {
             && matches!(token.to_ascii_lowercase().as_str(), "and" | "&" | ",")
             && tokens
                 .get(i + 1)
-                .and_then(|next| extract_role_token(next))
+                .and_then(|next| extract_role_target(next))
                 .is_some()
         {
             i += 1;
@@ -74,7 +130,11 @@ pub fn parse_tokens(text: &str) -> ParsedInput {
         }
     }
 
-    ParsedInput { roles, refs }
+    ParsedInput {
+        roles,
+        role_targets,
+        refs,
+    }
 }
 
 #[cfg(test)]
@@ -126,5 +186,66 @@ mod tests {
         let dedup_ci = parse_tokens("@Proposer @proposer check #12");
         assert_eq!(dedup_ci.roles, vec!["Proposer"]);
         assert_eq!(dedup_ci.refs, vec![12]);
+    }
+
+    #[test]
+    fn parses_inline_tier_and_binding_selectors() {
+        let colon = parse_tokens("@Coder: fix tests");
+        assert_eq!(colon.roles, vec!["Coder"]);
+        assert_eq!(
+            colon.role_targets,
+            vec![ParsedRoleTarget {
+                role: "Coder".into(),
+                tier: None,
+                binding_id: None,
+            }]
+        );
+
+        let light = parse_tokens("@Coder:light fix unit tests");
+        assert_eq!(light.roles, vec!["Coder"]);
+        assert_eq!(
+            light.role_targets,
+            vec![ParsedRoleTarget {
+                role: "Coder".into(),
+                tier: Some(ModelTier::Light),
+                binding_id: None,
+            }]
+        );
+
+        let heavy_colon = parse_tokens("@Coder:heavy: @Reviewer debug race");
+        assert_eq!(heavy_colon.roles, vec!["Coder"]);
+        assert_eq!(
+            heavy_colon.role_targets,
+            vec![ParsedRoleTarget {
+                role: "Coder".into(),
+                tier: Some(ModelTier::Heavy),
+                binding_id: None,
+            }]
+        );
+
+        let binding = parse_tokens("@Coder[opus] debug race");
+        assert_eq!(binding.roles, vec!["Coder"]);
+        assert_eq!(
+            binding.role_targets,
+            vec![ParsedRoleTarget {
+                role: "Coder".into(),
+                tier: None,
+                binding_id: Some("opus".into()),
+            }]
+        );
+
+        let binding_colon = parse_tokens("@Coder[hydrogen]: @Reviewer update docs");
+        assert_eq!(binding_colon.roles, vec!["Coder"]);
+        assert_eq!(
+            binding_colon.role_targets,
+            vec![ParsedRoleTarget {
+                role: "Coder".into(),
+                tier: None,
+                binding_id: Some("hydrogen".into()),
+            }]
+        );
+
+        let invalid = parse_tokens("@Coder:unknown fix tests");
+        assert!(invalid.roles.is_empty());
     }
 }
