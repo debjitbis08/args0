@@ -9411,6 +9411,13 @@ while True:
         let blobs = BlobStore::open(data.join("blobs")).unwrap();
         let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
         let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        // Capture the result follow-up to the requester instead of dispatching a new turn.
+        let delivered: Arc<std::sync::Mutex<Vec<checks::CheckFollowup>>> = Arc::default();
+        {
+            let sink = Arc::clone(&delivered);
+            *state.checks.followup_hook.lock().unwrap() =
+                Some(Box::new(move |f: &checks::CheckFollowup| sink.lock().unwrap().push(f.clone())));
+        }
 
         let proposer = state.config_snapshot().roles[0].clone();
         let inv = state
@@ -9479,6 +9486,22 @@ while True:
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(state.active_runs.lock().unwrap().is_empty());
+
+        // Nobody awaited the result any more, so it is routed back to the requester.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while delivered.lock().unwrap().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "requester was never notified");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        {
+            let got = delivered.lock().unwrap();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].role, "Proposer");
+            assert_eq!(got[0].conversation_id, "main");
+            assert!(got[0].content.starts_with(delegation::DELEGATION_FOLLOWUP_HEADER), "{}", got[0].content);
+            assert!(got[0].content.contains(&format!("result #{}", runner_res.id)), "{}", got[0].content);
+            assert!(got[0].content.contains("Slow child finished"), "{}", got[0].content);
+        }
 
         state.sessions.reset_all_sessions().await;
         let _ = std::fs::remove_dir_all(&root);

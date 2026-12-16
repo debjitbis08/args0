@@ -787,7 +787,7 @@ pub fn list_tools_for_role(
     if role.can_delegate {
         tools.push(json!({
             "name": "delegate_to_role",
-            "description": "Delegate a scoped sub-task with explicit #ID references to another @Role (e.g. @Runner or cold @Referee). Queues the child run and returns immediately (status \"queued\") unless await_result is true; awaiting long runs can exceed the MCP tool-call timeout.",
+            "description": "Delegate a scoped sub-task with explicit #ID references to another @Role (e.g. @Runner or cold @Referee). Queues the child run and returns immediately (status \"queued\") unless await_result is true; awaiting long runs can exceed the MCP tool-call timeout. A queued (or no-longer-awaited) result is delivered back to you automatically as an `[args0 delegation result]` message when the child finishes, so end your turn instead of polling.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

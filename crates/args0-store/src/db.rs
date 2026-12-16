@@ -2224,6 +2224,41 @@ impl Store {
         Ok((runs.max(0) as usize, tokens.max(0) as u64))
     }
 
+    /// Counts delegated invocations between roles `a` and `b` (either direction) in a
+    /// conversation since its latest human invocation. Human invocations are those without
+    /// `delegated_by_role` that are not args0-generated follow-ups (`[args0 ...]` header).
+    pub fn role_pair_delegations_since_human(
+        &self,
+        conversation_id: &str,
+        a: &str,
+        b: &str,
+    ) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "WITH last_human AS (
+                 SELECT COALESCE(MAX(id), 0) AS id FROM messages
+                 WHERE conversation_id = ?1
+                   AND kind = 'invocation'
+                   AND json_extract(meta_json, '$.delegated_by_role') IS NULL
+                   AND content NOT LIKE '[args0 %'
+             )
+             SELECT COUNT(*) FROM messages, last_human
+             WHERE conversation_id = ?1
+               AND kind = 'invocation'
+               AND messages.id > last_human.id
+               AND json_extract(meta_json, '$.delegated_by_role') IS NOT NULL
+               AND (
+                    (LOWER(json_extract(meta_json, '$.delegated_by_role')) = LOWER(?2)
+                     AND LOWER(COALESCE(role, '')) = LOWER(?3))
+                 OR (LOWER(json_extract(meta_json, '$.delegated_by_role')) = LOWER(?3)
+                     AND LOWER(COALESCE(role, '')) = LOWER(?2))
+               )",
+            params![conversation_id, a, b],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
     pub fn chain_light_cycles_for_role(&self, chain_id: &str, role: &str) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
         let count: i64 = conn.query_row(

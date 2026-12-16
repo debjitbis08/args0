@@ -1243,6 +1243,10 @@ fn default_max_light_cycles() -> usize {
     2
 }
 
+fn default_max_role_pair_cycles() -> usize {
+    3
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DelegationConfig {
     #[serde(default)]
@@ -1259,6 +1263,12 @@ pub struct DelegationConfig {
     /// Maximum `ModelTier::Light` delegations to the same role within one delegation chain (default: 2; 0 disables).
     #[serde(default = "default_max_light_cycles")]
     pub max_light_cycles: usize,
+    /// Maximum agent-initiated delegations between the same two roles (either direction,
+    /// whatever models they resolve to) since the last human message in the thread
+    /// (default: 3; 0 disables). Bounds automatic back-and-forth such as Coder <-> Reviewer
+    /// fix/review loops; a new human message resets the budget.
+    #[serde(default = "default_max_role_pair_cycles")]
+    pub max_role_pair_cycles: usize,
     #[serde(default = "default_max_delegation_depth")]
     pub max_depth: usize,
     #[serde(default = "default_max_chain_runs")]
@@ -1284,6 +1294,7 @@ impl Default for DelegationConfig {
             auto_approve_escalations: false,
             auto_approve_reviews: false,
             max_light_cycles: default_max_light_cycles(),
+            max_role_pair_cycles: default_max_role_pair_cycles(),
             max_depth: default_max_delegation_depth(),
             max_chain_runs: default_max_chain_runs(),
             max_chain_tokens: None,
@@ -2405,6 +2416,7 @@ auto_approve_tiers = ["light"]
 auto_approve_escalations = true
 auto_approve_reviews = true
 max_light_cycles = 3
+max_role_pair_cycles = 5
 "#;
         let cfg: ProjectConfig = toml::from_str(raw).unwrap();
         assert!(cfg.workflow.auto_orchestrate);
@@ -2415,5 +2427,7 @@ max_light_cycles = 3
         assert!(cfg.delegation.auto_approve_escalations);
         assert!(cfg.delegation.auto_approve_reviews);
         assert_eq!(cfg.delegation.max_light_cycles, 3);
+        assert_eq!(cfg.delegation.max_role_pair_cycles, 5);
+        assert_eq!(DelegationConfig::default().max_role_pair_cycles, 3);
     }
 }

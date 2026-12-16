@@ -388,6 +388,31 @@ pub fn validate_delegation(
     })
 }
 
+/// Rejects an agent-initiated delegation once the same two roles have delegated to each
+/// other `max_role_pair_cycles` times since the last human message in the thread. Counted
+/// per conversation (not per chain) because each delivered result starts a fresh chain.
+pub(crate) fn check_role_pair_cycles(
+    state: &AppState,
+    cfg: &ProjectConfig,
+    conversation_id: &str,
+    from_role: &str,
+    target_role: &str,
+) -> Result<()> {
+    let cap = cfg.delegation.max_role_pair_cycles;
+    if cap == 0 {
+        return Ok(());
+    }
+    let used = state
+        .store
+        .role_pair_delegations_since_human(conversation_id, from_role, target_role)?;
+    if used >= cap {
+        bail!(
+            "Role-pair cycle cap ({cap}) reached between @{from_role} and @{target_role} since the last human message (used={used}). Stop delegating: summarize the outstanding issues and ask the user how to proceed."
+        );
+    }
+    Ok(())
+}
+
 pub async fn request_mcp_delegation(
     state: &AppState,
     conversation_id: &str,
@@ -409,6 +434,13 @@ pub async fn request_mcp_delegation(
         &proposal,
         proposal.await_result,
         initial_caller_tier,
+    )?;
+    check_role_pair_cycles(
+        state,
+        &cfg,
+        conversation_id,
+        &from_role.name,
+        &validated.target_role.name,
     )?;
 
     let effective_tier = effective_delegated_tier(&validated.target_role, &validated.proposal);
@@ -575,6 +607,12 @@ pub async fn execute_validated_delegation(
     }
 
     let child_run_id = Uuid::new_v4().to_string();
+    let requester = RequesterTarget::capture(
+        state,
+        conversation_id,
+        &child_incarnation,
+        &validated.child_provenance,
+    );
 
     if validated.proposal.await_result {
         let (parent_wt_slug, parent_before_tree, parent_is_local) =
@@ -642,6 +680,7 @@ pub async fn execute_validated_delegation(
         let detached_state = state.clone();
         let detached_parent = validated.child_provenance.parent_run_id.clone();
         let detached_inv_id = child_inv.id;
+        let detached_requester = requester.clone();
         tokio::spawn(async move {
             let msg = drive_child_with_parent_cancel(child_fut, cancel_rx, move || {
                 cancel_state.cancel_run_or_defer(&cancel_run_id)
@@ -654,6 +693,9 @@ pub async fn execute_validated_delegation(
                 // Nobody is awaiting any more: link the result like a queued delegation.
                 if let Some(parent_rid) = detached_parent {
                     link_detached_child_result(&detached_state, &msg, &parent_rid, detached_inv_id);
+                }
+                if let Some(target) = detached_requester {
+                    notify_requester(&detached_state, target, &msg, detached_inv_id);
                 }
             }
         });
@@ -834,8 +876,11 @@ pub async fn execute_validated_delegation(
     tokio::spawn(async move {
         let child_res = child_fut.await;
 
-        if let (Some(child_msg), Some(parent_rid)) = (child_res, parent_run_for_patch) {
-            link_detached_child_result(&st, &child_msg, &parent_rid, inv_id);
+        if let (Some(child_msg), Some(parent_rid)) = (child_res.as_ref(), parent_run_for_patch) {
+            link_detached_child_result(&st, child_msg, &parent_rid, inv_id);
+        }
+        if let (Some(child_msg), Some(target)) = (child_res.as_ref(), requester) {
+            notify_requester(&st, target, child_msg, inv_id);
         }
     });
 
@@ -892,6 +937,108 @@ where
             }
         }
     }
+}
+
+/// Header line identifying a delegated-result follow-up message.
+pub const DELEGATION_FOLLOWUP_HEADER: &str = "[args0 delegation result]";
+
+/// Where to deliver a delegated run's result when nobody is awaiting it: the role (and
+/// model binding) that requested the delegation, in the same conversation incarnation.
+#[derive(Debug, Clone)]
+struct RequesterTarget {
+    conversation_id: String,
+    conversation_incarnation: String,
+    role: String,
+    binding_id: Option<String>,
+}
+
+impl RequesterTarget {
+    fn capture(
+        state: &AppState,
+        conversation_id: &str,
+        incarnation: &str,
+        prov: &DelegationProvenance,
+    ) -> Option<Self> {
+        let role = prov.delegated_by_role.clone()?;
+        let binding_id = prov
+            .parent_run_id
+            .as_ref()
+            .and_then(|rid| {
+                state
+                    .active_runs
+                    .lock()
+                    .unwrap()
+                    .get(rid)
+                    .and_then(|r| r.view.binding_id.clone())
+            })
+            .or_else(|| {
+                let mid = prov.delegated_by_message_id?;
+                let parent = state.store.get_message(mid).ok().flatten()?;
+                parent
+                    .meta
+                    .get("binding_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            });
+        Some(Self {
+            conversation_id: conversation_id.to_string(),
+            conversation_incarnation: incarnation.to_string(),
+            role,
+            binding_id,
+        })
+    }
+}
+
+/// Formats a finished delegated run as a follow-up message for the requesting role.
+pub(crate) fn format_delegation_followup(child_msg: &Message, invocation_id: i64) -> String {
+    let child_role = child_msg.role.as_deref().unwrap_or("unknown");
+    let mut out = format!(
+        "{DELEGATION_FOLLOWUP_HEADER}\n@{child_role} finished the work you delegated (invocation #{invocation_id}, result #{}).",
+        child_msg.id
+    );
+    if let Some(v) = child_msg.verdict.as_ref() {
+        let kind = serde_json::to_value(&v.verdict)
+            .ok()
+            .and_then(|x| x.as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("{:?}", v.verdict));
+        out.push_str(&format!(" Verdict: **{kind}**."));
+    }
+    out.push_str(&format!(
+        " Call `ledger_get` with id {} for full details. Act on the result as appropriate.\n",
+        child_msg.id
+    ));
+    if let Some(v) = child_msg.verdict.as_ref().filter(|v| has_structured_verdict(v)) {
+        let raw = serde_json::to_string_pretty(v).unwrap_or_default();
+        out.push_str(&format!(
+            "\nStructured verdict:\n```json\n{}\n```\n",
+            truncate_utf8(&raw, MAX_AWAIT_RESULT_CHARS)
+        ));
+    } else {
+        let body = child_msg.content.trim();
+        if !body.is_empty() {
+            out.push_str(&format!(
+                "\nResult:\n\n{}\n",
+                truncate_utf8(body, MAX_AWAIT_RESULT_CHARS)
+            ));
+        }
+    }
+    out
+}
+
+/// Queues a delegated run's result as a new message to the role that requested it, so the
+/// requester picks it up (mid-turn or as a fresh turn) without a human relaying it.
+fn notify_requester(state: &AppState, target: RequesterTarget, child_msg: &Message, invocation_id: i64) {
+    crate::checks::deliver_followup(
+        state,
+        crate::checks::CheckFollowup {
+            content: format_delegation_followup(child_msg, invocation_id),
+            conversation_id: target.conversation_id,
+            conversation_incarnation: Some(target.conversation_incarnation),
+            role: target.role,
+            binding_id: target.binding_id,
+            scratch: None,
+        },
+    );
 }
 
 /// Links a child result to its parent when no caller is awaiting it any more: either to
@@ -955,7 +1102,11 @@ pub fn handle_turn_end_delegations(
             &raw,
             false,
             caller_tier,
-        ) {
+        )
+        .and_then(|v| {
+            check_role_pair_cycles(state, cfg, conversation_id, &from_role.name, &v.target_role.name)?;
+            Ok(v)
+        }) {
             Ok(mut validated) => {
                 validated.proposal.await_result = false;
                 if cfg.delegation.policy == DelegationPolicy::Auto {
@@ -1210,6 +1361,126 @@ mod tests {
     use args0_store::blobs::BlobStore;
     use args0_store::db::{Store, TokenLedgerEntry};
     use args0_acp::worktree::WorktreeManager;
+
+    #[test]
+    fn role_pair_cycle_cap_counts_both_directions_and_resets_on_human_message() {
+        let root = std::env::temp_dir().join(format!("args0-del-pair-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(root.join("state.db")).unwrap();
+        let blobs = BlobStore::open(root.join("blobs")).unwrap();
+        let wt = WorktreeManager::new(&root, root.join("wt"));
+        let mut cfg = ProjectConfig::default_for_profile(&root, args0_core::models::WorkspaceProfile::Dev);
+        cfg.delegation.max_role_pair_cycles = 3;
+        let state = AppState::new(root.clone(), cfg.clone(), store, blobs, wt);
+        let conv = state.store.create_conversation(Some("pair-thread"), "Pair").unwrap().id;
+
+        let invoke = |role: &str, by: Option<&str>, content: &str| {
+            let mut meta = HashMap::new();
+            if let Some(by) = by {
+                meta.insert("delegated_by_role".into(), json!(by));
+            }
+            state
+                .store
+                .insert_message(&conv, MessageKind::Invocation, Some(role), content, &[], None, None, None, &meta)
+                .unwrap();
+        };
+        let check = |cfg: &ProjectConfig, from: &str, to: &str| check_role_pair_cycles(&state, cfg, &conv, from, to);
+
+        invoke("Coder", None, "@Coder fix the bug");
+        invoke("Reviewer", Some("Coder"), "review #1");
+        // An args0 follow-up is not a human message and must not reset the budget.
+        invoke("Coder", None, "[args0 delegation result]\n@Reviewer finished ...");
+        invoke("Coder", Some("Reviewer"), "please fix findings");
+        assert!(check(&cfg, "Coder", "Reviewer").is_ok());
+        invoke("Reviewer", Some("Coder"), "review #2");
+
+        // Three delegations between the pair (either direction): the next one is refused.
+        let err = check(&cfg, "Coder", "Reviewer").unwrap_err().to_string();
+        assert!(err.contains("Role-pair cycle cap (3)"), "{err}");
+        assert!(err.contains("ask the user"), "{err}");
+        assert!(check(&cfg, "reviewer", "coder").is_err(), "case-insensitive, both directions");
+        // Other pairs keep their own budget.
+        assert!(check(&cfg, "Planner", "Coder").is_ok());
+        // 0 disables the cap.
+        let mut off = cfg.clone();
+        off.delegation.max_role_pair_cycles = 0;
+        assert!(check(&off, "Coder", "Reviewer").is_ok());
+
+        // A new human message resets the budget.
+        invoke("Coder", None, "@Coder ok, one more round");
+        assert!(check(&cfg, "Coder", "Reviewer").is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn queued_delegation_result_is_delivered_to_requesting_role() {
+        let root = std::env::temp_dir().join(format!("args0-del-notify-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(root.join("state.db")).unwrap();
+        let blobs = BlobStore::open(root.join("blobs")).unwrap();
+        let wt = WorktreeManager::new(&root, root.join("wt"));
+        let cfg = ProjectConfig::default_for_profile(&root, args0_core::models::WorkspaceProfile::Dev);
+        let state = AppState::new(root.clone(), cfg, store, blobs, wt);
+        let conv = state.store.create_conversation(Some("notify-thread"), "Notify").unwrap();
+
+        let delivered: std::sync::Arc<std::sync::Mutex<Vec<crate::checks::CheckFollowup>>> =
+            Default::default();
+        {
+            let sink = std::sync::Arc::clone(&delivered);
+            *state.checks.followup_hook.lock().unwrap() = Some(Box::new(
+                move |f: &crate::checks::CheckFollowup| sink.lock().unwrap().push(f.clone()),
+            ));
+        }
+
+        // Requesting Coder turn has already ended: binding comes from its persisted message.
+        let mut parent_meta = HashMap::new();
+        parent_meta.insert("binding_id".into(), json!("coder-binding"));
+        let (parent, incarnation) = state
+            .store
+            .insert_message_with_incarnation(
+                &conv.id, MessageKind::Result, Some("Coder"), "asked for review", &[], None, None,
+                None, &parent_meta,
+            )
+            .unwrap()
+            .unwrap();
+        let prov = DelegationProvenance {
+            parent_run_id: Some("gone-run".into()),
+            delegated_by_message_id: Some(parent.id),
+            delegated_by_role: Some("Coder".into()),
+            ..Default::default()
+        };
+        let target = RequesterTarget::capture(&state, &conv.id, &incarnation, &prov).unwrap();
+        assert_eq!(target.binding_id.as_deref(), Some("coder-binding"));
+
+        let review = state
+            .store
+            .insert_message(
+                &conv.id, MessageKind::Result, Some("Reviewer"), "LGTM, one nit in foo.rs", &[],
+                None, None, None, &HashMap::new(),
+            )
+            .unwrap();
+        notify_requester(&state, target, &review, 42);
+
+        let got = delivered.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        let f = &got[0];
+        assert_eq!(f.role, "Coder");
+        assert_eq!(f.binding_id.as_deref(), Some("coder-binding"));
+        assert_eq!(f.conversation_id, conv.id);
+        assert_eq!(f.conversation_incarnation.as_deref(), Some(incarnation.as_str()));
+        assert!(f.content.starts_with(DELEGATION_FOLLOWUP_HEADER), "{}", f.content);
+        assert!(f.content.contains("@Reviewer finished"), "{}", f.content);
+        assert!(f.content.contains("invocation #42"), "{}", f.content);
+        assert!(f.content.contains(&format!("result #{}", review.id)), "{}", f.content);
+        assert!(f.content.contains("LGTM, one nit in foo.rs"), "{}", f.content);
+        drop(got);
+
+        // Without a requesting role (no delegation provenance) nothing is targeted.
+        assert!(RequesterTarget::capture(&state, &conv.id, &incarnation, &DelegationProvenance::default())
+            .is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn validate_delegation_enforces_max_light_cycles_and_advises_escalation() {

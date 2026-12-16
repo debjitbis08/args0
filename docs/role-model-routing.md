@@ -271,6 +271,7 @@ auto_approve_tiers = ["light"]
 auto_approve_escalations = true
 auto_approve_reviews = true
 max_light_cycles = 2
+max_role_pair_cycles = 3
 max_depth = 3
 max_chain_runs = 8
 detect_cycles = true
@@ -782,6 +783,7 @@ pub struct DelegationConfig {
 ```
 
 - When `workflow.auto_orchestrate` is enabled and a `ModelTier::Light` slice exceeds `workflow.max_light_retries` (or `max_light_cycles`), the server automatically transitions to `ModelTier::Standard` (or `ModelTier::Heavy`) rather than only returning a rejection error. When manual delegation hits `max_light_cycles` outside an orchestrated slice, `validate_delegation` returns a structured error advising escalation.
+- Delegated results that nobody awaited are delivered back to the requesting role as an `[args0 delegation result]` follow-up message, so loops such as Coder -> Reviewer -> Coder run without a human relaying results. `max_role_pair_cycles` (default 3, 0 disables) bounds them: once two roles have delegated to each other that many times (either direction, any models) since the last human message in the thread, further agent-initiated delegations between them are rejected with an error telling the agent to summarize and ask the user. It is counted per conversation, not per chain, because each delivered result starts a new chain; a new human message resets it. Human-approved pending delegations are not re-checked.
 - `auto_approve_tiers`, `auto_approve_escalations`, and `auto_approve_reviews` never bypass cold-reviewer enforcement, `max_depth`, `max_chain_runs`, `max_chain_tokens`, or `detect_cycles`.
 
 ---
