@@ -83,9 +83,9 @@ check_detach_after_secs = 240
 long_tool_call_action = "warn"
 
 [optimizer.session.provider_cache_ttl_secs]
-agy = 240
-codex = 300
 claude-code = 300
+codex = 300
+agy = 240
 
 [artifacts]
 enabled = false
@@ -100,6 +100,7 @@ auto_approve_tiers = ["light"]
 auto_approve_escalations = false
 auto_approve_reviews = true
 max_light_cycles = 2
+max_role_pair_cycles = 3
 max_depth = 3
 max_chain_runs = 8
 detect_cycles = true
@@ -182,7 +183,6 @@ description = "Cross-family 2nd-tier executor for bounded slices"
 
 [[roles.models]]
 id = "go-deepseek-flash"
-provider = { custom = "opencode" }
 model = "opencode-go/deepseek-v4.1-flash"
 tier = "light"
 family = "deepseek"
@@ -190,11 +190,13 @@ priority = 2
 enabled = true
 description = "OpenCode Go DeepSeek V4.1 Flash light executor ($100/5h pool)"
 
+[roles.models.provider]
+custom = "opencode"
+
 [roles.models.acp_config]
 
 [[roles.models]]
 id = "go-qwen-flash"
-provider = { custom = "opencode" }
 model = "opencode-go/qwen3.8-flash"
 tier = "light"
 family = "qwen"
@@ -202,17 +204,22 @@ priority = 3
 enabled = true
 description = "OpenCode Go Qwen 3.8 Flash cross-family light backup ($30/5h pool)"
 
+[roles.models.provider]
+custom = "opencode"
+
 [roles.models.acp_config]
 
 [[roles.models]]
 id = "go-mimo-flash"
-provider = { custom = "opencode" }
 model = "opencode-go/mimo-v2.6-flash"
 tier = "light"
 family = "xiaomi"
 priority = 4
 enabled = true
 description = "OpenCode Go MiMo V2.6 Flash high-volume light backup ($60/5h pool)"
+
+[roles.models.provider]
+custom = "opencode"
 
 [roles.models.acp_config]
 
@@ -262,7 +269,6 @@ description = "OpenAI standard coder fallback"
 
 [[roles.models]]
 id = "go-kimi-pro"
-provider = { custom = "opencode" }
 model = "opencode-go/kimi-k3.1-pro"
 tier = "standard"
 family = "kimi"
@@ -270,11 +276,13 @@ priority = 3
 enabled = true
 description = "OpenCode Go Kimi K3.1 Pro 1M-context standard coder ($60/5h pool)"
 
+[roles.models.provider]
+custom = "opencode"
+
 [roles.models.acp_config]
 
 [[roles.models]]
 id = "go-glm"
-provider = { custom = "opencode" }
 model = "opencode-go/glm-5.3"
 tier = "standard"
 family = "glm"
@@ -282,17 +290,22 @@ priority = 4
 enabled = true
 description = "OpenCode Go GLM-5.3 workhorse standard coder buffer ($200/5h pool)"
 
+[roles.models.provider]
+custom = "opencode"
+
 [roles.models.acp_config]
 
 [[roles.models]]
 id = "go-qwen-max"
-provider = { custom = "opencode" }
 model = "opencode-go/qwen4-max"
 tier = "standard"
 family = "qwen"
 priority = 5
 enabled = true
 description = "OpenCode Go Qwen 4 Max third-family standard coder fallback ($15/5h pool)"
+
+[roles.models.provider]
+custom = "opencode"
 
 [roles.models.acp_config]
 
@@ -328,7 +341,7 @@ description = "Cross-family heavy coder fallback"
 
 [roles.routing]
 default_tier = "standard"
-quota_mode = "priority-then-headroom"
+quota_mode = "pacing-aware"
 soft_warn_percent = 85.0
 hard_block_percent = 98.0
 quota_stale_secs = 900
@@ -398,7 +411,7 @@ description = "Heavy planner for tricky architecture or subtle invariants"
 
 [roles.routing]
 default_tier = "standard"
-quota_mode = "priority-then-headroom"
+quota_mode = "pacing-aware"
 soft_warn_percent = 85.0
 hard_block_percent = 98.0
 quota_stale_secs = 900
@@ -469,13 +482,15 @@ description = "OpenAI routine review fallback"
 
 [[roles.models]]
 id = "nvidia-deepseek"
-provider = { custom = "opencode" }
 model = "nvidia/deepseek-ai/deepseek-v3.2"
 tier = "standard"
 family = "deepseek"
 priority = 3
 enabled = true
 description = "Free NVIDIA NIM (build.nvidia.com) cross-family routine reviewer via OpenCode ACP"
+
+[roles.models.provider]
+custom = "opencode"
 
 [roles.models.acp_config]
 
@@ -524,7 +539,7 @@ description = "Cross-family critical review fallback"
 
 [roles.routing]
 default_tier = "standard"
-quota_mode = "priority-then-headroom"
+quota_mode = "pacing-aware"
 soft_warn_percent = 85.0
 hard_block_percent = 98.0
 quota_stale_secs = 900
