@@ -1,6 +1,6 @@
 project_name = "args0"
 profile = "dev"
-default_role = "AltCoder"
+default_role = "Coder"
 verify_role = "Reviewer"
 git_policy = "review-gated"
 worktree_scope = "thread"
@@ -12,7 +12,6 @@ ignore_paths = [
     ".env.*",
     "*.log",
 ]
-checks = []
 runners = []
 
 [worktree]
@@ -20,7 +19,6 @@ symlink_paths = ["web/node_modules"]
 copy_paths = []
 
 [worktree.env]
-CARGO_TARGET_DIR = "${DATA_DIR}/cache/cargo-target"
 
 [acp]
 auto_approve_permissions = false
@@ -68,6 +66,20 @@ budget_warn_pct = 80
 
 [optimizer.pricing]
 
+[optimizer.session]
+cold_cache_action = "auto-rotate"
+cold_cache_prefill_threshold_tokens = 30000
+disable_session_load_past_ttl = true
+max_session_context_tokens = 100000
+coalesce_queued_messages = false
+distill_check_failures = true
+prepack_reviewer_diff = true
+
+[optimizer.session.provider_cache_ttl_secs]
+claude-code = 300
+agy = 240
+codex = 300
+
 [artifacts]
 enabled = false
 
@@ -77,20 +89,36 @@ keep_snapshots = 14
 
 [delegation]
 policy = "approval-gated"
+auto_approve_tiers = ["light"]
+auto_approve_escalations = false
+auto_approve_reviews = true
+max_light_cycles = 2
 max_depth = 3
 max_chain_runs = 8
 detect_cycles = true
+
+[workflow]
+auto_orchestrate = true
+max_light_retries = 1
+auto_rollback_on_light_escalation = true
+enforce_slice_file_fence = true
+require_checks_for_light = true
+max_light_bloat_ratio = 2.5
+critical_paths = []
+critical_diff_lines = 300
+critical_diff_files = 8
 
 [mcp]
 enabled = true
 transport = "stdio"
 
+[[checks]]
+name = "node-test"
+cmd = "pnpm run test"
+
 [[roles]]
 name = "Coder"
-provider = "claude-code"
-model = "opus"
-thinking_level = "medium"
-agent_mode = "auto"
+provider = "agy"
 role_class = "worker"
 default_mode = "continue"
 git_policy = "review-gated"
@@ -99,68 +127,129 @@ want_verdict = false
 can_record = false
 can_search_records = true
 can_delegate = true
-standing_discipline = "Implement clean, idiomatic changes in the shared thread worktree. Write or update tests, run build/test checks before finishing, never relax tests or assertions, and never commit or push directly to main."
+standing_discipline = "Implement clean, idiomatic changes in the shared thread worktree. Write or update tests, run build/test checks before finishing (use the `check_run` tool when [[checks]] are configured), never relax tests or assertions, never commit or push directly to main, and call `request_escalation` if the spec contradicts code or invariants are unclear."
 
 [roles.acp_config]
 
-[[roles]]
-name = "Planner"
-provider = "agy"
-model = "gemini-4-neon"
-thinking_level = "medium"
-agent_mode = "auto"
-role_class = "worker"
-default_mode = "continue"
-git_policy = "review-gated"
-kernel_access = false
-want_verdict = false
-can_record = true
-can_search_records = true
-can_delegate = true
-standing_discipline = "Inspect the codebase carefully, clarify ambiguous tradeoffs with ask_user, produce concrete implementation specs and architecture decisions (#IDs), and delegate focused implementation tasks to @Coder."
-
-[roles.acp_config]
-
-[[roles]]
-name = "Reviewer"
-provider = "codex"
-model = "gpt-6.3-astra"
-role_class = "reviewer"
-default_mode = "continue"
-git_policy = "scratch"
-kernel_access = false
-want_verdict = true
-verdict_schema = "code-review"
-can_record = true
-can_search_records = false
-can_delegate = true
-standing_discipline = "Act as a cold, independent senior code reviewer in the isolated scratch snapshot. Inspect referenced specs and diffs, run tests/checks when possible, check correctness, security, edge cases, and test coverage, and end with a structured code-review verdict."
-
-[roles.acp_config]
-
-[[roles]]
-name = "AltCoder"
-provider = "agy"
-model = "gemini-pro-orchestrator-neon"
-agent_mode = "auto"
-role_class = "worker"
-default_mode = "continue"
-git_policy = "review-gated"
-kernel_access = false
-want_verdict = false
-can_record = true
-can_search_records = true
-can_delegate = true
-standing_discipline = "Implement clean, idiomatic changes in the shared thread worktree. Write or update tests, run build/test checks before finishing, never relax tests or assertions, and never commit or push directly to main."
-
-[roles.acp_config]
-
-[[roles]]
-name = "LightCoder"
+[[roles.models]]
+id = "hydrogen"
 provider = "agy"
 model = "gemini-4-hydrogen"
 thinking_level = "medium"
 agent_mode = "auto"
+tier = "light"
+family = "gemini"
+quota_pool = "gemini_models"
+priority = 0
+enabled = true
+description = "Fast 2nd-tier executor for well-specified mechanical slices backed by checks"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "sonnet"
+provider = "claude-code"
+model = "sonnet"
+thinking_level = "medium"
+agent_mode = "auto"
+tier = "light"
+family = "claude"
+quota_pool = "plan"
+priority = 1
+enabled = true
+description = "Cross-family 2nd-tier executor for bounded slices"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "neon-orch"
+provider = "agy"
+model = "gemini-pro-orchestrator-neon"
+agent_mode = "auto"
+tier = "standard"
+family = "gemini"
+quota_pool = "gemini_models"
+priority = 0
+enabled = true
+description = "Default standard coder for open-ended or craft tasks"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "opus"
+provider = "claude-code"
+model = "opus"
+thinking_level = "medium"
+agent_mode = "auto"
+tier = "standard"
+family = "claude"
+quota_pool = "plan"
+priority = 1
+enabled = true
+description = "Cross-family standard coder and first-line escalation"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "sol"
+provider = "codex"
+model = "gpt-6.2-sol"
+thinking_level = "medium"
+agent_mode = "agent"
+tier = "standard"
+family = "openai"
+quota_pool = "codex"
+priority = 2
+enabled = true
+description = "OpenAI standard coder fallback"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "astra"
+provider = "codex"
+model = "gpt-6.3-astra"
+thinking_level = "medium"
+agent_mode = "agent"
+tier = "heavy"
+family = "openai"
+quota_pool = "codex"
+priority = 0
+enabled = true
+description = "Heavy coder for tricky invariants, debugging, and escalations"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "opus-high"
+provider = "claude-code"
+model = "opus"
+thinking_level = "high"
+agent_mode = "auto"
+tier = "heavy"
+family = "claude"
+quota_pool = "plan"
+priority = 1
+enabled = true
+description = "Cross-family heavy coder fallback"
+
+[roles.models.acp_config]
+
+[roles.routing]
+default_tier = "standard"
+quota_mode = "priority-then-headroom"
+soft_warn_percent = 85.0
+hard_block_percent = 98.0
+quota_stale_secs = 900
+allow_tier_fallback_on_exhaustion = true
+allow_tier_downgrade_under_pressure = false
+auto_failover_on_zero_progress_rate_limit = false
+slice_fresh_for_light = true
+cross_family_review = "prefer-different-family"
+
+[[roles]]
+name = "Planner"
+provider = "agy"
 role_class = "worker"
 default_mode = "continue"
 git_policy = "review-gated"
@@ -168,7 +257,176 @@ kernel_access = false
 want_verdict = false
 can_record = true
 can_search_records = true
-can_delegate = false
-standing_discipline = "Implement clean, idiomatic changes in the shared thread worktree. Write or update tests, run build/test checks before finishing, never relax tests or assertions, and never commit or push directly to main."
+can_delegate = true
+standing_discipline = 'Inspect the codebase carefully, clarify ambiguous tradeoffs with ask_user, produce concrete implementation specs and architecture decisions (#IDs), and delegate focused implementation tasks to @Coder using tier="light" for well-specified mechanical slices backed by tests/checks, tier="standard" for craft/API/refactoring tasks, and tier="heavy" for tricky or high-risk changes. Delegate routine reviews to @Reviewer (tier="standard") and large or high-risk reviews with tier="heavy".'
 
 [roles.acp_config]
+
+[[roles.models]]
+id = "neon"
+provider = "agy"
+model = "gemini-4-neon"
+thinking_level = "medium"
+agent_mode = "auto"
+tier = "standard"
+family = "gemini"
+quota_pool = "gemini_models"
+priority = 0
+enabled = true
+description = "Primary architecture and implementation planner"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "opus"
+provider = "claude-code"
+model = "opus"
+thinking_level = "medium"
+agent_mode = "auto"
+tier = "standard"
+family = "claude"
+quota_pool = "plan"
+priority = 1
+enabled = true
+description = "Cross-family standard planner fallback"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "astra"
+provider = "codex"
+model = "gpt-6.3-astra"
+tier = "heavy"
+family = "openai"
+quota_pool = "codex"
+priority = 0
+enabled = true
+description = "Heavy planner for tricky architecture or subtle invariants"
+
+[roles.models.acp_config]
+
+[roles.routing]
+default_tier = "standard"
+quota_mode = "priority-then-headroom"
+soft_warn_percent = 85.0
+hard_block_percent = 98.0
+quota_stale_secs = 900
+allow_tier_fallback_on_exhaustion = true
+allow_tier_downgrade_under_pressure = false
+auto_failover_on_zero_progress_rate_limit = false
+slice_fresh_for_light = true
+cross_family_review = "prefer-different-family"
+
+[[roles]]
+name = "Reviewer"
+provider = "claude-code"
+role_class = "reviewer"
+default_mode = "fresh"
+git_policy = "scratch"
+kernel_access = false
+want_verdict = true
+verdict_schema = "code-review"
+can_record = false
+can_search_records = true
+can_delegate = false
+standing_discipline = "Act as a cold, independent senior code reviewer in the isolated scratch snapshot. Inspect referenced specs and diffs, run tests and configured checks (`check_list` / `check_run`) when possible, check correctness, security, edge cases, and test coverage, and end with a structured code-review verdict."
+
+[roles.acp_config]
+
+[[roles.models]]
+id = "opus"
+provider = "claude-code"
+model = "opus"
+thinking_level = "medium"
+agent_mode = "auto"
+tier = "standard"
+family = "claude"
+quota_pool = "plan"
+priority = 0
+enabled = true
+description = "Routine cross-family code review"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "neon"
+provider = "agy"
+model = "gemini-4-neon"
+thinking_level = "medium"
+agent_mode = "auto"
+tier = "standard"
+family = "gemini"
+quota_pool = "gemini_models"
+priority = 1
+enabled = true
+description = "Routine cross-family review peer"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "sol"
+provider = "codex"
+model = "gpt-6.2-sol"
+tier = "standard"
+family = "openai"
+quota_pool = "codex"
+priority = 2
+enabled = true
+description = "OpenAI routine review fallback"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "astra"
+provider = "codex"
+model = "gpt-6.3-astra"
+tier = "heavy"
+family = "openai"
+quota_pool = "codex"
+priority = 0
+enabled = true
+description = "Critical/adversarial code review"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "carbon"
+provider = "agy"
+model = "gemini-4-carbon"
+thinking_level = "medium"
+agent_mode = "auto"
+tier = "heavy"
+family = "gemini"
+quota_pool = "gemini_models"
+priority = 1
+enabled = true
+description = "Cross-family critical review fallback"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "opus-high"
+provider = "claude-code"
+model = "opus"
+thinking_level = "high"
+agent_mode = "auto"
+tier = "heavy"
+family = "claude"
+quota_pool = "plan"
+priority = 2
+enabled = true
+description = "Cross-family critical review fallback"
+
+[roles.models.acp_config]
+
+[roles.routing]
+default_tier = "standard"
+quota_mode = "priority-then-headroom"
+soft_warn_percent = 85.0
+hard_block_percent = 98.0
+quota_stale_secs = 900
+allow_tier_fallback_on_exhaustion = true
+allow_tier_downgrade_under_pressure = false
+auto_failover_on_zero_progress_rate_limit = false
+slice_fresh_for_light = true
+cross_family_review = "prefer-different-family"
