@@ -12,6 +12,7 @@ mod services;
 mod state;
 mod thread_queue;
 mod web_assets;
+mod workflow;
 
 use anyhow::{bail, Context, Result};
 use args0_acp::client::{binary_exists, probe_provider_catalog, ProviderCatalog};

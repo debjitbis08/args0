@@ -999,6 +999,86 @@ impl WorktreeManager {
         Ok(String::from_utf8_lossy(&write_tree.stdout).trim().to_string())
     }
 
+    /// Safely restores a managed worktree back to a previously snapshotted `tree_sha`
+    /// while preserving gitignored caches and enforcing `SEC-6` worktree-dir containment.
+    pub async fn restore_tree(&self, worktree_path: &Path, tree_sha: &str) -> Result<()> {
+        let sha = tree_sha.trim();
+        if sha.len() < 7 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            anyhow::bail!("invalid git tree SHA `{tree_sha}`");
+        }
+        let abs_wt_dir = self.abs_worktrees_dir()?.canonicalize().with_context(|| {
+            format!(
+                "failed canonicalizing worktrees dir {}",
+                self.worktrees_dir.display()
+            )
+        })?;
+        let canon_wt = worktree_path.canonicalize().with_context(|| {
+            format!(
+                "failed canonicalizing worktree path {}",
+                worktree_path.display()
+            )
+        })?;
+        if !canon_wt.starts_with(&abs_wt_dir) || canon_wt == abs_wt_dir {
+            anyhow::bail!(
+                "refusing restore_tree outside managed worktrees directory: {}",
+                canon_wt.display()
+            );
+        }
+
+        let read_tree = Command::new("git")
+            .arg("-C")
+            .arg(&canon_wt)
+            .args(["read-tree", "--reset", "-u", sha])
+            .output()
+            .await
+            .context("failed running git read-tree --reset -u")?;
+        if !read_tree.status.success() {
+            anyhow::bail!(
+                "git read-tree --reset -u failed: {}",
+                String::from_utf8_lossy(&read_tree.stderr)
+            );
+        }
+
+        let clean = Command::new("git")
+            .arg("-C")
+            .arg(&canon_wt)
+            .args(["clean", "-fd"])
+            .output()
+            .await
+            .context("failed running git clean -fd")?;
+        if !clean.status.success() {
+            anyhow::bail!(
+                "git clean -fd failed: {}",
+                String::from_utf8_lossy(&clean.stderr)
+            );
+        }
+
+        let has_head = Command::new("git")
+            .arg("-C")
+            .arg(&canon_wt)
+            .args(["rev-parse", "--verify", "HEAD"])
+            .output()
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if has_head {
+            let reset = Command::new("git")
+                .arg("-C")
+                .arg(&canon_wt)
+                .args(["reset", "--mixed", "HEAD"])
+                .output()
+                .await
+                .context("failed running git reset --mixed HEAD")?;
+            if !reset.status.success() {
+                anyhow::bail!(
+                    "git reset --mixed HEAD failed: {}",
+                    String::from_utf8_lossy(&reset.stderr)
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn diff_numstat_trees(
         &self,
         worktree_path: &Path,
@@ -4307,6 +4387,64 @@ mod tests {
         mgr.remove_worktree("thread-main", false).await.unwrap();
         assert!(repo.join("web/node_modules/pkg/index.js").is_file());
         assert!(repo.join(".env.local").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn restore_tree_reverts_edits_and_preserves_gitignored_and_enforces_scope() {
+        let root = std::env::temp_dir().join(format!("args0-wt-restore-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let worktrees_dir = root.join("worktrees");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(repo.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let mgr = WorktreeManager::new(&repo, &worktrees_dir);
+        let wt = mgr
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+
+        // Pre-checkpoint uncommitted edit + gitignored file.
+        std::fs::write(wt.path.join("lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+        std::fs::create_dir_all(wt.path.join("target")).unwrap();
+        std::fs::write(wt.path.join("target/cache.bin"), "keep-me").unwrap();
+        let checkpoint = mgr.snapshot_tree(&wt.path).await.unwrap();
+
+        // Post-checkpoint bad edits + new untracked file.
+        std::fs::write(wt.path.join("lib.rs"), "BROKEN").unwrap();
+        std::fs::write(wt.path.join("stray.rs"), "bad file").unwrap();
+
+        mgr.restore_tree(&wt.path, &checkpoint).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("lib.rs")).unwrap(),
+            "pub fn v() -> i32 { 2 }\n"
+        );
+        assert!(!wt.path.join("stray.rs").exists());
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("target/cache.bin")).unwrap(),
+            "keep-me"
+        );
+
+        // SEC-6: refusing restore_tree on main repo root.
+        let err = mgr.restore_tree(&repo, &checkpoint).await.unwrap_err();
+        assert!(err.to_string().contains("outside managed worktrees"), "{err}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

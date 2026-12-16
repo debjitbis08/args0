@@ -308,6 +308,7 @@ pub fn validate_delegation(
             ancestor_roles: child_ancestors,
             requested_tier: proposal.tier,
             explicit_binding_id: proposal.binding_id.clone(),
+            ..Default::default()
         },
         proposal,
     })

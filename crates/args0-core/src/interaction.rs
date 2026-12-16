@@ -172,6 +172,10 @@ pub struct DelegationProvenance {
     pub requested_tier: Option<ModelTier>,
     #[serde(default)]
     pub explicit_binding_id: Option<String>,
+    #[serde(default)]
+    pub slice_id: Option<String>,
+    #[serde(default)]
+    pub is_new_slice: bool,
 }
 
 pub fn format_question_response_summary(

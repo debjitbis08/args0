@@ -802,8 +802,8 @@ pub fn run_role_dispatch_with_provenance(
         requested_tier: effective_provenance.requested_tier,
         effective_mode: effective_mode.clone(),
         allow_failover_on_explicit: false,
-        slice_id: None,
-        is_new_slice: false,
+        slice_id: effective_provenance.slice_id.clone(),
+        is_new_slice: effective_provenance.is_new_slice,
         warm_bindings,
         author_families,
         now_ms,
@@ -1676,7 +1676,7 @@ pub fn run_role_dispatch_with_provenance(
                             thinking_scale_reason.as_deref(),
                             Some("check-retry" | "warm-short-followup" | "mechanical-prompt")
                         ),
-                        last_slice_id: None,
+                        last_slice_id: effective_provenance.slice_id.clone(),
                     });
                 } else {
                     if let Some(ref tok) = mcp_token {
@@ -1787,6 +1787,28 @@ pub fn run_role_dispatch_with_provenance(
         }
     }
 
+    let mut worktree_rolled_back = false;
+    if active_binding.tier == args0_core::models::ModelTier::Light
+        && cfg.workflow.auto_rollback_on_light_escalation
+        && wt.is_git
+        && !wt.ephemeral
+        && finished_state
+            .as_ref()
+            .and_then(|s| s.escalation_request.as_ref())
+            .is_some_and(|e| e.revert_worktree)
+    {
+        if let Some(ref tree_sha) = effective_before_tree {
+            match state.worktrees.restore_tree(&wt.path, tree_sha).await {
+                Ok(()) => {
+                    worktree_rolled_back = true;
+                }
+                Err(err) => {
+                    tracing::warn!(worktree = %wt.slug, error = %err, "Failed rolling back worktree on light escalation");
+                }
+            }
+        }
+    }
+
     finalize_turn_output(
         &state,
         &cfg,
@@ -1817,6 +1839,7 @@ pub fn run_role_dispatch_with_provenance(
         effective_thinking_level.as_deref(),
         thinking_scale_reason.as_deref(),
         circuit_breaker_reason.as_deref(),
+        worktree_rolled_back,
     )
     })
 }
@@ -2205,6 +2228,7 @@ async fn run_remote_dispatch(
         None,
         None,
         None,
+        false,
     )
 }
 
@@ -2361,6 +2385,7 @@ fn finalize_turn_output(
     effective_thinking_level: Option<&str>,
     thinking_scale_reason: Option<&str>,
     circuit_breaker_reason: Option<&str>,
+    worktree_rolled_back: bool,
 ) -> Option<Message> {
     let (diff_blob, diff_meta) = extract_diff_blob(state, turn_diff.as_ref());
 
@@ -2503,6 +2528,9 @@ fn finalize_turn_output(
             Value::String(cb.to_string()),
         );
     }
+    if worktree_rolled_back {
+        meta.insert("worktree_rolled_back".into(), Value::Bool(true));
+    }
 
     let mut child_message_ids: Vec<i64> = Vec::new();
     if let Some(fs) = finished_state {
@@ -2531,6 +2559,14 @@ fn finalize_turn_output(
     }
 
     let is_clean_completion = error_str.is_none() && stop_reason != "cancelled";
+    if is_clean_completion && role.role_class != RoleClass::Reviewer {
+        let slices = args0_core::interaction::extract_slice_contracts(&final_text);
+        if !slices.is_empty() {
+            if let Ok(val) = serde_json::to_value(&slices) {
+                meta.insert("slice_contracts".into(), val);
+            }
+        }
+    }
     let verdict = if is_clean_completion {
         if role.want_verdict {
             let parsed = extract_verdict(&final_text);

@@ -1197,4 +1197,59 @@ mod tests {
         assert_eq!(res.selection_reason, SelectionReason::QuotaFailover);
         assert_eq!(res.quota_health.state, QuotaHealthState::Unknown);
     }
+
+    #[test]
+    fn slice_fresh_for_light_isolates_new_slices_and_reuses_in_slice_retries() {
+        let now_ms = 1_000_000_000i64;
+        let mut policy = RoleRoutingPolicy::default();
+        policy.default_tier = ModelTier::Light;
+        policy.slice_fresh_for_light = true;
+        let role = make_role(
+            RoleClass::Worker,
+            vec![
+                make_binding("hydrogen", ModelTier::Light, AcpProvider::Agy, "gemini-4-hydrogen", 0),
+                make_binding("sonnet", ModelTier::Light, AcpProvider::ClaudeCode, "sonnet", 1),
+            ],
+            policy,
+        );
+
+        let mut quotas = HashMap::new();
+        quotas.insert(
+            "agy".to_string(),
+            make_quota("agy", "default", 90.0, Some("PT5H"), None, None, Some("warning"), now_ms),
+        );
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota("claude-code", "default", 10.0, Some("PT5H"), None, None, None, now_ms),
+        );
+
+        let warm = WarmBindingInfo {
+            binding_id: "hydrogen".into(),
+            provider: "agy".into(),
+            last_used_at_ms: now_ms - 30_000,
+            last_turn_finished_at_ms: now_ms - 30_000,
+            last_input_tokens: 10_000,
+            turn_count: 1,
+            last_slice_id: Some("S1".into()),
+        };
+
+        // In-slice retry (`is_new_slice = false`, matching `slice_id = S1`) reuses warm `hydrogen` even though pressured.
+        let mut retry_req = base_req(now_ms);
+        retry_req.slice_id = Some("S1".into());
+        retry_req.is_new_slice = false;
+        retry_req.warm_bindings = vec![warm.clone()];
+        let retry_res = resolve_role_binding(&role, &retry_req, |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap();
+        assert_eq!(retry_res.binding.id, "hydrogen");
+        assert_eq!(retry_res.selection_reason, SelectionReason::WarmSessionAffinity);
+
+        // New slice (`is_new_slice = true` or different `slice_id`) breaks warm affinity on Light,
+        // allowing PriorityThenHeadroom to pick healthy `sonnet`.
+        let mut new_slice_req = base_req(now_ms);
+        new_slice_req.slice_id = Some("S2".into());
+        new_slice_req.is_new_slice = true;
+        new_slice_req.warm_bindings = vec![warm];
+        let new_res = resolve_role_binding(&role, &new_slice_req, |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap();
+        assert_eq!(new_res.binding.id, "sonnet");
+        assert_eq!(new_res.selection_reason, SelectionReason::QuotaHeadroom);
+    }
 }
