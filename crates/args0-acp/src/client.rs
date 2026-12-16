@@ -781,10 +781,72 @@ pub fn expand_acp_env(env_map: &HashMap<String, String>) -> HashMap<String, Stri
     expand_acp_env_with(env_map, |k| std::env::var(k).ok())
 }
 
+/// Whether `program` launches the Antigravity CLI (`agy`), by executable basename.
+fn is_agy_program(program: &str) -> bool {
+    Path::new(program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("agy"))
+}
+
+/// Resolves the git common dir (e.g. `<repo>/.git`) for `cwd` when it lies outside `cwd`,
+/// which is the case for linked worktrees whose `.git` is a `gitdir:` pointer file.
+async fn external_git_common_dir(cwd: &Path) -> Option<PathBuf> {
+    if !cwd.join(".git").is_file() {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let dir = PathBuf::from(raw);
+    let dir = dir.canonicalize().unwrap_or(dir);
+    let canon_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    (!dir.starts_with(&canon_cwd)).then_some(dir)
+}
+
+/// Extra CLI args granting an agent access to the repository's git metadata.
+///
+/// Antigravity's terminal sandbox confines commands to the session workspace (`cwd`). In a
+/// linked worktree, `.git` points into `<repo>/.git/worktrees/<slug>`, outside that sandbox,
+/// so every `git` command fails with "not a git repository". Adding the git common dir to the
+/// workspace via `--add-dir` makes git usable inside the sandbox.
+fn agent_workspace_extra_args(spec: &AcpCommandSpec, git_common_dir: Option<&Path>) -> Vec<String> {
+    let Some(dir) = git_common_dir else {
+        return Vec::new();
+    };
+    if !is_agy_program(&spec.program) {
+        return Vec::new();
+    }
+    let dir = dir.to_string_lossy().into_owned();
+    let already = spec.args.windows(2).any(|w| w[0] == "--add-dir" && w[1] == dir)
+        || spec.args.iter().any(|a| *a == format!("--add-dir={dir}"));
+    if already {
+        return Vec::new();
+    }
+    vec!["--add-dir".into(), dir]
+}
+
 impl AcpSession {
     pub async fn spawn(spec: &AcpCommandSpec, cwd: &Path) -> Result<Self> {
+        let extra_args = if is_agy_program(&spec.program) {
+            agent_workspace_extra_args(spec, external_git_common_dir(cwd).await.as_deref())
+        } else {
+            Vec::new()
+        };
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
+            .args(&extra_args)
             .current_dir(cwd)
             .envs(expand_acp_env(&spec.env))
             .stdin(std::process::Stdio::piped())
@@ -3021,6 +3083,72 @@ mod tests {
     use args0_core::models::{GitPolicy, RoleClass, SessionMode};
     use std::sync::atomic::{AtomicBool, Ordering};
     use uuid::Uuid;
+
+    fn spec(program: &str, args: &[&str]) -> AcpCommandSpec {
+        AcpCommandSpec {
+            program: program.into(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            env: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn agy_gets_add_dir_for_external_git_common_dir() {
+        let dir = Path::new("/repo/.git");
+        assert_eq!(
+            agent_workspace_extra_args(&spec("agy", &["acp"]), Some(dir)),
+            vec!["--add-dir".to_string(), "/repo/.git".to_string()]
+        );
+        assert_eq!(
+            agent_workspace_extra_args(&spec("/home/u/.local/bin/agy", &["acp"]), Some(dir)),
+            vec!["--add-dir".to_string(), "/repo/.git".to_string()]
+        );
+        // No external git dir (plain repo or non-git cwd): nothing to add.
+        assert!(agent_workspace_extra_args(&spec("agy", &["acp"]), None).is_empty());
+        // Other agents are untouched.
+        assert!(agent_workspace_extra_args(&spec("codex-acp", &[]), Some(dir)).is_empty());
+        assert!(agent_workspace_extra_args(&spec("claude-agent-acp", &[]), Some(dir)).is_empty());
+        // Respect an explicit user-configured --add-dir for the same path.
+        assert!(agent_workspace_extra_args(
+            &spec("agy", &["acp", "--add-dir", "/repo/.git"]),
+            Some(dir)
+        )
+        .is_empty());
+        assert!(agent_workspace_extra_args(&spec("agy", &["acp", "--add-dir=/repo/.git"]), Some(dir))
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn external_git_common_dir_resolves_linked_worktree_only() {
+        let root = std::env::temp_dir().join(format!("args0-gitdir-test-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let wt = root.join("wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(st.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&st.stderr));
+        };
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&repo, &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()]);
+
+        let common = external_git_common_dir(&wt).await.expect("linked worktree common dir");
+        assert_eq!(common, repo.join(".git").canonicalize().unwrap());
+        // Main checkout's git dir is already inside its workspace.
+        assert!(external_git_common_dir(&repo).await.is_none());
+        // Non-git directory.
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(external_git_common_dir(&plain).await.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn write_mock_acp_script(dir: &Path) -> PathBuf {
         let script_path = dir.join("mock_acp.py");
