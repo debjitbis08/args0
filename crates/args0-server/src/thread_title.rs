@@ -45,16 +45,11 @@ fn spawn_ai_title(state: AppState, conversation_id: String, prompt: String) {
         return;
     };
     tokio::spawn(async move {
-        let result = tokio::time::timeout(TITLE_TIMEOUT, generate_title(&state, &binding, &prompt)).await;
-        let title = match result {
-            Ok(Ok(Some(t))) => t,
-            Ok(Ok(None)) => return,
-            Ok(Err(err)) => {
+        let title = match generate_title(&state, &binding, &prompt).await {
+            Ok(Some(t)) => t,
+            Ok(None) => return,
+            Err(err) => {
                 tracing::warn!(error = %err, binding = %binding.id, "AI thread title failed");
-                return;
-            }
-            Err(_) => {
-                tracing::warn!(binding = %binding.id, "AI thread title timed out");
                 return;
             }
         };
@@ -107,7 +102,9 @@ async fn generate_title(
     // Run in an empty scratch dir so the agent has no project files to wander into.
     let dir = std::env::temp_dir().join(format!("args0-title-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir)?;
-    let result = async {
+    // The timeout drops the session, whose child is `kill_on_drop`; the scratch dir is
+    // removed below either way.
+    let result = tokio::time::timeout(TITLE_TIMEOUT, async {
         let mut session = AcpSession::spawn(&spec, &dir).await?;
         let outcome = async {
             session.initialize().await?;
@@ -125,10 +122,11 @@ async fn generate_title(
         .await;
         let _ = session.shutdown().await;
         outcome
-    }
+    })
     .await;
     let _ = std::fs::remove_dir_all(&dir);
-    Ok(clean_title(&result?.full_text))
+    let outcome = result.map_err(|_| anyhow::anyhow!("timed out after {TITLE_TIMEOUT:?}"))??;
+    Ok(clean_title(&outcome.full_text))
 }
 
 fn title_request(prompt: &str) -> String {
