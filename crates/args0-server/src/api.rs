@@ -985,6 +985,10 @@ pub fn project_router(state: AppState) -> Router {
         .route("/api/backups/{filename}", delete(delete_backup_api))
         .route("/api/optimizer/metrics", get(optimizer_metrics_api))
         .route(
+            "/api/conversations/{id}/session-warmth",
+            get(conversation_session_warmth_api),
+        )
+        .route(
             "/api/optimizer/config",
             get(get_optimizer_config_api).put(update_optimizer_config_api),
         )
@@ -4911,6 +4915,21 @@ async fn optimizer_metrics_api(
         Ok(dash) => Json::<TokenMetricsDashboard>(dash).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
+}
+
+async fn conversation_session_warmth_api(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let sessions = state
+        .sessions
+        .session_warmth_for_conversation(&id, &cfg, now_ms);
+    Json(serde_json::json!({
+        "conversation_id": id,
+        "sessions": sessions,
+    }))
 }
 
 async fn get_optimizer_config_api(State(state): State<AppState>) -> impl IntoResponse {

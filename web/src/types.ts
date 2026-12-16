@@ -976,6 +976,25 @@ export interface StageTokenStats {
   external: boolean;
 }
 
+export interface SessionHygieneSummary {
+  cold_cache_rotations: number;
+  context_ceiling_rotations: number;
+  estimated_uncached_prefill_avoided: number;
+  circuit_breaker_hits: number;
+  thinking_step_downs: number;
+}
+
+export interface SessionWarmthInfo {
+  role: string;
+  provider: string;
+  cache_status: "warm" | "cold" | "unknown";
+  cache_expires_at_ms?: number | null;
+  last_input_tokens: number;
+  turn_count: number;
+  will_auto_rotate: boolean;
+  current_thinking_level?: string | null;
+}
+
 export interface TokenMetricsDashboard {
   days: number;
   conversation_id?: string | null;
@@ -984,6 +1003,7 @@ export interface TokenMetricsDashboard {
   by_day: DailyTokenStats[];
   by_stage: StageTokenStats[];
   recent_runs: TokenLedgerEntry[];
+  hygiene?: SessionHygieneSummary;
 }
 
 // M4: Multi-Machine RunnerNode

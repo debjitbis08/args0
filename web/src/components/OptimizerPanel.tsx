@@ -484,6 +484,25 @@ export default function OptimizerPanel(props: {
                       Est. saved: ${t().saved_cost_equivalent_usd.toFixed(4)}
                     </span>
                   </div>
+
+                  <Show when={dash().hygiene}>
+                    {(h) => (
+                      <div class="card kpi-card">
+                        <span class="kpi-label">Session Hygiene</span>
+                        <strong class="kpi-value ok-text">
+                          {h().estimated_uncached_prefill_avoided.toLocaleString()}
+                        </strong>
+                        <span class="muted kpi-sub">
+                          prefill avoided ·{" "}
+                          {h().cold_cache_rotations + h().context_ceiling_rotations}{" "}
+                          rotations · {h().thinking_step_downs} thinking step-downs
+                          {h().circuit_breaker_hits > 0
+                            ? ` · ${h().circuit_breaker_hits} breakers`
+                            : ""}
+                        </span>
+                      </div>
+                    )}
+                  </Show>
                 </div>
 
                 <Show when={t().daily_token_budget}>

@@ -84,6 +84,7 @@ import {
   type Role,
   type RunnerNodeView,
   type SessionMode,
+  type SessionWarmthInfo,
   type ToolCallState,
   type WorkspaceProfile,
   type WorktreeHydrationConfig,
@@ -91,6 +92,7 @@ import {
   type WorktreeStatusResponse,
   type WorktreeScope,
 } from "./types";
+import { formatWarmthPill } from "./utils/sessionWarmth";
 
 type WorkspaceTab =
   | "stream"
@@ -255,6 +257,9 @@ export default function App() {
   );
   const [nodeOverride, setNodeOverride] = createSignal<"auto" | string>("auto");
   const [runners, setRunners] = createSignal<RunnerNodeView[]>([]);
+  const [sessionWarmth, setSessionWarmth] = createSignal<SessionWarmthInfo[]>(
+    []
+  );
   const [optimizerTick, setOptimizerTick] = createSignal(0);
   const [kernelNodeTarget, setKernelNodeTarget] = createSignal<string | null>(
     null
@@ -444,14 +449,17 @@ export default function App() {
 
   const refreshReviewData = async (autoSelectFirst = false) => {
     const cid = activeConversationId();
-    const [diffsRes, wtRes] = await Promise.all([
+    const [diffsRes, wtRes, warmthRes] = await Promise.all([
       fetch(`/api/diffs?conversation_id=${encodeURIComponent(cid)}`),
       fetch("/api/worktrees"),
+      fetch(`/api/conversations/${encodeURIComponent(cid)}/session-warmth`),
     ]);
     const items: DiffSummaryItem[] | null = diffsRes.ok
       ? await diffsRes.json()
       : null;
     const wts: WorktreeInfo[] | null = wtRes.ok ? await wtRes.json() : null;
+    const warmthPayload: { sessions?: SessionWarmthInfo[] } | null =
+      warmthRes.ok ? await warmthRes.json() : null;
     // The thread changed while we were fetching: this list belongs to another thread.
     if (activeConversationId() !== cid) return;
     batch(() => {
@@ -462,6 +470,7 @@ export default function App() {
         if (kept !== selectedDiffId()) setSelectedDiffId(kept);
       }
       if (wts) setWorktrees(wts);
+      if (warmthPayload?.sessions) setSessionWarmth(warmthPayload.sessions);
       setLiveRefreshTick((n) => n + 1);
     });
     if (
@@ -3483,6 +3492,29 @@ export default function App() {
                   </For>
                 </div>
                 <div class="composer-selects">
+                  {(() => {
+                    const m = draft().trimStart().match(/^@([A-Za-z0-9_-]+)/);
+                    const targetRole = (m ? m[1] : defaultRole()).toLowerCase();
+                    const info = sessionWarmth().find(
+                      (s) => s.role.toLowerCase() === targetRole
+                    );
+                    if (!info) return null;
+                    const pill = formatWarmthPill(info, Date.now());
+                    return (
+                      <button
+                        type="button"
+                        class={`warmth-pill ${pill.tone}`}
+                        title={pill.title}
+                        onClick={() => {
+                          if (info.cache_status === "cold") {
+                            setModeOverride("fresh");
+                          }
+                        }}
+                      >
+                        {pill.label}
+                      </button>
+                    );
+                  })()}
                   <label class="mode-select-wrap">
                     <span class="muted">mode</span>
                     <select

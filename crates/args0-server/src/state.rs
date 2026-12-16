@@ -181,6 +181,18 @@ pub struct LiveSessionEntry {
     pub last_turn_stepped_down: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionWarmthInfo {
+    pub role: String,
+    pub provider: String,
+    pub cache_status: String,
+    pub cache_expires_at_ms: Option<i64>,
+    pub last_input_tokens: u64,
+    pub turn_count: u32,
+    pub will_auto_rotate: bool,
+    pub current_thinking_level: Option<String>,
+}
+
 #[derive(Default)]
 pub struct SessionPool {
     slots: Mutex<HashMap<(String, String), Arc<AsyncMutex<Option<LiveSessionEntry>>>>>,
@@ -296,6 +308,73 @@ impl SessionPool {
                 let _ = live.session.shutdown().await;
             }
         }
+    }
+
+    pub fn session_warmth_for_conversation(
+        &self,
+        conversation_id: &str,
+        cfg: &ProjectConfig,
+        now_ms: i64,
+    ) -> Vec<SessionWarmthInfo> {
+        let matching: Vec<(String, Arc<AsyncMutex<Option<LiveSessionEntry>>>)> = {
+            let map = self.slots.lock().unwrap();
+            map.iter()
+                .filter(|((cid, _), _)| cid == conversation_id)
+                .map(|((_, role_lower), slot)| (role_lower.clone(), Arc::clone(slot)))
+                .collect()
+        };
+        let sess_cfg = &cfg.optimizer.session;
+        let mut out = Vec::new();
+        for (role_lower, slot) in matching {
+            let role_obj = cfg
+                .roles
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(&role_lower));
+            let role_name = role_obj
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| role_lower.clone());
+            let provider = role_obj
+                .map(|r| r.provider.as_str().to_string())
+                .unwrap_or_default();
+            if let Ok(mut guard) = slot.try_lock() {
+                let Some(live) = guard.as_mut() else {
+                    continue;
+                };
+                if !live.session.is_alive() {
+                    continue;
+                }
+                let ttl_ms = sess_cfg.cache_ttl_ms(&provider);
+                let (cache_status, cache_expires_at_ms, is_cold) =
+                    if live.last_turn_finished_at_ms > 0 {
+                        let exp = live.last_turn_finished_at_ms.saturating_add(ttl_ms);
+                        if now_ms <= exp {
+                            ("warm".to_string(), Some(exp), false)
+                        } else {
+                            ("cold".to_string(), Some(exp), true)
+                        }
+                    } else {
+                        ("unknown".to_string(), None, false)
+                    };
+                let will_auto_rotate = (sess_cfg.max_session_context_tokens > 0
+                    && live.last_input_tokens >= sess_cfg.max_session_context_tokens)
+                    || (is_cold
+                        && sess_cfg.cold_cache_action
+                            == args0_core::config::ColdCacheAction::AutoRotate
+                        && live.last_input_tokens >= sess_cfg.cold_cache_prefill_threshold_tokens);
+                out.push(SessionWarmthInfo {
+                    role: role_name,
+                    provider,
+                    cache_status,
+                    cache_expires_at_ms,
+                    last_input_tokens: live.last_input_tokens,
+                    turn_count: live.turn_count,
+                    will_auto_rotate,
+                    current_thinking_level: live.current_thinking_level.clone(),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.role.cmp(&b.role));
+        out
     }
 }
 

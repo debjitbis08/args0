@@ -155,6 +155,15 @@ pub struct StageTokenStats {
     pub external: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionHygieneSummary {
+    pub cold_cache_rotations: u64,
+    pub context_ceiling_rotations: u64,
+    pub estimated_uncached_prefill_avoided: u64,
+    pub circuit_breaker_hits: u64,
+    pub thinking_step_downs: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenMetricsDashboard {
     pub days: u32,
@@ -164,6 +173,8 @@ pub struct TokenMetricsDashboard {
     pub by_day: Vec<DailyTokenStats>,
     pub by_stage: Vec<StageTokenStats>,
     pub recent_runs: Vec<TokenLedgerEntry>,
+    #[serde(default)]
+    pub hygiene: SessionHygieneSummary,
 }
 
 /// External SQLite store (WAL + FTS5) — strictly outside the target Git repository.
@@ -1885,6 +1896,53 @@ impl Store {
 
         let recent_runs = entries.into_iter().take(50).collect();
 
+        let mut hygiene = SessionHygieneSummary::default();
+        let mut msg_sql = String::from(
+            "SELECT meta_json FROM messages WHERE kind = 'result' AND meta_json IS NOT NULL",
+        );
+        let mut msg_params: Vec<SqlValue> = Vec::new();
+        if days > 0 {
+            let cutoff = Utc::now().timestamp() - (days as i64) * 86_400;
+            msg_params.push(SqlValue::Integer(cutoff));
+            msg_sql.push_str(&format!(" AND created_at >= ?{}", msg_params.len()));
+        }
+        if let Some(ref cid) = clean_conv {
+            msg_params.push(SqlValue::Text(cid.clone()));
+            msg_sql.push_str(&format!(" AND conversation_id = ?{}", msg_params.len()));
+        }
+        let mut msg_stmt = conn.prepare(&msg_sql)?;
+        let meta_rows = msg_stmt.query_map(params_from_iter(msg_params), |r| r.get::<_, String>(0))?;
+        for raw in meta_rows.flatten() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                match val.get("session_rotation_reason").and_then(|v| v.as_str()) {
+                    Some("cold-cache-ttl") => hygiene.cold_cache_rotations += 1,
+                    Some("context-ceiling") => hygiene.context_ceiling_rotations += 1,
+                    _ => {}
+                }
+                if let Some(avoided) = val
+                    .get("estimated_uncached_prefill_avoided")
+                    .and_then(|v| v.as_u64())
+                {
+                    hygiene.estimated_uncached_prefill_avoided = hygiene
+                        .estimated_uncached_prefill_avoided
+                        .saturating_add(avoided);
+                }
+                if val
+                    .get("circuit_breaker_reason")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    hygiene.circuit_breaker_hits += 1;
+                }
+                if matches!(
+                    val.get("thinking_scale_reason").and_then(|v| v.as_str()),
+                    Some("check-retry" | "warm-short-followup" | "mechanical-prompt")
+                ) {
+                    hygiene.thinking_step_downs += 1;
+                }
+            }
+        }
+
         Ok(TokenMetricsDashboard {
             days,
             conversation_id: clean_conv,
@@ -1893,6 +1951,7 @@ impl Store {
             by_day,
             by_stage,
             recent_runs,
+            hygiene,
         })
     }
 
@@ -3175,6 +3234,62 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn query_token_metrics_aggregates_session_hygiene_from_result_meta() {
+        let dir = std::env::temp_dir().join(format!(
+            "args0-hygiene-db-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("state.db")).unwrap();
+
+        let mut meta1 = HashMap::new();
+        meta1.insert("session_rotation_reason".into(), serde_json::json!("cold-cache-ttl"));
+        meta1.insert("estimated_uncached_prefill_avoided".into(), serde_json::json!(65_000));
+        meta1.insert("thinking_scale_reason".into(), serde_json::json!("check-retry"));
+        store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Coder"),
+                "fixed",
+                &[],
+                None,
+                None,
+                None,
+                &meta1,
+            )
+            .unwrap();
+
+        let mut meta2 = HashMap::new();
+        meta2.insert("session_rotation_reason".into(), serde_json::json!("context-ceiling"));
+        meta2.insert("estimated_uncached_prefill_avoided".into(), serde_json::json!(110_000));
+        meta2.insert("circuit_breaker_reason".into(), serde_json::json!("token ceiling"));
+        store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Coder"),
+                "stopped",
+                &[],
+                None,
+                None,
+                None,
+                &meta2,
+            )
+            .unwrap();
+
+        let dash = store.query_token_metrics(14, Some("main"), None, 80).unwrap();
+        assert_eq!(dash.hygiene.cold_cache_rotations, 1);
+        assert_eq!(dash.hygiene.context_ceiling_rotations, 1);
+        assert_eq!(dash.hygiene.estimated_uncached_prefill_avoided, 175_000);
+        assert_eq!(dash.hygiene.circuit_breaker_hits, 1);
+        assert_eq!(dash.hygiene.thinking_step_downs, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -3210,6 +3325,62 @@ mod check_run_migration_tests {
         let old = store.get_check_run("old").unwrap().unwrap();
         assert_eq!(old.status, CheckStatus::Passed);
         assert!(old.spec_fingerprint.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_token_metrics_aggregates_session_hygiene_from_result_meta() {
+        let dir = std::env::temp_dir().join(format!(
+            "args0-hygiene-db-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("state.db")).unwrap();
+
+        let mut meta1 = HashMap::new();
+        meta1.insert("session_rotation_reason".into(), serde_json::json!("cold-cache-ttl"));
+        meta1.insert("estimated_uncached_prefill_avoided".into(), serde_json::json!(65_000));
+        meta1.insert("thinking_scale_reason".into(), serde_json::json!("check-retry"));
+        store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Coder"),
+                "fixed",
+                &[],
+                None,
+                None,
+                None,
+                &meta1,
+            )
+            .unwrap();
+
+        let mut meta2 = HashMap::new();
+        meta2.insert("session_rotation_reason".into(), serde_json::json!("context-ceiling"));
+        meta2.insert("estimated_uncached_prefill_avoided".into(), serde_json::json!(110_000));
+        meta2.insert("circuit_breaker_reason".into(), serde_json::json!("token ceiling"));
+        store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Coder"),
+                "stopped",
+                &[],
+                None,
+                None,
+                None,
+                &meta2,
+            )
+            .unwrap();
+
+        let dash = store.query_token_metrics(14, Some("main"), None, 80).unwrap();
+        assert_eq!(dash.hygiene.cold_cache_rotations, 1);
+        assert_eq!(dash.hygiene.context_ceiling_rotations, 1);
+        assert_eq!(dash.hygiene.estimated_uncached_prefill_avoided, 175_000);
+        assert_eq!(dash.hygiene.circuit_breaker_hits, 1);
+        assert_eq!(dash.hygiene.thinking_step_downs, 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
