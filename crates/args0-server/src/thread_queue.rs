@@ -22,7 +22,7 @@
 //!
 //! Every mutation bumps a global revision so clients can drop out-of-order updates.
 
-use args0_core::models::SessionMode;
+use args0_core::models::{ModelTier, SessionMode};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -37,6 +37,10 @@ pub struct QueuedMessage {
     pub explicit_roles: Option<Vec<String>>,
     pub mode: Option<SessionMode>,
     pub runner_node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier: Option<ModelTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<String>,
     pub queued_at: i64,
     /// May be delivered into a running turn of its target role at that turn's next args0
     /// tool call, instead of waiting to run as its own turn.
@@ -148,6 +152,8 @@ impl ThreadQueue {
                         Self::single_target_role_key(cand).as_deref() == Some(first_role.as_str())
                             && cand.mode == next.mode
                             && cand.runner_node == next.runner_node
+                            && cand.tier == next.tier
+                            && cand.binding_id == next.binding_id
                     });
                     if !matches {
                         break;
@@ -477,6 +483,8 @@ mod tests {
             explicit_roles: None,
             mode: None,
             runner_node: None,
+            tier: None,
+            binding_id: None,
             queued_at: 0,
             deliver_mid_turn: true,
             seq: 0,

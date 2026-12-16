@@ -690,6 +690,7 @@ where
                     **guard = Some(LiveSessionEntry {
                         session,
                         binding_id: binding_id.clone(),
+                        provider: req.role.provider.as_str().to_string(),
                         config_signature: req_config_sig.clone(),
                         worktree_path: wt.path.clone(),
                         sent_ref_hashes: HashMap::new(),
@@ -704,6 +705,7 @@ where
                         turn_count: prev_turn_count.saturating_add(1),
                         current_thinking_level,
                         last_turn_stepped_down: false,
+                        last_slice_id: None,
                     });
                 } else {
                     if let Some(ref tok) = mcp_token {

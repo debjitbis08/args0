@@ -1396,6 +1396,100 @@ impl Store {
         Ok(())
     }
 
+    /// Returns distinct lowercase model families (most-recent-first) that authored diff-bearing
+    /// worker results in `conversation_id` since the latest passing reviewer verdict.
+    pub fn recent_thread_author_families(
+        &self,
+        conversation_id: &str,
+        reviewer_roles: &[String],
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let scan_limit = (limit.max(10) * 5) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT role, verdict_json, diff_blob, meta_json
+             FROM messages
+             WHERE conversation_id = ?1 AND kind = 'result'
+             ORDER BY id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![conversation_id, scan_limit], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+
+        let mut families: Vec<String> = Vec::new();
+        for row in rows {
+            let (role_opt, verdict_json, diff_blob, meta_json) = row?;
+            if let Some(ref vj) = verdict_json {
+                if let Ok(verdict) = serde_json::from_str::<Verdict>(vj) {
+                    if verdict.verdict.is_passing() {
+                        break;
+                    }
+                }
+            }
+            if let Some(ref role_name) = role_opt {
+                if reviewer_roles
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(role_name))
+                {
+                    continue;
+                }
+            }
+            if !diff_blob
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                continue;
+            }
+            let meta_val: Option<Value> = meta_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            let explicit_family = meta_val
+                .as_ref()
+                .and_then(|v| v.get("family"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
+            let family = explicit_family.or_else(|| {
+                let provider_str = meta_val
+                    .as_ref()
+                    .and_then(|v| v.get("provider"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let provider = match provider_str.to_ascii_lowercase().as_str() {
+                    "agy" => args0_core::models::AcpProvider::Agy,
+                    "claude-code" => args0_core::models::AcpProvider::ClaudeCode,
+                    "codex" => args0_core::models::AcpProvider::Codex,
+                    other => args0_core::models::AcpProvider::Custom(other.to_string()),
+                };
+                let model = meta_val
+                    .as_ref()
+                    .and_then(|v| v.get("model"))
+                    .and_then(|v| v.as_str());
+                Some(args0_core::models::infer_model_family(&provider, model))
+            });
+            if let Some(fam) = family {
+                if !families.iter().any(|existing| existing == &fam) {
+                    families.push(fam);
+                    if families.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(families)
+    }
+
     pub fn delete_agent_sessions_for_worktree_path(&self, worktree_path: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -3621,6 +3715,138 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn recent_thread_author_families_tracks_diffs_and_stops_at_passing_verdict() {
+        use args0_core::models::{Verdict, VerdictKind};
+
+        let dir = std::env::temp_dir().join(format!(
+            "args0-store-author-fam-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("state.db")).unwrap();
+
+        // Older worker diff (openai) before a passing reviewer verdict -> should be ignored.
+        let mut old_meta = HashMap::new();
+        old_meta.insert("provider".into(), serde_json::json!("codex"));
+        store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Coder"),
+                "old",
+                &[],
+                None,
+                Some("blob-old"),
+                None,
+                &old_meta,
+            )
+            .unwrap();
+
+        let passing = Verdict {
+            verdict: VerdictKind::Approve,
+            schema: None,
+            null_test: String::new(),
+            null_result: String::new(),
+            evidence: String::new(),
+            reasoning: String::new(),
+            summary: "ok".into(),
+            checks_run: Vec::new(),
+            findings: Vec::new(),
+            risks: String::new(),
+        };
+        store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Reviewer"),
+                "approved",
+                &[],
+                Some(&passing),
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        // Worker diff with inferred claude family via agy model.
+        let mut m1 = HashMap::new();
+        m1.insert("provider".into(), serde_json::json!("agy"));
+        m1.insert("model".into(), serde_json::json!("claude-sonnet-4-5"));
+        store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Coder"),
+                "impl 1",
+                &[],
+                None,
+                Some("blob-1"),
+                None,
+                &m1,
+            )
+            .unwrap();
+
+        // Worker result WITHOUT diff_blob -> skipped.
+        let mut m_nodiff = HashMap::new();
+        m_nodiff.insert("family".into(), serde_json::json!("openai"));
+        store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Coder"),
+                "thought only",
+                &[],
+                None,
+                None,
+                None,
+                &m_nodiff,
+            )
+            .unwrap();
+
+        // Reviewer result WITH diff_blob -> skipped.
+        let mut m_rev = HashMap::new();
+        m_rev.insert("family".into(), serde_json::json!("openai"));
+        store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Reviewer"),
+                "review note",
+                &[],
+                None,
+                Some("blob-rev"),
+                None,
+                &m_rev,
+            )
+            .unwrap();
+
+        // Most recent worker diff with explicit family.
+        let mut m2 = HashMap::new();
+        m2.insert("family".into(), serde_json::json!("Gemini"));
+        store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Coder"),
+                "impl 2",
+                &[],
+                None,
+                Some("blob-2"),
+                None,
+                &m2,
+            )
+            .unwrap();
+
+        let fams = store
+            .recent_thread_author_families("main", &["Reviewer".into()], 10)
+            .unwrap();
+        assert_eq!(fams, vec!["gemini".to_string(), "claude".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -3711,6 +3937,138 @@ mod check_run_migration_tests {
         assert_eq!(dash.hygiene.estimated_uncached_prefill_avoided, 175_000);
         assert_eq!(dash.hygiene.circuit_breaker_hits, 1);
         assert_eq!(dash.hygiene.thinking_step_downs, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_thread_author_families_tracks_diffs_and_stops_at_passing_verdict() {
+        use args0_core::models::{Verdict, VerdictKind};
+
+        let dir = std::env::temp_dir().join(format!(
+            "args0-store-author-fam-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("state.db")).unwrap();
+
+        // Older worker diff (openai) before a passing reviewer verdict -> should be ignored.
+        let mut old_meta = HashMap::new();
+        old_meta.insert("provider".into(), serde_json::json!("codex"));
+        store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Coder"),
+                "old",
+                &[],
+                None,
+                Some("blob-old"),
+                None,
+                &old_meta,
+            )
+            .unwrap();
+
+        let passing = Verdict {
+            verdict: VerdictKind::Approve,
+            schema: None,
+            null_test: String::new(),
+            null_result: String::new(),
+            evidence: String::new(),
+            reasoning: String::new(),
+            summary: "ok".into(),
+            checks_run: Vec::new(),
+            findings: Vec::new(),
+            risks: String::new(),
+        };
+        store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Reviewer"),
+                "approved",
+                &[],
+                Some(&passing),
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        // Worker diff with inferred claude family via agy model.
+        let mut m1 = HashMap::new();
+        m1.insert("provider".into(), serde_json::json!("agy"));
+        m1.insert("model".into(), serde_json::json!("claude-sonnet-4-5"));
+        store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Coder"),
+                "impl 1",
+                &[],
+                None,
+                Some("blob-1"),
+                None,
+                &m1,
+            )
+            .unwrap();
+
+        // Worker result WITHOUT diff_blob -> skipped.
+        let mut m_nodiff = HashMap::new();
+        m_nodiff.insert("family".into(), serde_json::json!("openai"));
+        store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Coder"),
+                "thought only",
+                &[],
+                None,
+                None,
+                None,
+                &m_nodiff,
+            )
+            .unwrap();
+
+        // Reviewer result WITH diff_blob -> skipped.
+        let mut m_rev = HashMap::new();
+        m_rev.insert("family".into(), serde_json::json!("openai"));
+        store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Reviewer"),
+                "review note",
+                &[],
+                None,
+                Some("blob-rev"),
+                None,
+                &m_rev,
+            )
+            .unwrap();
+
+        // Most recent worker diff with explicit family.
+        let mut m2 = HashMap::new();
+        m2.insert("family".into(), serde_json::json!("Gemini"));
+        store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Coder"),
+                "impl 2",
+                &[],
+                None,
+                Some("blob-2"),
+                None,
+                &m2,
+            )
+            .unwrap();
+
+        let fams = store
+            .recent_thread_author_families("main", &["Reviewer".into()], 10)
+            .unwrap();
+        assert_eq!(fams, vec!["gemini".to_string(), "claude".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

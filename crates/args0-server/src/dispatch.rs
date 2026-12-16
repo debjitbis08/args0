@@ -194,6 +194,8 @@ fn dispatch_queued(
         msg.explicit_roles,
         msg.mode,
         msg.runner_node,
+        msg.tier,
+        msg.binding_id,
         Some(reserved),
     );
 }
@@ -210,6 +212,31 @@ pub fn submit_user_dispatch(
     runner_override: Option<String>,
     deliver_mid_turn: bool,
 ) {
+    submit_user_dispatch_with_route(
+        state,
+        conversation_id,
+        content,
+        explicit_roles,
+        mode_override,
+        runner_override,
+        None,
+        None,
+        deliver_mid_turn,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn submit_user_dispatch_with_route(
+    state: AppState,
+    conversation_id: String,
+    content: String,
+    explicit_roles: Option<Vec<String>>,
+    mode_override: Option<SessionMode>,
+    runner_override: Option<String>,
+    tier: Option<args0_core::models::ModelTier>,
+    binding_id: Option<String>,
+    deliver_mid_turn: bool,
+) {
     let msg = crate::thread_queue::QueuedMessage {
         id: Uuid::new_v4().to_string(),
         conversation_id: conversation_id.clone(),
@@ -217,6 +244,8 @@ pub fn submit_user_dispatch(
         explicit_roles,
         mode: mode_override,
         runner_node: runner_override,
+        tier,
+        binding_id,
         queued_at: Utc::now().timestamp_millis(),
         deliver_mid_turn,
         seq: 0, // assigned by `admit`
@@ -247,9 +276,21 @@ fn queued_target_roles(msg: &crate::thread_queue::QueuedMessage, default_role: &
 }
 
 /// Whether a queued message can be delivered into a running turn of `running_role`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn mid_turn_injection(
     msg: &crate::thread_queue::QueuedMessage,
     running_role: &str,
+    default_role: &str,
+) -> crate::thread_queue::Injection {
+    mid_turn_injection_for_run(msg, running_role, None, None, default_role)
+}
+
+/// Whether a queued message can be delivered into a running turn of `(running_role, binding_id, tier)`.
+pub(crate) fn mid_turn_injection_for_run(
+    msg: &crate::thread_queue::QueuedMessage,
+    running_role: &str,
+    running_binding_id: Option<&str>,
+    running_tier: Option<args0_core::models::ModelTier>,
     default_role: &str,
 ) -> crate::thread_queue::Injection {
     use crate::thread_queue::Injection;
@@ -257,8 +298,16 @@ pub(crate) fn mid_turn_injection(
     if !targets.iter().any(|r| r.eq_ignore_ascii_case(running_role)) {
         return Injection::Skip;
     }
+    let binding_mismatch = msg.binding_id.as_deref().is_some_and(|wanted| {
+        !running_binding_id.is_some_and(|running| running.eq_ignore_ascii_case(wanted))
+    });
+    let tier_mismatch = msg
+        .tier
+        .is_some_and(|wanted| !running_tier.is_some_and(|running| running == wanted));
     let overrides = msg.runner_node.is_some()
-        || msg.mode.as_ref().is_some_and(|m| *m != SessionMode::Continue);
+        || msg.mode.as_ref().is_some_and(|m| *m != SessionMode::Continue)
+        || binding_mismatch
+        || tier_mismatch;
     if !msg.deliver_mid_turn || targets.len() > 1 || overrides {
         return Injection::Block;
     }
@@ -444,10 +493,18 @@ pub fn claim_mid_turn_messages(
     if same_role_runs != 1 {
         return None;
     }
+    let running_binding = run.view.binding_id.clone();
+    let running_tier = run.view.tier;
     let (claim_id, messages) = state
         .thread_queue
         .claim_for_injection(conversation_id, run_id, |m| {
-            mid_turn_injection(m, &role.name, &default_role)
+            mid_turn_injection_for_run(
+                m,
+                &role.name,
+                running_binding.as_deref(),
+                running_tier,
+                &default_role,
+            )
         })?;
     drop(runs);
     broadcast_thread_queue(state, conversation_id);
@@ -526,11 +583,14 @@ pub fn spawn_dispatch_with_roles(
         mode_override,
         runner_override,
         None,
+        None,
+        None,
     );
 }
 
 /// `reserved` is the busy count a queued message was admitted with. It is released when
 /// this returns, after each role's turn has taken its own count.
+#[allow(clippy::too_many_arguments)]
 fn spawn_dispatch_inner(
     state: AppState,
     conversation_id: String,
@@ -538,6 +598,8 @@ fn spawn_dispatch_inner(
     explicit_roles: Option<Vec<String>>,
     mode_override: Option<SessionMode>,
     runner_override: Option<String>,
+    requested_tier: Option<args0_core::models::ModelTier>,
+    explicit_binding_id: Option<String>,
     reserved: Option<ThreadBusyGuard>,
 ) {
     let _reserved = reserved;
@@ -602,10 +664,18 @@ fn spawn_dispatch_inner(
             let mode = mode_override.clone();
             let runner = runner_override.clone();
             let inv_id = inv_msg.id;
+            let prov = DelegationProvenance {
+                requested_tier,
+                explicit_binding_id: explicit_binding_id.clone(),
+                ..Default::default()
+            };
             let busy = ThreadBusyGuard::enter(&state, &conversation_id);
             tokio::spawn(async move {
                 let _busy = busy;
-                run_role_dispatch(st, conv, inv_id, role, text, refs, mode, runner).await;
+                run_role_dispatch_with_provenance(
+                    st, conv, inv_id, role, text, refs, mode, runner, prov, None,
+                )
+                .await;
             });
         } else {
             let valid_roles: Vec<String> = cfg.roles.iter().map(|r| format!("@{}", r.name)).collect();
@@ -636,7 +706,7 @@ fn spawn_dispatch_inner(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub async fn run_role_dispatch(
     state: AppState,
     conversation_id: String,
@@ -702,7 +772,78 @@ pub fn run_role_dispatch_with_provenance(
     effective_provenance.chain_id = Some(effective_chain_id.clone());
     let run8 = &run_id[..8.min(run_id.len())];
 
-    let active_binding = role.default_binding();
+    let now_ms = Utc::now().timestamp_millis();
+    let warm_bindings = state
+        .sessions
+        .warm_bindings_for_role(&conversation_id, &role.name);
+    let author_families = if role.role_class == RoleClass::Reviewer {
+        let reviewer_roles: Vec<String> = cfg
+            .roles
+            .iter()
+            .filter(|r| r.role_class == RoleClass::Reviewer)
+            .map(|r| r.name.clone())
+            .collect();
+        state
+            .store
+            .recent_thread_author_families(&conversation_id, &reviewer_roles, 8)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let quotas_snapshot = state.provider_quotas.lock().unwrap().clone();
+    let route_req = crate::routing::RouteRequest {
+        explicit_binding_id: effective_provenance.explicit_binding_id.clone(),
+        requested_tier: effective_provenance.requested_tier,
+        effective_mode: effective_mode.clone(),
+        allow_failover_on_explicit: false,
+        slice_id: None,
+        is_new_slice: false,
+        warm_bindings,
+        author_families,
+        now_ms,
+    };
+    let resolved = match crate::routing::resolve_role_binding(
+        &role,
+        &route_req,
+        |provider, binding_runner| {
+            if role.models.is_empty() {
+                return true;
+            }
+            let effective_runner = runner_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| binding_runner.map(str::trim).filter(|s| !s.is_empty()))
+                .or_else(|| role.runner_node.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+            if effective_runner.is_some_and(|n| !n.eq_ignore_ascii_case("local")) {
+                return true;
+            }
+            resolve_effective_command(&cfg.acp, provider)
+                .is_some_and(|s| binary_exists(&s.program))
+        },
+        &quotas_snapshot,
+        &cfg.optimizer.session,
+        &crate::routing::DeterministicScorer,
+    ) {
+        Ok(r) => r,
+        Err(err_msg) => {
+            return persist_failure_message(
+                &state,
+                &conversation_id,
+                invocation_id,
+                &role,
+                &effective_mode,
+                &run_id,
+                "route-error",
+                "local",
+                &refs,
+                &effective_provenance,
+                cold_reviewer_enforced,
+                err_msg,
+            );
+        }
+    };
+    let active_binding = resolved.binding.clone();
     let role = role.materialize(&active_binding);
     let binding_config_sig = active_binding.config_signature();
 
@@ -754,7 +895,7 @@ pub fn run_role_dispatch_with_provenance(
             &conversation_id,
             invocation_id,
             &role,
-            &active_binding,
+            &resolved,
             effective_scope,
             &content,
             &refs,
@@ -965,6 +1106,11 @@ pub fn run_role_dispatch_with_provenance(
         delegation_depth: effective_provenance.delegation_depth,
         chain_id: Some(effective_chain_id.clone()),
         cold_reviewer_enforced,
+        binding_id: Some(active_binding.id.clone()),
+        tier: Some(active_binding.tier),
+        family: Some(resolved.effective_family.clone()),
+        selection_reason: Some(resolved.selection_reason.as_str().to_string()),
+        routing_warnings: resolved.warnings.clone(),
         started_at: Utc::now().timestamp(),
     };
 
@@ -1505,6 +1651,7 @@ pub fn run_role_dispatch_with_provenance(
                     **guard = Some(LiveSessionEntry {
                         session,
                         binding_id: active_binding.id.clone(),
+                        provider: role.provider.as_str().to_string(),
                         config_signature: binding_config_sig.clone(),
                         worktree_path: wt.path.clone(),
                         sent_ref_hashes: merged_refs,
@@ -1522,6 +1669,7 @@ pub fn run_role_dispatch_with_provenance(
                             thinking_scale_reason.as_deref(),
                             Some("check-retry" | "warm-short-followup" | "mechanical-prompt")
                         ),
+                        last_slice_id: None,
                     });
                 } else {
                     if let Some(ref tok) = mcp_token {
@@ -1638,7 +1786,7 @@ pub fn run_role_dispatch_with_provenance(
         &conversation_id,
         invocation_id,
         &role,
-        Some(&active_binding),
+        Some(&resolved),
         &effective_mode,
         &run_id,
         &wt.slug,
@@ -1673,7 +1821,7 @@ async fn run_remote_dispatch(
     conversation_id: &str,
     invocation_id: i64,
     role: &Role,
-    active_binding: &args0_core::models::RoleModelBinding,
+    resolved: &crate::routing::ResolvedBinding,
     effective_scope: WorktreeScope,
     content: &str,
     refs: &[i64],
@@ -1822,6 +1970,11 @@ async fn run_remote_dispatch(
         delegation_depth: provenance.delegation_depth,
         chain_id: provenance.chain_id.clone(),
         cold_reviewer_enforced,
+        binding_id: Some(resolved.binding.id.clone()),
+        tier: Some(resolved.binding.tier),
+        family: Some(resolved.effective_family.clone()),
+        selection_reason: Some(resolved.selection_reason.as_str().to_string()),
+        routing_warnings: resolved.warnings.clone(),
         started_at: Utc::now().timestamp(),
     };
 
@@ -1954,7 +2107,7 @@ async fn run_remote_dispatch(
         run_id: run_id.to_string(),
         conversation_id: conversation_id.to_string(),
         role: role.clone(),
-        binding_id: Some(active_binding.id.clone()),
+        binding_id: Some(resolved.binding.id.clone()),
         effective_mode: effective_mode.clone(),
         wt_slug: wt_slug.to_string(),
         packet: opt_packet,
@@ -2020,7 +2173,7 @@ async fn run_remote_dispatch(
         conversation_id,
         invocation_id,
         role,
-        Some(active_binding),
+        Some(resolved),
         effective_mode,
         run_id,
         &effective_wt,
@@ -2176,7 +2329,7 @@ fn finalize_turn_output(
     conversation_id: &str,
     invocation_id: i64,
     role: &Role,
-    active_binding: Option<&args0_core::models::RoleModelBinding>,
+    resolved_binding: Option<&crate::routing::ResolvedBinding>,
     effective_mode: &SessionMode,
     run_id: &str,
     wt_slug: &str,
@@ -2223,13 +2376,25 @@ fn finalize_turn_output(
         Value::String(role.provider.as_str().to_string()),
     );
     meta.insert("runner_node".into(), Value::String(runner_node.to_string()));
-    if let Some(binding) = active_binding {
-        meta.insert("binding_id".into(), Value::String(binding.id.clone()));
+    if let Some(resolved) = resolved_binding {
+        meta.insert("binding_id".into(), Value::String(resolved.binding.id.clone()));
         meta.insert(
             "tier".into(),
-            Value::String(binding.tier.as_str().to_string()),
+            Value::String(resolved.binding.tier.as_str().to_string()),
         );
-        meta.insert("family".into(), Value::String(binding.effective_family()));
+        meta.insert("family".into(), Value::String(resolved.effective_family.clone()));
+        meta.insert(
+            "selection_reason".into(),
+            Value::String(resolved.selection_reason.as_str().to_string()),
+        );
+        if !resolved.warnings.is_empty() {
+            if let Ok(w) = serde_json::to_value(&resolved.warnings) {
+                meta.insert("routing_warnings".into(), w);
+            }
+        }
+        if let Ok(dl) = serde_json::to_value(&resolved.decision_log) {
+            meta.insert("routing_decision".into(), dl);
+        }
     }
     if let Some(ref model) = role.model {
         meta.insert("model".into(), Value::String(model.clone()));
@@ -2477,10 +2642,10 @@ fn finalize_turn_output(
             delegated_by_message_id: provenance.delegated_by_message_id,
             delegation_depth: provenance.delegation_depth,
             chain_id: provenance.chain_id.clone(),
-            binding_id: active_binding.map(|b| b.id.clone()),
-            tier: active_binding.map(|b| b.tier.as_str().to_string()),
-            family: active_binding.map(|b| b.effective_family()),
-            selection_reason: None,
+            binding_id: resolved_binding.map(|r| r.binding.id.clone()),
+            tier: resolved_binding.map(|r| r.binding.tier.as_str().to_string()),
+            family: resolved_binding.map(|r| r.effective_family.clone()),
+            selection_reason: resolved_binding.map(|r| r.selection_reason.as_str().to_string()),
             created_at: msg.created_at,
         };
         if state.store.insert_token_ledger(&ledger_entry).is_ok() {

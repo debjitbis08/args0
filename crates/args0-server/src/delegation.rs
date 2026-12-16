@@ -259,6 +259,7 @@ pub fn validate_delegation(
             delegated_by_role: Some(from_role.name.clone()),
             delegation_depth: next_depth,
             ancestor_roles: child_ancestors,
+            ..Default::default()
         },
         proposal,
     })

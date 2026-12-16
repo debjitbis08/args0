@@ -1,0 +1,1200 @@
+use crate::state::WarmBindingInfo;
+use args0_acp::client::{ProviderQuota, QuotaMeter, QuotaPool};
+use args0_core::config::SessionOptimizerConfig;
+use args0_core::models::{
+    AcpProvider, CrossFamilyReviewPolicy, ModelTier, QuotaRoutingMode, Role, RoleClass,
+    RoleModelBinding, RoleRoutingPolicy, SessionMode,
+};
+use chrono::DateTime;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum QuotaHealthState {
+    Healthy,
+    Pressured,
+    Exhausted,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct BindingQuotaHealth {
+    pub state: QuotaHealthState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pacing_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SelectionReason {
+    ExplicitBinding,
+    WarmSessionAffinity,
+    RequestedTier,
+    DefaultPriority,
+    QuotaHeadroom,
+    QuotaFailover,
+    CrossFamilyReview,
+    TierFallback,
+}
+
+impl SelectionReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ExplicitBinding => "explicit-binding",
+            Self::WarmSessionAffinity => "warm-session-affinity",
+            Self::RequestedTier => "requested-tier",
+            Self::DefaultPriority => "default-priority",
+            Self::QuotaHeadroom => "quota-headroom",
+            Self::QuotaFailover => "quota-failover",
+            Self::CrossFamilyReview => "cross-family-review",
+            Self::TierFallback => "tier-fallback",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RouteRequest {
+    pub explicit_binding_id: Option<String>,
+    pub requested_tier: Option<ModelTier>,
+    pub effective_mode: SessionMode,
+    pub allow_failover_on_explicit: bool,
+    pub slice_id: Option<String>,
+    pub is_new_slice: bool,
+    pub warm_bindings: Vec<WarmBindingInfo>,
+    pub author_families: Vec<String>,
+    pub now_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RouteCandidate {
+    pub binding: RoleModelBinding,
+    pub config_index: usize,
+    pub effective_family: String,
+    pub quota_health: BindingQuotaHealth,
+    #[allow(dead_code)]
+    pub warm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CandidateTelemetry {
+    pub binding_id: String,
+    pub tier: ModelTier,
+    pub family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pacing_ratio: Option<f64>,
+    pub warm: bool,
+    pub eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutingDecisionLog {
+    pub decision_id: String,
+    pub role: String,
+    pub chosen_binding_id: String,
+    pub selection_reason: SelectionReason,
+    pub propensity: f64,
+    pub candidates: Vec<CandidateTelemetry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedBinding {
+    pub binding: RoleModelBinding,
+    pub effective_family: String,
+    #[allow(dead_code)]
+    pub quota_health: BindingQuotaHealth,
+    pub selection_reason: SelectionReason,
+    pub warnings: Vec<String>,
+    #[allow(dead_code)]
+    pub refresh_quota_providers: Vec<String>,
+    pub decision_log: RoutingDecisionLog,
+}
+
+/// Pluggable ranking seam over already-filtered eligible candidates (`Section 7.1`).
+/// Returns indices into `candidates` paired with selection propensities, ordered best-first.
+pub trait RouteScorer {
+    fn score_candidates(
+        &self,
+        policy: &RoleRoutingPolicy,
+        candidates: &[RouteCandidate],
+    ) -> Vec<(usize, f64)>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DeterministicScorer;
+
+impl RouteScorer for DeterministicScorer {
+    fn score_candidates(
+        &self,
+        policy: &RoleRoutingPolicy,
+        candidates: &[RouteCandidate],
+    ) -> Vec<(usize, f64)> {
+        let mut indices: Vec<usize> = (0..candidates.len()).collect();
+        indices.sort_by_key(|&idx| {
+            let c = &candidates[idx];
+            let headroom_bucket_10pct = c
+                .quota_health
+                .used_percent
+                .map(|u| (u.clamp(0.0, 100.0) / 10.0).floor() as i32)
+                .unwrap_or(5);
+            let pacing_bucket = c
+                .quota_health
+                .pacing_ratio
+                .map(|p| (p.clamp(0.0, 10.0) / 0.25).floor() as i32)
+                .unwrap_or(4);
+            let base_pressured = c.quota_health.state == QuotaHealthState::Pressured;
+            let pressured = match policy.quota_mode {
+                QuotaRoutingMode::PriorityThenHeadroom => {
+                    base_pressured
+                        || c.quota_health
+                            .pacing_ratio
+                            .is_some_and(|p| p < 0.75)
+                }
+                _ => base_pressured,
+            };
+            match policy.quota_mode {
+                QuotaRoutingMode::PriorityThenHeadroom => (
+                    pressured,
+                    if pressured { headroom_bucket_10pct } else { 0 },
+                    0i32,
+                    c.binding.priority,
+                    c.config_index,
+                ),
+                QuotaRoutingMode::PacingAware => (
+                    pressured,
+                    -pacing_bucket,
+                    headroom_bucket_10pct,
+                    c.binding.priority,
+                    c.config_index,
+                ),
+                QuotaRoutingMode::PreferHeadroom => (
+                    pressured,
+                    headroom_bucket_10pct,
+                    0i32,
+                    c.binding.priority,
+                    c.config_index,
+                ),
+                QuotaRoutingMode::StrictPriority => {
+                    (pressured, 0i32, 0i32, c.binding.priority, c.config_index)
+                }
+                QuotaRoutingMode::IgnoreQuota => {
+                    (false, 0i32, 0i32, c.binding.priority, c.config_index)
+                }
+            }
+        });
+        indices.into_iter().map(|i| (i, 1.0)).collect()
+    }
+}
+
+fn slugify_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_dash = false;
+    for ch in s.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn window_sort_rank(window: Option<&str>) -> usize {
+    match window.map(str::trim).unwrap_or("") {
+        "PT5H" => 0,
+        "P1D" => 1,
+        "P7D" => 2,
+        "P1M" => 3,
+        _ => 4,
+    }
+}
+
+fn window_duration_ms(window: Option<&str>) -> Option<i64> {
+    match window.map(str::trim) {
+        Some("PT5H") => Some(18_000_000),
+        Some("P1D") => Some(86_400_000),
+        Some("P7D") => Some(604_800_000),
+        Some("P1M") => Some(2_592_000_000),
+        _ => None,
+    }
+}
+
+fn meter_used_percent(m: &QuotaMeter) -> Option<f64> {
+    if let Some(u) = m.used_percent {
+        return Some(u.clamp(0.0, 100.0));
+    }
+    if let (Some(used), Some(limit)) = (m.used, m.limit) {
+        if limit > 0.0 {
+            return Some(((used / limit) * 100.0).clamp(0.0, 100.0));
+        }
+    }
+    if let (Some(rem), Some(limit)) = (m.remaining, m.limit) {
+        if limit > 0.0 {
+            return Some((((limit - rem) / limit) * 100.0).clamp(0.0, 100.0));
+        }
+    }
+    None
+}
+
+fn match_quota_pool<'a>(
+    binding: &RoleModelBinding,
+    effective_family: &str,
+    pools: &'a [QuotaPool],
+) -> (Option<&'a QuotaPool>, Option<String>) {
+    if let Some(ref explicit_pool) = binding.quota_pool {
+        let needle = explicit_pool.trim();
+        let needle_slug = slugify_label(needle);
+        let found = pools
+            .iter()
+            .find(|p| p.pool_id.eq_ignore_ascii_case(needle))
+            .or_else(|| {
+                pools.iter().find(|p| {
+                    p.label
+                        .as_deref()
+                        .is_some_and(|l| slugify_label(l) == needle_slug)
+                })
+            });
+        return (found, None);
+    }
+    if pools.len() == 1 {
+        return (Some(&pools[0]), None);
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    if let Some(ref m) = binding.model {
+        for part in m
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| s.len() >= 3)
+        {
+            tokens.push(part.to_ascii_lowercase());
+        }
+    }
+    if !effective_family.is_empty() {
+        tokens.push(effective_family.to_ascii_lowercase());
+    }
+    let matches: Vec<&QuotaPool> = pools
+        .iter()
+        .filter(|p| {
+            let pid = p.pool_id.to_ascii_lowercase();
+            let lbl = p
+                .label
+                .as_deref()
+                .map(|l| l.to_ascii_lowercase())
+                .unwrap_or_default();
+            tokens.iter().any(|t| pid.contains(t) || lbl.contains(t))
+        })
+        .collect();
+    if matches.len() == 1 {
+        (Some(matches[0]), None)
+    } else {
+        (
+            None,
+            Some(format!(
+                "Binding `{}` has ambiguous quota pool across {} provider pools; treating quota health as unknown",
+                binding.id,
+                pools.len()
+            )),
+        )
+    }
+}
+
+pub fn evaluate_binding_quota_health(
+    binding: &RoleModelBinding,
+    effective_family: &str,
+    policy: &RoleRoutingPolicy,
+    provider_quotas: &HashMap<String, ProviderQuota>,
+    now_ms: i64,
+) -> (BindingQuotaHealth, Option<String>) {
+    let Some(pq) = provider_quotas.get(binding.provider.as_str()) else {
+        return (BindingQuotaHealth::default(), None);
+    };
+    if !pq.supported || !pq.fetched || pq.pools.is_empty() {
+        return (BindingQuotaHealth::default(), None);
+    }
+
+    let mut stale = pq
+        .updated_at_ms
+        .is_some_and(|ts| now_ms.saturating_sub(ts) > (policy.quota_stale_secs as i64) * 1000);
+
+    let (pool_opt, pool_warn) = match_quota_pool(binding, effective_family, &pq.pools);
+    let Some(pool) = pool_opt else {
+        return (
+            BindingQuotaHealth {
+                stale,
+                ..Default::default()
+            },
+            pool_warn,
+        );
+    };
+
+    let mut exceeded_meters: Vec<(&QuotaMeter, Option<i64>)> = Vec::new();
+    let mut any_warning = false;
+    let mut max_used_pct: Option<f64> = None;
+    let mut primary_rank = usize::MAX;
+    let mut primary_used_pct: Option<f64> = None;
+    let mut min_pacing: Option<f64> = None;
+    let mut earliest_reset: Option<(i64, String)> = None;
+
+    for m in &pool.meters {
+        let used_pct = meter_used_percent(m);
+        if let Some(u) = used_pct {
+            max_used_pct = Some(max_used_pct.map_or(u, |cur| cur.max(u)));
+            let rank = window_sort_rank(m.window.as_deref());
+            if rank < primary_rank {
+                primary_rank = rank;
+                primary_used_pct = Some(u);
+            }
+        }
+        let reset_ms = m
+            .resets_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp_millis());
+
+        if let (Some(u), Some(w_ms), Some(r_ms)) = (
+            used_pct,
+            window_duration_ms(m.window.as_deref()),
+            reset_ms,
+        ) {
+            if r_ms > now_ms && w_ms > 0 {
+                let remaining_fraction = ((100.0 - u).clamp(0.0, 100.0)) / 100.0;
+                let remaining_window_fraction =
+                    ((r_ms - now_ms) as f64 / w_ms as f64).clamp(0.01, 1.0);
+                let ratio = remaining_fraction / remaining_window_fraction;
+                min_pacing = Some(min_pacing.map_or(ratio, |cur| cur.min(ratio)));
+            }
+        }
+
+        let is_exceeded = m
+            .status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("exceeded"))
+            || used_pct.is_some_and(|u| u >= policy.hard_block_percent);
+        if is_exceeded {
+            exceeded_meters.push((m, reset_ms));
+            if let (Some(r_ms), Some(ref r_str)) = (reset_ms, &m.resets_at) {
+                if earliest_reset.as_ref().is_none_or(|(cur, _)| r_ms < *cur) {
+                    earliest_reset = Some((r_ms, r_str.clone()));
+                }
+            }
+        } else if m
+            .status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("warning"))
+            || used_pct.is_some_and(|u| u >= policy.soft_warn_percent)
+        {
+            any_warning = true;
+        }
+    }
+
+    let pool_exhausted = pool
+        .state
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("exhausted"));
+
+    // Reset-time guard: if every exceeded meter has a parseable `resets_at` strictly in the past,
+    // downgrade stale Exhausted -> Unknown and trigger background refresh.
+    let all_exceeded_expired = !exceeded_meters.is_empty()
+        && exceeded_meters
+            .iter()
+            .all(|(_, r_ms)| r_ms.is_some_and(|ts| ts < now_ms));
+
+    let effective_used = match (primary_used_pct, max_used_pct) {
+        (Some(p), Some(mx)) => Some(p.max(mx)),
+        (Some(p), None) => Some(p),
+        (None, Some(mx)) => Some(mx),
+        (None, None) => None,
+    };
+
+    let state = if all_exceeded_expired {
+        stale = true;
+        QuotaHealthState::Unknown
+    } else if pool_exhausted || !exceeded_meters.is_empty() {
+        QuotaHealthState::Exhausted
+    } else if any_warning {
+        QuotaHealthState::Pressured
+    } else {
+        QuotaHealthState::Healthy
+    };
+
+    (
+        BindingQuotaHealth {
+            state,
+            pool_id: Some(pool.pool_id.clone()),
+            used_percent: effective_used,
+            pacing_ratio: min_pacing,
+            resets_at: earliest_reset.map(|(_, s)| s),
+            stale,
+        },
+        None,
+    )
+}
+
+fn adjacent_tiers(tier: ModelTier) -> [ModelTier; 2] {
+    match tier {
+        ModelTier::Heavy => [ModelTier::Standard, ModelTier::Light],
+        ModelTier::Standard => [ModelTier::Heavy, ModelTier::Light],
+        ModelTier::Light => [ModelTier::Standard, ModelTier::Heavy],
+    }
+}
+
+fn push_refresh_provider(list: &mut Vec<String>, provider: &str) {
+    if !list.iter().any(|p| p == provider) {
+        list.push(provider.to_string());
+    }
+}
+
+pub fn resolve_role_binding<F, S>(
+    role: &Role,
+    req: &RouteRequest,
+    provider_available: F,
+    provider_quotas: &HashMap<String, ProviderQuota>,
+    session_cfg: &SessionOptimizerConfig,
+    scorer: &S,
+) -> Result<ResolvedBinding, String>
+where
+    F: Fn(&AcpProvider, Option<&str>) -> bool,
+    S: RouteScorer,
+{
+    let bindings = role.effective_bindings();
+    let policy = &role.routing;
+    let mut warnings = Vec::new();
+    let mut refresh_quota_providers = Vec::new();
+    let decision_id = Uuid::new_v4().to_string();
+
+    struct Evaluated {
+        binding: RoleModelBinding,
+        config_index: usize,
+        family: String,
+        available: bool,
+        health: BindingQuotaHealth,
+        warm: bool,
+        skip_reason: Option<String>,
+    }
+
+    let mut evaluated = Vec::with_capacity(bindings.len());
+    for (idx, b) in bindings.into_iter().enumerate() {
+        let family = b.effective_family();
+        let available = b.enabled && provider_available(&b.provider, b.runner_node.as_deref());
+        let (health, warn) = if b.enabled && available {
+            evaluate_binding_quota_health(&b, &family, policy, provider_quotas, req.now_ms)
+        } else {
+            (BindingQuotaHealth::default(), None)
+        };
+        if let Some(w) = warn {
+            warnings.push(w);
+        }
+        if health.stale {
+            push_refresh_provider(&mut refresh_quota_providers, b.provider.as_str());
+        }
+        let warm = req
+            .warm_bindings
+            .iter()
+            .any(|wb| wb.binding_id.eq_ignore_ascii_case(&b.id));
+        let skip_reason = if !b.enabled {
+            Some("disabled".to_string())
+        } else if !available {
+            Some("provider-unavailable".to_string())
+        } else if health.state == QuotaHealthState::Exhausted {
+            Some("quota-exhausted".to_string())
+        } else {
+            None
+        };
+        evaluated.push(Evaluated {
+            binding: b,
+            config_index: idx,
+            family,
+            available,
+            health,
+            warm,
+            skip_reason,
+        });
+    }
+
+    let build_telemetry = |eligible_ids: Option<&[String]>| -> Vec<CandidateTelemetry> {
+        evaluated
+            .iter()
+            .map(|e| {
+                let in_eligible = eligible_ids
+                    .is_none_or(|ids| ids.iter().any(|id| id.eq_ignore_ascii_case(&e.binding.id)));
+                CandidateTelemetry {
+                    binding_id: e.binding.id.clone(),
+                    tier: e.binding.tier,
+                    family: e.family.clone(),
+                    used_percent: e.health.used_percent,
+                    pacing_ratio: e.health.pacing_ratio,
+                    warm: e.warm,
+                    eligible: e.skip_reason.is_none() && in_eligible,
+                    skip_reason: e.skip_reason.clone(),
+                }
+            })
+            .collect()
+    };
+
+    // Step 1 — Explicit binding_id override.
+    if let Some(ref explicit_id) = req.explicit_binding_id {
+        let needle = explicit_id.trim();
+        let Some(found) = evaluated
+            .iter()
+            .find(|e| e.binding.id.eq_ignore_ascii_case(needle))
+        else {
+            let valid: Vec<String> = evaluated.iter().map(|e| e.binding.id.clone()).collect();
+            return Err(format!(
+                "Unknown model binding `{needle}` for @{}. Available bindings: {}",
+                role.name,
+                valid.join(", ")
+            ));
+        };
+        if !found.binding.enabled {
+            return Err(format!(
+                "Model binding `{}` on @{} is disabled",
+                found.binding.id, role.name
+            ));
+        }
+        if !found.available {
+            return Err(format!(
+                "Provider `{}` for @{} binding `{}` is unavailable",
+                found.binding.provider.as_str(),
+                role.name,
+                found.binding.id
+            ));
+        }
+        if found.health.state == QuotaHealthState::Exhausted && !req.allow_failover_on_explicit {
+            let alts: Vec<String> = evaluated
+                .iter()
+                .filter(|e| {
+                    e.skip_reason.is_none() && !e.binding.id.eq_ignore_ascii_case(&found.binding.id)
+                })
+                .map(|e| e.binding.id.clone())
+                .collect();
+            let pool = found
+                .health
+                .pool_id
+                .as_deref()
+                .unwrap_or("default");
+            let resets = found
+                .health
+                .resets_at
+                .as_deref()
+                .unwrap_or("unknown reset time");
+            let alt_hint = if alts.is_empty() {
+                String::new()
+            } else {
+                format!(". Alternatives: {}", alts.join(", "))
+            };
+            return Err(format!(
+                "Explicit binding `{}` on @{} is quota-exhausted (pool `{pool}`, resets at {resets}){alt_hint}",
+                found.binding.id, role.name
+            ));
+        }
+        if found.health.state != QuotaHealthState::Exhausted {
+            let telemetry = build_telemetry(None);
+            return Ok(ResolvedBinding {
+                binding: found.binding.clone(),
+                effective_family: found.family.clone(),
+                quota_health: found.health.clone(),
+                selection_reason: SelectionReason::ExplicitBinding,
+                warnings,
+                refresh_quota_providers,
+                decision_log: RoutingDecisionLog {
+                    decision_id,
+                    role: role.name.clone(),
+                    chosen_binding_id: found.binding.id.clone(),
+                    selection_reason: SelectionReason::ExplicitBinding,
+                    propensity: 1.0,
+                    candidates: telemetry,
+                },
+            });
+        }
+        warnings.push(format!(
+            "Explicit binding `{}` is exhausted; failing over to healthy peer",
+            found.binding.id
+        ));
+    }
+
+    // Step 2 — Warm-session affinity (Continue && non-Reviewer, within provider cache TTL).
+    if req.effective_mode == SessionMode::Continue && role.role_class != RoleClass::Reviewer {
+        for wb in &req.warm_bindings {
+            let Some(ev) = evaluated
+                .iter()
+                .find(|e| e.binding.id.eq_ignore_ascii_case(&wb.binding_id))
+            else {
+                continue;
+            };
+            if !ev.binding.enabled || !ev.available {
+                continue;
+            }
+            if req.requested_tier.is_some_and(|t| ev.binding.tier != t) {
+                continue;
+            }
+            if policy.slice_fresh_for_light && ev.binding.tier == ModelTier::Light {
+                let same_slice = !req.is_new_slice
+                    && req.slice_id.is_some()
+                    && req.slice_id == wb.last_slice_id;
+                if !same_slice {
+                    continue;
+                }
+            }
+            let ttl_ms = session_cfg.cache_ttl_ms(ev.binding.provider.as_str());
+            let within_ttl = wb.last_turn_finished_at_ms > 0
+                && req.now_ms.saturating_sub(wb.last_turn_finished_at_ms) <= ttl_ms;
+            if !within_ttl {
+                continue;
+            }
+            if ev.health.state == QuotaHealthState::Exhausted {
+                warnings.push(format!(
+                    "Warm session `{}` for @{} is quota-exhausted; failing over",
+                    ev.binding.id, role.name
+                ));
+                continue;
+            }
+            let telemetry = build_telemetry(None);
+            return Ok(ResolvedBinding {
+                binding: ev.binding.clone(),
+                effective_family: ev.family.clone(),
+                quota_health: ev.health.clone(),
+                selection_reason: SelectionReason::WarmSessionAffinity,
+                warnings,
+                refresh_quota_providers,
+                decision_log: RoutingDecisionLog {
+                    decision_id,
+                    role: role.name.clone(),
+                    chosen_binding_id: ev.binding.id.clone(),
+                    selection_reason: SelectionReason::WarmSessionAffinity,
+                    propensity: 1.0,
+                    candidates: telemetry,
+                },
+            });
+        }
+    }
+
+    // Helper for Steps 3 & 4 on a specific tier (optionally including lower tiers under Heavy pressure).
+    let select_from_tiers =
+        |tiers: &[ModelTier], warnings: &mut Vec<String>| -> Result<Option<(usize, SelectionReason, f64)>, String> {
+            let mut candidates: Vec<RouteCandidate> = evaluated
+                .iter()
+                .filter(|e| e.skip_reason.is_none() && tiers.contains(&e.binding.tier))
+                .map(|e| RouteCandidate {
+                    binding: e.binding.clone(),
+                    config_index: e.config_index,
+                    effective_family: e.family.clone(),
+                    quota_health: e.health.clone(),
+                    warm: e.warm,
+                })
+                .collect();
+
+            if candidates.is_empty() {
+                return Ok(None);
+            }
+
+            let mut cross_family_overrode = false;
+            if role.role_class == RoleClass::Reviewer
+                && policy.cross_family_review != CrossFamilyReviewPolicy::Disabled
+                && !req.author_families.is_empty()
+            {
+                let top_priority_same_family = candidates
+                    .iter()
+                    .min_by_key(|c| (c.binding.priority, c.config_index))
+                    .is_some_and(|c| {
+                        req.author_families
+                            .iter()
+                            .any(|af| af.eq_ignore_ascii_case(&c.effective_family))
+                    });
+                let cross: Vec<RouteCandidate> = candidates
+                    .iter()
+                    .filter(|c| {
+                        !req.author_families
+                            .iter()
+                            .any(|af| af.eq_ignore_ascii_case(&c.effective_family))
+                    })
+                    .cloned()
+                    .collect();
+                if !cross.is_empty() {
+                    candidates = cross;
+                    cross_family_overrode = top_priority_same_family;
+                } else if policy.cross_family_review == CrossFamilyReviewPolicy::RequireDifferentFamily
+                {
+                    return Err(format!(
+                        "No healthy cross-family @{} binding available (author families: {})",
+                        role.name,
+                        req.author_families.join(", ")
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "No healthy cross-family @{} binding available for author families ({}); falling back to same-family reviewer",
+                        role.name,
+                        req.author_families.join(", ")
+                    ));
+                }
+            }
+
+            let ranked = scorer.score_candidates(policy, &candidates);
+            let Some((best_cand_idx, propensity)) = ranked.into_iter().next() else {
+                return Ok(None);
+            };
+            let chosen = &candidates[best_cand_idx];
+            let chosen_eval_idx = evaluated
+                .iter()
+                .position(|e| e.config_index == chosen.config_index)
+                .unwrap();
+
+            // Determine selection reason.
+            let any_exhausted_in_tiers = evaluated
+                .iter()
+                .any(|e| tiers.contains(&e.binding.tier) && e.health.state == QuotaHealthState::Exhausted);
+            let default_by_priority = candidates
+                .iter()
+                .min_by_key(|c| (c.binding.priority, c.config_index))
+                .map(|c| c.config_index);
+            let reason = if cross_family_overrode {
+                SelectionReason::CrossFamilyReview
+            } else if any_exhausted_in_tiers
+                && default_by_priority.is_some_and(|dp| dp != chosen.config_index)
+            {
+                SelectionReason::QuotaFailover
+            } else if default_by_priority.is_some_and(|dp| dp != chosen.config_index) {
+                SelectionReason::QuotaHeadroom
+            } else if req.requested_tier.is_some() {
+                SelectionReason::RequestedTier
+            } else {
+                SelectionReason::DefaultPriority
+            };
+
+            Ok(Some((chosen_eval_idx, reason, propensity)))
+        };
+
+    // Step 3 & 4 — Target tier.
+    let target_tier = req.requested_tier.unwrap_or(policy.default_tier);
+    let mut primary_tiers = vec![target_tier];
+    if req.requested_tier.is_none()
+        && policy.allow_tier_downgrade_under_pressure
+        && target_tier == ModelTier::Heavy
+    {
+        let heavy_evals: Vec<&Evaluated> = evaluated
+            .iter()
+            .filter(|e| e.skip_reason.is_none() && e.binding.tier == ModelTier::Heavy)
+            .collect();
+        if !heavy_evals.is_empty()
+            && heavy_evals
+                .iter()
+                .all(|e| e.health.state == QuotaHealthState::Pressured)
+        {
+            primary_tiers.push(ModelTier::Standard);
+            primary_tiers.push(ModelTier::Light);
+            warnings.push(format!(
+                "All Heavy bindings for @{} are pressured; considering Standard/Light peers",
+                role.name
+            ));
+        }
+    }
+
+    if let Some((eval_idx, reason, propensity)) = select_from_tiers(&primary_tiers, &mut warnings)? {
+        let ev = &evaluated[eval_idx];
+        let telemetry = build_telemetry(None);
+        return Ok(ResolvedBinding {
+            binding: ev.binding.clone(),
+            effective_family: ev.family.clone(),
+            quota_health: ev.health.clone(),
+            selection_reason: reason,
+            warnings,
+            refresh_quota_providers,
+            decision_log: RoutingDecisionLog {
+                decision_id,
+                role: role.name.clone(),
+                chosen_binding_id: ev.binding.id.clone(),
+                selection_reason: reason,
+                propensity,
+                candidates: telemetry,
+            },
+        });
+    }
+
+    // Step 5 — Adjacent-tier fallback.
+    if policy.allow_tier_fallback_on_exhaustion {
+        let had_exhausted = evaluated
+            .iter()
+            .any(|e| e.binding.tier == target_tier && e.health.state == QuotaHealthState::Exhausted);
+        for fb_tier in adjacent_tiers(target_tier) {
+            if let Some((eval_idx, _, propensity)) = select_from_tiers(&[fb_tier], &mut warnings)? {
+                let ev = &evaluated[eval_idx];
+                let reason = if had_exhausted {
+                    SelectionReason::QuotaFailover
+                } else {
+                    SelectionReason::TierFallback
+                };
+                warnings.push(format!(
+                    "No healthy `{}` binding for @{}; falling back to `{}` binding `{}`",
+                    target_tier.as_str(),
+                    role.name,
+                    fb_tier.as_str(),
+                    ev.binding.id
+                ));
+                let telemetry = build_telemetry(None);
+                return Ok(ResolvedBinding {
+                    binding: ev.binding.clone(),
+                    effective_family: ev.family.clone(),
+                    quota_health: ev.health.clone(),
+                    selection_reason: reason,
+                    warnings,
+                    refresh_quota_providers,
+                    decision_log: RoutingDecisionLog {
+                        decision_id,
+                        role: role.name.clone(),
+                        chosen_binding_id: ev.binding.id.clone(),
+                        selection_reason: reason,
+                        propensity,
+                        candidates: telemetry,
+                    },
+                });
+            }
+        }
+    }
+
+    let details: Vec<String> = evaluated
+        .iter()
+        .map(|e| {
+            let reason = e.skip_reason.as_deref().unwrap_or("filtered");
+            if let Some(ref resets) = e.health.resets_at {
+                format!("{} ({reason}, resets {resets})", e.binding.id)
+            } else {
+                format!("{} ({reason})", e.binding.id)
+            }
+        })
+        .collect();
+    Err(format!(
+        "No eligible model binding available for @{}: {}",
+        role.name,
+        details.join("; ")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use args0_core::models::{GitPolicy, RoleRoutingPolicy};
+    use chrono::Utc;
+
+    fn make_binding(
+        id: &str,
+        tier: ModelTier,
+        provider: AcpProvider,
+        model: &str,
+        priority: i32,
+    ) -> RoleModelBinding {
+        RoleModelBinding {
+            id: id.to_string(),
+            provider,
+            model: Some(model.to_string()),
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            tier,
+            family: None,
+            quota_pool: None,
+            runner_node: None,
+            priority,
+            enabled: true,
+            description: None,
+        }
+    }
+
+    fn make_role(class: RoleClass, bindings: Vec<RoleModelBinding>, routing: RoleRoutingPolicy) -> Role {
+        Role {
+            name: if class == RoleClass::Reviewer {
+                "Reviewer".into()
+            } else {
+                "Coder".into()
+            },
+            provider: AcpProvider::Agy,
+            model: None,
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            role_class: class.clone(),
+            default_mode: if class == RoleClass::Reviewer {
+                SessionMode::Fresh
+            } else {
+                SessionMode::Continue
+            },
+            git_policy: if class == RoleClass::Reviewer {
+                GitPolicy::Scratch
+            } else {
+                GitPolicy::ReviewGated
+            },
+            worktree_scope: None,
+            kernel_access: false,
+            want_verdict: class == RoleClass::Reviewer,
+            verdict_schema: None,
+            can_record: false,
+            can_search_records: false,
+            can_delegate: false,
+            auto_approve_permissions: None,
+            runner_node: None,
+            standing_discipline: String::new(),
+            models: bindings,
+            routing,
+        }
+    }
+
+    fn make_quota(provider: &str, pool_id: &str, used_pct: f64, window: Option<&str>, resets_at: Option<String>, state: Option<&str>, status: Option<&str>, updated_at_ms: i64) -> ProviderQuota {
+        ProviderQuota {
+            provider: provider.to_string(),
+            display_name: provider.to_string(),
+            available: true,
+            supported: true,
+            source: "acp".to_string(),
+            loading: false,
+            fetched: true,
+            updated_at_ms: Some(updated_at_ms),
+            error: None,
+            pools: vec![QuotaPool {
+                pool_id: pool_id.to_string(),
+                label: Some(pool_id.to_string()),
+                description: None,
+                url: None,
+                state: state.map(ToString::to_string),
+                meters: vec![QuotaMeter {
+                    meter_id: "m1".to_string(),
+                    label: None,
+                    used_percent: Some(used_pct),
+                    used: None,
+                    limit: None,
+                    remaining: None,
+                    unit: None,
+                    window: window.map(ToString::to_string),
+                    resets_at,
+                    status: status.map(ToString::to_string),
+                }],
+            }],
+        }
+    }
+
+    fn base_req(now_ms: i64) -> RouteRequest {
+        RouteRequest {
+            explicit_binding_id: None,
+            requested_tier: None,
+            effective_mode: SessionMode::Continue,
+            allow_failover_on_explicit: false,
+            slice_id: None,
+            is_new_slice: false,
+            warm_bindings: Vec::new(),
+            author_families: Vec::new(),
+            now_ms,
+        }
+    }
+
+    #[test]
+    fn explicit_override_selects_or_rejects_exhausted() {
+        let now_ms = Utc::now().timestamp_millis();
+        let role = make_role(
+            RoleClass::Worker,
+            vec![
+                make_binding("hydrogen", ModelTier::Light, AcpProvider::Agy, "gemini-4-hydrogen", 0),
+                make_binding("opus", ModelTier::Standard, AcpProvider::ClaudeCode, "opus", 0),
+            ],
+            RoleRoutingPolicy::default(),
+        );
+        let mut quotas = HashMap::new();
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota("claude-code", "pro", 99.0, Some("PT5H"), Some("2099-01-01T00:00:00Z".into()), Some("exhausted"), Some("exceeded"), now_ms),
+        );
+
+        let mut req = base_req(now_ms);
+        req.explicit_binding_id = Some("hydrogen".into());
+        let res = resolve_role_binding(&role, &req, |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap();
+        assert_eq!(res.binding.id, "hydrogen");
+        assert_eq!(res.selection_reason, SelectionReason::ExplicitBinding);
+
+        req.explicit_binding_id = Some("opus".into());
+        let err = resolve_role_binding(&role, &req, |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap_err();
+        assert!(err.contains("quota-exhausted"), "{err}");
+        assert!(err.contains("hydrogen"), "{err}");
+
+        req.explicit_binding_id = Some("missing".into());
+        let err2 = resolve_role_binding(&role, &req, |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap_err();
+        assert!(err2.contains("Unknown model binding"), "{err2}");
+    }
+
+    #[test]
+    fn warm_session_affinity_beats_pressured_pool_until_ttl_expires() {
+        let now_ms = 1_000_000_000i64;
+        let role = make_role(
+            RoleClass::Worker,
+            vec![
+                make_binding("opus", ModelTier::Standard, AcpProvider::ClaudeCode, "opus", 0),
+                make_binding("neon", ModelTier::Standard, AcpProvider::Agy, "gemini-4-neon", 1),
+            ],
+            RoleRoutingPolicy::default(),
+        );
+        let mut quotas = HashMap::new();
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota("claude-code", "default", 90.0, Some("PT5H"), None, None, Some("warning"), now_ms),
+        );
+        quotas.insert(
+            "agy".to_string(),
+            make_quota("agy", "default", 10.0, Some("PT5H"), None, None, None, now_ms),
+        );
+
+        let mut req = base_req(now_ms);
+        req.warm_bindings = vec![WarmBindingInfo {
+            binding_id: "opus".into(),
+            provider: "claude-code".into(),
+            last_used_at_ms: now_ms - 60_000,
+            last_turn_finished_at_ms: now_ms - 60_000,
+            last_input_tokens: 40_000,
+            turn_count: 3,
+            last_slice_id: None,
+        }];
+
+        // Within 300s TTL: keeps warm `opus` even though pressured (90% vs 10%).
+        let res = resolve_role_binding(&role, &req, |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap();
+        assert_eq!(res.binding.id, "opus");
+        assert_eq!(res.selection_reason, SelectionReason::WarmSessionAffinity);
+
+        // Past 300s TTL: cold, so PriorityThenHeadroom shifts away from pressured `opus` to healthy `neon`.
+        req.warm_bindings[0].last_turn_finished_at_ms = now_ms - 400_000;
+        let cold = resolve_role_binding(&role, &req, |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap();
+        assert_eq!(cold.binding.id, "neon");
+        assert_eq!(cold.selection_reason, SelectionReason::QuotaHeadroom);
+    }
+
+    #[test]
+    fn stale_resets_at_recovers_exhausted_pool_and_requests_refresh() {
+        let now_ms = DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let role = make_role(
+            RoleClass::Worker,
+            vec![make_binding("opus", ModelTier::Standard, AcpProvider::ClaudeCode, "opus", 0)],
+            RoleRoutingPolicy::default(),
+        );
+        let mut quotas = HashMap::new();
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota(
+                "claude-code",
+                "default",
+                100.0,
+                Some("PT5H"),
+                Some("2026-12-16T11:00:00Z".into()),
+                None,
+                Some("exceeded"),
+                now_ms - 60_000,
+            ),
+        );
+        let res = resolve_role_binding(&role, &base_req(now_ms), |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap();
+        assert_eq!(res.binding.id, "opus");
+        assert_eq!(res.quota_health.state, QuotaHealthState::Unknown);
+        assert!(res.refresh_quota_providers.contains(&"claude-code".to_string()));
+    }
+
+    #[test]
+    fn pacing_aware_prefers_abundant_soon_to_reset_pool_over_scarce_7d_pool() {
+        let now_ms = DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let mut policy = RoleRoutingPolicy::default();
+        policy.quota_mode = QuotaRoutingMode::PacingAware;
+        let role = make_role(
+            RoleClass::Worker,
+            vec![
+                // Pool A (7-day window): 55% used (45% left) with ~95% of 7-day window remaining -> pacing ~ 0.47 (scarce)
+                make_binding("opus", ModelTier::Standard, AcpProvider::ClaudeCode, "opus", 0),
+                // Pool B (5-hour window): 80% used (20% left) with 5% of 5h window (15m) remaining -> pacing = 4.0 (abundant)
+                make_binding("neon", ModelTier::Standard, AcpProvider::Agy, "gemini-4-neon", 1),
+            ],
+            policy,
+        );
+        let resets_7d = DateTime::from_timestamp_millis(now_ms + 574_560_000)
+            .unwrap()
+            .to_rfc3339();
+        let resets_5h = DateTime::from_timestamp_millis(now_ms + 900_000)
+            .unwrap()
+            .to_rfc3339();
+        let mut quotas = HashMap::new();
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota("claude-code", "default", 55.0, Some("P7D"), Some(resets_7d), None, None, now_ms),
+        );
+        quotas.insert(
+            "agy".to_string(),
+            make_quota("agy", "default", 80.0, Some("PT5H"), Some(resets_5h), None, None, now_ms),
+        );
+
+        let res = resolve_role_binding(&role, &base_req(now_ms), |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap();
+        assert_eq!(res.binding.id, "neon");
+    }
+
+    #[test]
+    fn cross_family_review_prefers_or_requires_different_family() {
+        let now_ms = 1_000_000_000i64;
+        let bindings = vec![
+            make_binding("opus", ModelTier::Standard, AcpProvider::ClaudeCode, "opus", 0),
+            make_binding("neon", ModelTier::Standard, AcpProvider::Agy, "gemini-4-neon", 1),
+        ];
+        let mut req = base_req(now_ms);
+        req.effective_mode = SessionMode::Fresh;
+        req.author_families = vec!["claude".into()];
+
+        let prefer_role = make_role(RoleClass::Reviewer, bindings.clone(), RoleRoutingPolicy::default());
+        let res = resolve_role_binding(&prefer_role, &req, |_, _| true, &HashMap::new(), &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap();
+        assert_eq!(res.binding.id, "neon");
+        assert_eq!(res.selection_reason, SelectionReason::CrossFamilyReview);
+
+        // When author used both claude and gemini, PreferDifferentFamily warns & falls back; RequireDifferentFamily fails closed.
+        req.author_families = vec!["claude".into(), "gemini".into()];
+        let fallback_res = resolve_role_binding(&prefer_role, &req, |_, _| true, &HashMap::new(), &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap();
+        assert_eq!(fallback_res.binding.id, "opus");
+        assert!(!fallback_res.warnings.is_empty());
+
+        let mut req_policy = RoleRoutingPolicy::default();
+        req_policy.cross_family_review = CrossFamilyReviewPolicy::RequireDifferentFamily;
+        let require_role = make_role(RoleClass::Reviewer, bindings, req_policy);
+        let err = resolve_role_binding(&require_role, &req, |_, _| true, &HashMap::new(), &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap_err();
+        assert!(err.contains("cross-family"), "{err}");
+    }
+
+    #[test]
+    fn adjacent_tier_fallback_and_unknown_quota_fail_open() {
+        let now_ms = 1_000_000_000i64;
+        let mut policy = RoleRoutingPolicy::default();
+        policy.default_tier = ModelTier::Light;
+        let role = make_role(
+            RoleClass::Worker,
+            vec![
+                make_binding("hydrogen", ModelTier::Light, AcpProvider::Agy, "gemini-4-hydrogen", 0),
+                make_binding("opus", ModelTier::Standard, AcpProvider::ClaudeCode, "opus", 0),
+            ],
+            policy,
+        );
+        let mut quotas = HashMap::new();
+        quotas.insert(
+            "agy".to_string(),
+            make_quota("agy", "default", 99.0, Some("PT5H"), None, Some("exhausted"), Some("exceeded"), now_ms),
+        );
+        // claude-code has NO quota entry -> Unknown -> fail-open.
+        let res = resolve_role_binding(&role, &base_req(now_ms), |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap();
+        assert_eq!(res.binding.id, "opus");
+        assert_eq!(res.selection_reason, SelectionReason::QuotaFailover);
+        assert_eq!(res.quota_health.state, QuotaHealthState::Unknown);
+    }
+}

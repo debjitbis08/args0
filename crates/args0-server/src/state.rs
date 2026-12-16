@@ -83,6 +83,16 @@ pub struct ActiveRunView {
     pub chain_id: Option<String>,
     #[serde(default)]
     pub cold_reviewer_enforced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<args0_core::models::ModelTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routing_warnings: Vec<String>,
     pub started_at: i64,
 }
 
@@ -166,6 +176,7 @@ pub struct PendingDelegationEntry {
 pub struct LiveSessionEntry {
     pub session: AcpSession,
     pub binding_id: String,
+    pub provider: String,
     pub config_signature: String,
     pub worktree_path: PathBuf,
     pub sent_ref_hashes: HashMap<i64, String>,
@@ -182,6 +193,7 @@ pub struct LiveSessionEntry {
     #[allow(dead_code)]
     pub current_thinking_level: Option<String>,
     pub last_turn_stepped_down: bool,
+    pub last_slice_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -192,6 +204,8 @@ pub struct WarmBindingInfo {
     pub last_turn_finished_at_ms: i64,
     pub last_input_tokens: u64,
     pub turn_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_slice_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -362,11 +376,12 @@ impl SessionPool {
                 }
                 out.push(WarmBindingInfo {
                     binding_id: live.binding_id.clone(),
-                    provider: String::new(),
+                    provider: live.provider.clone(),
                     last_used_at_ms: live.last_used_at_ms,
                     last_turn_finished_at_ms: live.last_turn_finished_at_ms,
                     last_input_tokens: live.last_input_tokens,
                     turn_count: live.turn_count,
+                    last_slice_id: live.last_slice_id.clone(),
                 });
             }
         }

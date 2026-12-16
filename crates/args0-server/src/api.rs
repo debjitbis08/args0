@@ -1,6 +1,9 @@
 use crate::backup::BackupStatusView;
 use crate::delegation::{resolve_pending_delegation, DelegationProposalPatch};
-use crate::dispatch::{broadcast_thread_queue, spawn_dispatch_with_roles, submit_user_dispatch};
+use crate::dispatch::{
+    broadcast_thread_queue, spawn_dispatch_with_roles, submit_user_dispatch,
+    submit_user_dispatch_with_route,
+};
 use crate::kernel::{
     record_cell_to_store, record_promote_to_store, CreateForkRequest, KernelExecRequest,
     KernelStartRequest, PromoteBindingsRequest, RecordCellRequest,
@@ -538,6 +541,10 @@ enum ClientEvent {
         mode: Option<SessionMode>,
         #[serde(default)]
         runner_node: Option<String>,
+        #[serde(default)]
+        tier: Option<args0_core::models::ModelTier>,
+        #[serde(default)]
+        binding_id: Option<String>,
         /// If the thread is busy, allow delivering this into the running turn of its role
         /// at the next args0 tool call (default true).
         #[serde(default)]
@@ -3673,15 +3680,19 @@ async fn handle_client_event(evt: ClientEvent, state: &AppState) {
             content,
             mode,
             runner_node,
+            tier,
+            binding_id,
             deliver_mid_turn,
         } => {
-            submit_user_dispatch(
+            submit_user_dispatch_with_route(
                 state.clone(),
                 conversation_id,
                 content,
                 None,
                 mode,
                 runner_node,
+                tier,
+                binding_id,
                 deliver_mid_turn.unwrap_or(true),
             );
         }

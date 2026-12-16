@@ -3,6 +3,7 @@ use crate::parser::parse_tokens;
 use crate::verdict::{
     extract_fenced_blocks, json_value_to_text, parse_lenient_json, strip_json_trailing_commas,
 };
+use crate::models::ModelTier;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -90,6 +91,10 @@ pub struct DelegationProvenance {
     pub delegation_depth: usize,
     #[serde(default)]
     pub ancestor_roles: Vec<String>,
+    #[serde(default)]
+    pub requested_tier: Option<ModelTier>,
+    #[serde(default)]
+    pub explicit_binding_id: Option<String>,
 }
 
 pub fn format_question_response_summary(

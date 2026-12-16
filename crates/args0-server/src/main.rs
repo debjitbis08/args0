@@ -6,6 +6,7 @@ mod delegation;
 mod dispatch;
 mod kernel;
 mod mcp;
+mod routing;
 mod runner;
 mod services;
 mod state;
@@ -9383,7 +9384,7 @@ for raw in sys.stdin:
 
     #[test]
     fn mid_turn_injection_rules() {
-        use dispatch::mid_turn_injection as inj;
+        use dispatch::{mid_turn_injection as inj, mid_turn_injection_for_run as inj_run};
         use thread_queue::{Injection, QueuedMessage};
         let m = |content: &str| QueuedMessage {
             id: "x".into(),
@@ -9392,6 +9393,8 @@ for raw in sys.stdin:
             explicit_roles: None,
             mode: None,
             runner_node: None,
+            tier: None,
+            binding_id: None,
             queued_at: 0,
             deliver_mid_turn: true,
             seq: 0,
@@ -9419,6 +9422,52 @@ for raw in sys.stdin:
         let mut explicit = m("Regarding #3: yes");
         explicit.explicit_roles = Some(vec!["@Coder".into()]);
         assert_eq!(inj(&explicit, "Coder", "Planner"), Injection::Deliver);
+
+        // Tier / binding_id mismatch blocks mid-turn injection; matching delivers.
+        let mut heavy_msg = m("@Coder escalate");
+        heavy_msg.tier = Some(args0_core::models::ModelTier::Heavy);
+        assert_eq!(
+            inj_run(
+                &heavy_msg,
+                "Coder",
+                Some("hydrogen"),
+                Some(args0_core::models::ModelTier::Light),
+                "Planner"
+            ),
+            Injection::Block
+        );
+        assert_eq!(
+            inj_run(
+                &heavy_msg,
+                "Coder",
+                Some("carbon"),
+                Some(args0_core::models::ModelTier::Heavy),
+                "Planner"
+            ),
+            Injection::Deliver
+        );
+        let mut opus_msg = m("@Coder use opus");
+        opus_msg.binding_id = Some("opus".into());
+        assert_eq!(
+            inj_run(
+                &opus_msg,
+                "Coder",
+                Some("hydrogen"),
+                Some(args0_core::models::ModelTier::Light),
+                "Planner"
+            ),
+            Injection::Block
+        );
+        assert_eq!(
+            inj_run(
+                &opus_msg,
+                "Coder",
+                Some("OPUS"),
+                Some(args0_core::models::ModelTier::Standard),
+                "Planner"
+            ),
+            Injection::Deliver
+        );
     }
 
     #[tokio::test]
