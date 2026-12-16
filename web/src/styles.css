@@ -4066,13 +4066,6 @@ button.danger-btn {
   padding: 2px;
 }
 
-.thread-group-add-form {
-  padding: 6px;
-  border: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--border));
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--accent) 6%, transparent);
-}
-
 .review-file-bar {
   display: flex;
   align-items: center;

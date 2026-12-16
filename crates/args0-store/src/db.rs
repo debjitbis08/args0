@@ -420,6 +420,9 @@ impl Store {
         if !conv_cols.iter().any(|c| c == "incarnation") {
             conn.execute("ALTER TABLE conversations ADD COLUMN incarnation TEXT NOT NULL DEFAULT ''", [])?;
         }
+        if !conv_cols.iter().any(|c| c == "auto_title") {
+            conn.execute("ALTER TABLE conversations ADD COLUMN auto_title INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         let mut stmt = conn.prepare("SELECT id FROM conversations WHERE incarnation = ''")?;
         let ids = stmt.query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -951,10 +954,10 @@ impl Store {
         title: &str,
         group_name: Option<&str>,
     ) -> Result<Conversation> {
-        let clean_title = title.trim();
-        if clean_title.is_empty() {
-            bail!("conversation title cannot be empty");
-        }
+        // A blank title means "name it for me": store a placeholder and let the first
+        // prompt rename it (see `auto_title_conversation`).
+        let auto_title = title.trim().is_empty();
+        let clean_title = if auto_title { UNTITLED_CONVERSATION_TITLE } else { title.trim() };
         let clean_group = validate_group_name(group_name)?;
         let conn = self.conn.lock().unwrap();
         let conv_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -973,6 +976,19 @@ impl Store {
                 }
                 slug
             }
+            None if auto_title => loop {
+                // The placeholder title would slug to the same id every time, so pick a
+                // short random id instead; it also names the thread's worktree.
+                let candidate = format!("t-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+                let exists: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM conversations WHERE id = ?1",
+                    params![candidate],
+                    |r| r.get(0),
+                )?;
+                if exists == 0 {
+                    break candidate;
+                }
+            },
             None => {
                 let base = sanitize_conv_id(clean_title);
                 let base = if base.is_empty() {
@@ -1000,8 +1016,8 @@ impl Store {
         let created_at = Utc::now().timestamp();
         let incarnation = uuid::Uuid::new_v4().to_string();
         conn.execute(
-            "INSERT INTO conversations (id, title, group_name, created_at, incarnation) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![conv_id, clean_title, clean_group, created_at, incarnation],
+            "INSERT INTO conversations (id, title, group_name, created_at, incarnation, auto_title) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![conv_id, clean_title, clean_group, created_at, incarnation, auto_title],
         )?;
         Ok(Conversation {
             incarnation,
@@ -1056,11 +1072,14 @@ impl Store {
             Err(e) => return Err(e.into()),
         };
 
+        let title_edited = next_title.is_some();
         let final_title = next_title.unwrap_or(existing.title);
         let final_group = next_group.unwrap_or(existing.group_name);
+        // An explicit title edit pins the name; the first prompt no longer renames it.
         conn.execute(
-            "UPDATE conversations SET title = ?1, group_name = ?2 WHERE id = ?3",
-            params![final_title, final_group, id],
+            "UPDATE conversations SET title = ?1, group_name = ?2, \
+             auto_title = CASE WHEN ?4 THEN 0 ELSE auto_title END WHERE id = ?3",
+            params![final_title, final_group, id, title_edited],
         )?;
         Ok(Some(Conversation {
             incarnation: existing.incarnation,
@@ -1069,6 +1088,37 @@ impl Store {
             group_name: final_group,
             created_at: existing.created_at,
         }))
+    }
+
+    /// Names a still-untitled conversation from `prompt` (its first user message).
+    /// Returns the updated conversation when the title changed, `None` when the thread
+    /// was already named (by an earlier prompt or by the user) or `prompt` has no text.
+    pub fn auto_title_conversation(&self, id: &str, prompt: &str) -> Result<Option<Conversation>> {
+        let Some(title) = derive_conversation_title(prompt) else {
+            return Ok(None);
+        };
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE conversations SET title = ?1, auto_title = 0 WHERE id = ?2 AND auto_title = 1",
+            params![title, id],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        let conv = conn.query_row(
+            "SELECT id, title, group_name, created_at, incarnation FROM conversations WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(Conversation {
+                    incarnation: r.get(4)?,
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    group_name: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            },
+        )?;
+        Ok(Some(conv))
     }
 
     pub fn rename_conversation_group(
@@ -3151,6 +3201,42 @@ fn validate_group_name(raw: Option<&str>) -> Result<Option<String>> {
     Ok(Some(trimmed.to_string()))
 }
 
+/// Placeholder title for threads created without one, until the first prompt names them.
+pub const UNTITLED_CONVERSATION_TITLE: &str = "New thread";
+const AUTO_TITLE_MAX_CHARS: usize = 48;
+
+/// Builds a short thread title from a prompt: the first line with text, minus leading
+/// `@Role` mentions and markdown markers, cut at a word boundary.
+fn derive_conversation_title(prompt: &str) -> Option<String> {
+    let line = prompt
+        .lines()
+        .map(|l| l.trim_start_matches(|c: char| c == '#' || c == '>' || c == '-' || c == '*' || c.is_whitespace()))
+        .map(|l| {
+            let words: Vec<&str> = l.split_whitespace().skip_while(|w| w.starts_with('@')).collect();
+            words.join(" ")
+        })
+        .find(|l| l.chars().any(char::is_alphanumeric))?;
+    let line = line.trim_end_matches(['.', ':', ',', ';']);
+    if line.chars().count() <= AUTO_TITLE_MAX_CHARS {
+        return Some(capitalize_first(line));
+    }
+    let cut: String = line.chars().take(AUTO_TITLE_MAX_CHARS).collect();
+    let cut = match cut.rfind(' ') {
+        Some(i) if i >= AUTO_TITLE_MAX_CHARS / 2 => &cut[..i],
+        _ => cut.as_str(),
+    };
+    let cut = cut.trim_end_matches(|c: char| !c.is_alphanumeric());
+    Some(format!("{}…", capitalize_first(cut)))
+}
+
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 fn sanitize_conv_id(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let mut out = String::new();
@@ -3170,6 +3256,47 @@ fn sanitize_conv_id(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untitled_conversation_is_named_by_first_prompt_only() {
+        let dir = std::env::temp_dir().join(format!("args0-auto-title-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.join("state.db")).unwrap();
+        let conv = store.create_conversation_in_group(None, "  ", Some("G")).unwrap();
+        assert_eq!(conv.title, UNTITLED_CONVERSATION_TITLE);
+        assert!(conv.id.starts_with("t-"), "{}", conv.id);
+        let other = store.create_conversation(None, "").unwrap();
+        assert_ne!(conv.id, other.id);
+
+        assert!(store.auto_title_conversation(&conv.id, "@Planner  \n").unwrap().is_none());
+        let named = store
+            .auto_title_conversation(&conv.id, "@Planner fix the login bug.\nmore detail")
+            .unwrap()
+            .unwrap();
+        assert_eq!(named.title, "Fix the login bug");
+        assert_eq!(named.group_name.as_deref(), Some("G"));
+        // Second prompt does not rename.
+        assert!(store.auto_title_conversation(&conv.id, "something else").unwrap().is_none());
+
+        // A user edit pins the title before any prompt.
+        store.update_conversation(&other.id, Some("Mine"), None).unwrap();
+        assert!(store.auto_title_conversation(&other.id, "prompt").unwrap().is_none());
+
+        // Explicitly titled threads are never auto-renamed.
+        let titled = store.create_conversation(None, "Explicit").unwrap();
+        assert_eq!(titled.id, "explicit");
+        assert!(store.auto_title_conversation(&titled.id, "prompt").unwrap().is_none());
+    }
+
+    #[test]
+    fn derive_conversation_title_trims_and_truncates() {
+        assert_eq!(derive_conversation_title("## @Coder @Reviewer add tests").as_deref(), Some("Add tests"));
+        assert_eq!(derive_conversation_title("\n\n   \n").as_deref(), None);
+        let long = "We need a auto thread naming. User should be able to edit, but no need to show text box";
+        let t = derive_conversation_title(long).unwrap();
+        assert!(t.ends_with('…'), "{t}");
+        assert!(t.chars().count() <= AUTO_TITLE_MAX_CHARS + 1, "{t}");
+        assert_eq!(t, "We need a auto thread naming. User should be…");
+    }
 
     #[test]
     fn turn_end_question_messages_reset_at_latest_human_invocation() {

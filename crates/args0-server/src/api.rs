@@ -249,6 +249,8 @@ where
 struct CreateConversationRequest {
     #[serde(default)]
     id: Option<String>,
+    /// Blank or missing: the thread gets a placeholder title and is named from its first prompt.
+    #[serde(default)]
     title: String,
     #[serde(default)]
     group_name: Option<String>,

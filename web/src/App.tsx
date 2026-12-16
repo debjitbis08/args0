@@ -209,14 +209,7 @@ export default function App() {
     { id: "main", title: "Main Research Stream", created_at: 0 },
   ]);
   const [activeConversationId, setActiveConversationId] = createSignal("main");
-  const [newConvOpen, setNewConvOpen] = createSignal(false);
-  const [newConvTitle, setNewConvTitle] = createSignal("");
-  const [newConvGroup, setNewConvGroup] = createSignal("");
-  // Inline "add thread" form rendered inside a sidebar group (group name), or null.
-  const [addingThreadInGroup, setAddingThreadInGroup] = createSignal<
-    string | null
-  >(null);
-  const [groupThreadTitle, setGroupThreadTitle] = createSignal("");
+  const [creatingThread, setCreatingThread] = createSignal(false);
   const [editingConvId, setEditingConvId] = createSignal<string | null>(null);
   const [editingConvTitle, setEditingConvTitle] = createSignal("");
   const [editingConvGroup, setEditingConvGroup] = createSignal("");
@@ -617,59 +610,36 @@ export default function App() {
     await refreshReviewData(true);
   };
 
-  /** Creates a thread, switches to it, and returns true on success. */
-  const createThread = async (
-    rawTitle: string,
-    rawGroup: string | null
-  ): Promise<boolean> => {
-    const title = rawTitle.trim();
-    if (!title) return false;
-    const group_name = rawGroup?.trim() || null;
-    const res = await fetch("/api/conversations", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title, group_name }),
-    });
-    if (!res.ok) {
-      showNotice((await res.text()) || "Failed creating thread");
-      return false;
-    }
-    const created: Conversation = await res.json();
-    if (created.group_name && collapsedGroups()[created.group_name]) {
-      toggleGroupCollapsed(created.group_name);
-    }
-    setConversations((prev) =>
-      prev.some((c) => c.id === created.id) ? prev : [...prev, created]
-    );
-    await switchConversation(created.id);
-    selectWorkspaceTab("stream");
-    return true;
-  };
-
-  const createConversation = async (e: Event) => {
-    e.preventDefault();
-    if (await createThread(newConvTitle(), newConvGroup())) {
-      setNewConvTitle("");
-      setNewConvGroup("");
-      setNewConvOpen(false);
-    }
-  };
-
-  const openAddThreadInGroup = (name: string) => {
-    if (collapsedGroups()[name]) toggleGroupCollapsed(name);
-    if (addingThreadInGroup() !== name) setGroupThreadTitle("");
-    setAddingThreadInGroup(name);
-  };
-
-  const closeAddThreadInGroup = () => {
-    setAddingThreadInGroup(null);
-    setGroupThreadTitle("");
-  };
-
-  const createConversationInGroup = async (e: Event, name: string) => {
-    e.preventDefault();
-    if (await createThread(groupThreadTitle(), name)) {
-      closeAddThreadInGroup();
+  /**
+   * Creates an untitled thread (optionally in a group) and switches to it. The server
+   * names it from the first prompt; the user can rename it any time via Edit.
+   */
+  const createThread = async (rawGroup: string | null = null) => {
+    if (creatingThread()) return;
+    setCreatingThread(true);
+    try {
+      const group_name = rawGroup?.trim() || null;
+      const res = await fetch("/api/conversations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ group_name }),
+      });
+      if (!res.ok) {
+        showNotice((await res.text()) || "Failed creating thread");
+        return;
+      }
+      const created: Conversation = await res.json();
+      if (created.group_name && collapsedGroups()[created.group_name]) {
+        toggleGroupCollapsed(created.group_name);
+      }
+      setConversations((prev) =>
+        prev.some((c) => c.id === created.id) ? prev : [...prev, created]
+      );
+      setMobileEditConvOpen(false);
+      await switchConversation(created.id);
+      selectWorkspaceTab("stream");
+    } finally {
+      setCreatingThread(false);
     }
   };
 
@@ -2698,33 +2668,13 @@ export default function App() {
               <button
                 type="button"
                 class="link-btn"
-                onClick={() => setNewConvOpen((v) => !v)}
+                title="New thread (named from your first message)"
+                disabled={creatingThread()}
+                onClick={() => void createThread()}
               >
-                {newConvOpen() ? "Close" : "+ New"}
+                + New
               </button>
             </div>
-            <Show when={newConvOpen()}>
-              <form class="thread-edit-form" onSubmit={createConversation}>
-                <input
-                  type="text"
-                  placeholder="Thread title..."
-                  value={newConvTitle()}
-                  onInput={(e) => setNewConvTitle(e.currentTarget.value)}
-                />
-                <div class="thread-edit-row">
-                  <input
-                    type="text"
-                    list="thread-group-options"
-                    placeholder="Group (optional)..."
-                    value={newConvGroup()}
-                    onInput={(e) => setNewConvGroup(e.currentTarget.value)}
-                  />
-                  <button type="submit" class="primary compact-btn">
-                    Add
-                  </button>
-                </div>
-              </form>
-            </Show>
             <div class="side-role-list">
               <Show
                 when={groupedThreads().hasGroups}
@@ -2804,11 +2754,8 @@ export default function App() {
                               type="button"
                               class="link-btn"
                               title={`New thread in ${grp.name}`}
-                              onClick={() =>
-                                addingThreadInGroup() === grp.name
-                                  ? closeAddThreadInGroup()
-                                  : openAddThreadInGroup(grp.name)
-                              }
+                              disabled={creatingThread()}
+                              onClick={() => void createThread(grp.name)}
                             >
                               +
                             </button>
@@ -2828,49 +2775,6 @@ export default function App() {
                       </Show>
                       <Show when={!collapsedGroups()[grp.name]}>
                         <div class="thread-group-items">
-                          <Show when={addingThreadInGroup() === grp.name}>
-                            <form
-                              class="thread-edit-form thread-group-add-form"
-                              onSubmit={(e) =>
-                                void createConversationInGroup(e, grp.name)
-                              }
-                            >
-                              <div class="thread-edit-row">
-                                <input
-                                  type="text"
-                                  placeholder={`New thread in ${grp.name}...`}
-                                  value={groupThreadTitle()}
-                                  ref={(el) =>
-                                    queueMicrotask(() => el.focus())
-                                  }
-                                  onInput={(e) =>
-                                    setGroupThreadTitle(e.currentTarget.value)
-                                  }
-                                  onKeyDown={(e) => {
-                                    if (e.key === "Escape") {
-                                      e.preventDefault();
-                                      closeAddThreadInGroup();
-                                    }
-                                  }}
-                                />
-                                <button
-                                  type="submit"
-                                  class="primary compact-btn"
-                                  disabled={!groupThreadTitle().trim()}
-                                >
-                                  Add
-                                </button>
-                                <button
-                                  type="button"
-                                  class="compact-btn"
-                                  title="Cancel"
-                                  onClick={closeAddThreadInGroup}
-                                >
-                                  ×
-                                </button>
-                              </div>
-                            </form>
-                          </Show>
                           <For each={grp.items}>{renderThreadItem}</For>
                         </div>
                       </Show>
@@ -3004,7 +2908,6 @@ export default function App() {
                       setEditingConvTitle(cur.title);
                       setEditingConvGroup(cur.group_name ?? "");
                     }
-                    setNewConvOpen(false);
                     setMobileEditConvOpen((v) => !v);
                   }}
                 >
@@ -3013,35 +2916,13 @@ export default function App() {
                 <button
                   type="button"
                   class="compact-btn"
-                  onClick={() => {
-                    setMobileEditConvOpen(false);
-                    setNewConvOpen((v) => !v);
-                  }}
+                  disabled={creatingThread()}
+                  onClick={() => void createThread()}
                 >
-                  {newConvOpen() ? "Close" : "+ Thread"}
+                  + Thread
                 </button>
               </div>
             </div>
-            <Show when={newConvOpen()}>
-              <form class="thread-bar-new" onSubmit={createConversation}>
-                <input
-                  type="text"
-                  placeholder="New thread title..."
-                  value={newConvTitle()}
-                  onInput={(e) => setNewConvTitle(e.currentTarget.value)}
-                />
-                <input
-                  type="text"
-                  list="thread-group-options"
-                  placeholder="Group (optional)..."
-                  value={newConvGroup()}
-                  onInput={(e) => setNewConvGroup(e.currentTarget.value)}
-                />
-                <button type="submit" class="primary compact-btn">
-                  Create
-                </button>
-              </form>
-            </Show>
             <Show when={mobileEditConvOpen() && activeConversation()}>
               {(cur) => (
                 <form

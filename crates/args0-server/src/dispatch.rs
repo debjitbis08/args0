@@ -673,6 +673,19 @@ fn persist_invocation(
         "message": inv_msg,
     }));
 
+    // Threads created without a title are named from their first prompt.
+    match state.store.auto_title_conversation(conversation_id, content) {
+        Ok(Some(_)) => {
+            let conversations = state.store.list_conversations().unwrap_or_default();
+            state.broadcast_json(&serde_json::json!({
+                "type": "conversations_updated",
+                "conversations": conversations,
+            }));
+        }
+        Ok(None) => {}
+        Err(err) => tracing::warn!(error = %err, "Failed auto-titling conversation"),
+    }
+
     Some((inv_msg, incarnation))
 }
 
