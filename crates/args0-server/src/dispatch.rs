@@ -9,7 +9,7 @@ use args0_acp::client::{
     binary_exists, resolve_effective_command, AcpEvent, AcpSession, PermissionDecision,
     PermissionRequest, ProviderCatalog,
 };
-use args0_acp::worktree::{thread_worktree_slug, TurnDiff};
+use args0_acp::worktree::{scratch_worktree_slug, thread_worktree_slug, TurnDiff};
 use args0_core::config::{expand_worktree_env, ProjectConfig};
 use args0_core::interaction::{
     extract_delegation_blocks, extract_question_blocks, DelegationProvenance, QaInteractionRecord,
@@ -186,6 +186,11 @@ fn handle_released_claim(state: &AppState, released: crate::thread_queue::Releas
     }
 }
 
+pub(crate) fn dispatch_queued_now(state: AppState, msg: crate::thread_queue::QueuedMessage) {
+    let busy = ThreadBusyGuard::enter(&state, &msg.conversation_id);
+    dispatch_queued(state, msg, busy);
+}
+
 fn dispatch_queued(
     state: AppState,
     msg: crate::thread_queue::QueuedMessage,
@@ -194,12 +199,14 @@ fn dispatch_queued(
     spawn_dispatch_inner(
         state,
         msg.conversation_id,
+        msg.conversation_incarnation,
         msg.content,
         msg.explicit_roles,
         msg.mode,
         msg.runner_node,
         msg.tier,
         msg.binding_id,
+        msg.scratch,
         Some(reserved),
     );
 }
@@ -241,6 +248,12 @@ pub fn submit_user_dispatch_with_route(
     binding_id: Option<String>,
     deliver_mid_turn: bool,
 ) {
+    let conversation_incarnation = state
+        .store
+        .get_conversation(&conversation_id)
+        .ok()
+        .flatten()
+        .map(|c| c.incarnation);
     let msg = crate::thread_queue::QueuedMessage {
         id: Uuid::new_v4().to_string(),
         conversation_id: conversation_id.clone(),
@@ -253,13 +266,26 @@ pub fn submit_user_dispatch_with_route(
         queued_at: Utc::now().timestamp_millis(),
         deliver_mid_turn,
         seq: 0, // assigned by `admit`
+        scratch: None,
+        conversation_incarnation,
     };
-    match state.thread_queue.admit(msg) {
+    let run_now = state.thread_queue.admit(msg);
+    finish_admit(state, &conversation_id, run_now);
+}
+
+/// Completes `ThreadQueue::admit`: dispatches the message it handed back, if any, else
+/// broadcasts the updated queue.
+pub(crate) fn finish_admit(
+    state: AppState,
+    conversation_id: &str,
+    run_now: Option<crate::thread_queue::QueuedMessage>,
+) {
+    match run_now {
         Some(run_now) => {
-            let guard = ThreadBusyGuard::adopt(&state, &conversation_id);
+            let guard = ThreadBusyGuard::adopt(&state, conversation_id);
             dispatch_queued(state, run_now, guard);
         }
-        None => broadcast_thread_queue(&state, &conversation_id),
+        None => broadcast_thread_queue(&state, conversation_id),
     }
 }
 
@@ -582,6 +608,7 @@ pub fn spawn_dispatch_with_roles(
     spawn_dispatch_inner(
         state,
         conversation_id,
+        None,
         content,
         explicit_roles,
         mode_override,
@@ -589,7 +616,64 @@ pub fn spawn_dispatch_with_roles(
         None,
         None,
         None,
+        None,
     );
+}
+
+fn persist_invocation(
+    state: &AppState,
+    conversation_id: &str,
+    expected_incarnation: Option<&str>,
+    primary_role: Option<&str>,
+    content: &str,
+    refs: &[i64],
+) -> Option<(Message, String)> {
+    let (inv_msg, incarnation) = match expected_incarnation {
+        Some(inc) => match state.store.insert_message_for_incarnation(
+            conversation_id,
+            inc,
+            MessageKind::Invocation,
+            primary_role,
+            content,
+            refs,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+        ) {
+            Ok(Some(m)) => (m, inc.to_owned()),
+            Ok(None) => return None,
+            Err(err) => {
+                tracing::error!(error = %err, "Failed persisting invocation message");
+                return None;
+            }
+        },
+        None => match state.store.insert_message_with_incarnation(
+            conversation_id,
+            MessageKind::Invocation,
+            primary_role,
+            content,
+            refs,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+        ) {
+            Ok(Some((m, inc))) => (m, inc),
+            Ok(None) => return None,
+            Err(err) => {
+                tracing::error!(error = %err, "Failed persisting invocation message");
+                return None;
+            }
+        },
+    };
+
+    state.broadcast_json(&serde_json::json!({
+        "type": "message",
+        "message": inv_msg,
+    }));
+
+    Some((inv_msg, incarnation))
 }
 
 /// `reserved` is the busy count a queued message was admitted with. It is released when
@@ -598,14 +682,67 @@ pub fn spawn_dispatch_with_roles(
 fn spawn_dispatch_inner(
     state: AppState,
     conversation_id: String,
+    expected_incarnation: Option<String>,
     content: String,
     explicit_roles: Option<Vec<String>>,
     mode_override: Option<SessionMode>,
     runner_override: Option<String>,
     requested_tier: Option<args0_core::models::ModelTier>,
     explicit_binding_id: Option<String>,
+    expected_scratch: Option<(String, u64)>,
     reserved: Option<ThreadBusyGuard>,
 ) {
+    // Scratch results have one explicit recipient. Serialize even invocation persistence
+    // with rotation, including when SendQueuedNow bypasses the busy queue.
+    if let Some((slug, generation)) = expected_scratch {
+        let Some([name]) = explicit_roles.as_deref() else { return };
+        let Some(role) = state.config_snapshot().roles.iter().find(|r|
+            r.name.eq_ignore_ascii_case(name) && r.git_policy == GitPolicy::Scratch
+        ).cloned() else { return };
+        if scratch_worktree_slug(&conversation_id, &role.name) != slug
+            || !crate::checks::is_scratch_generation_current(&state, &slug, generation)
+        {
+            tracing::info!(%slug, "dropping stale queued scratch result");
+            return;
+        }
+        tokio::spawn(async move {
+            let _reserved = reserved;
+            let run_id = Uuid::new_v4().to_string();
+            let guard = state.worktree_locks.acquire(&slug, &run_id, None).await;
+            if !crate::checks::is_scratch_generation_current(&state, &slug, generation) {
+                tracing::info!(%slug, "dropping scratch result after rotation");
+                return;
+            }
+            let refs = parse_tokens(&content).refs;
+            let Some((inv, incarnation)) = persist_invocation(
+                &state,
+                &conversation_id,
+                expected_incarnation.as_deref(),
+                Some(&role.name),
+                &content,
+                &refs,
+            ) else {
+                return;
+            };
+            let prov = DelegationProvenance { requested_tier, explicit_binding_id, ..Default::default() };
+            dispatch_single_role(
+                state,
+                conversation_id,
+                Some(incarnation),
+                inv.id,
+                role,
+                content,
+                refs,
+                mode_override,
+                runner_override,
+                prov,
+                Some(run_id),
+                Some(guard),
+            )
+            .await;
+        });
+        return;
+    }
     let _reserved = reserved;
     let cfg = state.config_snapshot();
     let parsed = parse_tokens(&content);
@@ -631,28 +768,16 @@ fn spawn_dispatch_inner(
     };
 
     let primary_role = target_roles.first().map(|s| s.as_str());
-    let inv_msg = match state.store.insert_message(
+    let Some((inv_msg, incarnation)) = persist_invocation(
+        &state,
         &conversation_id,
-        MessageKind::Invocation,
+        expected_incarnation.as_deref(),
         primary_role,
         &content,
         &parsed.refs,
-        None,
-        None,
-        None,
-        &HashMap::new(),
-    ) {
-        Ok(m) => m,
-        Err(err) => {
-            tracing::error!(error = %err, "Failed persisting invocation message");
-            return;
-        }
+    ) else {
+        return;
     };
-
-    state.broadcast_json(&serde_json::json!({
-        "type": "message",
-        "message": inv_msg,
-    }));
 
     for role_name in target_roles {
         if let Some(role) = cfg
@@ -663,6 +788,7 @@ fn spawn_dispatch_inner(
         {
             let st = state.clone();
             let conv = conversation_id.clone();
+            let inc = incarnation.clone();
             let text = content.clone();
             let refs = parsed.refs.clone();
             let mode = mode_override.clone();
@@ -682,8 +808,18 @@ fn spawn_dispatch_inner(
             let busy = ThreadBusyGuard::enter(&state, &conversation_id);
             tokio::spawn(async move {
                 let _busy = busy;
-                run_role_dispatch_with_provenance(
-                    st, conv, inv_id, role, text, refs, mode, runner, prov, None,
+                run_role_dispatch_with_incarnation(
+                    st,
+                    conv,
+                    Some(inc),
+                    inv_id,
+                    role,
+                    text,
+                    refs,
+                    mode,
+                    runner,
+                    prov,
+                    None,
                 )
                 .await;
             });
@@ -696,8 +832,9 @@ fn spawn_dispatch_inner(
             let mut meta = HashMap::new();
             meta.insert("error".into(), Value::Bool(true));
             meta.insert("invocation_id".into(), Value::from(inv_msg.id));
-            if let Ok(err_msg) = state.store.insert_message(
+            if let Ok(Some(err_msg)) = state.store.insert_message_for_incarnation(
                 &conversation_id,
+                &incarnation,
                 MessageKind::Result,
                 Some(&role_name),
                 &err_text,
@@ -717,7 +854,7 @@ fn spawn_dispatch_inner(
 }
 
 #[allow(clippy::too_many_arguments, dead_code)]
-pub async fn run_role_dispatch(
+pub fn run_role_dispatch(
     state: AppState,
     conversation_id: String,
     invocation_id: i64,
@@ -726,10 +863,11 @@ pub async fn run_role_dispatch(
     refs: Vec<i64>,
     mode_override: Option<SessionMode>,
     runner_override: Option<String>,
-) -> Option<Message> {
-    run_role_dispatch_with_provenance(
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Message>> + Send>> {
+    run_role_dispatch_with_incarnation(
         state,
         conversation_id,
+        None,
         invocation_id,
         role,
         content,
@@ -739,10 +877,9 @@ pub async fn run_role_dispatch(
         DelegationProvenance::default(),
         None,
     )
-    .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn run_role_dispatch_with_provenance(
     state: AppState,
     conversation_id: String,
@@ -755,11 +892,87 @@ pub fn run_role_dispatch_with_provenance(
     provenance: DelegationProvenance,
     run_id_override: Option<String>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Message>> + Send>> {
+    run_role_dispatch_with_incarnation(
+        state,
+        conversation_id,
+        None,
+        invocation_id,
+        role,
+        content,
+        refs,
+        mode_override,
+        runner_override,
+        provenance,
+        run_id_override,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_role_dispatch_with_incarnation(
+    state: AppState,
+    conversation_id: String,
+    expected_incarnation: Option<String>,
+    invocation_id: i64,
+    role: Role,
+    content: String,
+    refs: Vec<i64>,
+    mode_override: Option<SessionMode>,
+    runner_override: Option<String>,
+    provenance: DelegationProvenance,
+    run_id_override: Option<String>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Message>> + Send>> {
+    dispatch_single_role(
+        state,
+        conversation_id,
+        expected_incarnation,
+        invocation_id,
+        role,
+        content,
+        refs,
+        mode_override,
+        runner_override,
+        provenance,
+        run_id_override,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_single_role(
+    state: AppState,
+    conversation_id: String,
+    expected_incarnation: Option<String>,
+    invocation_id: i64,
+    role: Role,
+    content: String,
+    refs: Vec<i64>,
+    mode_override: Option<SessionMode>,
+    runner_override: Option<String>,
+    provenance: DelegationProvenance,
+    run_id_override: Option<String>,
+    scratch_guard: Option<crate::state::WorktreeLockGuard>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Message>> + Send>> {
     // Taken at call time (not first poll) so a caller that spawns this future keeps the
-    // thread busy without a gap.
+    // thread busy without a gap and binds ownership to the admitted incarnation.
     let busy = ThreadBusyGuard::enter(&state, &conversation_id);
+    let captured_incarnation = expected_incarnation.or_else(|| {
+        state
+            .store
+            .get_conversation(&conversation_id)
+            .ok()
+            .flatten()
+            .map(|c| c.incarnation)
+    });
     Box::pin(async move {
     let _busy = busy;
+    let conversation_incarnation = captured_incarnation?;
+    if !state
+        .store
+        .conversation_matches_incarnation(&conversation_id, &conversation_incarnation)
+        .unwrap_or(false)
+    {
+        return None;
+    }
     let cfg = state.config_snapshot();
     let is_delegated = provenance.delegation_depth > 0;
     let cold_reviewer_enforced =
@@ -785,7 +998,13 @@ pub fn run_role_dispatch_with_provenance(
     let now_ms = Utc::now().timestamp_millis();
     let warm_bindings = state
         .sessions
-        .warm_bindings_for_role(&conversation_id, &role.name);
+        .warm_bindings_for_role(&conversation_id, Some(&conversation_incarnation), &role.name);
+    let saved_sessions = state
+        .store
+        .list_agent_sessions(&conversation_id, &role.name)
+        .unwrap_or_default();
+    let thread_binding_ids =
+        crate::routing::collect_thread_binding_ids(&warm_bindings, &saved_sessions);
     let author_families = if role.role_class == RoleClass::Reviewer {
         let reviewer_roles: Vec<String> = cfg
             .roles
@@ -809,8 +1028,10 @@ pub fn run_role_dispatch_with_provenance(
         slice_id: effective_provenance.slice_id.clone(),
         is_new_slice: effective_provenance.is_new_slice,
         warm_bindings,
+        thread_binding_ids,
         author_families,
         now_ms,
+        excluded_tier: effective_provenance.excluded_peer_tier,
     };
     let resolved = match crate::routing::resolve_role_binding(
         &role,
@@ -840,6 +1061,7 @@ pub fn run_role_dispatch_with_provenance(
             return persist_failure_message(
                 &state,
                 &conversation_id,
+                Some(&conversation_incarnation),
                 invocation_id,
                 &role,
                 &effective_mode,
@@ -849,7 +1071,13 @@ pub fn run_role_dispatch_with_provenance(
                 &refs,
                 &effective_provenance,
                 cold_reviewer_enforced,
-                err_msg,
+                match effective_provenance.excluded_peer_tier {
+                    Some(t) => format!(
+                        "{err_msg} (peer-delegation guard excluded `{}` bindings: the delegating role already runs on that tier; implement in-thread or pick another tier)",
+                        t.as_str()
+                    ),
+                    None => err_msg,
+                },
             );
         }
     };
@@ -879,7 +1107,7 @@ pub fn run_role_dispatch_with_provenance(
 
     let effective_scope = role.effective_worktree_scope(cfg.worktree_scope);
     let wt_slug = match role.git_policy {
-        GitPolicy::Scratch => format!("scratch-{run8}"),
+        GitPolicy::Scratch => scratch_worktree_slug(&conversation_id, &role.name),
         GitPolicy::WorkspaceRepo => "workspace-repo".to_string(),
         GitPolicy::ReviewGated | GitPolicy::BranchAuto => match effective_scope {
             WorktreeScope::Thread => thread_worktree_slug(&conversation_id),
@@ -898,11 +1126,72 @@ pub fn run_role_dispatch_with_provenance(
         },
     };
 
+    // Scratch dispatch holds the hub lock through remote turns too, so local and
+    // remote rotations cannot race final delivery of a queued result.
+    let _wt_lock = match scratch_guard {
+        Some(guard) => Some(guard),
+        None if target_node == "local" || role.git_policy == GitPolicy::Scratch => Some(
+            state.worktree_locks.acquire(&wt_slug, &run_id, effective_provenance.parent_run_id.as_deref()).await
+        ),
+        None => None,
+    };
+    if !state
+        .store
+        .conversation_matches_incarnation(&conversation_id, &conversation_incarnation)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let fresh = effective_mode == SessionMode::Fresh;
+    let scratch = role.git_policy == GitPolicy::Scratch;
+    if fresh {
+        state.sessions.reset_session(&conversation_id, &role.name, None).await;
+        let _ = state.store.delete_agent_session_for_incarnation(
+            &conversation_id, &conversation_incarnation, &role.name, None,
+        );
+    }
+    let current_gen = if scratch && fresh {
+        match crate::checks::rotate_scratch_generation(&state, &conversation_id, &wt_slug) {
+            Ok(generation) => generation,
+            Err(error) => {
+                let err_text = format!(
+                    "Failed to persist scratch snapshot generation for `{wt_slug}`: {error}"
+                );
+                let mut meta = HashMap::new();
+                meta.insert("error".into(), Value::Bool(true));
+                meta.insert("invocation_id".into(), Value::from(invocation_id));
+                if let Ok(Some(err_msg)) = state.store.insert_message_for_incarnation(
+                    &conversation_id,
+                    &conversation_incarnation,
+                    MessageKind::Result,
+                    Some(&role.name),
+                    &err_text,
+                    &refs,
+                    None,
+                    None,
+                    None,
+                    &meta,
+                ) {
+                    state.broadcast_json(&serde_json::json!({
+                        "type": "message",
+                        "message": err_msg,
+                    }));
+                    return Some(err_msg);
+                }
+                return None;
+            }
+        }
+    } else if scratch {
+        crate::checks::current_scratch_generation(&state, &wt_slug)
+    } else {
+        0
+    };
     if target_node != "local" {
         return run_remote_dispatch(
             &state,
             &cfg,
             &conversation_id,
+            &conversation_incarnation,
             invocation_id,
             &role,
             &resolved,
@@ -919,30 +1208,78 @@ pub fn run_role_dispatch_with_provenance(
         .await;
     }
 
-    // Lock order: acquire per-worktree lock BEFORE per-(conversation, role) session slot.
-    let _wt_lock = if role.git_policy != GitPolicy::Scratch {
-        Some(
-            state
-                .worktree_locks
-                .acquire(&wt_slug, &run_id, effective_provenance.parent_run_id.as_deref())
-                .await,
-        )
-    } else {
-        None
-    };
+    let scratch_owner_key = format!("{conversation_id}#{conversation_incarnation}");
+    if scratch {
+        if let Ok(path) = state.worktrees.resolve_scratch_worktree_path(&wt_slug) {
+            let owner = state.worktrees.scratch_owner(&wt_slug);
+            let verified = owner.as_ref().is_some_and(|(id, name)| {
+                (id == &conversation_id || id.starts_with(&format!("{conversation_id}#")))
+                    && name.eq_ignore_ascii_case(&role.name)
+            });
+            let stale = owner.as_ref().is_none_or(|(id, _)| id != &scratch_owner_key)
+                || state.worktrees.scratch_owner_generation(&wt_slug) != Some(current_gen);
+            let failure = if !verified {
+                Some(format!("Refusing to rotate unverified scratch worktree {wt_slug}"))
+            } else if fresh || stale {
+                if !fresh {
+                    state.sessions.reset_session(&conversation_id, &role.name, None).await;
+                    let _ = state.store.delete_agent_session_for_incarnation(
+                        &conversation_id, &conversation_incarnation, &role.name, None,
+                    );
+                }
+                let closing = crate::services::close_worktree(&state, &wt_slug).await;
+                if !closing.ready_for_removal(&wt_slug) {
+                    Some(format!(
+                        "Refusing to rotate scratch worktree `{wt_slug}`: its services failed to stop ({})",
+                        closing.services_stopped().err().unwrap_or("unknown error")
+                    ))
+                } else if let Err(err) = state.worktrees.cleanup_worktree(&path).await {
+                    Some(format!("Failed removing scratch worktree {wt_slug}: {err}"))
+                } else if path.exists() {
+                    Some(format!("Failed removing scratch worktree {wt_slug}: directory still present"))
+                } else {
+                    state.worktrees.clear_scratch_owner(&wt_slug);
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(msg) = failure {
+                return persist_failure_message(
+                    &state, &conversation_id, Some(&conversation_incarnation), invocation_id, &role, &effective_mode, &run_id,
+                    &wt_slug, "local", &refs, &effective_provenance, cold_reviewer_enforced, msg,
+                );
+            }
+        }
+    }
 
-    // Serialize turns targeting the same persistent `Continue` (conversation, role, binding) session.
-    let mut slot_guard = if effective_mode == SessionMode::Continue {
+    // Serialize turns targeting the same (conversation, role, binding) session.
+    let mut slot_guard = {
         let slot = state
             .sessions
             .slot(&conversation_id, &role.name, &active_binding.id);
         Some(slot.lock_owned().await)
-    } else {
-        None
     };
 
     let wt_res = if role.git_policy == GitPolicy::Scratch {
-        if let Some(src_slug) = resolve_scratch_source_worktree(&state, &conversation_id, &refs) {
+        let reused = if effective_mode == SessionMode::Continue {
+            match state.worktrees.reuse_existing_scratch(&wt_slug, &scratch_owner_key, &role.name, Some(current_gen)).await {
+                Ok(opt) => opt,
+                Err(err) => {
+                    tracing::warn!(
+                        worktree = %wt_slug,
+                        error = %err,
+                        "Failed reusing existing scratch worktree; preparing fresh snapshot"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(existing) = reused {
+            Ok(existing)
+        } else if let Some(src_slug) = resolve_scratch_source_worktree(&state, &conversation_id, &refs) {
             state
                 .worktrees
                 .prepare_scratch_from_worktree(&wt_slug, &src_slug)
@@ -961,11 +1298,27 @@ pub fn run_role_dispatch_with_provenance(
     };
 
     let wt = match wt_res {
-        Ok(h) => h,
+        Ok(h) => {
+            if role.git_policy == GitPolicy::Scratch && h.freshly_created {
+                if let Err(err) = state
+                    .worktrees
+                    .record_scratch_owner_with_generation(&h.slug, &scratch_owner_key, &role.name, current_gen)
+                {
+                    let _ = state.worktrees.cleanup_worktree(&h.path).await;
+                    return persist_failure_message(
+                        &state, &conversation_id, Some(&conversation_incarnation), invocation_id, &role, &effective_mode, &run_id,
+                        &wt_slug, "local", &refs, &effective_provenance, cold_reviewer_enforced,
+                        format!("Failed recording scratch owner: {err}"),
+                    );
+                }
+            }
+            h
+        }
         Err(err) => {
             return persist_failure_message(
                 &state,
                 &conversation_id,
+                Some(&conversation_incarnation),
                 invocation_id,
                 &role,
                 &effective_mode,
@@ -998,7 +1351,7 @@ pub fn run_role_dispatch_with_provenance(
         .hydrate_worktree(&wt, &cfg.worktree, &expanded_env)
         .await
     {
-        if wt.ephemeral {
+        if wt.ephemeral && wt.freshly_created {
             let closing = crate::services::close_worktree(&state, &wt.slug).await;
             if closing.ready_for_removal(&wt.slug) {
                 let _ = state.worktrees.cleanup_worktree(&wt.path).await;
@@ -1007,6 +1360,7 @@ pub fn run_role_dispatch_with_provenance(
         return persist_failure_message(
             &state,
             &conversation_id,
+            Some(&conversation_incarnation),
             invocation_id,
             &role,
             &effective_mode,
@@ -1033,7 +1387,7 @@ pub fn run_role_dispatch_with_provenance(
     };
 
     let Some(mut spec) = resolve_effective_command(&cfg.acp, &role.provider) else {
-        if wt.ephemeral {
+        if wt.ephemeral && wt.freshly_created {
             let closing = crate::services::close_worktree(&state, &wt.slug).await;
             if closing.ready_for_removal(&wt.slug) {
                 let _ = state.worktrees.cleanup_worktree(&wt.path).await;
@@ -1042,6 +1396,7 @@ pub fn run_role_dispatch_with_provenance(
         return persist_failure_message(
             &state,
             &conversation_id,
+            Some(&conversation_incarnation),
             invocation_id,
             &role,
             &effective_mode,
@@ -1063,7 +1418,7 @@ pub fn run_role_dispatch_with_provenance(
     }
 
     if !binary_exists(&spec.program) {
-        if wt.ephemeral {
+        if wt.ephemeral && wt.freshly_created {
             let closing = crate::services::close_worktree(&state, &wt.slug).await;
             if closing.ready_for_removal(&wt.slug) {
                 let _ = state.worktrees.cleanup_worktree(&wt.path).await;
@@ -1072,6 +1427,7 @@ pub fn run_role_dispatch_with_provenance(
         return persist_failure_message(
             &state,
             &conversation_id,
+            Some(&conversation_incarnation),
             invocation_id,
             &role,
             &effective_mode,
@@ -1148,7 +1504,7 @@ pub fn run_role_dispatch_with_provenance(
     }));
     if cancelled_before_start {
         remove_active_run(&state, &run_id);
-        if wt.ephemeral {
+        if wt.ephemeral && wt.freshly_created {
             let closing = crate::services::close_worktree(&state, &wt.slug).await;
             if closing.ready_for_removal(&wt.slug) {
                 let _ = state.worktrees.cleanup_worktree(&wt.path).await;
@@ -1157,6 +1513,7 @@ pub fn run_role_dispatch_with_provenance(
         let msg = persist_failure_message(
             &state,
             &conversation_id,
+            Some(&conversation_incarnation),
             invocation_id,
             &role,
             &effective_mode,
@@ -1204,11 +1561,12 @@ pub fn run_role_dispatch_with_provenance(
             &state,
             &cfg,
             &conversation_id,
+            &conversation_incarnation,
             &role,
             &active_binding.id,
             &binding_config_sig,
             &content,
-            &effective_mode,
+            if scratch && wt.freshly_created { &SessionMode::Fresh } else { &effective_mode },
             &spec,
             &wt.path,
             slot_guard.as_mut(),
@@ -1238,7 +1596,7 @@ pub fn run_role_dispatch_with_provenance(
             }
             Err(err) => {
                 remove_active_run(&state, &run_id);
-                if wt.ephemeral {
+                if wt.ephemeral && wt.freshly_created {
                     let closing = crate::services::close_worktree(&state, &wt.slug).await;
                     if closing.ready_for_removal(&wt.slug) {
                         let _ = state.worktrees.cleanup_worktree(&wt.path).await;
@@ -1247,6 +1605,7 @@ pub fn run_role_dispatch_with_provenance(
                 let msg = persist_failure_message(
                     &state,
                     &conversation_id,
+                    Some(&conversation_incarnation),
                     invocation_id,
                     &role,
                     &effective_mode,
@@ -1281,6 +1640,7 @@ pub fn run_role_dispatch_with_provenance(
                     cancel_rx: cancel_rx_mcp.clone(),
                     git_policy: role.git_policy.clone(),
                     binding_id: Some(active_binding.id.clone()),
+                    conversation_incarnation: Some(conversation_incarnation.clone()),
                 },
             );
         }
@@ -1334,7 +1694,7 @@ pub fn run_role_dispatch_with_provenance(
                 session.close_session().await;
                 let _ = session.shutdown().await;
                 remove_active_run(&state, &run_id);
-                if wt.ephemeral {
+                if wt.ephemeral && wt.freshly_created {
                     let closing = crate::services::close_worktree(&state, &wt.slug).await;
                     if closing.ready_for_removal(&wt.slug) {
                         let _ = state.worktrees.cleanup_worktree(&wt.path).await;
@@ -1343,6 +1703,7 @@ pub fn run_role_dispatch_with_provenance(
                 let msg = persist_failure_message(
                     &state,
                     &conversation_id,
+                    Some(&conversation_incarnation),
                     invocation_id,
                     &role,
                     &effective_mode,
@@ -1559,8 +1920,9 @@ pub fn run_role_dispatch_with_provenance(
                 }
                 session.close_session().await;
                 let _ = session.shutdown().await;
-                let _ = state.store.delete_agent_session(
+                let _ = state.store.delete_agent_session_for_incarnation(
                     &conversation_id,
+                    &conversation_incarnation,
                     &role.name,
                     Some(&active_binding.id),
                 );
@@ -1642,11 +2004,7 @@ pub fn run_role_dispatch_with_provenance(
     let (final_text, stop_reason, usage, error_str) = match prompt_result {
         Ok(outcome) => {
             let cancelled = outcome.stop_reason == "cancelled";
-            if effective_mode == SessionMode::Continue
-                && !cancelled
-                && !evict_stale
-                && session.is_alive()
-            {
+            if !cancelled && !evict_stale && session.is_alive() {
                 let finished_at_ms = Utc::now().timestamp_millis();
                 let last_input_tokens = outcome.usage.as_ref().map(|u| u.input_tokens).unwrap_or(0);
                 let last_cached_tokens = outcome.usage.as_ref().map(|u| u.cached_tokens).unwrap_or(0);
@@ -1654,8 +2012,8 @@ pub fn run_role_dispatch_with_provenance(
                 for (id, fp) in &opt_packet.context.ref_fingerprints {
                     merged_refs.insert(*id, fp.clone());
                 }
-                if let Some(ref sid) = session.session_id {
-                    let _ = state.store.upsert_agent_session(&SavedAgentSession {
+                let still_owned = if let Some(ref sid) = session.session_id {
+                    state.store.upsert_agent_session_for_incarnation(&SavedAgentSession {
                         conversation_id: conversation_id.to_string(),
                         role: role.name.clone(),
                         binding_id: active_binding.id.clone(),
@@ -1666,11 +2024,15 @@ pub fn run_role_dispatch_with_provenance(
                         updated_at: finished_at_ms / 1000,
                         last_input_tokens: Some(last_input_tokens),
                         sent_ref_hashes_json: serde_json::to_string(&merged_refs).ok(),
-                    });
-                }
-                if let Some(guard) = slot_guard.as_mut() {
+                    }, &conversation_incarnation).unwrap_or(false)
+                } else {
+                    state.store.conversation_matches_incarnation(&conversation_id, &conversation_incarnation)
+                        .unwrap_or(false)
+                };
+                if let Some(guard) = slot_guard.as_mut().filter(|_| still_owned) {
                     let current_thinking_level = session.current_thinking_level();
                     **guard = Some(LiveSessionEntry {
+                        conversation_incarnation: conversation_incarnation.clone(),
                         session,
                         binding_id: active_binding.id.clone(),
                         provider: role.provider.as_str().to_string(),
@@ -1716,13 +2078,12 @@ pub fn run_role_dispatch_with_provenance(
                 }
                 session.close_session().await;
                 let _ = session.shutdown().await;
-                if effective_mode == SessionMode::Continue {
-                    let _ = state.store.delete_agent_session(
-                        &conversation_id,
-                        &role.name,
-                        Some(&active_binding.id),
-                    );
-                }
+                let _ = state.store.delete_agent_session_for_incarnation(
+                    &conversation_id,
+                    &conversation_incarnation,
+                    &role.name,
+                    Some(&active_binding.id),
+                );
             }
             let text = if cancelled {
                 if outcome.full_text.trim().is_empty() {
@@ -1741,13 +2102,12 @@ pub fn run_role_dispatch_with_provenance(
             }
             session.close_session().await;
             let _ = session.shutdown().await;
-            if effective_mode == SessionMode::Continue {
-                let _ = state.store.delete_agent_session(
-                    &conversation_id,
-                    &role.name,
-                    Some(&active_binding.id),
-                );
-            }
+            let _ = state.store.delete_agent_session_for_incarnation(
+                &conversation_id,
+                &conversation_incarnation,
+                &role.name,
+                Some(&active_binding.id),
+            );
             let partial = {
                 let runs = state.active_runs.lock().unwrap();
                 runs.get(&run_id)
@@ -1805,13 +2165,6 @@ pub fn run_role_dispatch_with_provenance(
         None
     };
 
-    if wt.ephemeral {
-        let closing = crate::services::close_worktree(&state, &wt.slug).await;
-        if closing.ready_for_removal(&wt.slug) {
-            let _ = state.worktrees.cleanup_worktree(&wt.path).await;
-        }
-    }
-
     let mut worktree_rolled_back = false;
     if active_binding.tier == args0_core::models::ModelTier::Light
         && cfg.workflow.auto_rollback_on_light_escalation
@@ -1838,6 +2191,7 @@ pub fn run_role_dispatch_with_provenance(
         &state,
         &cfg,
         &conversation_id,
+        &conversation_incarnation,
         invocation_id,
         &role,
         Some(&resolved),
@@ -1874,6 +2228,7 @@ async fn run_remote_dispatch(
     state: &AppState,
     cfg: &ProjectConfig,
     conversation_id: &str,
+    conversation_incarnation: &str,
     invocation_id: i64,
     role: &Role,
     resolved: &crate::routing::ResolvedBinding,
@@ -1891,6 +2246,7 @@ async fn run_remote_dispatch(
         return persist_failure_message(
             state,
             conversation_id,
+            Some(conversation_incarnation),
             invocation_id,
             role,
             effective_mode,
@@ -1908,6 +2264,7 @@ async fn run_remote_dispatch(
         return persist_failure_message(
             state,
             conversation_id,
+            Some(conversation_incarnation),
             invocation_id,
             role,
             effective_mode,
@@ -1984,6 +2341,7 @@ async fn run_remote_dispatch(
             return persist_failure_message(
                 state,
                 conversation_id,
+                Some(conversation_incarnation),
                 invocation_id,
                 role,
                 effective_mode,
@@ -2059,6 +2417,7 @@ async fn run_remote_dispatch(
         let msg = persist_failure_message(
             state,
             conversation_id,
+            Some(conversation_incarnation),
             invocation_id,
             role,
             effective_mode,
@@ -2081,10 +2440,18 @@ async fn run_remote_dispatch(
 
     let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<RunnerStreamEvent>();
     let state_evt = state.clone();
-    let run_id_evt = run_id.to_string();
+    let run_id_evt = run_id.to_owned();
+    let conversation_id_evt = conversation_id.to_owned();
+    let incarnation_evt = conversation_incarnation.to_owned();
     let evt_task = tokio::spawn(async move {
         while let Some(ev) = evt_rx.recv().await {
-            handle_acp_event(&state_evt, &run_id_evt, ev.into_acp_event());
+            if state_evt
+                .store
+                .conversation_matches_incarnation(&conversation_id_evt, &incarnation_evt)
+                .unwrap_or(false)
+            {
+                handle_acp_event(&state_evt, &run_id_evt, ev.into_acp_event());
+            }
         }
     });
 
@@ -2126,6 +2493,7 @@ async fn run_remote_dispatch(
     let node_mcp = target_node.to_string();
     let prov_mcp = provenance.clone();
     let binding_mcp = resolved.binding.id.clone();
+    let inc_mcp_outer = conversation_incarnation.to_owned();
     let kernel_enabled = cfg.kernel.enabled;
     let artifacts_enabled = cfg.artifacts.enabled;
     let mcp_handler: McpToolCallback = Arc::new(move |tool_name, arguments, worktree_path| {
@@ -2138,6 +2506,7 @@ async fn run_remote_dispatch(
         let prov = prov_mcp.clone();
         let crx = cancel_rx_mcp.clone();
         let binding = binding_mcp.clone();
+        let inc_mcp = inc_mcp_outer.clone();
         Box::pin(async move {
             let turn = McpTurnContext {
                 run_id: rid,
@@ -2149,6 +2518,7 @@ async fn run_remote_dispatch(
                 cancel_rx: crx,
                 git_policy: role.git_policy.clone(),
                 binding_id: Some(binding),
+                conversation_incarnation: Some(inc_mcp),
             };
             let res = crate::mcp::execute_hub_tool(
                 &s,
@@ -2167,6 +2537,9 @@ async fn run_remote_dispatch(
     });
 
     let req = RunnerDispatchRequest {
+        conversation_incarnation: Some(conversation_incarnation.to_owned()),
+        scratch_generation: (role.git_policy == GitPolicy::Scratch)
+            .then(|| crate::checks::current_scratch_generation(state, wt_slug)),
         run_id: run_id.to_string(),
         conversation_id: conversation_id.to_string(),
         role: role.clone(),
@@ -2230,10 +2603,62 @@ async fn run_remote_dispatch(
             }
         };
 
+    let binding_id = &resolved.binding.id;
+    if error_str.is_none() && stop_reason != "cancelled" {
+        let finished_at_ms = Utc::now().timestamp_millis();
+        let last_input_tokens = usage.as_ref().map_or(0, |u| u.input_tokens);
+        let saved = SavedAgentSession {
+            conversation_id: conversation_id.to_owned(),
+            role: role.name.clone(),
+            binding_id: binding_id.clone(),
+            provider: role.provider.as_str().to_owned(),
+            model: role.model.clone(),
+            acp_session_id: String::new(),
+            worktree_path: format!("remote:{target_node}:{effective_wt}"),
+            updated_at: finished_at_ms / 1000,
+            last_input_tokens: Some(last_input_tokens),
+            sent_ref_hashes_json: None,
+        };
+        if let Ok(true) = state
+            .store
+            .upsert_agent_session_for_incarnation(&saved, conversation_incarnation)
+        {
+            state.sessions.record_remote_warm_binding(
+                conversation_id,
+                conversation_incarnation,
+                &role.name,
+                crate::state::WarmBindingInfo {
+                    binding_id: binding_id.clone(),
+                    provider: role.provider.as_str().to_owned(),
+                    last_used_at_ms: finished_at_ms,
+                    last_turn_finished_at_ms: finished_at_ms,
+                    last_input_tokens,
+                    turn_count: 1,
+                    last_slice_id: provenance.slice_id.clone(),
+                },
+            );
+            // Deletion may have cleared the cache between the upsert and cache write.
+            if !state
+                .store
+                .conversation_matches_incarnation(conversation_id, conversation_incarnation)
+                .unwrap_or(false)
+            {
+                state.sessions.clear_remote_warm_binding(
+                    conversation_id, Some(conversation_incarnation), &role.name, Some(binding_id),
+                );
+            }
+        }
+    } else {
+        state.sessions.clear_remote_warm_binding(
+            conversation_id, Some(conversation_incarnation), &role.name, Some(binding_id),
+        );
+    }
+
     finalize_turn_output(
         state,
         cfg,
         conversation_id,
+        conversation_incarnation,
         invocation_id,
         role,
         Some(resolved),
@@ -2317,6 +2742,7 @@ async fn assemble_and_optimize_packet(
     packet.context.prev_cache_prefix_hash = prev_cache_prefix_hash;
 
     if role.role_class == args0_core::models::RoleClass::Reviewer
+        && include_system
         && cfg.optimizer.session.prepack_reviewer_diff
         && ref_diffs.is_empty()
     {
@@ -2391,6 +2817,7 @@ fn finalize_turn_output(
     state: &AppState,
     cfg: &ProjectConfig,
     conversation_id: &str,
+    conversation_incarnation: &str,
     invocation_id: i64,
     role: &Role,
     resolved_binding: Option<&crate::routing::ResolvedBinding>,
@@ -2652,8 +3079,9 @@ fn finalize_turn_output(
 
     let stored = state
         .store
-        .insert_message(
+        .insert_message_for_incarnation(
             conversation_id,
+            conversation_incarnation,
             MessageKind::Result,
             Some(&role.name),
             &final_text,
@@ -2663,7 +3091,8 @@ fn finalize_turn_output(
             usage.as_ref(),
             &meta,
         )
-        .ok();
+        .ok()
+        .flatten();
 
     if let Some(ref msg) = stored {
         state.broadcast_json(&serde_json::json!({
@@ -2736,7 +3165,7 @@ fn finalize_turn_output(
             cold_resume_est_prefill_tokens: cold_resume_totals(&msg.meta).1,
             created_at: msg.created_at,
         };
-        if state.store.insert_token_ledger(&ledger_entry).is_ok() {
+        if let Ok(Some(_)) = state.store.insert_token_ledger_for_incarnation(&ledger_entry, conversation_incarnation) {
             state.broadcast_json(&serde_json::json!({
                 "type": "token_metrics_updated",
                 "conversation_id": conversation_id,
@@ -2762,8 +3191,9 @@ fn finalize_turn_output(
                         entry_meta.insert("tags".into(), tags_val);
                     }
                 }
-                if let Ok(ledger_msg) = state.store.insert_message(
+                if let Ok(Some(ledger_msg)) = state.store.insert_message_for_incarnation(
                     conversation_id,
+                    conversation_incarnation,
                     entry.kind,
                     Some(&role.name),
                     &entry.content,
@@ -2795,7 +3225,7 @@ fn finalize_turn_output(
         }
     }
 
-    if diff_blob.is_some() {
+    if stored.is_some() && diff_blob.is_some() {
         state.broadcast_json(&serde_json::json!({
             "type": "worktrees_updated",
         }));
@@ -3122,6 +3552,7 @@ async fn acquire_or_spawn_session(
     state: &AppState,
     cfg: &ProjectConfig,
     conversation_id: &str,
+    conversation_incarnation: &str,
     role: &Role,
     binding_id: &str,
     binding_config_sig: &str,
@@ -3147,6 +3578,7 @@ async fn acquire_or_spawn_session(
                     live.mcp_session_token.is_none()
                 };
                 if live.session.is_alive()
+                    && live.conversation_incarnation == conversation_incarnation
                     && live.worktree_path == wt_path
                     && live.config_signature == binding_config_sig
                     && mcp_matches
@@ -3295,7 +3727,8 @@ async fn acquire_or_spawn_session(
                         rotation_reason = Some(SessionRotationReason::ColdCacheTtl);
                         estimated_prefill_avoided = saved_tokens;
                     }
-                } else if saved.worktree_path == wt_str
+                } else if !saved.acp_session_id.is_empty()
+                    && saved.worktree_path == wt_str
                     && saved.provider == role.provider.as_str()
                     && session.supports_load_session()
                     && session
@@ -3316,7 +3749,7 @@ async fn acquire_or_spawn_session(
                         .as_deref()
                         .and_then(|raw| serde_json::from_str(raw).ok())
                         .unwrap_or_default();
-                    let _ = state.store.upsert_agent_session(&SavedAgentSession {
+                    let _ = state.store.upsert_agent_session_for_incarnation(&SavedAgentSession {
                         conversation_id: conversation_id.to_string(),
                         role: role.name.clone(),
                         binding_id: binding_id.to_string(),
@@ -3330,7 +3763,7 @@ async fn acquire_or_spawn_session(
                         updated_at: Utc::now().timestamp(),
                         last_input_tokens: saved.last_input_tokens,
                         sent_ref_hashes_json: saved.sent_ref_hashes_json,
-                    });
+                    }, conversation_incarnation);
                     return Ok(AcquiredSession {
                         session,
                         include_system: false,
@@ -3363,7 +3796,7 @@ async fn acquire_or_spawn_session(
         let applied = session.apply_role_config(role).await;
         maybe_update_catalog_from_session(state, role, &spec.program, &session, applied.as_ref());
 
-        let _ = state.store.upsert_agent_session(&SavedAgentSession {
+        let _ = state.store.upsert_agent_session_for_incarnation(&SavedAgentSession {
             conversation_id: conversation_id.to_string(),
             role: role.name.clone(),
             binding_id: binding_id.to_string(),
@@ -3374,7 +3807,7 @@ async fn acquire_or_spawn_session(
             updated_at: Utc::now().timestamp(),
             last_input_tokens: None,
             sent_ref_hashes_json: None,
-        });
+        }, conversation_incarnation);
 
         let mut turns = state
             .store
@@ -4122,6 +4555,7 @@ fn extract_diff_blob(
 fn persist_failure_message(
     state: &AppState,
     conversation_id: &str,
+    conversation_incarnation: Option<&str>,
     invocation_id: i64,
     role: &Role,
     effective_mode: &SessionMode,
@@ -4178,20 +4612,16 @@ fn persist_failure_message(
         meta.insert("cold_reviewer_enforced".into(), Value::Bool(true));
     }
 
-    let stored = state
-        .store
-        .insert_message(
-            conversation_id,
-            MessageKind::Result,
-            Some(&role.name),
-            &error_text,
-            refs,
-            None,
-            None,
-            None,
-            &meta,
-        )
-        .ok();
+    let stored = match conversation_incarnation {
+        Some(incarnation) => state.store.insert_message_for_incarnation(
+            conversation_id, incarnation, MessageKind::Result, Some(&role.name),
+            &error_text, refs, None, None, None, &meta,
+        ).ok().flatten(),
+        None => state.store.insert_message(
+            conversation_id, MessageKind::Result, Some(&role.name),
+            &error_text, refs, None, None, None, &meta,
+        ).ok(),
+    };
     if let Some(ref msg) = stored {
         state.broadcast_json(&serde_json::json!({
             "type": "message",
@@ -4209,7 +4639,7 @@ fn resolve_scratch_source_worktree(
     let is_valid_source = |slug: &str| {
         !slug.is_empty()
             && slug != "workspace-repo"
-            && !slug.starts_with("scratch-")
+            && !args0_acp::worktree::is_scratch_slug(slug)
             && state.worktrees.resolve_worktree_path(slug).is_ok()
     };
 
@@ -4246,7 +4676,9 @@ fn resolve_remote_scratch_source_hint(
     refs: &[i64],
 ) -> Option<String> {
     let is_valid_name =
-        |slug: &str| !slug.is_empty() && slug != "workspace-repo" && !slug.starts_with("scratch-");
+        |slug: &str| {
+            !slug.is_empty() && slug != "workspace-repo" && !args0_acp::worktree::is_scratch_slug(slug)
+        };
     if !refs.is_empty() {
         let ref_msgs = state.store.get_messages_by_ids(refs).unwrap_or_default();
         for m in ref_msgs.iter().rev() {

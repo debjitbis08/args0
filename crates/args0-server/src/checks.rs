@@ -306,6 +306,9 @@ pub struct CheckManager {
     /// by watch id. Entries are removed when their watcher finishes, so this stays small.
     followups: Mutex<HashMap<u64, FollowupWatch>>,
     next_followup_id: AtomicU64,
+    /// Generation per scratch snapshot slug, bumped on every Fresh rotation. Follow-ups
+    /// capture it when registered and are dropped if it changed before they're queued.
+    scratch_generations: Mutex<HashMap<String, u64>>,
     /// `job_run` jobs waiting for user approval, keyed by job id (they have no run yet).
     pub(crate) pending_approvals: Mutex<HashMap<String, PendingJobApproval>>,
     /// Test-only sink that receives follow-ups instead of dispatching them to the thread.
@@ -318,6 +321,7 @@ pub struct CheckManager {
 struct FollowupWatch {
     conversation_id: String,
     role: String,
+    worktree_slug: Option<String>,
     pending: HashSet<String>,
 }
 
@@ -349,6 +353,7 @@ impl PendingJobApproval {
 #[derive(Clone)]
 pub struct FollowupTarget {
     pub conversation_id: String,
+    pub conversation_incarnation: Option<String>,
     pub role: String,
     pub binding_id: Option<String>,
     pub worktree_path: PathBuf,
@@ -361,9 +366,87 @@ pub struct FollowupTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckFollowup {
     pub conversation_id: String,
+    pub conversation_incarnation: Option<String>,
     pub role: String,
     pub binding_id: Option<String>,
     pub content: String,
+    /// `(scratch slug, generation)` when the work ran in a scratch snapshot.
+    pub scratch: Option<(String, u64)>,
+}
+
+fn current_scratch_generation_locked(
+    gens: &mut HashMap<String, u64>,
+    store: &args0_store::db::Store,
+    slug: &str,
+) -> u64 {
+    if let Some(&generation) = gens.get(slug) {
+        return generation;
+    }
+    let generation = store.get_scratch_generation(slug).unwrap_or(0);
+    gens.insert(slug.to_owned(), generation);
+    generation
+}
+
+pub fn is_scratch_generation_current(state: &AppState, slug: &str, generation: u64) -> bool {
+    current_scratch_generation(state, slug) == generation
+}
+
+/// Starts a new generation for scratch snapshot `slug` and drops queued follow-ups for
+/// the previous one, atomically with respect to [`deliver_followup`].
+///
+/// Always advances the durable counter strictly past both the stored value and the
+/// in-memory high-water mark so a transient database write failure can never cause a
+/// later allocation to repeat a generation. Returns `Err` if durable persistence fails
+/// so callers (such as `Fresh` scratch dispatch) can fail closed.
+pub fn rotate_scratch_generation(
+    state: &AppState,
+    conversation_id: &str,
+    slug: &str,
+) -> anyhow::Result<u64> {
+    let (result, removed) = {
+        let mut gens = state.checks.scratch_generations.lock().unwrap();
+        let prev = current_scratch_generation_locked(&mut gens, &state.store, slug);
+        let min_next = prev.saturating_add(1);
+        match state.store.advance_scratch_generation(slug, min_next) {
+            Ok(generation) => {
+                gens.insert(slug.to_owned(), generation);
+                let removed = state.thread_queue.invalidate_scratch_generation(
+                    conversation_id,
+                    slug,
+                    generation,
+                );
+                (Ok(generation), removed)
+            }
+            Err(error) => {
+                tracing::warn!(worktree = slug, %error, "could not persist scratch generation");
+                gens.insert(slug.to_owned(), min_next);
+                let removed = state.thread_queue.invalidate_scratch_generation(
+                    conversation_id,
+                    slug,
+                    min_next,
+                );
+                (Err(error), removed)
+            }
+        }
+    };
+    if removed > 0 {
+        tracing::info!(worktree = %slug, removed, "dropped stale scratch follow-ups on rotation");
+        crate::dispatch::broadcast_thread_queue(state, conversation_id);
+    }
+    result
+}
+
+pub fn current_scratch_generation(state: &AppState, slug: &str) -> u64 {
+    let mut gens = state.checks.scratch_generations.lock().unwrap();
+    current_scratch_generation_locked(&mut gens, &state.store, slug)
+}
+
+pub(crate) fn scratch_generation_of(state: &AppState, worktree_path: &Path) -> Option<(String, u64)> {
+    let slug = worktree_path.file_name()?.to_str()?;
+    if !args0_acp::worktree::is_scratch_slug(slug) {
+        return None;
+    }
+    Some((slug.to_string(), current_scratch_generation(state, slug)))
 }
 
 /// Header line identifying a check-result follow-up message.
@@ -1517,11 +1600,25 @@ pub fn watch_for_followup(state: &AppState, target: FollowupTarget, run_ids: Vec
         return;
     }
     let watch_id = state.checks.next_followup_id.fetch_add(1, Ordering::Relaxed);
+    let scratch = scratch_generation_of(state, &target.worktree_path);
+    let conversation_incarnation = target.conversation_incarnation.clone().or_else(|| {
+        state
+            .store
+            .get_conversation(&target.conversation_id)
+            .ok()
+            .flatten()
+            .map(|c| c.incarnation)
+    });
     state.checks.followups.lock().unwrap().insert(
         watch_id,
         FollowupWatch {
             conversation_id: target.conversation_id.clone(),
             role: target.role.clone(),
+            worktree_slug: target
+                .worktree_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(ToString::to_string),
             pending: run_ids.iter().cloned().collect(),
         },
     );
@@ -1558,8 +1655,10 @@ pub fn watch_for_followup(state: &AppState, target: FollowupTarget, run_ids: Vec
             CheckFollowup {
                 content: format_check_followup(&st, &results, target.distill_failures),
                 conversation_id: target.conversation_id,
+                conversation_incarnation,
                 role: target.role,
                 binding_id: target.binding_id,
+                scratch,
             },
         );
     });
@@ -1577,14 +1676,33 @@ pub fn deliver_lost_job_followups(state: &AppState) {
     };
     let distill = state.config_snapshot().optimizer.session.distill_check_failures;
     for row in rows {
+        if row.conversation_incarnation.is_empty()
+            || !state
+                .store
+                .conversation_matches_incarnation(
+                    &row.conversation_id,
+                    &row.conversation_incarnation,
+                )
+                .unwrap_or(false)
+        {
+            tracing::info!(
+                run_id = %row.run_id,
+                conversation_id = %row.conversation_id,
+                "dropping interrupted job follow-up for deleted or recreated conversation"
+            );
+            continue;
+        }
+        let scratch = row.scratch_slug.zip(row.scratch_generation);
         let Ok(Some(run)) = state.store.get_check_run(&row.run_id) else {
             // No run row: the job was still waiting for approval when args0 stopped.
             deliver_followup(
                 state,
                 CheckFollowup {
                     conversation_id: row.conversation_id,
+                    conversation_incarnation: Some(row.conversation_incarnation),
                     role: row.role,
                     binding_id: row.binding_id,
+                    scratch,
                     content: format!(
                         "{JOB_FOLLOWUP_HEADER}\nJob `{}` was never started: its approval request was lost when the args0 server restarted. Call `job_run` again if still needed.\n",
                         row.run_id
@@ -1601,8 +1719,10 @@ pub fn deliver_lost_job_followups(state: &AppState) {
             state,
             CheckFollowup {
                 conversation_id: row.conversation_id,
+                conversation_incarnation: Some(row.conversation_incarnation),
                 role: row.role,
                 binding_id: row.binding_id,
+                scratch,
                 content,
             },
         );
@@ -1610,22 +1730,51 @@ pub fn deliver_lost_job_followups(state: &AppState) {
 }
 
 pub(crate) fn deliver_followup(state: &AppState, followup: CheckFollowup) {
+    // Hold the generation lock across the staleness check and `admit` so a concurrent
+    // Fresh rotation either sees the queued message (and drops it) or voids it here.
+    let mut gens = state.checks.scratch_generations.lock().unwrap();
+    if let Some(ref inc) = followup.conversation_incarnation {
+        if !state
+            .store
+            .conversation_matches_incarnation(&followup.conversation_id, inc)
+            .unwrap_or(false)
+        {
+            tracing::info!(
+                conversation_id = %followup.conversation_id,
+                "dropping follow-up for deleted or recreated conversation"
+            );
+            return;
+        }
+    }
+    if let Some((slug, gen)) = &followup.scratch {
+        if current_scratch_generation_locked(&mut gens, &state.store, slug) != *gen {
+            tracing::info!(worktree = %slug, "dropping follow-up for a rotated scratch snapshot");
+            return;
+        }
+    }
     #[cfg(test)]
     if let Some(hook) = state.checks.followup_hook.lock().unwrap().as_ref() {
         hook(&followup);
         return;
     }
-    crate::dispatch::submit_user_dispatch_with_route(
-        state.clone(),
-        followup.conversation_id,
-        followup.content,
-        Some(vec![followup.role]),
-        None,
-        None,
-        None,
-        followup.binding_id,
-        true,
-    );
+    let conversation_id = followup.conversation_id.clone();
+    let run_now = state.thread_queue.admit(crate::thread_queue::QueuedMessage {
+        id: uuid::Uuid::new_v4().to_string(),
+        conversation_id: followup.conversation_id,
+        content: followup.content,
+        explicit_roles: Some(vec![followup.role]),
+        mode: Some(args0_core::models::SessionMode::Continue),
+        runner_node: None,
+        tier: None,
+        binding_id: followup.binding_id,
+        queued_at: chrono::Utc::now().timestamp_millis(),
+        deliver_mid_turn: true,
+        seq: 0,
+        scratch: followup.scratch,
+        conversation_incarnation: followup.conversation_incarnation,
+    });
+    drop(gens);
+    crate::dispatch::finish_admit(state.clone(), &conversation_id, run_now);
 }
 
 /// Keeps a worktree closed to new check runs until dropped. Callers must hold it until the
@@ -1682,6 +1831,18 @@ pub async fn forget_worktree(state: &AppState, worktree: &str) -> WorktreeClosin
         discarded.extend(ids.iter().cloned());
         if let Err(err) = state.store.delete_check_runs_for_worktree(&worktree) {
             tracing::warn!(error = %err, worktree = %worktree, "failed deleting check runs");
+        }
+    }
+    {
+        let mut followups = state.checks.followups.lock().unwrap();
+        for watch in followups.values_mut() {
+            if watch.worktree_slug.as_deref() == Some(worktree.as_str()) {
+                watch.pending.clear();
+            } else {
+                for id in &ids {
+                    watch.pending.remove(id);
+                }
+            }
         }
     }
     for id in &ids {
@@ -2014,5 +2175,89 @@ mod tests {
         assert!(lines.contains(&"a=unset"), "{lines:?}");
         assert!(lines.contains(&"b=unset"), "{lines:?}");
         assert!(!done.output.contains(state.api_token()));
+    }
+    #[test]
+    fn scratch_rotation_voids_queued_and_in_flight_followups() {
+        let tmp = TempDir::new();
+        let mut state = test_state(&tmp.0);
+        let slug = args0_acp::worktree::scratch_worktree_slug("conv", "Reviewer");
+        let wt_path = tmp.0.join("data").join("worktrees").join(&slug);
+
+        // Watcher registration captures the current generation (0).
+        let scratch = scratch_generation_of(&state, &wt_path);
+        assert_eq!(scratch, Some((slug.clone(), 0)));
+        assert_eq!(scratch_generation_of(&state, &tmp.0.join("thread-conv")), None);
+
+        // A follow-up already queued behind a busy thread is dropped by the rotation.
+        state.thread_queue.enter("conv");
+        let queued = |id: &str, scratch_slug: Option<String>| crate::thread_queue::QueuedMessage {
+            id: id.into(),
+            conversation_id: "conv".into(),
+            content: "[args0 check result]".into(),
+            explicit_roles: Some(vec!["Reviewer".into()]),
+            mode: Some(args0_core::models::SessionMode::Continue),
+            runner_node: None,
+            tier: None,
+            binding_id: None,
+            queued_at: 0,
+            deliver_mid_turn: true,
+            seq: 0,
+            scratch: scratch_slug.map(|s| (s, 0)),
+            conversation_incarnation: None,
+        };
+        assert!(state.thread_queue.admit(queued("stale", Some(slug.clone()))).is_none());
+        assert!(state.thread_queue.admit(queued("user", None)).is_none());
+        state.store.create_conversation(Some("conv"), "Conv").unwrap();
+        state.thread_queue.admit(queued("now", Some(slug.clone())));
+        let now = state.thread_queue.remove("now").unwrap();
+        rotate_scratch_generation(&state, "conv", &slug).unwrap();
+        crate::dispatch::dispatch_queued_now(state.clone(), now);
+        assert!(state.store.list_messages(Some("conv"), 10).unwrap().is_empty());
+        let ids: Vec<String> = state.thread_queue.list("conv").1.into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec!["user".to_string()]);
+
+        // A fresh manager must load the persisted generation before admitting a follow-up.
+        // An in-flight result from the previous generation is still voided.
+        state.checks = Arc::new(CheckManager::new());
+        let delivered: Arc<Mutex<Vec<CheckFollowup>>> = Arc::default();
+        {
+            let sink = Arc::clone(&delivered);
+            *state.checks.followup_hook.lock().unwrap() =
+                Some(Box::new(move |f: &CheckFollowup| sink.lock().unwrap().push(f.clone())));
+        }
+        let followup = |scratch: Option<(String, u64)>| CheckFollowup {
+            conversation_id: "conv".into(),
+            conversation_incarnation: None,
+            role: "Reviewer".into(),
+            binding_id: None,
+            content: "[args0 check result]".into(),
+            scratch,
+        };
+        deliver_followup(&state, followup(scratch));
+        assert!(delivered.lock().unwrap().is_empty());
+        deliver_followup(&state, followup(scratch_generation_of(&state, &wt_path)));
+        assert_eq!(delivered.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn scratch_generation_never_repeats_after_transient_db_write_failure() {
+        let tmp = TempDir::new();
+        let state = test_state(&tmp.0);
+        let slug = args0_acp::worktree::scratch_worktree_slug("conv-fail", "Reviewer");
+
+        assert_eq!(rotate_scratch_generation(&state, "conv-fail", &slug).unwrap(), 1);
+        assert_eq!(current_scratch_generation(&state, &slug), 1);
+
+        // Simulate the state immediately after a failed durable write: SQLite is still at 1,
+        // while the in-memory high-water mark advanced to 2.
+        state.checks.scratch_generations.lock().unwrap().insert(slug.clone(), 2);
+        assert_eq!(state.store.get_scratch_generation(&slug).unwrap(), 1);
+        assert_eq!(current_scratch_generation(&state, &slug), 2);
+
+        // Next successful durable rotation must jump strictly past the in-memory watermark (2 -> 3)
+        // instead of repeating 2.
+        let recovered = rotate_scratch_generation(&state, "conv-fail", &slug).unwrap();
+        assert_eq!(recovered, 3);
+        assert_eq!(state.store.get_scratch_generation(&slug).unwrap(), 3);
     }
 }

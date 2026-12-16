@@ -267,6 +267,7 @@ export default function RoleStudio(props: {
     max_chain_runs: 8,
     max_chain_tokens: null,
     detect_cycles: true,
+    allow_peer_delegation: false,
   });
   const [draftMcp, setDraftMcp] = createSignal<McpBridgeConfig>({
     enabled: true,
@@ -2778,6 +2779,25 @@ export default function RoleStudio(props: {
                   }}
                 />
                 <span class="muted">Block cyclic role handoffs</span>
+              </div>
+            </label>
+
+            <label class="field checkbox-field">
+              <span>Peer Delegation</span>
+              <div class="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={draftDelegation().allow_peer_delegation ?? false}
+                  onChange={(e) => {
+                    setPolicyDirty(true);
+                    setPolicyOk(null);
+                    setDraftDelegation((d) => ({
+                      ...d,
+                      allow_peer_delegation: e.currentTarget.checked,
+                    }));
+                  }}
+                />
+                <span class="muted">Allow same-tier worker handoffs (e.g. standard Planner → standard Coder)</span>
               </div>
             </label>
           </div>

@@ -96,6 +96,7 @@ max_light_cycles = 2
 max_depth = 3
 max_chain_runs = 8
 detect_cycles = true
+allow_peer_delegation = false
 
 [workflow]
 auto_orchestrate = true
@@ -269,7 +270,7 @@ want_verdict = false
 can_record = true
 can_search_records = true
 can_delegate = true
-standing_discipline = 'Inspect the codebase carefully, clarify ambiguous tradeoffs with ask_user, produce concrete implementation specs and architecture decisions (#IDs), and delegate focused implementation tasks to @Coder using tier="light" for well-specified mechanical slices backed by tests/checks, tier="standard" for craft/API/refactoring tasks, and tier="heavy" for tricky or high-risk changes. Delegate routine reviews to @Reviewer (tier="standard") and large or high-risk reviews with tier="heavy".'
+standing_discipline = 'Inspect the codebase carefully, clarify ambiguous tradeoffs with ask_user, produce concrete implementation specs and architecture decisions (#IDs). When you already hold the context, implement the change yourself. Delegate to @Coder only when it buys something: tier="light" for well-specified mechanical slices backed by tests/checks (cheaper model), or tier="heavy" for tricky or high-risk changes (stronger model). Never delegate to @Coder at your own tier; the server rejects it. Delegate routine reviews to @Reviewer (tier="standard") and large or high-risk reviews with tier="heavy".'
 
 [roles.acp_config]
 

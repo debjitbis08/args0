@@ -7,7 +7,7 @@ use args0_core::models::{
 };
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -39,6 +39,7 @@ pub struct BindingQuotaHealth {
 pub enum SelectionReason {
     ExplicitBinding,
     WarmSessionAffinity,
+    ThreadBindingAffinity,
     RequestedTier,
     DefaultPriority,
     QuotaHeadroom,
@@ -52,6 +53,7 @@ impl SelectionReason {
         match self {
             Self::ExplicitBinding => "explicit-binding",
             Self::WarmSessionAffinity => "warm-session-affinity",
+            Self::ThreadBindingAffinity => "thread-binding-affinity",
             Self::RequestedTier => "requested-tier",
             Self::DefaultPriority => "default-priority",
             Self::QuotaHeadroom => "quota-headroom",
@@ -71,8 +73,32 @@ pub struct RouteRequest {
     pub slice_id: Option<String>,
     pub is_new_slice: bool,
     pub warm_bindings: Vec<WarmBindingInfo>,
+    pub thread_binding_ids: Vec<String>,
     pub author_families: Vec<String>,
     pub now_ms: i64,
+    /// Tier that must not be selected (set for peer-guarded worker delegations so tier
+    /// fallback or affinity can't land on the delegating caller's own tier).
+    pub excluded_tier: Option<ModelTier>,
+}
+
+pub fn collect_thread_binding_ids(
+    warm_bindings: &[WarmBindingInfo],
+    saved_sessions: &[args0_store::db::SavedAgentSession],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for wb in warm_bindings {
+        let bid = wb.binding_id.trim();
+        if !bid.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(bid)) {
+            out.push(bid.to_string());
+        }
+    }
+    for saved in saved_sessions {
+        let bid = saved.binding_id.trim();
+        if !bid.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(bid)) {
+            out.push(bid.to_string());
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -585,6 +611,8 @@ where
             Some("provider-unavailable".to_string())
         } else if health.state == QuotaHealthState::Exhausted {
             Some("quota-exhausted".to_string())
+        } else if req.excluded_tier == Some(b.tier) {
+            Some("peer-tier-excluded".to_string())
         } else {
             None
         };
@@ -700,8 +728,26 @@ where
         ));
     }
 
-    // Step 2 — Warm-session affinity (Continue && non-Reviewer, within provider cache TTL).
-    if req.effective_mode == SessionMode::Continue && role.role_class != RoleClass::Reviewer {
+    let mut exhausted_warned: HashSet<String> = HashSet::new();
+
+    // Affinity policy (deliberate asymmetry):
+    // - Within the provider cache TTL (Step 2a) only exhaustion breaks warm affinity: the
+    //   prompt cache is still warm, so moving off a merely Pressured binding re-prefills
+    //   the whole context, which costs more quota than it saves.
+    // - Past the TTL (Step 2b) the cache is cold anyway, so a Pressured thread binding also
+    //   yields to a Healthy same-tier peer.
+    let pressured_with_healthy_peer = |ev: &Evaluated| {
+        ev.health.state == QuotaHealthState::Pressured
+            && evaluated.iter().any(|peer| {
+                !peer.binding.id.eq_ignore_ascii_case(&ev.binding.id)
+                    && peer.skip_reason.is_none()
+                    && peer.binding.tier == ev.binding.tier
+                    && peer.health.state == QuotaHealthState::Healthy
+            })
+    };
+
+    // Step 2a — Warm-session affinity (Continue, within provider cache TTL).
+    if req.effective_mode == SessionMode::Continue {
         for wb in &req.warm_bindings {
             let Some(ev) = evaluated
                 .iter()
@@ -709,7 +755,7 @@ where
             else {
                 continue;
             };
-            if !ev.binding.enabled || !ev.available {
+            if !ev.binding.enabled || !ev.available || req.excluded_tier == Some(ev.binding.tier) {
                 continue;
             }
             if req.requested_tier.is_some_and(|t| ev.binding.tier != t) {
@@ -730,6 +776,7 @@ where
                 continue;
             }
             if ev.health.state == QuotaHealthState::Exhausted {
+                exhausted_warned.insert(ev.binding.id.to_ascii_lowercase());
                 warnings.push(format!(
                     "Warm session `{}` for @{} is quota-exhausted; failing over",
                     ev.binding.id, role.name
@@ -749,6 +796,65 @@ where
                     role: role.name.clone(),
                     chosen_binding_id: ev.binding.id.clone(),
                     selection_reason: SelectionReason::WarmSessionAffinity,
+                    propensity: 1.0,
+                    candidates: telemetry,
+                },
+            });
+        }
+
+        // Step 2b — Thread binding affinity (Continue past cache TTL or after server restart).
+        let target_tier = req.requested_tier.unwrap_or(policy.default_tier);
+        for binding_id in &req.thread_binding_ids {
+            let Some(ev) = evaluated
+                .iter()
+                .find(|e| e.binding.id.eq_ignore_ascii_case(binding_id))
+            else {
+                continue;
+            };
+            if !ev.binding.enabled || !ev.available || req.excluded_tier == Some(ev.binding.tier) {
+                continue;
+            }
+            if ev.binding.tier != target_tier {
+                continue;
+            }
+            if policy.slice_fresh_for_light && ev.binding.tier == ModelTier::Light {
+                let last_slice_id = req
+                    .warm_bindings
+                    .iter()
+                    .find(|wb| wb.binding_id.eq_ignore_ascii_case(&ev.binding.id))
+                    .and_then(|wb| wb.last_slice_id.as_ref());
+                let same_slice = !req.is_new_slice
+                    && req.slice_id.is_some()
+                    && req.slice_id.as_ref() == last_slice_id;
+                if !same_slice {
+                    continue;
+                }
+            }
+            if ev.health.state == QuotaHealthState::Exhausted {
+                if exhausted_warned.insert(ev.binding.id.to_ascii_lowercase()) {
+                    warnings.push(format!(
+                        "Thread binding `{}` for @{} is quota-exhausted; failing over",
+                        ev.binding.id, role.name
+                    ));
+                }
+                continue;
+            }
+            if pressured_with_healthy_peer(ev) {
+                continue;
+            }
+            let telemetry = build_telemetry(None);
+            return Ok(ResolvedBinding {
+                binding: ev.binding.clone(),
+                effective_family: ev.family.clone(),
+                quota_health: ev.health.clone(),
+                selection_reason: SelectionReason::ThreadBindingAffinity,
+                warnings,
+                refresh_quota_providers,
+                decision_log: RoutingDecisionLog {
+                    decision_id,
+                    role: role.name.clone(),
+                    chosen_binding_id: ev.binding.id.clone(),
+                    selection_reason: SelectionReason::ThreadBindingAffinity,
                     propensity: 1.0,
                     candidates: telemetry,
                 },
@@ -1066,8 +1172,10 @@ mod tests {
             slice_id: None,
             is_new_slice: false,
             warm_bindings: Vec::new(),
+            thread_binding_ids: Vec::new(),
             author_families: Vec::new(),
             now_ms,
+            excluded_tier: None,
         }
     }
 
@@ -1465,5 +1573,322 @@ mod tests {
             evaluate_binding_quota_health(&bad_explicit, "claude", &policy, &claude_quotas, now_ms);
         assert_eq!(health_bad.state, QuotaHealthState::Unknown);
         assert!(warn_bad.is_some_and(|w| w.contains("unknown quota pool `nonexistent`")));
+    }
+
+    #[test]
+    fn thread_binding_affinity_keeps_healthy_binding_with_low_pacing_past_ttl() {
+        let now_ms = DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let role = make_role(
+            RoleClass::Worker,
+            vec![
+                make_binding("neon", ModelTier::Standard, AcpProvider::Agy, "gemini-4-neon", 0),
+                make_binding("opus", ModelTier::Standard, AcpProvider::ClaudeCode, "opus", 1),
+            ],
+            RoleRoutingPolicy::default(),
+        );
+        // `neon` is Healthy (55% < soft_warn 85%), but 7-day window just started so pacing_ratio < 0.75.
+        let resets_7d = DateTime::from_timestamp_millis(now_ms + 574_560_000)
+            .unwrap()
+            .to_rfc3339();
+        let resets_5h = DateTime::from_timestamp_millis(now_ms + 900_000)
+            .unwrap()
+            .to_rfc3339();
+        let mut quotas = HashMap::new();
+        quotas.insert(
+            "agy".to_string(),
+            make_quota("agy", "default", 55.0, Some("P7D"), Some(resets_7d), None, None, now_ms),
+        );
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota("claude-code", "default", 80.0, Some("PT5H"), Some(resets_5h), None, None, now_ms),
+        );
+
+        // Fresh thread (no thread_binding_ids): PriorityThenHeadroom switches away to `opus` due to low pacing.
+        let fresh_res = resolve_role_binding(
+            &role,
+            &base_req(now_ms),
+            |_, _| true,
+            &quotas,
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(fresh_res.binding.id, "opus");
+        assert_eq!(fresh_res.selection_reason, SelectionReason::QuotaHeadroom);
+
+        // Existing thread past cache TTL: sticks to `neon` via ThreadBindingAffinity.
+        let mut sticky_req = base_req(now_ms);
+        sticky_req.warm_bindings = vec![WarmBindingInfo {
+            binding_id: "neon".into(),
+            provider: "agy".into(),
+            last_used_at_ms: now_ms - 600_000,
+            last_turn_finished_at_ms: now_ms - 600_000,
+            last_input_tokens: 20_000,
+            turn_count: 2,
+            last_slice_id: None,
+        }];
+        sticky_req.thread_binding_ids = vec!["neon".into()];
+        let sticky_res = resolve_role_binding(
+            &role,
+            &sticky_req,
+            |_, _| true,
+            &quotas,
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(sticky_res.binding.id, "neon");
+        assert_eq!(
+            sticky_res.selection_reason,
+            SelectionReason::ThreadBindingAffinity
+        );
+        assert_eq!(sticky_res.selection_reason.as_str(), "thread-binding-affinity");
+    }
+
+    #[test]
+    fn thread_binding_affinity_sticks_across_restart_and_fails_over_on_strong_reason() {
+        let now_ms = 1_000_000_000i64;
+        let role = make_role(
+            RoleClass::Worker,
+            vec![
+                make_binding("hydrogen", ModelTier::Light, AcpProvider::Agy, "gemini-4-hydrogen", 0),
+                make_binding("opus", ModelTier::Standard, AcpProvider::ClaudeCode, "opus", 0),
+                make_binding("neon", ModelTier::Standard, AcpProvider::Agy, "gemini-4-neon", 1),
+            ],
+            RoleRoutingPolicy::default(),
+        );
+
+        // 1. After restart (empty warm_bindings): Light binding in thread_binding_ids is skipped
+        //    when default_tier is Standard; Standard `neon` sticks even though `opus` has higher priority.
+        let mut restart_req = base_req(now_ms);
+        restart_req.thread_binding_ids = vec!["hydrogen".into(), "neon".into()];
+        let res = resolve_role_binding(
+            &role,
+            &restart_req,
+            |_, _| true,
+            &HashMap::new(),
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(res.binding.id, "neon");
+        assert_eq!(res.selection_reason, SelectionReason::ThreadBindingAffinity);
+
+        // 2. Pressured `opus` + Healthy `neon` -> switches to `neon` via QuotaHeadroom.
+        let mut req = base_req(now_ms);
+        req.thread_binding_ids = vec!["opus".into()];
+        let mut quotas = HashMap::new();
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota("claude-code", "default", 90.0, Some("PT5H"), None, None, Some("warning"), now_ms),
+        );
+        quotas.insert(
+            "agy".to_string(),
+            make_quota("agy", "default", 10.0, Some("PT5H"), None, None, None, now_ms),
+        );
+        let pressured_res = resolve_role_binding(
+            &role,
+            &req,
+            |_, _| true,
+            &quotas,
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(pressured_res.binding.id, "neon");
+        assert_eq!(pressured_res.selection_reason, SelectionReason::QuotaHeadroom);
+
+        // 3. Pressured `opus` + Pressured `neon` (no healthy peer) -> stays on `opus`.
+        quotas.insert(
+            "agy".to_string(),
+            make_quota("agy", "default", 88.0, Some("PT5H"), None, None, Some("warning"), now_ms),
+        );
+        let both_pressured_res = resolve_role_binding(
+            &role,
+            &req,
+            |_, _| true,
+            &quotas,
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(both_pressured_res.binding.id, "opus");
+        assert_eq!(
+            both_pressured_res.selection_reason,
+            SelectionReason::ThreadBindingAffinity
+        );
+
+        // 4. Exhausted `opus` -> warns and fails over to `neon`.
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota("claude-code", "default", 99.0, Some("PT5H"), None, Some("exhausted"), Some("exceeded"), now_ms),
+        );
+        let exhausted_res = resolve_role_binding(
+            &role,
+            &req,
+            |_, _| true,
+            &quotas,
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(exhausted_res.binding.id, "neon");
+        assert_eq!(exhausted_res.selection_reason, SelectionReason::DefaultPriority);
+        assert!(exhausted_res
+            .warnings
+            .iter()
+            .any(|w| w.contains("Thread binding `opus`") && w.contains("quota-exhausted")));
+    }
+
+    #[test]
+    fn reviewer_continue_honors_warm_and_thread_affinity_while_fresh_runs_cross_family() {
+        let now_ms = 1_000_000_000i64;
+        let role = make_role(
+            RoleClass::Reviewer,
+            vec![
+                make_binding("opus", ModelTier::Standard, AcpProvider::ClaudeCode, "opus", 0),
+                make_binding("neon", ModelTier::Standard, AcpProvider::Agy, "gemini-4-neon", 1),
+            ],
+            RoleRoutingPolicy::default(),
+        );
+
+        let warm = WarmBindingInfo {
+            binding_id: "opus".into(),
+            provider: "claude-code".into(),
+            last_used_at_ms: now_ms - 30_000,
+            last_turn_finished_at_ms: now_ms - 30_000,
+            last_input_tokens: 15_000,
+            turn_count: 1,
+            last_slice_id: None,
+        };
+
+        // Fresh review ignores warm/thread `opus` and runs cross-family routing away from `claude`.
+        let mut fresh_req = base_req(now_ms);
+        fresh_req.effective_mode = SessionMode::Fresh;
+        fresh_req.author_families = vec!["claude".into()];
+        fresh_req.warm_bindings = vec![warm.clone()];
+        fresh_req.thread_binding_ids = vec!["opus".into()];
+        let fresh_res = resolve_role_binding(
+            &role,
+            &fresh_req,
+            |_, _| true,
+            &HashMap::new(),
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(fresh_res.binding.id, "neon");
+        assert_eq!(fresh_res.selection_reason, SelectionReason::CrossFamilyReview);
+
+        // Explicit Continue within TTL keeps `opus` via WarmSessionAffinity.
+        let mut cont_warm_req = fresh_req.clone();
+        cont_warm_req.effective_mode = SessionMode::Continue;
+        let cont_warm_res = resolve_role_binding(
+            &role,
+            &cont_warm_req,
+            |_, _| true,
+            &HashMap::new(),
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(cont_warm_res.binding.id, "opus");
+        assert_eq!(
+            cont_warm_res.selection_reason,
+            SelectionReason::WarmSessionAffinity
+        );
+
+        // Explicit Continue past TTL (or after restart with empty warm_bindings) keeps `opus` via ThreadBindingAffinity.
+        let mut cont_thread_req = cont_warm_req;
+        cont_thread_req.warm_bindings.clear();
+        let cont_thread_res = resolve_role_binding(
+            &role,
+            &cont_thread_req,
+            |_, _| true,
+            &HashMap::new(),
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(cont_thread_res.binding.id, "opus");
+        assert_eq!(
+            cont_thread_res.selection_reason,
+            SelectionReason::ThreadBindingAffinity
+        );
+    }
+    #[test]
+    fn warm_affinity_yields_to_healthy_peer_and_excluded_tier_blocks_fallback() {
+        let now_ms = 1_000_000_000i64;
+        let role = make_role(
+            RoleClass::Worker,
+            vec![
+                make_binding("hydrogen", ModelTier::Light, AcpProvider::Agy, "gemini-4-hydrogen", 0),
+                make_binding("opus", ModelTier::Standard, AcpProvider::ClaudeCode, "opus", 0),
+                make_binding("neon", ModelTier::Standard, AcpProvider::Agy, "gemini-4-neon", 1),
+            ],
+            RoleRoutingPolicy::default(),
+        );
+        let warm_opus = WarmBindingInfo {
+            binding_id: "opus".into(),
+            provider: "claude-code".into(),
+            last_used_at_ms: now_ms - 10_000,
+            last_turn_finished_at_ms: now_ms - 10_000,
+            last_input_tokens: 20_000,
+            turn_count: 2,
+            last_slice_id: None,
+        };
+        let mut quotas = HashMap::new();
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota("claude-code", "default", 90.0, Some("PT5H"), None, None, Some("warning"), now_ms),
+        );
+        quotas.insert(
+            "agy".to_string(),
+            make_quota("agy", "default", 10.0, Some("PT5H"), None, None, None, now_ms),
+        );
+
+        // Documented policy: within the cache TTL a Pressured warm binding keeps affinity
+        // (switching would re-prefill a warm cache); past the TTL it yields to `neon`.
+        let mut req = base_req(now_ms);
+        req.warm_bindings = vec![warm_opus.clone()];
+        req.thread_binding_ids = vec!["opus".into()];
+        let res = resolve_role_binding(&role, &req, |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap();
+        assert_eq!(res.binding.id, "opus");
+        assert_eq!(res.selection_reason, SelectionReason::WarmSessionAffinity);
+        let mut cold = req.clone();
+        cold.warm_bindings[0].last_turn_finished_at_ms = now_ms - 3_600_000;
+        let res = resolve_role_binding(&role, &cold, |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap();
+        assert_eq!(res.binding.id, "neon");
+
+        // Healthy warm binding sticks.
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota("claude-code", "default", 10.0, Some("PT5H"), None, None, None, now_ms),
+        );
+        let res = resolve_role_binding(&role, &req, |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap();
+        assert_eq!(res.binding.id, "opus");
+        assert_eq!(res.selection_reason, SelectionReason::WarmSessionAffinity);
+
+        // Peer guard: excluded Standard tier blocks warm/thread affinity on Standard...
+        let mut guarded = req.clone();
+        guarded.requested_tier = Some(ModelTier::Light);
+        guarded.excluded_tier = Some(ModelTier::Standard);
+        let res = resolve_role_binding(&role, &guarded, |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap();
+        assert_eq!(res.binding.id, "hydrogen");
+
+        // ...and tier fallback when the requested Light tier is exhausted: no Standard landing.
+        quotas.insert(
+            "agy".to_string(),
+            make_quota("agy", "default", 99.0, Some("PT5H"), None, Some("exhausted"), Some("exceeded"), now_ms),
+        );
+        let res = resolve_role_binding(&role, &guarded, |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer);
+        assert!(res.is_err(), "landed on excluded tier: {:?}", res.map(|r| r.binding.id));
+        // Without the guard, the same request falls back to Standard (the bypass being closed).
+        let mut unguarded = guarded.clone();
+        unguarded.excluded_tier = None;
+        let res = resolve_role_binding(&role, &unguarded, |_, _| true, &quotas, &SessionOptimizerConfig::default(), &DeterministicScorer).unwrap();
+        assert_eq!(res.binding.tier, ModelTier::Standard);
     }
 }

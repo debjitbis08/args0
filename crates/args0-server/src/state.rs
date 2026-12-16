@@ -179,13 +179,14 @@ pub struct PendingDelegationView {
 
 #[derive(Debug, Clone)]
 pub enum DelegationDecision {
-    Approved { proposal: DelegationProposal },
+    Approved { proposal: DelegationProposal, tier_overridden: bool },
     Rejected { reason: Option<String> },
 }
 
 pub enum PendingDelegationAction {
     McpAwait(oneshot::Sender<DelegationDecision>),
     TurnEndSpawn {
+        caller_tier: Option<args0_core::models::ModelTier>,
         from_role: Role,
         provenance: DelegationProvenance,
     },
@@ -197,6 +198,7 @@ pub struct PendingDelegationEntry {
 }
 
 pub struct LiveSessionEntry {
+    pub conversation_incarnation: String,
     pub session: AcpSession,
     pub binding_id: String,
     pub provider: String,
@@ -259,6 +261,7 @@ fn normalize_binding_key(binding_id: &str) -> String {
 
 #[derive(Default)]
 pub struct SessionPool {
+    remote_warm: Mutex<HashMap<(String, String, String, String), WarmBindingInfo>>,
     slots: Mutex<HashMap<(String, String, String), Arc<AsyncMutex<Option<LiveSessionEntry>>>>>,
     mcp: Mutex<Option<Weak<McpBridgeHub>>>,
 }
@@ -271,6 +274,7 @@ impl SessionPool {
 
     pub fn with_mcp(mcp: Weak<McpBridgeHub>) -> Self {
         Self {
+            remote_warm: Mutex::default(),
             slots: Mutex::new(HashMap::new()),
             mcp: Mutex::new(Some(mcp)),
         }
@@ -302,6 +306,7 @@ impl SessionPool {
     }
 
     pub async fn reset_session(&self, conversation_id: &str, role: &str, binding_id: Option<&str>) {
+        self.clear_remote_warm_binding(conversation_id, None, role, binding_id);
         if let Some(bid) = binding_id {
             let slot = self.slot(conversation_id, role, bid);
             let entry = {
@@ -336,7 +341,56 @@ impl SessionPool {
         }
     }
 
+    pub async fn reset_conversation_sessions(&self, id: &str, role: Option<&str>, binding: Option<&str>) {
+        self.reset_matching_sessions(id, role, binding, false).await;
+    }
+
+    pub async fn reset_conversation_incarnation(&self, id: &str, incarnation: &str) {
+        self.remote_warm.lock().unwrap().retain(|(cid, inc, _, _), _| {
+            cid != id || inc != incarnation
+        });
+        let matching_slots: Vec<_> = self.slots.lock().unwrap().iter()
+            .filter(|((cid, _, _), _)| cid == id)
+            .map(|(_, slot)| Arc::clone(slot))
+            .collect();
+        for slot in matching_slots {
+            let entry = {
+                let mut guard = slot.lock().await;
+                if guard.as_ref().is_some_and(|live| live.conversation_incarnation == incarnation) {
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(mut live) = entry {
+                self.unregister_entry_mcp(&live);
+                live.session.close_session().await;
+                let _ = live.session.shutdown().await;
+            }
+        }
+    }
+
+    pub async fn reset_all_incarnations(&self, id: &str, role: Option<&str>, binding: Option<&str>) {
+        self.reset_matching_sessions(id, role, binding, true).await;
+    }
+
+    async fn reset_matching_sessions(&self, id: &str, role: Option<&str>, binding: Option<&str>, all: bool) {
+        let prefix = format!("{id}#");
+        let matches = |cid: &str, name: &str, bid: &str| {
+            (cid == id || (all && cid.starts_with(&prefix)))
+                && role.is_none_or(|r| r.eq_ignore_ascii_case(name))
+                && binding.is_none_or(|b| normalize_binding_key(b) == *bid)
+        };
+        self.remote_warm.lock().unwrap().retain(|(cid, _, name, bid), _| !matches(cid, name, bid));
+        let keys: Vec<_> = self.slots.lock().unwrap().keys()
+            .filter(|(cid, name, bid)| matches(cid, name, bid)).cloned().collect();
+        for (cid, name, bid) in keys {
+            self.reset_session(&cid, &name, Some(&bid)).await;
+        }
+    }
+
     pub async fn reset_all_sessions_for_role(&self, role: &str) {
+        self.remote_warm.lock().unwrap().retain(|(_, _, r, _), _| !r.eq_ignore_ascii_case(role));
         let role_key = role.to_ascii_lowercase();
         let matching_slots: Vec<Arc<AsyncMutex<Option<LiveSessionEntry>>>> = {
             let map = self.slots.lock().unwrap();
@@ -361,6 +415,7 @@ impl SessionPool {
     pub async fn reset_all_sessions_for_role_binding(&self, role: &str, binding_id: &str) {
         let role_key = role.to_ascii_lowercase();
         let binding_key = normalize_binding_key(binding_id);
+        self.remote_warm.lock().unwrap().retain(|(_, _, r, b), _| r != &role_key || b != &binding_key);
         let matching_slots: Vec<Arc<AsyncMutex<Option<LiveSessionEntry>>>> = {
             let map = self.slots.lock().unwrap();
             map.iter()
@@ -381,8 +436,44 @@ impl SessionPool {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn warm_bindings_for_role(&self, conversation_id: &str, role: &str) -> Vec<WarmBindingInfo> {
+    pub fn record_remote_warm_binding(
+        &self,
+        conversation_id: &str,
+        incarnation: &str,
+        role: &str,
+        info: WarmBindingInfo,
+    ) {
+        let key = (
+            conversation_id.to_owned(),
+            incarnation.to_owned(),
+            role.to_ascii_lowercase(),
+            normalize_binding_key(&info.binding_id),
+        );
+        self.remote_warm.lock().unwrap().insert(key, info);
+    }
+
+    pub fn clear_remote_warm_binding(
+        &self,
+        conversation_id: &str,
+        incarnation: Option<&str>,
+        role: &str,
+        binding_id: Option<&str>,
+    ) {
+        let binding = binding_id.map(normalize_binding_key);
+        self.remote_warm.lock().unwrap().retain(|(cid, inc, name, bid), _| {
+            cid != conversation_id
+                || incarnation.is_some_and(|expected| expected != inc)
+                || !name.eq_ignore_ascii_case(role)
+                || binding.as_ref().is_some_and(|b| b != bid)
+        });
+    }
+
+    pub fn warm_bindings_for_role(
+        &self,
+        conversation_id: &str,
+        incarnation: Option<&str>,
+        role: &str,
+    ) -> Vec<WarmBindingInfo> {
         let role_key = role.to_ascii_lowercase();
         let matching: Vec<(String, Arc<AsyncMutex<Option<LiveSessionEntry>>>)> = {
             let map = self.slots.lock().unwrap();
@@ -397,7 +488,9 @@ impl SessionPool {
                 let Some(live) = guard.as_mut() else {
                     continue;
                 };
-                if !live.session.is_alive() {
+                if incarnation.is_some_and(|inc| inc != live.conversation_incarnation)
+                    || !live.session.is_alive()
+                {
                     continue;
                 }
                 out.push(WarmBindingInfo {
@@ -411,11 +504,19 @@ impl SessionPool {
                 });
             }
         }
+        out.extend(self.remote_warm.lock().unwrap().iter()
+            .filter(|((cid, inc, name, _), _)| {
+                cid == conversation_id && name == &role_key && incarnation.is_none_or(|expected| expected == inc)
+            })
+            .map(|(_, info)| info.clone()));
         out.sort_by(|a, b| b.last_used_at_ms.cmp(&a.last_used_at_ms));
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|info| seen.insert(normalize_binding_key(&info.binding_id)));
         out
     }
 
     pub async fn reset_all_sessions(&self) {
+        self.remote_warm.lock().unwrap().clear();
         let all_slots: Vec<Arc<AsyncMutex<Option<LiveSessionEntry>>>> = {
             let map = self.slots.lock().unwrap();
             map.values().map(Arc::clone).collect()

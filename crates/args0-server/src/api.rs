@@ -1,7 +1,7 @@
 use crate::backup::BackupStatusView;
 use crate::delegation::{resolve_pending_delegation, DelegationProposalPatch};
 use crate::dispatch::{
-    broadcast_thread_queue, spawn_dispatch_with_roles, submit_user_dispatch,
+    broadcast_thread_queue, submit_user_dispatch,
     submit_user_dispatch_with_route,
 };
 use crate::kernel::{
@@ -27,10 +27,10 @@ use args0_acp::registry::{
     registry_id_to_provider_key, RegistryAgent, RegistryAgentView, RegistryIndex,
 };
 use args0_acp::worktree::{
-    extract_diff_paths, extract_file_diff, thread_worktree_slug, truncate_unified_diff,
-    CommitResult, DiffFileStat, PromoteMode, PromoteOptions, PromoteResult, SyncResult,
-    SyncStrategy, WorktreeInfo, WorktreeStatusDetail, DEFAULT_MAX_DIFF_BYTES,
-    DEFAULT_MAX_SINGLE_FILE_DIFF_BYTES,
+    extract_diff_paths, extract_file_diff,
+    thread_worktree_slug, truncate_unified_diff, CommitResult, DiffFileStat, PromoteMode,
+    PromoteOptions, PromoteResult, SyncResult, SyncStrategy, WorktreeInfo, WorktreeStatusDetail,
+    DEFAULT_MAX_DIFF_BYTES, DEFAULT_MAX_SINGLE_FILE_DIFF_BYTES,
 };
 use args0_core::config::{
     detect_repo_dev_defaults, external_data_dir, validate_runner_id, AcpCommandSpec, AcpConfig,
@@ -1510,9 +1510,16 @@ async fn preview_role_route_api(
     };
     let effective_mode = req.mode.unwrap_or_else(|| role.default_mode.clone());
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let warm_bindings = state
-        .sessions
-        .warm_bindings_for_role(&req.conversation_id, &role.name);
+    let conversation = state.store.get_conversation(&req.conversation_id).ok().flatten();
+    let warm_bindings = conversation.as_ref().map_or_else(Vec::new, |conv| {
+        state.sessions.warm_bindings_for_role(&req.conversation_id, Some(&conv.incarnation), &role.name)
+    });
+    let saved_sessions = state
+        .store
+        .list_agent_sessions(&req.conversation_id, &role.name)
+        .unwrap_or_default();
+    let thread_binding_ids =
+        crate::routing::collect_thread_binding_ids(&warm_bindings, &saved_sessions);
     let author_families = if role.role_class == args0_core::models::RoleClass::Reviewer {
         let reviewer_roles: Vec<String> = cfg
             .roles
@@ -1536,8 +1543,10 @@ async fn preview_role_route_api(
         slice_id: None,
         is_new_slice: false,
         warm_bindings,
+        thread_binding_ids,
         author_families,
         now_ms,
+        excluded_tier: None,
     };
     match crate::routing::resolve_role_binding(
         &role,
@@ -2404,13 +2413,23 @@ async fn delete_conversation_api(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     match state.store.delete_conversation(&id) {
-        Ok(true) => {
+        Ok(Some(deleted_incarnation)) => {
+            let deleted_owner = format!("{id}#{deleted_incarnation}");
             if state.thread_queue.clear(&id) {
                 broadcast_thread_queue(&state, &id);
             }
             let cfg = state.config_snapshot();
-            for r in &cfg.roles {
-                state.sessions.reset_session(&id, &r.name, None).await;
+            state.sessions.reset_conversation_incarnation(&id, &deleted_incarnation).await;
+            for node in cfg.runners.iter().filter(|node| node.enabled) {
+                if let Some(runner) = state.runners.get_remote(&node.id) {
+                    let conversation_id = id.clone();
+                    let incarnation = deleted_incarnation.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = runner.delete_conversation(&conversation_id, Some(&incarnation)).await {
+                            tracing::warn!(%conversation_id, %error, "remote conversation cleanup failed");
+                        }
+                    });
+                }
             }
             let thread_slug = thread_worktree_slug(&id);
             if !state.has_active_run_in_worktree(&thread_slug) {
@@ -2438,6 +2457,36 @@ async fn delete_conversation_api(
                 }
             }
             let conversations = state.store.list_conversations().unwrap_or_default();
+            for scratch_slug in state.worktrees.list_scratch_worktree_slugs() {
+                let owned = || state.worktrees.scratch_owner(&scratch_slug)
+                    .is_some_and(|(owner, _)| owner == deleted_owner || owner == id);
+                if !owned() {
+                    continue;
+                }
+                if state.has_active_run_in_worktree(&scratch_slug) {
+                    let _ = crate::checks::rotate_scratch_generation(&state, &id, &scratch_slug);
+                    continue;
+                }
+                let _lock = state.worktree_locks
+                    .acquire(&scratch_slug, &uuid::Uuid::new_v4().to_string(), None).await;
+                if !owned() {
+                    continue;
+                }
+                let _ = crate::checks::rotate_scratch_generation(&state, &id, &scratch_slug);
+                if let Ok(wt_path) = state.worktrees.resolve_scratch_worktree_path(&scratch_slug) {
+                    state.sessions.reset_sessions_for_worktree(&wt_path).await;
+                    let _ = state
+                        .store
+                        .delete_agent_sessions_for_worktree_path(&wt_path.to_string_lossy());
+                    let closing = crate::services::close_worktree(&state, &scratch_slug).await;
+                    if closing.ready_for_removal(&scratch_slug)
+                        && state.worktrees.cleanup_worktree(&wt_path).await.is_ok()
+                        && !wt_path.exists()
+                    {
+                        state.worktrees.clear_scratch_owner(&scratch_slug);
+                    }
+                }
+            }
             state.broadcast_json(&serde_json::json!({
                 "type": "conversations_updated",
                 "conversations": conversations,
@@ -2445,7 +2494,7 @@ async fn delete_conversation_api(
             }));
             StatusCode::NO_CONTENT.into_response()
         }
-        Ok(false) => (StatusCode::NOT_FOUND, "conversation not found").into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "conversation not found").into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
     }
 }
@@ -3825,14 +3874,7 @@ async fn handle_client_event(evt: ClientEvent, state: &AppState) {
         ClientEvent::SendQueuedNow { id } => {
             if let Some(msg) = state.thread_queue.remove(&id) {
                 broadcast_thread_queue(state, &msg.conversation_id);
-                spawn_dispatch_with_roles(
-                    state.clone(),
-                    msg.conversation_id,
-                    msg.content,
-                    msg.explicit_roles,
-                    msg.mode,
-                    msg.runner_node,
-                );
+                crate::dispatch::dispatch_queued_now(state.clone(), msg);
             }
         }
         ClientEvent::CancelRun { run_id } => {

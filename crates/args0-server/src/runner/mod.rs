@@ -101,6 +101,11 @@ pub trait RunnerNode: Send + Sync {
         mcp_handler: McpToolCallback,
     ) -> BoxFuture<'_, Result<RunnerDispatchOutcome>>;
 
+    fn delete_conversation<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        conversation_incarnation: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>>;
     fn reset_session<'a>(
         &'a self,
         conversation_id: &'a str,

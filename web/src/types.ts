@@ -1212,6 +1212,7 @@ export interface DelegationConfig {
   max_chain_runs: number;
   max_chain_tokens?: number | null;
   detect_cycles: boolean;
+  allow_peer_delegation?: boolean;
 }
 
 export interface McpBridgeConfig {

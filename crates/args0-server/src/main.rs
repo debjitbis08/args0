@@ -4813,6 +4813,7 @@ for raw in sys.stdin:
         let mut cfg = ProjectConfig::default_for_project(&repo);
         cfg.mcp.enabled = true;
         cfg.delegation.policy = args0_core::models::DelegationPolicy::ApprovalGated;
+        cfg.delegation.allow_peer_delegation = true; // exercises delegation mechanics, not tier policy
         cfg.roles[0].provider = args0_core::models::AcpProvider::Agy;
         cfg.roles[0].can_delegate = true;
         cfg.roles[1].provider = args0_core::models::AcpProvider::Codex;
@@ -5012,7 +5013,7 @@ for raw in sys.stdin:
             addr,
             "PUT",
             "/api/delegation/config",
-            Some(r#"{"delegation":{"policy":"auto","max_depth":2,"max_chain_runs":6,"detect_cycles":true}}"#),
+            Some(r#"{"delegation":{"policy":"auto","max_depth":2,"max_chain_runs":6,"detect_cycles":true,"allow_peer_delegation":true}}"#),
         )
         .await;
         assert_eq!(code, 200);
@@ -5043,7 +5044,7 @@ for raw in sys.stdin:
         )
         .await
         .unwrap();
-        assert!(msg_chain.content.contains("Cold review clean"));
+        assert!(msg_chain.content.contains("Cold review clean"), "{}", msg_chain.content);
 
         let msgs_after = state.store.list_messages(Some("main"), 50).unwrap();
         let cold_ref_msg = msgs_after
@@ -5065,7 +5066,7 @@ for raw in sys.stdin:
             addr,
             "PUT",
             "/api/delegation/config",
-            Some(r#"{"delegation":{"policy":"auto","max_depth":3,"max_chain_runs":8,"max_chain_tokens":50,"detect_cycles":true}}"#),
+            Some(r#"{"delegation":{"policy":"auto","max_depth":3,"max_chain_runs":8,"max_chain_tokens":50,"detect_cycles":true,"allow_peer_delegation":true}}"#),
         )
         .await;
         assert_eq!(code, 200);
@@ -5992,10 +5993,8 @@ for raw in sys.stdin:
         )
         .await
         .unwrap();
-        assert!(ref_msg.meta["worktree"]
-            .as_str()
-            .unwrap()
-            .starts_with("scratch-"));
+        assert_eq!(ref_msg.meta["worktree"],
+            args0_acp::worktree::scratch_worktree_slug("main", "Referee"));
         assert_eq!(
             ref_msg.meta["snapshot_from_worktree"].as_str(),
             Some("thread-main")
@@ -6290,6 +6289,7 @@ for raw in sys.stdin:
         let mut cfg = ProjectConfig::default_for_project(&repo);
         cfg.mcp.enabled = true;
         cfg.delegation.policy = args0_core::models::DelegationPolicy::Auto;
+        cfg.delegation.allow_peer_delegation = true; // exercises delegation mechanics, not tier policy
         cfg.acp.auto_approve_permissions = true;
         cfg.acp.agy = AcpCommandSpec {
             program: "python3".into(),
@@ -7247,6 +7247,7 @@ for raw in sys.stdin:
             cancel_rx,
             git_policy: args0_core::models::GitPolicy::ReviewGated,
             binding_id: None,
+            conversation_incarnation: None,
         };
         let listed = mcp::execute_hub_tool(&state, &role, "main", false, false, &turn, "check_list", serde_json::json!({}))
             .await
@@ -7382,6 +7383,7 @@ for raw in sys.stdin:
             cancel_rx: rx,
             git_policy: GitPolicy::ReviewGated,
             binding_id: Some("bind-fast".into()),
+            conversation_incarnation: None,
         };
         let wait_delivered = |n: usize| {
             let delivered = Arc::clone(&delivered);
@@ -7507,6 +7509,7 @@ for raw in sys.stdin:
         // A configured check must keep its own queue: a running job must not block it.
         cfg.checks = vec![args0_core::checks::CheckSpec::new("quick", "true")];
         let store = Store::open(data.join("state.db")).unwrap();
+        let conv_j = store.create_conversation(Some("conv-j"), "Conv J").unwrap();
         let blobs = BlobStore::open(data.join("blobs")).unwrap();
         let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
         let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
@@ -7540,6 +7543,7 @@ for raw in sys.stdin:
             cancel_rx,
             git_policy: GitPolicy::ReviewGated,
             binding_id: Some("bind-1".into()),
+            conversation_incarnation: Some(conv_j.incarnation.clone()),
         };
         let call = |role: &args0_core::models::Role, tool: &'static str, args: serde_json::Value| {
             let state = state.clone();
@@ -7763,8 +7767,11 @@ for raw in sys.stdin:
             .insert_job_followup(&args0_store::db::JobFollowupRow {
                 run_id: "orphan-job".into(),
                 conversation_id: "conv-j".into(),
+                conversation_incarnation: conv_j.incarnation.clone(),
                 role: coder.name.clone(),
                 binding_id: None,
+                scratch_slug: None,
+                scratch_generation: None,
                 created_at: 1,
             })
             .unwrap();
@@ -7774,8 +7781,11 @@ for raw in sys.stdin:
             .insert_job_followup(&args0_store::db::JobFollowupRow {
                 run_id: "ghost-job".into(),
                 conversation_id: "conv-j".into(),
+                conversation_incarnation: conv_j.incarnation.clone(),
                 role: coder.name.clone(),
                 binding_id: None,
+                scratch_slug: None,
+                scratch_generation: None,
                 created_at: 2,
             })
             .unwrap();
@@ -7789,6 +7799,51 @@ for raw in sys.stdin:
             let last = got.last().unwrap();
             assert!(last.content.contains("orphan-job") && last.content.contains("server restarted"), "{}", last.content);
         }
+
+        // Deleted conversation job follow-ups must be removed on delete and never delivered to
+        // a recreated conversation with the same ID (even if a stale row survived).
+        let old_del = state.store.create_conversation(Some("conv-del-job"), "Old").unwrap();
+        state
+            .store
+            .insert_job_followup(&args0_store::db::JobFollowupRow {
+                run_id: "deleted-job-1".into(),
+                conversation_id: old_del.id.clone(),
+                conversation_incarnation: old_del.incarnation.clone(),
+                role: coder.name.clone(),
+                binding_id: None,
+                scratch_slug: None,
+                scratch_generation: None,
+                created_at: 3,
+            })
+            .unwrap();
+        assert_eq!(
+            state.store.delete_conversation(&old_del.id).unwrap(),
+            Some(old_del.incarnation.clone())
+        );
+        assert!(state.store.take_job_followups().unwrap().is_empty());
+        let recreated = state.store.create_conversation(Some(&old_del.id), "Recreated").unwrap();
+        assert_ne!(recreated.incarnation, old_del.incarnation);
+        // Simulate a stale persisted row with the old incarnation surviving into restart recovery.
+        state
+            .store
+            .insert_job_followup(&args0_store::db::JobFollowupRow {
+                run_id: "stale-incarnation-job".into(),
+                conversation_id: recreated.id.clone(),
+                conversation_incarnation: old_del.incarnation.clone(),
+                role: coder.name.clone(),
+                binding_id: None,
+                scratch_slug: None,
+                scratch_generation: None,
+                created_at: 4,
+            })
+            .unwrap();
+        let before_stale = delivered.lock().unwrap().len();
+        checks::deliver_lost_job_followups(&state);
+        assert_eq!(
+            delivered.lock().unwrap().len(),
+            before_stale,
+            "stale incarnation job follow-up must not be delivered to recreated conversation"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -7952,6 +8007,7 @@ for raw in sys.stdin:
             cancel_rx: rx,
             git_policy: args0_core::models::GitPolicy::ReviewGated,
             binding_id: None,
+            conversation_incarnation: None,
         };
         let (_, body) = http_request_auth(addr, "POST", "/api/worktrees/thread-main/checks/run", &token, Some(r#"{"names":["hang"]}"#)).await;
         let user_hang = run_ids(&body)[0].clone();
@@ -8124,6 +8180,7 @@ for raw in sys.stdin:
             cancel_rx,
             git_policy: args0_core::models::GitPolicy::ReviewGated,
             binding_id: None,
+            conversation_incarnation: None,
         };
         let ran = mcp::execute_hub_tool(
             &state,
@@ -9337,6 +9394,7 @@ while True:
         let mut cfg = ProjectConfig::default_for_project(&repo);
         cfg.mcp.enabled = true;
         cfg.delegation.policy = args0_core::models::DelegationPolicy::Auto;
+        cfg.delegation.allow_peer_delegation = true; // exercises delegation mechanics, not tier policy
         cfg.acp.auto_approve_permissions = true;
         cfg.acp.agy = AcpCommandSpec {
             program: "python3".into(),
@@ -9862,6 +9920,8 @@ for raw in sys.stdin:
             queued_at: 0,
             deliver_mid_turn: true,
             seq: 0,
+            scratch: None,
+            conversation_incarnation: None,
         };
         assert_eq!(inj(&m("@Coder also fix X"), "Coder", "Planner"), Injection::Deliver);
         assert_eq!(inj(&m("@coder lowercase"), "Coder", "Planner"), Injection::Deliver);
@@ -10897,6 +10957,7 @@ for raw in sys.stdin:
             cancel_rx,
             git_policy: GitPolicy::ReviewGated,
             binding_id: None,
+            conversation_incarnation: None,
         };
         let call = |r: &Role, t: &mcp::McpTurnContext, args: Value| {
             let (state, r, t) = (state.clone(), r.clone(), t.clone());
@@ -11111,6 +11172,915 @@ for raw in sys.stdin:
         assert_eq!(single[0]["provider"], "codex");
 
         server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reviewer_fresh_continue_and_delete_conversation_scratch_lifecycle() {
+        use args0_core::models::{ModelTier, RoleModelBinding, RoleRoutingPolicy};
+        use std::collections::HashMap;
+
+        let root = std::env::temp_dir().join(format!("args0-rev-cont-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        let mock_state = root.join("mock_state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&mock_state).unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join("README.md"), "# reviewer lifecycle\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let script = root.join("reviewer_acp.py");
+        std::fs::write(
+            &script,
+            r#"import json, os, sys, time
+state_dir = os.environ["MOCK_STATE"]
+spawns_file = os.path.join(state_dir, "spawns")
+prompts_file = os.path.join(state_dir, "prompts.jsonl")
+cwd = None
+my_spawn = 0
+prompt_num = 0
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        emit({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif m == "session/new":
+        cwd = msg["params"]["cwd"]
+        prev = int(open(spawns_file).read().strip()) if os.path.exists(spawns_file) else 0
+        my_spawn = prev + 1
+        with open(spawns_file, "w") as f:
+            f.write(str(my_spawn))
+        emit({"jsonrpc":"2.0","id":rid,"result":{"sessionId":f"rev-sess-{my_spawn}"}})
+    elif m == "session/prompt":
+        prompt_num += 1
+        prompt_text = "\n".join(p.get("text", "") for p in msg["params"]["prompt"] if isinstance(p, dict))
+        marker_path = os.path.join(cwd, "scratch_marker.txt")
+        had_marker = os.path.exists(marker_path)
+        if prompt_num == 1:
+            with open(marker_path, "w") as f:
+                f.write("keep\n")
+        feat_path = os.path.join(cwd, "src", "feature.rs")
+        feature = open(feat_path).read() if os.path.exists(feat_path) else ""
+        with open(prompts_file, "a") as f:
+            f.write(json.dumps({
+                "spawn": my_spawn,
+                "prompt_num": prompt_num,
+                "cwd": cwd,
+                "had_marker": had_marker,
+                "feature": feature,
+                "prompt": prompt_text,
+            }) + "\n")
+        reply = json.dumps({
+            "spawn": my_spawn,
+            "prompt_num": prompt_num,
+            "had_marker": had_marker,
+            "feature": feature,
+        })
+        if "WAIT_FOR_REVIEW_RELEASE" in prompt_text:
+            open(os.path.join(state_dir, "review_waiting"), "w").close()
+            release_path = os.path.join(state_dir, "review_release")
+            deadline = time.monotonic() + 15
+            while not os.path.exists(release_path):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("review release timed out")
+                time.sleep(0.01)
+        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":f"rev-sess-{my_spawn}","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":reply}}}})
+        if "WAIT_FOR_REVIEW_RELEASE" in prompt_text:
+            open(os.path.join(state_dir, "review_finished"), "w").close()
+        emit({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn","usage":{"inputTokens":120,"outputTokens":20,"cachedReadTokens":0}}})
+    elif rid is not None:
+        emit({"jsonrpc":"2.0","id":rid,"result":{}})
+"#,
+        )
+        .unwrap();
+
+        let make_binding = |id: &str, provider: AcpProvider, model: &str, family: &str, priority: i32| RoleModelBinding {
+            id: id.into(),
+            provider,
+            model: Some(model.into()),
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            tier: ModelTier::Standard,
+            family: Some(family.into()),
+            quota_pool: None,
+            runner_node: None,
+            priority,
+            enabled: true,
+            description: None,
+        };
+        let reviewer = Role {
+            name: "Reviewer".into(),
+            provider: AcpProvider::ClaudeCode,
+            model: None,
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            role_class: RoleClass::Reviewer,
+            default_mode: SessionMode::Fresh,
+            git_policy: GitPolicy::Scratch,
+            worktree_scope: None,
+            kernel_access: false,
+            want_verdict: false,
+            verdict_schema: None,
+            can_record: false,
+            can_search_records: true,
+            can_delegate: false,
+            auto_approve_permissions: Some(true),
+            runner_node: None,
+            standing_discipline: "REVIEWER_DISCIPLINE_SENTINEL".into(),
+            models: vec![
+                make_binding("opus", AcpProvider::ClaudeCode, "opus", "claude", 0),
+                make_binding("neon", AcpProvider::Agy, "gemini-4-neon", "gemini", 1),
+            ],
+            routing: RoleRoutingPolicy::default(),
+        };
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.mcp.enabled = false;
+        cfg.acp.auto_approve_permissions = true;
+        let spec = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: HashMap::from([(
+                "MOCK_STATE".to_string(),
+                mock_state.to_string_lossy().into_owned(),
+            )]),
+        };
+        cfg.acp.claude_code = spec.clone();
+        cfg.acp.agy = spec;
+        cfg.roles = vec![reviewer.clone()];
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daemon = Arc::new(RunnerDaemonState::new(
+            "remote".into(), repo.clone(), root.join("remote"), cfg.clone(), Some("test-token".into()),
+        ));
+        cfg.runners.push(args0_core::config::RunnerNodeConfig {
+            id: "remote".into(),
+            name: "remote".into(),
+            transport: args0_core::config::RunnerTransport::Tcp {
+                address: listener.local_addr().unwrap().to_string(),
+            },
+            auth_token_env: None,
+            auth_token: Some("test-token".into()),
+            tags: vec![],
+            enabled: true,
+            timeout_secs: 30,
+        });
+        let daemon_task = tokio::spawn(serve_runner_tcp(daemon.clone(), listener));
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let mut state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        state.agents_dir = root.join("agents");
+
+        let thread_wt = state
+            .worktrees
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+        std::fs::create_dir_all(thread_wt.path.join("src")).unwrap();
+        std::fs::write(thread_wt.path.join("src/feature.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+
+        let insert_inv = |conv: &str, text: &str| {
+            state
+                .store
+                .insert_message(
+                    conv,
+                    MessageKind::Invocation,
+                    Some("Reviewer"),
+                    text,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    &HashMap::new(),
+                )
+                .unwrap()
+        };
+
+        // Turn 1 (Fresh): parks scratch worktree & live session, hides scratch from list_worktrees.
+        let inv1 = insert_inv("main", "@Reviewer review feature");
+        let msg1 = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv1.id,
+            reviewer.clone(),
+            "@Reviewer review feature".into(),
+            vec![],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(msg1.meta["session_mode"], "fresh");
+        assert_eq!(msg1.meta["worktree"], args0_acp::worktree::scratch_worktree_slug("main", "Reviewer").as_str());
+        assert_eq!(msg1.meta["binding_id"], "opus");
+        let r1: Value = serde_json::from_str(&msg1.content).unwrap();
+        assert_eq!(r1["spawn"], 1);
+        assert_eq!(r1["prompt_num"], 1);
+        assert_eq!(r1["had_marker"], false);
+        assert_eq!(r1["feature"], "pub fn v() -> i32 { 1 }\n");
+        assert!(state.worktrees.resolve_worktree_path(args0_acp::worktree::scratch_worktree_slug("main", "Reviewer").as_str()).is_ok());
+        let listed = state.worktrees.list_worktrees().await.unwrap();
+        assert!(listed.iter().any(|w| w.slug == "thread-main"));
+        assert!(!listed.iter().any(|w| args0_acp::worktree::is_scratch_slug(&w.slug)));
+        assert_eq!(state.store.list_agent_sessions("main", "Reviewer").unwrap().len(), 1);
+
+        // Turn 2 (Continue): reuses live session & parked scratch worktree without re-prepacking diff.
+        let inv2 = insert_inv("main", "@Reviewer explain finding");
+        let msg2 = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv2.id,
+            reviewer.clone(),
+            "@Reviewer explain finding".into(),
+            vec![],
+            Some(SessionMode::Continue),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(msg2.meta["session_mode"], "continue");
+        assert_eq!(msg2.meta["worktree"], args0_acp::worktree::scratch_worktree_slug("main", "Reviewer").as_str());
+        assert_eq!(msg2.meta["binding_id"], "opus");
+        assert_eq!(msg2.meta["selection_reason"], "warm-session-affinity");
+        let r2: Value = serde_json::from_str(&msg2.content).unwrap();
+        assert_eq!(r2["spawn"], 1);
+        assert_eq!(r2["prompt_num"], 2);
+        assert_eq!(r2["had_marker"], true);
+
+        // Preview route reflects WarmSessionAffinity while warm, then ThreadBindingAffinity after session reset.
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (code, body) = http_request(
+            addr,
+            "POST",
+            "/api/roles/preview-route",
+            Some(r#"{"conversation_id":"main","role":"Reviewer","mode":"continue"}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let preview_warm: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(preview_warm["binding_id"], "opus");
+        assert_eq!(preview_warm["selection_reason"], "warm-session-affinity");
+
+        state.sessions.reset_all_sessions().await;
+        let (code, body) = http_request(
+            addr,
+            "POST",
+            "/api/roles/preview-route",
+            Some(r#"{"conversation_id":"main","role":"Reviewer","mode":"continue"}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let preview_thread: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(preview_thread["binding_id"], "opus");
+        assert_eq!(preview_thread["selection_reason"], "thread-binding-affinity");
+
+        // Turn 3 (Fresh): updates thread-main, starts a cold session and rotates scratch snapshot.
+        std::fs::write(thread_wt.path.join("src/feature.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+        let inv3 = insert_inv("main", "@Reviewer re-review");
+        let msg3 = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv3.id,
+            reviewer.clone(),
+            "@Reviewer re-review".into(),
+            vec![],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(msg3.meta["session_mode"], "fresh");
+        assert_eq!(msg3.meta["worktree"], args0_acp::worktree::scratch_worktree_slug("main", "Reviewer").as_str());
+        let r3: Value = serde_json::from_str(&msg3.content).unwrap();
+        assert_eq!(r3["spawn"], 2);
+        assert_eq!(r3["prompt_num"], 1);
+        assert_eq!(r3["had_marker"], false);
+        assert_eq!(r3["feature"], "pub fn v() -> i32 { 2 }\n");
+
+        let prompts: Vec<Value> = std::fs::read_to_string(mock_state.join("prompts.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(prompts.len(), 3);
+        let p1 = prompts[0]["prompt"].as_str().unwrap();
+        let p2 = prompts[1]["prompt"].as_str().unwrap();
+        let p3 = prompts[2]["prompt"].as_str().unwrap();
+        assert!(p1.contains("## Pre-Packed Review Context"), "{p1}");
+        assert!(p1.contains("REVIEWER_DISCIPLINE_SENTINEL"), "{p1}");
+        assert!(!p2.contains("## Pre-Packed Review Context"), "{p2}");
+        assert!(!p2.contains("REVIEWER_DISCIPLINE_SENTINEL"), "{p2}");
+        assert!(p3.contains("## Pre-Packed Review Context"), "{p3}");
+        assert!(p3.contains("pub fn v() -> i32 { 2 }"), "{p3}");
+
+        // Deleting a conversation cleans up its parked scratch worktrees while keeping others intact.
+        state
+            .store
+            .create_conversation(Some("conv-del"), "Delete Scratch Test")
+            .unwrap();
+        let inv_del = insert_inv("conv-del", "@Reviewer review conv-del");
+        let msg_del = dispatch::run_role_dispatch(
+            state.clone(),
+            "conv-del".into(),
+            inv_del.id,
+            reviewer.clone(),
+            "@Reviewer review conv-del".into(),
+            vec![],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(msg_del.meta["worktree"], args0_acp::worktree::scratch_worktree_slug("conv-del", "Reviewer").as_str());
+        assert!(state.worktrees.resolve_worktree_path(args0_acp::worktree::scratch_worktree_slug("conv-del", "Reviewer").as_str()).is_ok());
+
+        // Ownership must be exact. These must survive deleting `conv-del`:
+        // - the persistent role-scoped worktree of conversation `scratch-conv-del` (old
+        //   slug scheme collided: `scratch-{conv}-{role}` == `{conv}-{role}`), and
+        // - another conversation's parked scratch whose id shares the `conv-del` prefix.
+        // A scratch recorded as owned by `conv-del` for a role no longer in config is removed.
+        let wt_root = data.join("worktrees");
+        std::fs::create_dir_all(wt_root.join("scratch-conv-del-coder")).unwrap();
+        std::fs::write(wt_root.join("scratch-conv-del-coder").join("wip.txt"), "uncommitted\n").unwrap();
+        let other_scratch = args0_acp::worktree::scratch_worktree_slug("conv-del-x", "Reviewer");
+        std::fs::create_dir_all(wt_root.join(&other_scratch)).unwrap();
+        state.worktrees.record_scratch_owner(&other_scratch, "conv-del-x", "Reviewer").unwrap();
+        let replacement = args0_acp::worktree::scratch_worktree_slug("conv-del", "OtherRole");
+        std::fs::create_dir_all(wt_root.join(&replacement)).unwrap();
+        state.worktrees.record_scratch_owner(&replacement, "conv-del#replacement", "OtherRole").unwrap();
+        let orphan_scratch = args0_acp::worktree::scratch_worktree_slug("conv-del", "RetiredRole");
+        std::fs::create_dir_all(wt_root.join(&orphan_scratch)).unwrap();
+        state.worktrees.record_scratch_owner(&orphan_scratch, "conv-del", "RetiredRole").unwrap();
+
+        let (code, del_body) =
+            http_request(addr, "DELETE", "/api/conversations/conv-del", None).await;
+        assert_eq!(code, 204, "{del_body}");
+        assert!(wt_root.join("scratch-conv-del-coder").join("wip.txt").exists());
+        assert!(wt_root.join(&other_scratch).is_dir());
+        assert!(wt_root.join(&replacement).is_dir());
+        assert!(!wt_root.join(&orphan_scratch).exists());
+        assert!(state.worktrees.resolve_worktree_path(args0_acp::worktree::scratch_worktree_slug("conv-del", "Reviewer").as_str()).is_err());
+        assert!(state.worktrees.resolve_worktree_path(args0_acp::worktree::scratch_worktree_slug("main", "Reviewer").as_str()).is_ok());
+
+        // Both old scratch patterns are legal persistent role names.
+        let persistent = ["scratch-db607c2a3e8c0dba", "scratch-deadbeef"];
+        for slug in persistent {
+            let wt = state.worktrees.prepare_worktree(slug, &GitPolicy::ReviewGated).await.unwrap();
+            std::fs::write(wt.path.join("pending"), "uncommitted").unwrap();
+        }
+        state.store.create_conversation(Some("foo"), "Collision").unwrap();
+        let turn = |conv: &str, mode, node: &str| {
+            let inv = insert_inv(conv, "@Reviewer review");
+            dispatch::run_role_dispatch(state.clone(), conv.to_string(), inv.id, reviewer.clone(),
+                inv.content, vec![], Some(mode), Some(node.to_owned()))
+        };
+        for _ in 0..2 {
+            let msg = turn("foo", SessionMode::Fresh, "local").await.unwrap();
+            assert_eq!(msg.meta["worktree"], ".scratch-db607c2a3e8c0dba");
+            assert!(msg.content.contains("had_marker"), "{}", msg.content);
+        }
+        assert_eq!(http_request(addr, "DELETE", "/api/conversations/foo", None).await.0, 204);
+        for slug in persistent {
+            assert_eq!(std::fs::read_to_string(wt_root.join(slug).join("pending")).unwrap(), "uncommitted");
+        }
+
+        // Run the same ACP fixture through the TCP runner and inspect the actual session and cwd.
+        let first = state.store.create_conversation(Some("remote-test"), "Remote").unwrap();
+        let slug = args0_acp::worktree::scratch_worktree_slug(&first.id, "Reviewer");
+        turn(&first.id, SessionMode::Fresh, "local").await.unwrap();
+        assert!(checks::is_scratch_generation_current(&state, &slug, 1));
+        let remote_turn = |mode| {
+            let fut = turn("remote-test", mode, "remote");
+            async move {
+                let msg = fut.await.unwrap();
+                serde_json::from_str::<Value>(&msg.content).unwrap_or_else(|_| panic!("{}", msg.content))
+            }
+        };
+        let cold = remote_turn(SessionMode::Fresh).await;
+        assert!(checks::is_scratch_generation_current(&state, &slug, 2));
+        assert_eq!(cold["had_marker"], false);
+        let warm = remote_turn(SessionMode::Continue).await;
+        assert_eq!(warm["spawn"], cold["spawn"]);
+        assert_eq!(warm["had_marker"], true);
+        // The remote Fresh superseded the local snapshot.
+        let local = turn(&first.id, SessionMode::Continue, "local").await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&local.content).unwrap()["had_marker"], false);
+        let rotated = remote_turn(SessionMode::Fresh).await;
+        assert_ne!(rotated["spawn"], warm["spawn"]);
+        assert_eq!(rotated["had_marker"], false);
+
+        // The reverse switch also invalidates the parked remote process.
+        let local_fresh = turn(&first.id, SessionMode::Fresh, "local").await.unwrap();
+        let switched = remote_turn(SessionMode::Continue).await;
+        assert_eq!(switched["had_marker"], false);
+        assert_ne!(switched["spawn"], rotated["spawn"]);
+
+        // Skip cleanup on both nodes. Generation is unchanged across recreation.
+        let deleted = state.store.delete_conversation(&first.id).unwrap().unwrap();
+        assert_eq!(deleted, first.incarnation);
+        let second = state.store.create_conversation(Some(&first.id), "Recreated").unwrap();
+        assert_ne!(first.incarnation, second.incarnation);
+        let recreated = remote_turn(SessionMode::Continue).await;
+        assert_ne!(recreated["spawn"], rotated["spawn"]);
+        assert_ne!(recreated["spawn"], switched["spawn"]);
+        assert_eq!(recreated["had_marker"], false);
+        assert!(daemon.worktrees.is_scratch_owned_by(&slug,
+            &format!("{}#{}", second.id, second.incarnation), Some("Reviewer")));
+
+        use crate::runner::RunnerNode;
+        let runner = state.runners.get_remote("remote").unwrap();
+        runner.delete_conversation(&first.id, Some(&deleted)).await.unwrap();
+        runner.delete_conversation(&first.id, None).await.unwrap();
+        assert!(daemon.worktrees.is_scratch_owned_by(&slug,
+            &format!("{}#{}", second.id, second.incarnation), Some("Reviewer")));
+        assert!(daemon.worktrees.resolve_scratch_worktree_path(&slug).unwrap().is_dir());
+        let preserved = remote_turn(SessionMode::Continue).await;
+        assert_eq!(preserved["spawn"], recreated["spawn"]);
+        assert_eq!(preserved["had_marker"], true);
+
+        let local_again = turn(&first.id, SessionMode::Continue, "local").await.unwrap();
+        let local_again: Value = serde_json::from_str(&local_again.content).unwrap();
+        assert_eq!(local_again["had_marker"], false);
+        assert_ne!(local_again["spawn"], serde_json::from_str::<Value>(&local_fresh.content).unwrap()["spawn"]);
+
+        assert_eq!(http_request(addr, "DELETE", "/api/conversations/remote-test", None).await.0, 204);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while daemon.worktrees.scratch_owner(&slug).is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        assert!(daemon.worktrees.resolve_scratch_worktree_path(&slug).is_err());
+        state.store.create_conversation(Some(&first.id), "Recreated again").unwrap();
+        let after_delete = remote_turn(SessionMode::Continue).await;
+        assert_ne!(after_delete["spawn"], recreated["spawn"]);
+        assert_eq!(after_delete["had_marker"], false);
+
+        // Pinned Fresh must override the default and keep affinity even after a hub cache reset.
+        let inv = insert_inv(&first.id, "@Reviewer pinned review");
+        let pinned = dispatch::run_role_dispatch_with_provenance(
+            state.clone(), first.id.clone(), inv.id, reviewer.clone(), inv.content, vec![],
+            Some(SessionMode::Fresh), Some("remote".into()),
+            args0_core::interaction::DelegationProvenance {
+                explicit_binding_id: Some("neon".into()),
+                ..Default::default()
+            },
+            None,
+        ).await.unwrap();
+        assert_eq!(pinned.meta["binding_id"], "neon");
+        let pinned: Value = serde_json::from_str(&pinned.content).unwrap();
+        assert_eq!(pinned["had_marker"], false);
+        let saved = state.store.get_agent_session(&first.id, "Reviewer", "neon").unwrap().unwrap();
+        assert!(saved.acp_session_id.is_empty());
+        assert_eq!(saved.worktree_path, format!("remote:remote:{slug}"));
+        assert_eq!(state.sessions.warm_bindings_for_role(&first.id, None, "Reviewer")[0].binding_id, "neon");
+        for clear_cache in [false, true] {
+            if clear_cache {
+                state.sessions.reset_all_sessions().await;
+                assert!(state.sessions.warm_bindings_for_role(&first.id, None, "Reviewer").is_empty());
+            }
+            let msg = turn(&first.id, SessionMode::Continue, "remote").await.unwrap();
+            assert_eq!(msg.meta["binding_id"], "neon");
+            let continued: Value = serde_json::from_str(&msg.content).unwrap();
+            assert_eq!(continued["spawn"], pinned["spawn"]);
+            assert_eq!(continued["had_marker"], true);
+        }
+        // Exercise both directions on unused slugs, so an in-memory allocator would
+        // allocate generation 1 twice and reopen the old marker after the restart.
+        for (id, initial_node, fresh_node) in [
+            ("restart-local", "local", "remote"),
+            ("restart-remote", "remote", "local"),
+        ] {
+            state.store.create_conversation(Some(id), "Restart").unwrap();
+            let old = turn(id, SessionMode::Fresh, initial_node).await.unwrap();
+            let old: Value = serde_json::from_str(&old.content).unwrap();
+            assert_eq!(old["had_marker"], false);
+            let mut restarted = state.clone();
+            restarted.checks = Arc::new(checks::CheckManager::new());
+            restarted.sessions.reset_all_sessions().await;
+            let restarted_turn = |mode, node: &str| {
+                let inv = insert_inv(id, "@Reviewer review after restart");
+                dispatch::run_role_dispatch(
+                    restarted.clone(), id.to_owned(), inv.id, reviewer.clone(),
+                    inv.content, vec![], Some(mode), Some(node.to_owned()),
+                )
+            };
+            restarted_turn(SessionMode::Fresh, fresh_node).await.unwrap();
+            let continued = restarted_turn(SessionMode::Continue, initial_node).await.unwrap();
+            let continued: Value = serde_json::from_str(&continued.content).unwrap();
+            assert_eq!(continued["had_marker"], false, "{initial_node} reopened the old scratch snapshot");
+            assert_ne!(continued["spawn"], old["spawn"]);
+        }
+
+        let old = state.store.create_conversation(Some("in-flight-review"), "In flight").unwrap();
+        let inv = insert_inv(&old.id, "@Reviewer WAIT_FOR_REVIEW_RELEASE");
+        let inflight = tokio::spawn(dispatch::run_role_dispatch(
+            state.clone(), old.id.clone(), inv.id, reviewer.clone(), inv.content, vec![],
+            Some(SessionMode::Fresh), Some("remote".into()),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !mock_state.join("review_waiting").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("remote ACP prompt did not reach the gate");
+        assert_eq!(http_request(addr, "DELETE", "/api/conversations/in-flight-review", None).await.0, 204);
+        let replacement = state.store.create_conversation(Some(&old.id), "Replacement").unwrap();
+        assert_ne!(replacement.incarnation, old.incarnation);
+        std::fs::write(mock_state.join("review_release"), "").unwrap();
+        assert!(inflight.await.unwrap().is_none());
+        assert!(mock_state.join("review_finished").exists());
+        assert!(state.store.list_messages(Some(&replacement.id), 10).unwrap().is_empty());
+        assert!(state.store.list_agent_sessions(&replacement.id, "Reviewer").unwrap().is_empty());
+        for incarnation in [Some(replacement.incarnation.as_str()), None] {
+            assert!(state.sessions.warm_bindings_for_role(&replacement.id, incarnation, "Reviewer").is_empty());
+        }
+
+        // Pending (unpolled) dispatches admitted before deletion must not adopt a replacement
+        // conversation on either local or remote runners.
+        for (conv_name, runner_node) in [("pending-local", "local"), ("pending-remote", "remote")] {
+            let orig = state.store.create_conversation(Some(conv_name), "Pending").unwrap();
+            let inv = insert_inv(&orig.id, "@Reviewer WRITE_MARKER");
+            let pending = dispatch::run_role_dispatch(
+                state.clone(),
+                orig.id.clone(),
+                inv.id,
+                reviewer.clone(),
+                inv.content,
+                vec![],
+                Some(SessionMode::Fresh),
+                Some(runner_node.into()),
+            );
+            assert_eq!(
+                http_request(addr, "DELETE", &format!("/api/conversations/{conv_name}"), None).await.0,
+                204
+            );
+            let repl = state.store.create_conversation(Some(&orig.id), "Replacement").unwrap();
+            assert_ne!(repl.incarnation, orig.incarnation);
+            assert!(
+                pending.await.is_none(),
+                "pending {runner_node} dispatch must not run in recreated conversation"
+            );
+            assert!(state.store.list_messages(Some(&repl.id), 10).unwrap().is_empty());
+            assert!(state.store.list_agent_sessions(&repl.id, "Reviewer").unwrap().is_empty());
+            for inc in [Some(repl.incarnation.as_str()), None] {
+                assert!(state.sessions.warm_bindings_for_role(&repl.id, inc, "Reviewer").is_empty());
+            }
+        }
+
+        daemon.sessions.reset_all_sessions().await;
+        daemon_task.abort();
+        server_task.abort();
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reviewer_detached_check_followup_resumes_same_session_and_binding() {
+        use args0_core::checks::CheckSpec;
+        use args0_core::models::{ModelTier, RoleModelBinding, RoleRoutingPolicy};
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!("args0-rev-check-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        let mock_state = root.join("mock_state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&mock_state).unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join("README.md"), "# reviewer check followup\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let script = root.join("reviewer_check_acp.py");
+        std::fs::write(
+            &script,
+            r#"import json, os, sys, urllib.request
+state_dir = os.environ["MOCK_STATE"]
+spawns_file = os.path.join(state_dir, "spawns")
+prompts_file = os.path.join(state_dir, "prompts.jsonl")
+endpoint = token = cwd = None
+my_spawn = 0
+prompt_num = 0
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def call(rpc_id, name, args):
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps({"jsonrpc":"2.0","id":rpc_id,"method":"tools/call","params":{"name":name,"arguments":args}}).encode(),
+        headers={"Content-Type":"application/json","Authorization":f"Bearer {token}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode())["result"]
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        emit({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif m == "session/new":
+        cwd = msg["params"]["cwd"]
+        srv = msg["params"]["mcpServers"][0]
+        endpoint = srv["args"][srv["args"].index("--endpoint") + 1]
+        token = {e["name"]: e["value"] for e in srv["env"]}["ARGS0_MCP_TOKEN"]
+        prev = int(open(spawns_file).read().strip()) if os.path.exists(spawns_file) else 0
+        my_spawn = prev + 1
+        with open(spawns_file, "w") as f:
+            f.write(str(my_spawn))
+        emit({"jsonrpc":"2.0","id":rid,"result":{"sessionId":f"rev-chk-{my_spawn}"}})
+    elif m == "session/prompt":
+        prompt_num += 1
+        prompt_text = "\n".join(p.get("text", "") for p in msg["params"]["prompt"] if isinstance(p, dict))
+        with open(prompts_file, "a") as f:
+            f.write(json.dumps({
+                "spawn": my_spawn,
+                "prompt_num": prompt_num,
+                "cwd": cwd,
+                "prompt": prompt_text,
+            }) + "\n")
+        if "run slow check" in prompt_text:
+            res = call(1, "check_run", {"names": ["slow"], "max_wait_secs": 0})
+            payload = json.loads(res["content"][0]["text"])
+            assert payload["detached"] is True, payload
+            reply = "slow check started"
+        elif "[args0 check result]" in prompt_text:
+            reply = "check followup handled"
+        elif "run hang check" in prompt_text:
+            res = call(2, "check_run", {"names": ["hang"], "max_wait_secs": 0})
+            payload = json.loads(res["content"][0]["text"])
+            assert payload["detached"] is True, payload
+            with open(os.path.join(state_dir, "hang_run_id"), "w") as f:
+                f.write(payload["runs"][0]["run_id"])
+            reply = "hang check started"
+        else:
+            reply = "fresh review done"
+        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":f"rev-chk-{my_spawn}","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":reply}}}})
+        emit({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":15,"cachedReadTokens":0}}})
+    elif rid is not None:
+        emit({"jsonrpc":"2.0","id":rid,"result":{}})
+"#,
+        )
+        .unwrap();
+
+        let make_binding = |id: &str, provider: AcpProvider, model: &str, family: &str, priority: i32| RoleModelBinding {
+            id: id.into(),
+            provider,
+            model: Some(model.into()),
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            tier: ModelTier::Standard,
+            family: Some(family.into()),
+            quota_pool: None,
+            runner_node: None,
+            priority,
+            enabled: true,
+            description: None,
+        };
+        let reviewer = Role {
+            name: "Reviewer".into(),
+            provider: AcpProvider::ClaudeCode,
+            model: None,
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            role_class: RoleClass::Reviewer,
+            default_mode: SessionMode::Fresh,
+            git_policy: GitPolicy::Scratch,
+            worktree_scope: None,
+            kernel_access: false,
+            want_verdict: false,
+            verdict_schema: None,
+            can_record: false,
+            can_search_records: true,
+            can_delegate: false,
+            auto_approve_permissions: Some(true),
+            runner_node: None,
+            standing_discipline: "REVIEWER_CHECK_SENTINEL".into(),
+            models: vec![
+                make_binding("opus", AcpProvider::ClaudeCode, "opus", "claude", 0),
+                make_binding("neon", AcpProvider::Agy, "gemini-4-neon", "gemini", 1),
+            ],
+            routing: RoleRoutingPolicy::default(),
+        };
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.mcp.enabled = true;
+        cfg.acp.auto_approve_permissions = true;
+        let mut hang = CheckSpec::new("hang", "sleep 30");
+        hang.timeout_secs = Some(120);
+        cfg.checks = vec![
+            CheckSpec::new("slow", "sleep 1; echo reviewer-check-ok"),
+            hang,
+        ];
+        let spec = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: HashMap::from([(
+                "MOCK_STATE".to_string(),
+                mock_state.to_string_lossy().into_owned(),
+            )]),
+        };
+        cfg.acp.claude_code = spec.clone();
+        cfg.acp.agy = spec;
+        cfg.roles = vec![reviewer];
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let mut state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        state.agents_dir = root.join("agents");
+
+        let thread_wt = state
+            .worktrees
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+        std::fs::create_dir_all(thread_wt.path.join("src")).unwrap();
+        std::fs::write(thread_wt.path.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+
+        // Seed a prior Coder diff from family "claude" so Fresh Reviewer routes to "neon" (cross-family).
+        let mut coder_meta = HashMap::new();
+        coder_meta.insert("family".into(), Value::String("claude".into()));
+        coder_meta.insert("worktree".into(), Value::String("thread-main".into()));
+        state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Coder"),
+                "implemented",
+                &[],
+                None,
+                Some("diff-blob-1"),
+                None,
+                &coder_meta,
+            )
+            .unwrap();
+
+        let reviewer_results = || {
+            let mut msgs = state.store.list_messages(Some("main"), 100).unwrap();
+            msgs.sort_by_key(|m| m.id);
+            msgs.into_iter()
+                .filter(|m| m.kind == MessageKind::Result && m.role.as_deref() == Some("Reviewer"))
+                .collect::<Vec<_>>()
+        };
+
+        dispatch::submit_user_dispatch_with_route(
+            state.clone(),
+            "main".into(),
+            "@Reviewer run slow check".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        let results = loop {
+            let cur = reviewer_results();
+            if cur.len() >= 2 && !state.thread_queue.is_busy("main") {
+                break cur;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected 2 Reviewer results, got {cur:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].meta["session_mode"], "fresh");
+        assert_eq!(results[0].meta["worktree"], args0_acp::worktree::scratch_worktree_slug("main", "Reviewer").as_str());
+        assert_eq!(results[0].meta["binding_id"], "neon");
+        assert_eq!(results[0].meta["selection_reason"], "cross-family-review");
+        assert_eq!(results[0].content, "slow check started");
+
+        assert_eq!(results[1].meta["session_mode"], "continue");
+        assert_eq!(results[1].meta["worktree"], args0_acp::worktree::scratch_worktree_slug("main", "Reviewer").as_str());
+        assert_eq!(results[1].meta["binding_id"], "neon");
+        assert_eq!(results[1].content, "check followup handled");
+
+        let prompts: Vec<Value> = std::fs::read_to_string(mock_state.join("prompts.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0]["spawn"], 1);
+        assert_eq!(prompts[1]["spawn"], 1);
+        assert_eq!(prompts[0]["cwd"], prompts[1]["cwd"]);
+        let p0 = prompts[0]["prompt"].as_str().unwrap();
+        let p1 = prompts[1]["prompt"].as_str().unwrap();
+        assert!(p0.contains("## Pre-Packed Review Context"), "{p0}");
+        assert!(p1.contains("[args0 check result]"), "{p1}");
+        assert!(p1.contains("reviewer-check-ok"), "{p1}");
+        assert!(!p1.contains("## Pre-Packed Review Context"), "{p1}");
+
+        // Starting a new Fresh review while a detached check is still running cancels it
+        // cleanly and never delivers a stale follow-up into the rotated review.
+        dispatch::submit_user_dispatch_with_route(
+            state.clone(),
+            "main".into(),
+            "@Reviewer run hang check".into(),
+            None,
+            Some(SessionMode::Fresh),
+            None,
+            None,
+            None,
+            true,
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if reviewer_results().len() >= 3
+                && mock_state.join("hang_run_id").exists()
+                && !state.thread_queue.is_busy("main")
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "hang check turn did not finish");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let hang_run_id = std::fs::read_to_string(mock_state.join("hang_run_id"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        dispatch::submit_user_dispatch_with_route(
+            state.clone(),
+            "main".into(),
+            "@Reviewer fresh review after hang".into(),
+            None,
+            Some(SessionMode::Fresh),
+            None,
+            None,
+            None,
+            true,
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if reviewer_results().len() >= 4 && !state.thread_queue.is_busy("main") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "rotated fresh turn did not finish");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let final_results = reviewer_results();
+        assert_eq!(final_results.len(), 4, "cancelled check must not deliver follow-up");
+        assert_eq!(final_results[3].content, "fresh review done");
+        assert!(state.checks.live_run(&hang_run_id).is_none());
+        assert!(state.store.get_check_run(&hang_run_id).unwrap().is_none());
+
+        state.sessions.reset_all_sessions().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 }

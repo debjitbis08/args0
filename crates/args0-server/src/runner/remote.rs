@@ -441,6 +441,23 @@ impl RunnerNode for RemoteRunnerNode {
         })
     }
 
+    fn delete_conversation<'a>(
+        &'a self,
+        conversation_id: &'a str,
+        conversation_incarnation: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            match self.rpc(RunnerRequest::DeleteConversation {
+                conversation_id: conversation_id.to_owned(),
+                conversation_incarnation: conversation_incarnation.map(str::to_owned),
+            }).await? {
+                RunnerResponse::Ok => Ok(()),
+                RunnerResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected delete_conversation response: {other:?}"),
+            }
+        })
+    }
+
     fn reset_session<'a>(
         &'a self,
         conversation_id: &'a str,

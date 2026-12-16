@@ -176,6 +176,9 @@ pub struct DelegationProvenance {
     pub slice_id: Option<String>,
     #[serde(default)]
     pub is_new_slice: bool,
+    /// Caller's tier that routing must avoid for this delegated run (peer-delegation guard).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_peer_tier: Option<ModelTier>,
 }
 
 pub fn format_question_response_summary(
