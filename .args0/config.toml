@@ -22,6 +22,7 @@ copy_paths = []
 
 [acp]
 auto_approve_permissions = false
+permission_timeout_secs = 0
 
 [acp.agy]
 program = "agy"
@@ -41,7 +42,11 @@ args = []
 
 [acp.codex.env]
 
-[acp.custom]
+[acp.custom.opencode]
+program = "/home/debjit/.local/share/args0/agents/opencode/2.5.1/opencode"
+args = ["acp"]
+
+[acp.custom.opencode.env]
 
 [kernel]
 enabled = false
@@ -74,11 +79,13 @@ max_session_context_tokens = 100000
 coalesce_queued_messages = false
 distill_check_failures = true
 prepack_reviewer_diff = true
+check_detach_after_secs = 240
+long_tool_call_action = "warn"
 
 [optimizer.session.provider_cache_ttl_secs]
-claude-code = 300
 agy = 240
 codex = 300
+claude-code = 300
 
 [artifacts]
 enabled = false
