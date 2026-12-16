@@ -1366,6 +1366,25 @@ export interface CheckLogEvent {
   lines: string[];
 }
 
+/** A `job_run` job still waiting for the user's approval (no run exists yet). */
+export interface PendingJobView {
+  run_id: string;
+  name: string;
+  cmd: string;
+  status: "awaiting_approval";
+  created_at: number;
+}
+
+/** `GET /api/worktrees/{slug}/background`: a worktree's background work. */
+export interface BackgroundView {
+  worktree: string;
+  pending: PendingJobView[];
+  /** Every queued/running check or job (output omitted). */
+  active: CheckRun[];
+  /** Most recent finished jobs, newest first (output omitted). */
+  recent_jobs: CheckRun[];
+}
+
 export interface CheckUpdatedEvent {
   type: "check_updated";
   run: CheckRun;

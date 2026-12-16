@@ -6796,3 +6796,82 @@ button.danger-btn {
   margin-top: 8px;
 }
 
+
+/* Background tasks (jobs + running checks) above the composer */
+.background-tasks {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  flex-shrink: 0;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.bg-tasks-hdr {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.bg-tasks-title {
+  font-weight: 700;
+  font-size: 11px;
+}
+
+.bg-task {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.bg-task-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bg-task-kind {
+  font-size: 10px;
+}
+
+.bg-task-name {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.bg-task-status {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.bg-task-failed .bg-task-status,
+.bg-task-timed-out .bg-task-status,
+.bg-task-error .bg-task-status {
+  color: var(--warn-text);
+}
+
+.bg-task-cmd {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.bg-task-meta {
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+.bg-task-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}

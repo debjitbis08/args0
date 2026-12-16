@@ -943,7 +943,7 @@ pub fn job_tool_specs() -> Vec<Value> {
         }),
         json!({
             "name": "job_logs",
-            "description": "Tail of an args0 job's combined stdout/stderr (live while running).",
+            "description": "Tail of an args0 job's combined stdout/stderr (live while running). Once finished, output too big to inline is kept whole on disk and reported as `full_log` (a file path you can read/grep directly).",
             "inputSchema": {
                 "type": "object",
                 "required": ["id"],
@@ -1143,6 +1143,22 @@ pub(crate) fn compact_check_run(run: &args0_core::checks::CheckRun, distill_fail
                 args0_core::checks::tail_text(&run.output, tail_budget)
             };
             m.insert("output_tail".into(), Value::String(excerpt));
+        }
+    }
+    val
+}
+
+/// `compact_check_run` plus the path of the run's full log when its output was too big to
+/// inline (finished runs only).
+pub(crate) fn compact_check_run_with_log(
+    state: &AppState,
+    run: &args0_core::checks::CheckRun,
+    distill_failures: bool,
+) -> Value {
+    let mut val = compact_check_run(run, distill_failures);
+    if run.status.is_terminal() {
+        if let (Some(m), Some(path)) = (val.as_object_mut(), crate::checks::full_log_path(state, run)) {
+            m.insert("full_log".into(), Value::String(path.display().to_string()));
         }
     }
     val
@@ -2078,7 +2094,7 @@ pub fn execute_hub_tool<'a>(
                             .map(|r| {
                                 let cur = crate::checks::get_run(state, &r.id).unwrap_or_else(|| r.clone());
                                 let cur = if cur.status.is_terminal() { cur } else { cur.without_output() };
-                                compact_check_run(&cur, distill)
+                                compact_check_run_with_log(state, &cur, distill)
                             })
                             .collect();
                         return Ok(json!({
@@ -2100,7 +2116,7 @@ pub fn execute_hub_tool<'a>(
                 .all(|r| r.status == args0_core::checks::CheckStatus::Passed);
             Ok(json!({
                 "all_passed": all_passed,
-                "results": results.iter().map(|r| compact_check_run(r, distill)).collect::<Vec<_>>(),
+                "results": results.iter().map(|r| compact_check_run_with_log(state, r, distill)).collect::<Vec<_>>(),
                 "summary": view.summary,
             }))
         }
@@ -2157,7 +2173,7 @@ pub fn execute_hub_tool<'a>(
                             std::slice::from_ref(&run.id),
                         );
                     }
-                    Ok(compact_check_run(&run, distill))
+                    Ok(compact_check_run_with_log(state, &run, distill))
                 }
                 "job_logs" => {
                     let id = id_arg().ok_or("`id` is required")?;
@@ -2168,12 +2184,16 @@ pub fn execute_hub_tool<'a>(
                         .map_or(JOB_LOGS_DEFAULT_BYTES, |n| n as usize)
                         .clamp(1, JOB_LOGS_MAX_BYTES);
                     let (tail, cut) = tail_str(&run.output, max);
-                    Ok(json!({
+                    let mut res = json!({
                         "id": run.id,
                         "status": run.status,
                         "output": tail,
                         "truncated": cut || run.output_truncated,
-                    }))
+                    });
+                    if let Some(path) = crate::checks::full_log_path(state, &run) {
+                        res["full_log"] = Value::String(path.display().to_string());
+                    }
+                    Ok(res)
                 }
                 "job_cancel" => {
                     let id = id_arg().ok_or("`id` is required")?;
@@ -2280,6 +2300,7 @@ pub fn execute_hub_tool<'a>(
                             withdraw_tx,
                         },
                     );
+                    crate::checks::broadcast_jobs_changed(state, &turn.worktree_slug);
                     let tool_call = json!({
                         "toolCallId": format!("args0-job-{job_id}"),
                         "title": format!("args0 job_run: {}", launch.spec.cmd),
@@ -2309,6 +2330,7 @@ pub fn execute_hub_tool<'a>(
                             _ = crate::checks::wait_for_cancel(&mut withdraw_rx) => None,
                         };
                         st.checks.pending_approvals.lock().unwrap().remove(&launch.job_id);
+                        crate::checks::broadcast_jobs_changed(&st, &launch.worktree);
                         let turn_cancelled = *launch.cancel_rx.borrow();
                         let target = (
                             launch.job_id.clone(),

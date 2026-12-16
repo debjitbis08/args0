@@ -7420,7 +7420,7 @@ for raw in sys.stdin:
             assert_eq!(got[0].role, role.name);
             assert_eq!(got[0].binding_id.as_deref(), Some("bind-fast"));
             assert!(got[0].content.starts_with(checks::CHECK_FOLLOWUP_HEADER), "{}", got[0].content);
-            assert!(got[0].content.contains("all_passed: true"));
+            assert!(got[0].content.contains("all passed"), "{}", got[0].content);
             assert!(got[0].content.contains(&slow_id));
         }
 
@@ -7593,11 +7593,52 @@ for raw in sys.stdin:
             assert!(got[0].content.starts_with(checks::JOB_FOLLOWUP_HEADER), "{}", got[0].content);
             assert!(got[0].content.contains(&job_id));
             assert_eq!(got[0].binding_id.as_deref(), Some("bind-1"));
+            // Readable Markdown, not a JSON dump; small output is inlined whole.
+            assert!(got[0].content.contains("1 job finished — all passed"), "{}", got[0].content);
+            assert!(got[0].content.contains("### `job:train` — passed"), "{}", got[0].content);
+            assert!(got[0].content.contains("job-done-xyz") && !got[0].content.contains("full log"), "{}", got[0].content);
+            assert!(!got[0].content.contains("{\""), "no raw JSON: {}", got[0].content);
         }
         let logs = call(&coder, "job_logs", serde_json::json!({"id": job_id})).await.unwrap();
         let out = logs["output"].as_str().unwrap();
         assert!(out.contains("job-done-xyz") && out.contains("/sub"), "{logs}");
         assert!(state.store.take_job_followups().unwrap().is_empty(), "delivered jobs drop their restart record");
+        // 1b. Output too big to inline: the follow-up carries an excerpt plus the path of the
+        // complete log on disk (including lines the bounded in-memory log dropped).
+        let res = call(&coder, "job_run", serde_json::json!({"cmd": "seq 1 30000; exit 3", "name": "big"}))
+            .await
+            .unwrap();
+        let big_id = res["job_id"].as_str().unwrap().to_string();
+        wait_run_status(&state, &big_id, CheckStatus::Failed).await;
+        for _ in 0..250 {
+            if delivered.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let big_run = checks::get_run(&state, &big_id).unwrap();
+        assert!(big_run.output_truncated);
+        assert!(!big_run.output.contains("\n15000\n"), "bounded log drops the middle");
+        let path = checks::full_log_path(&state, &big_run).expect("full log kept");
+        let full = std::fs::read_to_string(&path).unwrap();
+        assert!(full.starts_with("$ seq 1 30000") && full.contains("\n15000\n") && full.contains("\n30000\n"));
+        {
+            let got = delivered.lock().unwrap();
+            assert_eq!(got.len(), 2, "{got:?}");
+            let msg = &got[1].content;
+            assert!(msg.contains("NOT all passed (1 failed)") && msg.contains("failed (exit 3)"), "{msg}");
+            assert!(msg.contains(&path.display().to_string()), "{msg}");
+            assert!(msg.len() < 10_000, "excerpt stays bounded: {}", msg.len());
+        }
+        let logs = call(&coder, "job_logs", serde_json::json!({"id": big_id})).await.unwrap();
+        assert_eq!(logs["full_log"], path.display().to_string());
+        // Small outputs keep no file.
+        let small = checks::get_run(&state, &job_id).unwrap();
+        assert!(checks::full_log_path(&state, &small).is_none());
+        // The UI's background view lists recent jobs.
+        let bg = checks::background_view(&state, "thread-main");
+        assert!(bg.recent_jobs.iter().any(|r| r.id == big_id) && bg.active.is_empty() && bg.pending.is_empty());
+
         // Jobs never show up as configured checks or affect readiness.
         let view = checks::worktree_checks_view(&state, "thread-main", &wt.path).await;
         assert!(view.checks.iter().all(|c| !args0_core::checks::is_job_run_name(&c.spec.name)));

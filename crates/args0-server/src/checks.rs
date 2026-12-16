@@ -39,6 +39,225 @@ const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Upper bound on how long worktree cleanup waits for cancelled checks to stop.
 const FORGET_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Directory (under the project data dir) holding full logs of runs whose output is too big
+/// to inline in results; one subdirectory per worktree.
+const RUN_LOG_DIR: &str = "run-logs";
+/// Hard cap on a single full-log file so a runaway job can't fill the disk.
+const RUN_LOG_FILE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Output up to this size is inlined whole in results; bigger output is kept on disk and
+/// results carry an excerpt plus the file path.
+pub const RUN_LOG_INLINE_MAX_BYTES: u64 = 4 * 1024;
+/// Full-log files kept per worktree; older ones are pruned when a new one is kept.
+const RUN_LOGS_KEEP_PER_WORKTREE: usize = 30;
+
+/// Directory holding a worktree's full run logs.
+fn run_log_dir(state: &AppState, worktree: &str) -> PathBuf {
+    let safe: String = worktree
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .collect();
+    let safe = safe.trim_start_matches('.');
+    state
+        .data_dir
+        .join(RUN_LOG_DIR)
+        .join(if safe.is_empty() { "_" } else { safe })
+}
+
+/// Path of a run's full log file (it exists only for finished runs whose output exceeded
+/// `RUN_LOG_INLINE_MAX_BYTES`; active runs write to a `.log.part` staging file instead).
+pub fn run_log_path(state: &AppState, worktree: &str, run_id: &str) -> PathBuf {
+    let id: String = run_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    run_log_dir(state, worktree).join(format!("{id}.log"))
+}
+
+/// Staging path an active run writes its full log to; renamed to `final_path` on completion.
+fn staging_log_path(final_path: &Path) -> PathBuf {
+    let mut name = final_path.as_os_str().to_owned();
+    name.push(".part");
+    PathBuf::from(name)
+}
+
+/// The full, untruncated log of `run`, if one was kept. Only finished runs have one (the
+/// file is published by an atomic rename at completion, and only when the output exceeded
+/// `RUN_LOG_INLINE_MAX_BYTES`), so an in-progress staging file is never advertised.
+pub fn full_log_path(state: &AppState, run: &CheckRun) -> Option<PathBuf> {
+    if !run.status.is_terminal() {
+        return None;
+    }
+    let path = run_log_path(state, &run.worktree, &run.id);
+    path.is_file().then_some(path)
+}
+
+/// Chunks buffered between output readers and the blocking disk writer.
+const RUN_LOG_CHANNEL_CHUNKS: usize = 64;
+
+/// What the blocking writer task ended with.
+#[derive(Debug, Default, Clone, Copy)]
+struct RunLogWriteOutcome {
+    bytes: u64,
+    capped: bool,
+    io_failed: bool,
+}
+
+/// Marker appended when the full-log file reaches its cap. Empty when even the marker
+/// would not fit, so the file never exceeds `cap`.
+fn run_log_cap_marker(cap: u64) -> String {
+    let marker = if cap >= 1 << 20 && cap % (1 << 20) == 0 {
+        format!("\n… [log file capped at {} MiB; further output dropped] …\n", cap >> 20)
+    } else {
+        format!("\n… [log file capped at {cap} bytes; further output dropped] …\n")
+    };
+    if marker.len() as u64 <= cap {
+        marker
+    } else {
+        String::new()
+    }
+}
+
+/// Body of the blocking writer: appends raw chunks to `part` until the channel closes,
+/// the cap is reached, or an I/O error occurs. Returning drops `rx`, so readers' sends fail
+/// fast and they keep draining the pipes into the in-memory log only. On any I/O error the
+/// staging file is removed so a partial log is never published.
+fn write_run_log(part: &Path, cap: u64, mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>) -> RunLogWriteOutcome {
+    use std::io::Write;
+    let mut outcome = RunLogWriteOutcome::default();
+    let fail = |err: std::io::Error, outcome: &mut RunLogWriteOutcome| {
+        tracing::warn!(error = %err, path = %part.display(), "run log write failed; discarding full log");
+        let _ = std::fs::remove_file(part);
+        outcome.io_failed = true;
+    };
+    let file = part
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|_| std::fs::File::create(part));
+    let mut w = match file {
+        Ok(f) => std::io::BufWriter::with_capacity(64 * 1024, f),
+        Err(err) => {
+            fail(err, &mut outcome);
+            return outcome;
+        }
+    };
+    let marker = run_log_cap_marker(cap);
+    let limit = cap - marker.len() as u64;
+    while let Some(chunk) = rx.blocking_recv() {
+        let room = limit - outcome.bytes;
+        let res = if chunk.len() as u64 > room {
+            let prefix = &chunk[..room as usize];
+            outcome.capped = true;
+            w.write_all(prefix)
+                .and_then(|_| w.write_all(marker.as_bytes()))
+                .map(|_| outcome.bytes += prefix.len() as u64 + marker.len() as u64)
+        } else {
+            w.write_all(&chunk).map(|_| outcome.bytes += chunk.len() as u64)
+        };
+        if let Err(err) = res {
+            drop(w);
+            fail(err, &mut outcome);
+            return outcome;
+        }
+        if outcome.capped {
+            break;
+        }
+    }
+    drop(rx);
+    if let Err(err) = w.flush() {
+        drop(w);
+        fail(err, &mut outcome);
+    }
+    outcome
+}
+
+/// Full combined output of a run, streamed raw to a `.log.part` staging file by a single
+/// blocking task (so disk I/O never stalls Tokio workers) and published as `.log` at
+/// completion only when it is worth keeping.
+struct RunLogWriter {
+    tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    task: tokio::task::JoinHandle<RunLogWriteOutcome>,
+    final_path: PathBuf,
+    part_path: PathBuf,
+}
+
+impl RunLogWriter {
+    fn start(final_path: PathBuf) -> Self {
+        Self::start_with_cap(final_path, RUN_LOG_FILE_MAX_BYTES)
+    }
+
+    fn start_with_cap(final_path: PathBuf, cap: u64) -> Self {
+        let part_path = staging_log_path(&final_path);
+        let (tx, rx) = tokio::sync::mpsc::channel(RUN_LOG_CHANNEL_CHUNKS);
+        let part = part_path.clone();
+        let task = tokio::task::spawn_blocking(move || write_run_log(&part, cap, rx));
+        Self { tx: Some(tx), task, final_path, part_path }
+    }
+
+    /// A sender for output readers. Sends fail (and should be ignored) once the writer has
+    /// stopped on its cap or an I/O error.
+    fn sender(&self) -> tokio::sync::mpsc::Sender<Vec<u8>> {
+        self.tx.clone().expect("run log writer already finished")
+    }
+
+    async fn write(&self, bytes: &[u8]) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(bytes.to_vec()).await;
+        }
+    }
+
+    /// Closes the stream, waits for the writer to flush, then publishes the log as
+    /// `final_path` when `keep` and the output is too big to inline (or was capped);
+    /// otherwise deletes the staging file. All reader senders must already be dropped.
+    async fn finish(mut self, keep: bool) -> Option<PathBuf> {
+        drop(self.tx.take());
+        let outcome = match self.task.await {
+            Ok(o) => o,
+            Err(_) => RunLogWriteOutcome { io_failed: true, ..Default::default() },
+        };
+        let (final_path, part_path) = (self.final_path, self.part_path);
+        tokio::task::spawn_blocking(move || {
+            let publish = keep
+                && !outcome.io_failed
+                && (outcome.bytes > RUN_LOG_INLINE_MAX_BYTES || outcome.capped);
+            if !publish {
+                let _ = std::fs::remove_file(&part_path);
+                return None;
+            }
+            if let Err(err) = std::fs::rename(&part_path, &final_path) {
+                tracing::warn!(error = %err, path = %final_path.display(), "cannot publish run log");
+                let _ = std::fs::remove_file(&part_path);
+                return None;
+            }
+            if let Some(dir) = final_path.parent() {
+                prune_run_logs(dir, RUN_LOGS_KEEP_PER_WORKTREE, Some(&final_path));
+            }
+            Some(final_path)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+/// Keeps the newest `keep` finished `.log` files in `dir`. Active runs' `.log.part` staging
+/// files are never considered, and `exclude` (the log just published) is always kept so
+/// coarse mtime granularity can't prune it.
+fn prune_run_logs(dir: &Path, keep: usize, exclude: Option<&Path>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "log"))
+        .filter(|p| exclude != Some(p.as_path()))
+        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .collect();
+    let keep = keep.saturating_sub(usize::from(exclude.is_some()));
+    if files.len() <= keep {
+        return;
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, p) in files.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 struct ActiveCheck {
     run: CheckRun,
     log: Arc<Mutex<BoundedLog>>,
@@ -261,6 +480,58 @@ impl CheckManager {
         }
         a.run = run.without_output();
         true
+    }
+}
+
+/// Tells UIs a worktree's set of approval-pending jobs changed (runs announce themselves
+/// through `check_updated`).
+pub fn broadcast_jobs_changed(state: &AppState, worktree: &str) {
+    state.broadcast_json(&json!({ "type": "jobs_changed", "worktree": worktree }));
+}
+
+/// Background work of a worktree for the UI: jobs awaiting approval, every queued/running
+/// check or job, and the most recent finished jobs.
+#[derive(Debug, Clone, Serialize)]
+pub struct BackgroundView {
+    pub worktree: String,
+    pub pending: Vec<serde_json::Value>,
+    pub active: Vec<CheckRun>,
+    pub recent_jobs: Vec<CheckRun>,
+}
+
+/// Finished jobs listed in `BackgroundView::recent_jobs`.
+const RECENT_JOBS_LIMIT: usize = 5;
+
+pub fn background_view(state: &AppState, worktree: &str) -> BackgroundView {
+    let mut pending: Vec<(i64, serde_json::Value)> = state
+        .checks
+        .pending_approvals
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|p| p.worktree == worktree)
+        .map(|p| (p.requested_at, p.view()))
+        .collect();
+    pending.sort_by_key(|(t, _)| *t);
+    let active = state
+        .checks
+        .active_runs(Some(worktree))
+        .into_iter()
+        .map(|r| r.without_output())
+        .collect();
+    let recent_jobs = state
+        .store
+        .list_check_runs(worktree, None, 100)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| args0_core::checks::is_job_run_name(&r.name) && r.status.is_terminal())
+        .take(RECENT_JOBS_LIMIT)
+        .collect();
+    BackgroundView {
+        worktree: worktree.to_string(),
+        pending: pending.into_iter().map(|(_, v)| v).collect(),
+        active,
+        recent_jobs,
     }
 }
 
@@ -631,13 +902,15 @@ fn spawn_reader<R>(
     mut reader: R,
     log: Arc<Mutex<BoundedLog>>,
     pending: Arc<Mutex<PendingLines>>,
+    file: tokio::sync::mpsc::Sender<Vec<u8>>,
 ) -> tokio::task::JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
         // Fixed-size chunks + a line assembler that caps each line, so newline-free output
-        // never grows memory beyond CHECK_LOG_MAX_LINE_BYTES per stream.
+        // never grows memory beyond CHECK_LOG_MAX_LINE_BYTES per stream. The disk log gets
+        // the raw bytes before clipping, so it holds the complete output.
         let mut buf = vec![0u8; READ_CHUNK_BYTES];
         let mut asm = LineAssembler::default();
         let emit = |line: String| {
@@ -648,6 +921,9 @@ where
             match reader.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    if !file.is_closed() {
+                        let _ = file.send(buf[..n].to_vec()).await;
+                    }
                     for line in asm.push(&buf[..n]) {
                         emit(line);
                     }
@@ -837,10 +1113,11 @@ async fn execute_check(
     persist(state, &run);
     broadcast_run(state, &run);
 
-    {
-        let mut l = log.lock().unwrap();
-        l.push_line(&format!("$ {}", spec.cmd));
-    }
+    let header = format!("$ {}", spec.cmd);
+    log.lock().unwrap().push_line(&header);
+    // Tee the raw output to disk; published at completion only if too big to inline.
+    let log_writer = RunLogWriter::start(run_log_path(state, worktree, run_id));
+    log_writer.write(format!("{header}\n").as_bytes()).await;
 
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
@@ -860,6 +1137,7 @@ async fn execute_check(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
+            log_writer.finish(false).await;
             run.status = CheckStatus::Error;
             run.error = Some(format!("failed to spawn command: {err}"));
             return finalize(state, run, &log);
@@ -871,10 +1149,10 @@ async fn execute_check(
     let pending: Arc<Mutex<PendingLines>> = Arc::new(Mutex::new(PendingLines::default()));
     let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
-        readers.push(spawn_reader(out, Arc::clone(&log), Arc::clone(&pending)));
+        readers.push(spawn_reader(out, Arc::clone(&log), Arc::clone(&pending), log_writer.sender()));
     }
     if let Some(err) = child.stderr.take() {
-        readers.push(spawn_reader(err, Arc::clone(&log), Arc::clone(&pending)));
+        readers.push(spawn_reader(err, Arc::clone(&log), Arc::clone(&pending), log_writer.sender()));
     }
 
     let timeout = Duration::from_secs(spec.effective_timeout_secs());
@@ -915,9 +1193,12 @@ async fn execute_check(
         if tokio::time::timeout(READER_DRAIN_TIMEOUT, &mut r).await.is_err() {
             // A descendant escaped the process group and still holds the pipe open.
             r.abort();
+            // Ensure the aborted reader's log sender is dropped before closing the writer.
+            let _ = r.await;
         }
     }
     flush_pending(state, &run, &pending);
+    log_writer.finish(true).await;
 
     run.duration_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
     run.finished_at = Some(now_ms());
@@ -1062,18 +1343,166 @@ pub fn mark_results_delivered(state: &AppState, conversation_id: &str, role: &st
     }
 }
 
-/// Formats finished runs as a follow-up message body.
-pub fn format_check_followup(results: &[CheckRun], distill_failures: bool) -> String {
-    let all_passed = results.iter().all(|r| r.status == CheckStatus::Passed);
-    let header = if results.iter().all(|r| args0_core::checks::is_job_run_name(&r.name)) {
-        JOB_FOLLOWUP_HEADER
+/// Inline excerpt budget for a passing run whose full log was kept on disk.
+const FOLLOWUP_TAIL_PASSED_BYTES: usize = 1_200;
+/// Inline excerpt budget for a non-passing run whose full log was kept on disk.
+const FOLLOWUP_TAIL_FAILED_BYTES: usize = 6_000;
+
+fn human_duration(ms: u64) -> String {
+    if ms < 1_000 {
+        return format!("{ms}ms");
+    }
+    let secs = ms / 1_000;
+    match secs {
+        0..=59 => format!("{:.1}s", ms as f64 / 1_000.0),
+        60..=3_599 => format!("{}m {}s", secs / 60, secs % 60),
+        _ => format!("{}h {}m", secs / 3_600, (secs % 3_600) / 60),
+    }
+}
+
+fn human_bytes(n: u64) -> String {
+    match n {
+        0..=1_023 => format!("{n} B"),
+        1_024..=1_048_575 => format!("{:.1} KiB", n as f64 / 1_024.0),
+        _ => format!("{:.1} MiB", n as f64 / 1_048_576.0),
+    }
+}
+
+fn longest_backtick_run(text: &str) -> usize {
+    let mut longest = 0;
+    let mut cur = 0;
+    for c in text.chars() {
+        if c == '`' {
+            cur += 1;
+            longest = longest.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    longest
+}
+
+/// A Markdown code fence longer than any backtick run inside `text`.
+fn fence_for(text: &str) -> String {
+    "`".repeat((longest_backtick_run(text) + 1).max(3))
+}
+
+/// `text` as a Markdown inline code span that renders it verbatim (CommonMark rules: the
+/// delimiter is longer than any backtick run inside, padded with a space when the content
+/// starts/ends with a backtick or is space-wrapped, since one such space is stripped).
+fn inline_code(text: &str) -> String {
+    let delim = "`".repeat(longest_backtick_run(text) + 1);
+    let space_wrapped =
+        text.len() >= 2 && text.starts_with(' ') && text.ends_with(' ') && !text.trim().is_empty();
+    let pad = if text.starts_with('`') || text.ends_with('`') || space_wrapped { " " } else { "" };
+    format!("{delim}{pad}{text}{pad}{delim}")
+}
+
+/// One finished run as a readable Markdown section: a status line, metadata, the output
+/// (whole when small, otherwise an excerpt plus the path of the full log on disk).
+fn format_run_section(state: &AppState, run: &CheckRun, distill_failures: bool) -> String {
+    let passed = run.status == CheckStatus::Passed;
+    let mut status = run.status.as_str().to_string();
+    if let Some(code) = run.exit_code.filter(|_| run.status == CheckStatus::Failed) {
+        status = format!("failed (exit {code})");
+    }
+    let mut meta: Vec<String> = Vec::new();
+    if let Some(ms) = run.duration_ms {
+        meta.push(human_duration(ms));
+    }
+    if passed {
+        if let Some(code) = run.exit_code {
+            meta.push(format!("exit {code}"));
+        }
+    }
+    meta.push(format!("id `{}`", run.id));
+    if let Some(sha) = run.tree_sha.as_deref() {
+        meta.push(format!("tree `{}`", &sha[..sha.len().min(10)]));
+    }
+    let mut out = format!("### `{}` — {status}\n", run.name);
+    out.push_str(&format!("- {}\n", meta.join(" · ")));
+    if run.cmd.contains('\n') {
+        let cmd = run.cmd.trim_end_matches('\n');
+        let fence = fence_for(cmd);
+        out.push_str(&format!("- cmd:\n\n{fence}sh\n{cmd}\n{fence}\n\n"));
     } else {
-        CHECK_FOLLOWUP_HEADER
+        out.push_str(&format!("- cmd: {}\n", inline_code(&run.cmd)));
+    }
+    if let Some(err) = run.error.as_deref() {
+        out.push_str(&format!("- error: {err}\n"));
+    }
+    let full_log = full_log_path(state, run);
+    let output = run.output.trim_end_matches('\n');
+    if output.is_empty() {
+        out.push_str("- output: (none)\n");
+        return out;
+    }
+    let inline_whole = full_log.is_none()
+        && (output.len() as u64) <= RUN_LOG_INLINE_MAX_BYTES
+        && !run.output_truncated;
+    let (label, body) = if inline_whole {
+        ("Output", output.to_string())
+    } else {
+        match &full_log {
+            Some(path) => {
+                let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                out.push_str(&format!(
+                    "- full log ({}): `{}` — read it with your file tools (e.g. search/grep or read a line range) instead of asking for it again\n",
+                    human_bytes(size),
+                    path.display()
+                ));
+            }
+            // Pruned, I/O-failed, or never written: still keep the message within budget.
+            None => out.push_str("- full log: unavailable (output excerpted)\n"),
+        }
+        if passed {
+            ("Output (tail)", args0_core::checks::tail_text(output, FOLLOWUP_TAIL_PASSED_BYTES))
+        } else if distill_failures {
+            (
+                "Output (distilled: error lines + tail)",
+                args0_core::checks::distill_check_output(output, FOLLOWUP_TAIL_FAILED_BYTES),
+            )
+        } else {
+            ("Output (tail)", args0_core::checks::tail_text(output, FOLLOWUP_TAIL_FAILED_BYTES))
+        }
     };
-    let mut out = format!("{header}\nall_passed: {all_passed}\n");
+    let body = body.trim_end_matches('\n');
+    let fence = fence_for(body);
+    out.push_str(&format!("\n{label}:\n{fence}text\n{body}\n{fence}\n"));
+    out
+}
+
+/// Formats finished runs as a readable follow-up message body (Markdown).
+pub fn format_check_followup(state: &AppState, results: &[CheckRun], distill_failures: bool) -> String {
+    let jobs = results.iter().all(|r| args0_core::checks::is_job_run_name(&r.name));
+    let header = if jobs { JOB_FOLLOWUP_HEADER } else { CHECK_FOLLOWUP_HEADER };
+    let noun = match (jobs, results.len()) {
+        (true, 1) => "job",
+        (true, _) => "jobs",
+        (false, 1) => "check",
+        (false, _) => "checks",
+    };
+    let mut counts: Vec<(CheckStatus, usize)> = Vec::new();
+    for r in results {
+        match counts.iter_mut().find(|(s, _)| *s == r.status) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((r.status, 1)),
+        }
+    }
+    let breakdown = counts
+        .iter()
+        .map(|(s, n)| format!("{n} {}", s.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let all_passed = results.iter().all(|r| r.status == CheckStatus::Passed);
+    let verdict = if all_passed { "all passed" } else { "NOT all passed" };
+    let mut out = format!(
+        "{header}\n{} {noun} finished — {verdict} ({breakdown}).\n",
+        results.len()
+    );
     for run in results {
-        out.push_str(&crate::mcp::compact_check_run(run, distill_failures).to_string());
         out.push('\n');
+        out.push_str(&format_run_section(state, run, distill_failures));
     }
     out
 }
@@ -1127,7 +1556,7 @@ pub fn watch_for_followup(state: &AppState, target: FollowupTarget, run_ids: Vec
         deliver_followup(
             &st,
             CheckFollowup {
-                content: format_check_followup(&results, target.distill_failures),
+                content: format_check_followup(&st, &results, target.distill_failures),
                 conversation_id: target.conversation_id,
                 role: target.role,
                 binding_id: target.binding_id,
@@ -1157,16 +1586,16 @@ pub fn deliver_lost_job_followups(state: &AppState) {
                     role: row.role,
                     binding_id: row.binding_id,
                     content: format!(
-                        "{JOB_FOLLOWUP_HEADER}\njob `{}` was never started: its approval request was lost when the args0 server restarted; call job_run again if still needed\n",
+                        "{JOB_FOLLOWUP_HEADER}\nJob `{}` was never started: its approval request was lost when the args0 server restarted. Call `job_run` again if still needed.\n",
                         row.run_id
                     ),
                 },
             );
             continue;
         };
-        let mut content = format_check_followup(std::slice::from_ref(&run), distill);
+        let mut content = format_check_followup(state, std::slice::from_ref(&run), distill);
         content.push_str(
-            "note: this job was lost because the args0 server restarted while it ran; re-run it if still needed\n",
+            "\nNote: this job was lost because the args0 server restarted while it ran; re-run it if still needed.\n",
         );
         deliver_followup(
             state,
@@ -1267,6 +1696,7 @@ pub async fn forget_worktree(state: &AppState, worktree: &str) -> WorktreeClosin
     if drained.is_err() {
         tracing::warn!(worktree = %worktree, "timed out waiting for cancelled checks to stop");
     }
+    let _ = std::fs::remove_dir_all(run_log_dir(state, &worktree));
     guard
 }
 
@@ -1286,6 +1716,244 @@ mod tests {
         assert!(out[0].contains(&format!("{} lines not streamed", MAX_PENDING_LINES + 40)));
         assert_eq!(out.last().unwrap(), &format!("l{}", MAX_PENDING_LINES + 49));
         assert!(p.take(10).is_empty());
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("args0-runlog-{}", Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_state(root: &Path) -> AppState {
+        use args0_acp::worktree::WorktreeManager;
+        use args0_core::config::ProjectConfig;
+        use args0_store::blobs::BlobStore;
+        use args0_store::db::Store;
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let cfg = ProjectConfig::default_for_project(&repo);
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        AppState::new(repo, cfg, store, blobs, worktrees)
+    }
+
+    fn finished_run(worktree: &str, id: &str, status: CheckStatus, output: String) -> CheckRun {
+        CheckRun {
+            id: id.into(),
+            worktree: worktree.into(),
+            name: "job:demo".into(),
+            cmd: "echo hi".into(),
+            required: false,
+            tree_sha: None,
+            status,
+            exit_code: Some(if status == CheckStatus::Passed { 0 } else { 1 }),
+            created_at: 0,
+            started_at: Some(0),
+            finished_at: Some(10),
+            duration_ms: Some(10),
+            output,
+            output_truncated: false,
+            triggered_by: "user".into(),
+            spec_fingerprint: None,
+            error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_log_keeps_long_lines_that_the_bounded_log_clips() {
+        let tmp = TempDir::new();
+        let final_path = tmp.0.join("run.log");
+        let writer = RunLogWriter::start(final_path.clone());
+        let long = "x".repeat(20 * 1024);
+        let input = format!("short\n{long}\nend\n");
+        let log = Arc::new(Mutex::new(BoundedLog::default()));
+        let pending = Arc::new(Mutex::new(PendingLines::default()));
+        spawn_reader(std::io::Cursor::new(input.clone().into_bytes()), Arc::clone(&log), pending, writer.sender())
+            .await
+            .unwrap();
+        assert_eq!(writer.finish(true).await.as_deref(), Some(final_path.as_path()));
+        assert_eq!(std::fs::read_to_string(&final_path).unwrap(), input);
+        assert!(!staging_log_path(&final_path).exists());
+        let rendered = log.lock().unwrap().render();
+        assert!(!rendered.contains(&long), "bounded log must clip the long line");
+        assert!(rendered.contains("end"));
+    }
+
+    #[tokio::test]
+    async fn small_logs_are_discarded_not_published() {
+        let tmp = TempDir::new();
+        let final_path = tmp.0.join("run.log");
+        let writer = RunLogWriter::start(final_path.clone());
+        writer.write(b"tiny\n").await;
+        assert!(writer.finish(true).await.is_none());
+        assert!(!final_path.exists());
+        assert!(!staging_log_path(&final_path).exists());
+    }
+
+    #[tokio::test]
+    async fn pruning_never_touches_active_staging_logs_or_the_just_published_log() {
+        let tmp = TempDir::new();
+        let dir = &tmp.0;
+        let active_final = dir.join("active.log");
+        let active = RunLogWriter::start(active_final.clone());
+        active.write(&vec![b'a'; 8 * 1024]).await;
+        // Wait until the active writer has created its staging file.
+        let part = staging_log_path(&active_final);
+        for _ in 0..200 {
+            if part.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(part.exists());
+
+        let newer = std::time::SystemTime::now() + Duration::from_secs(3600);
+        for i in 0..(RUN_LOGS_KEEP_PER_WORKTREE + 5) {
+            let p = dir.join(format!("old-{i:02}.log"));
+            std::fs::write(&p, "old").unwrap();
+            // Make every existing log look newer than the one about to be published.
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(newer).unwrap();
+        }
+
+        let done_final = dir.join("done.log");
+        let done = RunLogWriter::start(done_final.clone());
+        done.write(&vec![b'd'; 8 * 1024]).await;
+        assert!(done.finish(true).await.is_some());
+
+        assert!(done_final.is_file(), "just-published log must survive pruning");
+        assert!(part.is_file(), "active staging log must not be pruned");
+        let logs = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
+            .count();
+        assert_eq!(logs, RUN_LOGS_KEEP_PER_WORKTREE);
+
+        assert!(active.finish(true).await.is_some());
+        assert_eq!(std::fs::metadata(&active_final).unwrap().len(), 8 * 1024);
+        assert!(!part.exists());
+    }
+
+    #[tokio::test]
+    async fn capped_log_never_exceeds_the_cap_and_ends_with_the_marker() {
+        let tmp = TempDir::new();
+        let cap: u64 = 6 * 1024;
+        let marker = run_log_cap_marker(cap);
+        assert!(!marker.is_empty());
+        for chunk in [100usize, 1000, 4096, 7000] {
+            let final_path = tmp.0.join(format!("cap-{chunk}.log"));
+            let writer = RunLogWriter::start_with_cap(final_path.clone(), cap);
+            for _ in 0..100 {
+                writer.write(&vec![b'z'; chunk]).await;
+            }
+            assert!(writer.finish(true).await.is_some(), "capped log is kept");
+            let body = std::fs::read(&final_path).unwrap();
+            assert_eq!(body.len() as u64, cap, "chunk={chunk}");
+            assert!(body.ends_with(marker.as_bytes()));
+        }
+        // A cap too small for the marker still holds.
+        let tiny = tmp.0.join("tiny.log");
+        let writer = RunLogWriter::start_with_cap(tiny.clone(), 8);
+        writer.write(b"0123456789").await;
+        writer.finish(true).await;
+        assert!(std::fs::read(&tiny).unwrap().len() <= 8);
+    }
+
+    #[tokio::test]
+    async fn log_io_failures_never_publish_a_log() {
+        let tmp = TempDir::new();
+        let state = test_state(&tmp.0);
+        let run = finished_run("thread-io", "run-io", CheckStatus::Failed, "x".into());
+        let final_path = run_log_path(&state, &run.worktree, &run.id);
+        // The worktree's log directory is a regular file, so creating the log fails.
+        std::fs::create_dir_all(final_path.parent().unwrap().parent().unwrap()).unwrap();
+        std::fs::write(final_path.parent().unwrap(), "not a dir").unwrap();
+        let writer = RunLogWriter::start(final_path.clone());
+        writer.write(&vec![b'e'; 8 * 1024]).await;
+        assert!(writer.finish(true).await.is_none());
+        assert!(full_log_path(&state, &run).is_none());
+
+        // Write failure mid-run (ENOSPC via /dev/full): the partial log is discarded.
+        #[cfg(target_os = "linux")]
+        if Path::new("/dev/full").exists() {
+            let final_path = tmp.0.join("full.log");
+            std::os::unix::fs::symlink("/dev/full", staging_log_path(&final_path)).unwrap();
+            let writer = RunLogWriter::start(final_path.clone());
+            for _ in 0..20 {
+                writer.write(&vec![b'f'; 8 * 1024]).await;
+            }
+            assert!(writer.finish(true).await.is_none());
+            assert!(!final_path.exists());
+            assert!(std::fs::symlink_metadata(staging_log_path(&final_path)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn full_log_path_is_only_reported_for_finished_runs() {
+        let tmp = TempDir::new();
+        let state = test_state(&tmp.0);
+        let mut run = finished_run("thread-x", "run-x", CheckStatus::Running, String::new());
+        let path = run_log_path(&state, &run.worktree, &run.id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "log").unwrap();
+        assert!(full_log_path(&state, &run).is_none());
+        run.status = CheckStatus::Passed;
+        assert_eq!(full_log_path(&state, &run), Some(path));
+    }
+
+    #[test]
+    fn inline_code_renders_backticks_verbatim() {
+        assert_eq!(inline_code("echo hi"), "`echo hi`");
+        assert_eq!(inline_code("echo `date`"), "`` echo `date` ``");
+        assert_eq!(inline_code("a ``b`` c"), "```a ``b`` c```");
+        assert_eq!(inline_code("`x"), "`` `x ``");
+        assert_eq!(inline_code(" x "), "`  x  `");
+        assert_eq!(inline_code("  "), "`  `");
+    }
+
+    #[tokio::test]
+    async fn run_section_keeps_cmd_backticks_and_excerpts_without_a_log_file() {
+        let tmp = TempDir::new();
+        let state = test_state(&tmp.0);
+        let big: String = (0..2_000).map(|i| format!("line {i}\n")).collect();
+        let mut run = finished_run("thread-f", "run-f", CheckStatus::Passed, big);
+        run.cmd = "echo `git rev-parse HEAD` && ls".into();
+        let section = format_run_section(&state, &run, true);
+        assert!(section.contains("- cmd: ``echo `git rev-parse HEAD` && ls``\n"), "{section}");
+        assert!(section.contains("full log: unavailable (output excerpted)"), "{section}");
+        assert!(section.contains("Output (tail)"));
+        assert!(!section.contains("line 0\n"));
+        assert!(section.contains("line 1999"));
+        assert!(section.len() < FOLLOWUP_TAIL_PASSED_BYTES + 1_000, "{}", section.len());
+
+        // Failed runs use the larger (distilled) budget.
+        run.status = CheckStatus::Failed;
+        let section = format_run_section(&state, &run, true);
+        assert!(section.len() < FOLLOWUP_TAIL_FAILED_BYTES + 1_000, "{}", section.len());
+
+        // Truncated output is excerpted even when small.
+        let mut small = finished_run("thread-f", "run-g", CheckStatus::Passed, "ok\n".into());
+        small.output_truncated = true;
+        assert!(format_run_section(&state, &small, true).contains("full log: unavailable"));
+        small.output_truncated = false;
+        let section = format_run_section(&state, &small, true);
+        assert!(section.contains("\nOutput:\n```text\nok\n```\n"), "{section}");
+
+        // Multi-line commands render as a fenced sh block.
+        small.cmd = "set -e\necho ```x```".into();
+        let section = format_run_section(&state, &small, true);
+        assert!(section.contains("- cmd:\n\n````sh\nset -e\necho ```x```\n````\n"), "{section}");
     }
 
     #[tokio::test]

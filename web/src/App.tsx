@@ -28,6 +28,7 @@ import UsageDropdown from "./components/UsageDropdown";
 import VaultPanel from "./components/VaultPanel";
 import VerdictCard from "./components/VerdictCard";
 import QueuedMessages from "./components/QueuedMessages";
+import BackgroundTasks from "./components/BackgroundTasks";
 import { resolveMessageDisplay } from "./utils/markdown";
 import { emitServerEvent } from "./utils/serverEvents";
 import { conversationOwningWorktree } from "./utils/worktreeOwner";
@@ -3539,6 +3540,7 @@ export default function App() {
               </Show>
             </div>
 
+            <BackgroundTasks slug={activeThreadWorktree()?.slug ?? null} />
             <QueuedMessages
               items={activeThreadQueue()}
               onUpdate={(id, content) =>

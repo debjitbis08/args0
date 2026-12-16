@@ -861,6 +861,10 @@ pub fn project_router(state: AppState) -> Router {
             "/api/worktrees/{slug}/checks/history",
             get(worktree_check_history_api),
         )
+        .route(
+            "/api/worktrees/{slug}/background",
+            get(worktree_background_api),
+        )
         .route("/api/checks", get(get_checks_config_api).put(update_checks_config_api))
         .route("/api/checks/runs/{id}", get(get_check_run_api))
         .route("/api/checks/runs/{id}/cancel", post(cancel_check_run_api))
@@ -3479,7 +3483,9 @@ impl<'de> Deserialize<'de> for EventTypeEnvelope {
 
 /// Event-type prefixes only delivered to WebSocket clients that proved the API token
 /// (checks expose command output; services expose logs, ports and preview URLs).
-const PROTECTED_EVENT_PREFIXES: &[&str] = &["check_", "checks_", "service_", "services_"];
+const PROTECTED_EVENT_PREFIXES: &[&str] = &[
+    "check_", "checks_", "job_", "jobs_", "service_", "services_",
+];
 
 fn is_protected_event(raw: &str) -> bool {
     let Ok(envelope) = serde_json::from_str::<EventTypeEnvelope>(raw) else {
@@ -6172,6 +6178,13 @@ async fn worktree_check_history_api(
     }
 }
 
+async fn worktree_background_api(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> impl IntoResponse {
+    Json(crate::checks::background_view(&state, slug.trim())).into_response()
+}
+
 async fn get_check_run_api(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -6465,6 +6478,11 @@ mod tests {
         assert!(!is_protected_event(r#"{"type":"serviced"}"#));
         assert!(is_protected_event(r#"{"type":"CHECK_LOG","lines":["hi"]}"#));
         assert!(is_protected_event(r#"{"type":"\u0063heck_log"}"#));
+        assert!(is_protected_event(r#"{"type":"jobs_changed","worktree":"thread-a"}"#));
+        assert!(is_protected_event(r#"{"type":"JOBS_CHANGED"}"#));
+        assert!(is_protected_event(r#"{"type":"\u006aobs_changed"}"#));
+        assert!(is_protected_event(r#"{"type":"job_updated"}"#));
+        assert!(!is_protected_event(r#"{"type":"jobsite"}"#));
         assert!(is_protected_event("not json"));
         assert!(is_protected_event("[]"));
         assert!(is_protected_event(r#"["message"]"#));
