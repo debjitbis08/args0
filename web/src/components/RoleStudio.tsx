@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, Show } from "solid-js";
 import {
   formatProvider,
   toAcpProviderValue,
@@ -790,32 +790,32 @@ export default function RoleStudio(props: {
         </div>
 
         <div class="role-cards-grid">
-          <For each={draftRoles()}>
+          <Index each={draftRoles()}>
             {(role, idx) => {
-              const provKey = () => formatProvider(role.provider);
+              const provKey = () => formatProvider(role().provider);
               const baseCat = () => catalogByProvider().get(provKey());
-              const effCat = () => effectiveCatalogFor(provKey(), role.model);
+              const effCat = () => effectiveCatalogFor(provKey(), role().model);
               const grouped = () => groupModels(baseCat()?.models ?? []);
               const hasConfiguredModelInList = () =>
                 Boolean(
-                  role.model &&
+                  role().model &&
                     (baseCat()?.models ?? []).some(
-                      (m) => m.model_id === role.model
+                      (m) => m.model_id === role().model
                     )
                 );
               const thinkingLevels = () => effCat()?.thinking_levels ?? [];
               const hasThinkingInList = () =>
                 Boolean(
-                  role.thinking_level &&
+                  role().thinking_level &&
                     thinkingLevels().some(
-                      (t) => t.value === role.thinking_level
+                      (t) => t.value === role().thinking_level
                     )
                 );
               const modes = () => effCat()?.modes ?? [];
               const hasModeInList = () =>
                 Boolean(
-                  role.agent_mode &&
-                    modes().some((m) => m.id === role.agent_mode)
+                  role().agent_mode &&
+                    modes().some((m) => m.id === role().agent_mode)
                 );
               const extraOpts = () =>
                 (effCat()?.config_options ?? []).filter(
@@ -825,18 +825,18 @@ export default function RoleStudio(props: {
                 (baseCat()?.models ?? []).find(
                   (m) =>
                     m.model_id ===
-                    (role.model || baseCat()?.current_model_id || "")
+                    (role().model || baseCat()?.current_model_id || "")
                 )?.description;
               const selectedModeDesc = () =>
                 modes().find(
                   (m) =>
                     m.id ===
-                    (role.agent_mode || effCat()?.current_mode_id || "")
+                    (role().agent_mode || effCat()?.current_mode_id || "")
                 )?.description;
               const extDefaults = () =>
                 effCat()?.external_defaults ?? baseCat()?.external_defaults;
               const effectiveModelId = () =>
-                role.model || effCat()?.current_model_id || baseCat()?.current_model_id || null;
+                role().model || effCat()?.current_model_id || baseCat()?.current_model_id || null;
               const effectiveModelLabel = () =>
                 friendlyModelName(baseCat(), effectiveModelId());
               const effectiveThinkingLabel = () => {
@@ -849,13 +849,13 @@ export default function RoleStudio(props: {
                 }
                 return friendlyThinkingName(
                   effCat(),
-                  role.thinking_level || effCat()?.current_thinking_level || null
+                  role().thinking_level || effCat()?.current_thinking_level || null
                 );
               };
               const effectiveModeLabel = () =>
                 friendlyModeName(
                   effCat(),
-                  role.agent_mode || effCat()?.current_mode_id || null
+                  role().agent_mode || effCat()?.current_mode_id || null
                 );
               const isOrchestratorModel = () =>
                 (effectiveModelId() ?? "").toLowerCase().includes("orchestrator");
@@ -877,9 +877,9 @@ export default function RoleStudio(props: {
                   isOrchestratorModel()
                 );
               const isDefault = () =>
-                draftDefaultRole().toLowerCase() === role.name.toLowerCase();
+                draftDefaultRole().toLowerCase() === role().name.toLowerCase();
               const isVerify = () =>
-                draftVerifyRole().toLowerCase() === role.name.toLowerCase();
+                draftVerifyRole().toLowerCase() === role().name.toLowerCase();
 
               return (
                 <article class="card role-editor-card">
@@ -889,11 +889,11 @@ export default function RoleStudio(props: {
                       <input
                         type="text"
                         class="role-name-input"
-                        value={role.name}
+                        value={role().name}
                         onInput={(e) => {
-                          const prevName = role.name;
+                          const prevName = role().name;
                           const nextName = e.currentTarget.value;
-                          updateRole(idx(), { name: nextName });
+                          updateRole(idx, { name: nextName });
                           if (
                             draftDefaultRole().toLowerCase() ===
                             prevName.toLowerCase()
@@ -913,7 +913,7 @@ export default function RoleStudio(props: {
                         class={`chip-btn ${isDefault() ? "active-chip" : ""}`}
                         onClick={() => {
                           setDirty(true);
-                          setDraftDefaultRole(role.name);
+                          setDraftDefaultRole(role().name);
                         }}
                       >
                         {isDefault() ? "Default Role" : "Set Default"}
@@ -923,18 +923,18 @@ export default function RoleStudio(props: {
                         class={`chip-btn ${isVerify() ? "active-chip" : ""}`}
                         onClick={() => {
                           setDirty(true);
-                          setDraftVerifyRole(role.name);
+                          setDraftVerifyRole(role().name);
                         }}
                       >
                         {isVerify() ? "Verify Role" : "Set Verify"}
                       </button>
                     </div>
                     <div class="role-top-btns">
-                      <Show when={role.default_mode === "continue"}>
+                      <Show when={role().default_mode === "continue"}>
                         <button
                           type="button"
                           class="secondary compact-btn"
-                          onClick={() => props.onResetSession(role.name)}
+                          onClick={() => props.onResetSession(role().name)}
                         >
                           Reset Session
                         </button>
@@ -943,7 +943,7 @@ export default function RoleStudio(props: {
                         <button
                           type="button"
                           class="danger-btn"
-                          onClick={() => deleteRole(idx())}
+                          onClick={() => deleteRole(idx)}
                         >
                           Delete
                         </button>
@@ -964,7 +964,7 @@ export default function RoleStudio(props: {
                         {(m) => (
                           <span class="pill model-pill">
                             Model: {m()}
-                            <Show when={!role.model}> (default)</Show>
+                            <Show when={!role().model}> (default)</Show>
                           </span>
                         )}
                       </Show>
@@ -972,7 +972,7 @@ export default function RoleStudio(props: {
                         {(t) => (
                           <span class="pill thinking-pill">
                             Thinking: {t()}
-                            <Show when={!role.thinking_level}> (default)</Show>
+                            <Show when={!role().thinking_level}> (default)</Show>
                           </span>
                         )}
                       </Show>
@@ -980,7 +980,7 @@ export default function RoleStudio(props: {
                         {(am) => (
                           <span class="pill muted">
                             Mode: {am()}
-                            <Show when={!role.agent_mode}> (default)</Show>
+                            <Show when={!role().agent_mode}> (default)</Show>
                           </span>
                         )}
                       </Show>
@@ -993,7 +993,7 @@ export default function RoleStudio(props: {
                       <select
                         value={provKey()}
                         onChange={(e) =>
-                          handleProviderChange(idx(), e.currentTarget.value)
+                          handleProviderChange(idx, e.currentTarget.value)
                         }
                       >
                         <For each={providerOptions()}>
@@ -1007,7 +1007,7 @@ export default function RoleStudio(props: {
                         Model / Mode
                         <Show
                           when={
-                            probingKey() === `${provKey()}:${role.model ?? ""}`
+                            probingKey() === `${provKey()}:${role().model ?? ""}`
                           }
                         >
                           {" "}
@@ -1015,10 +1015,10 @@ export default function RoleStudio(props: {
                         </Show>
                       </span>
                       <select
-                        value={role.model ?? ""}
+                        value={role().model ?? ""}
                         onChange={(e) =>
                           void handleModelChange(
-                            idx(),
+                            idx,
                             provKey(),
                             e.currentTarget.value
                           )
@@ -1046,9 +1046,9 @@ export default function RoleStudio(props: {
                             </optgroup>
                           )}
                         </For>
-                        <Show when={role.model && !hasConfiguredModelInList()}>
-                          <option value={role.model ?? ""}>
-                            {role.model} (configured)
+                        <Show when={role().model && !hasConfiguredModelInList()}>
+                          <option value={role().model ?? ""}>
+                            {role().model} (configured)
                           </option>
                         </Show>
                       </select>
@@ -1056,9 +1056,9 @@ export default function RoleStudio(props: {
                         <input
                           type="text"
                           placeholder="Custom model ID (optional, agent unprobed)"
-                          value={role.model ?? ""}
+                          value={role().model ?? ""}
                           onInput={(e) =>
-                            updateRole(idx(), {
+                            updateRole(idx, {
                               model: e.currentTarget.value.trim() || null,
                             })
                           }
@@ -1084,9 +1084,9 @@ export default function RoleStudio(props: {
                                     ? `Default (${effCat()?.current_thinking_level})`
                                     : "Agent Default (e.g. low, medium, high)"
                                 }
-                                value={role.thinking_level ?? ""}
+                                value={role().thinking_level ?? ""}
                                 onInput={(e) =>
-                                  updateRole(idx(), {
+                                  updateRole(idx, {
                                     thinking_level:
                                       e.currentTarget.value.trim() || null,
                                   })
@@ -1101,15 +1101,15 @@ export default function RoleStudio(props: {
                                   : "Not configurable via ACP for this model"}
                               </span>
                             </div>
-                            <Show when={role.thinking_level}>
+                            <Show when={role().thinking_level}>
                               <span class="field-hint">
-                                Saved value <code>{role.thinking_level}</code>{" "}
+                                Saved value <code>{role().thinking_level}</code>{" "}
                                 is ignored by this model.{" "}
                                 <button
                                   type="button"
                                   class="link-btn"
                                   onClick={() =>
-                                    updateRole(idx(), { thinking_level: null })
+                                    updateRole(idx, { thinking_level: null })
                                   }
                                 >
                                   Remove unused setting
@@ -1120,9 +1120,9 @@ export default function RoleStudio(props: {
                         }
                       >
                         <select
-                          value={role.thinking_level ?? ""}
+                          value={role().thinking_level ?? ""}
                           onChange={(e) =>
-                            updateRole(idx(), {
+                            updateRole(idx, {
                               thinking_level:
                                 e.currentTarget.value.trim() || null,
                             })
@@ -1139,18 +1139,18 @@ export default function RoleStudio(props: {
                           </For>
                           <Show
                             when={
-                              role.thinking_level && !hasThinkingInList()
+                              role().thinking_level && !hasThinkingInList()
                             }
                           >
-                            <option value={role.thinking_level ?? ""}>
-                              {role.thinking_level} (configured)
+                            <option value={role().thinking_level ?? ""}>
+                              {role().thinking_level} (configured)
                             </option>
                           </Show>
                         </select>
                       </Show>
                     </label>
 
-                    <Show when={modes().length > 0 || role.agent_mode}>
+                    <Show when={modes().length > 0 || role().agent_mode}>
                       <label class="field">
                         <span>Agent Mode</span>
                         <Show
@@ -1159,9 +1159,9 @@ export default function RoleStudio(props: {
                             <input
                               type="text"
                               placeholder="Agent Default"
-                              value={role.agent_mode ?? ""}
+                              value={role().agent_mode ?? ""}
                               onInput={(e) =>
-                                updateRole(idx(), {
+                                updateRole(idx, {
                                   agent_mode:
                                     e.currentTarget.value.trim() || null,
                                 })
@@ -1170,9 +1170,9 @@ export default function RoleStudio(props: {
                           }
                         >
                           <select
-                            value={role.agent_mode ?? ""}
+                            value={role().agent_mode ?? ""}
                             onChange={(e) =>
-                              updateRole(idx(), {
+                              updateRole(idx, {
                                 agent_mode:
                                   e.currentTarget.value.trim() || null,
                               })
@@ -1187,9 +1187,9 @@ export default function RoleStudio(props: {
                             <For each={modes()}>
                               {(m) => <option value={m.id}>{m.name}</option>}
                             </For>
-                            <Show when={role.agent_mode && !hasModeInList()}>
-                              <option value={role.agent_mode ?? ""}>
-                                {role.agent_mode} (configured)
+                            <Show when={role().agent_mode && !hasModeInList()}>
+                              <option value={role().agent_mode ?? ""}>
+                                {role().agent_mode} (configured)
                               </option>
                             </Show>
                           </select>
@@ -1203,9 +1203,9 @@ export default function RoleStudio(props: {
                     <label class="field">
                       <span>Role Class</span>
                       <select
-                        value={role.role_class}
+                        value={role().role_class}
                         onChange={(e) =>
-                          updateRole(idx(), {
+                          updateRole(idx, {
                             role_class: e.currentTarget.value,
                           })
                         }
@@ -1218,9 +1218,9 @@ export default function RoleStudio(props: {
                     <label class="field">
                       <span>Thread Session</span>
                       <select
-                        value={role.default_mode}
+                        value={role().default_mode}
                         onChange={(e) =>
-                          updateRole(idx(), {
+                          updateRole(idx, {
                             default_mode: e.currentTarget.value as SessionMode,
                           })
                         }
@@ -1233,9 +1233,9 @@ export default function RoleStudio(props: {
                     <label class="field">
                       <span>Git Policy</span>
                       <select
-                        value={role.git_policy}
+                        value={role().git_policy}
                         onChange={(e) =>
-                          updateRole(idx(), {
+                          updateRole(idx, {
                             git_policy: e.currentTarget.value,
                           })
                         }
@@ -1259,13 +1259,13 @@ export default function RoleStudio(props: {
                       <span>Worktree Scope</span>
                       <select
                         disabled={
-                          role.git_policy === "scratch" ||
-                          role.git_policy === "workspace-repo"
+                          role().git_policy === "scratch" ||
+                          role().git_policy === "workspace-repo"
                         }
-                        value={role.worktree_scope ?? ""}
+                        value={role().worktree_scope ?? ""}
                         onChange={(e) => {
                           const v = e.currentTarget.value;
-                          updateRole(idx(), {
+                          updateRole(idx, {
                             worktree_scope:
                               v === "thread" || v === "role" ? v : null,
                           });
@@ -1279,12 +1279,12 @@ export default function RoleStudio(props: {
                       </select>
                       <Show
                         when={
-                          role.git_policy === "scratch" ||
-                          role.git_policy === "workspace-repo"
+                          role().git_policy === "scratch" ||
+                          role().git_policy === "workspace-repo"
                         }
                       >
                         <span class="field-hint">
-                          Not used by {role.git_policy} policy
+                          Not used by {role().git_policy} policy
                         </span>
                       </Show>
                     </label>
@@ -1292,9 +1292,9 @@ export default function RoleStudio(props: {
                     <label class="field">
                       <span>Runner Node</span>
                       <select
-                        value={role.runner_node ?? ""}
+                        value={role().runner_node ?? ""}
                         onChange={(e) =>
-                          updateRole(idx(), {
+                          updateRole(idx, {
                             runner_node: e.currentTarget.value.trim() || null,
                           })
                         }
@@ -1309,14 +1309,14 @@ export default function RoleStudio(props: {
                         </For>
                         <Show
                           when={
-                            role.runner_node &&
+                            role().runner_node &&
                             !props.runners.some(
-                              (rn) => rn.id === role.runner_node
+                              (rn) => rn.id === role().runner_node
                             )
                           }
                         >
-                          <option value={role.runner_node ?? ""}>
-                            {role.runner_node} (unconfigured)
+                          <option value={role().runner_node ?? ""}>
+                            {role().runner_node} (unconfigured)
                           </option>
                         </Show>
                       </select>
@@ -1326,15 +1326,15 @@ export default function RoleStudio(props: {
                       <span>Tool Permissions</span>
                       <select
                         value={
-                          role.auto_approve_permissions === true
+                          role().auto_approve_permissions === true
                             ? "true"
-                            : role.auto_approve_permissions === false
+                            : role().auto_approve_permissions === false
                               ? "false"
                               : "inherit"
                         }
                         onChange={(e) => {
                           const v = e.currentTarget.value;
-                          updateRole(idx(), {
+                          updateRole(idx, {
                             auto_approve_permissions:
                               v === "true" ? true : v === "false" ? false : null,
                           });
@@ -1351,9 +1351,9 @@ export default function RoleStudio(props: {
                       <div class="checkbox-row">
                         <input
                           type="checkbox"
-                          checked={role.want_verdict}
+                          checked={role().want_verdict}
                           onChange={(e) =>
-                            updateRole(idx(), {
+                            updateRole(idx, {
                               want_verdict: e.currentTarget.checked,
                             })
                           }
@@ -1366,14 +1366,14 @@ export default function RoleStudio(props: {
                       </div>
                     </label>
 
-                    <Show when={role.want_verdict}>
+                    <Show when={role().want_verdict}>
                       <label class="field">
                         <span>Verdict Schema</span>
                         <select
-                          value={role.verdict_schema ?? ""}
+                          value={role().verdict_schema ?? ""}
                           onChange={(e) => {
                             const v = e.currentTarget.value;
-                            updateRole(idx(), {
+                            updateRole(idx, {
                               verdict_schema:
                                 v === "code-review" || v === "research"
                                   ? (v as VerdictSchema)
@@ -1396,7 +1396,7 @@ export default function RoleStudio(props: {
 
                     <For each={extraOpts()}>
                       {(opt) => {
-                        const rawVal = () => role.acp_config?.[opt.id];
+                        const rawVal = () => role().acp_config?.[opt.id];
                         return (
                           <label class="field">
                             <span>{opt.name}</span>
@@ -1419,7 +1419,7 @@ export default function RoleStudio(props: {
                                       onInput={(e) => {
                                         const v = e.currentTarget.value.trim();
                                         updateExtraConfig(
-                                          idx(),
+                                          idx,
                                           opt.id,
                                           v || undefined
                                         );
@@ -1436,7 +1436,7 @@ export default function RoleStudio(props: {
                                     onChange={(e) => {
                                       const v = e.currentTarget.value;
                                       updateExtraConfig(
-                                        idx(),
+                                        idx,
                                         opt.id,
                                         v ? v : undefined
                                       );
@@ -1468,7 +1468,7 @@ export default function RoleStudio(props: {
                                 onChange={(e) => {
                                   const v = e.currentTarget.value;
                                   updateExtraConfig(
-                                    idx(),
+                                    idx,
                                     opt.id,
                                     v === "true"
                                       ? true
@@ -1573,16 +1573,16 @@ export default function RoleStudio(props: {
                     <div class="role-caps-hdr">
                       <strong>Workbench &amp; MCP Capabilities</strong>
                       <span class="muted">
-                        Strictly gates tools exposed to @{role.name}
+                        Strictly gates tools exposed to @{role().name}
                       </span>
                     </div>
                     <div class="role-caps-grid">
                       <label class="checkbox-inline">
                         <input
                           type="checkbox"
-                          checked={role.kernel_access}
+                          checked={role().kernel_access}
                           onChange={(e) =>
-                            updateRole(idx(), {
+                            updateRole(idx, {
                               kernel_access: e.currentTarget.checked,
                             })
                           }
@@ -1597,9 +1597,9 @@ export default function RoleStudio(props: {
                       <label class="checkbox-inline">
                         <input
                           type="checkbox"
-                          checked={Boolean(role.can_search_records)}
+                          checked={Boolean(role().can_search_records)}
                           onChange={(e) =>
-                            updateRole(idx(), {
+                            updateRole(idx, {
                               can_search_records: e.currentTarget.checked,
                             })
                           }
@@ -1609,9 +1609,9 @@ export default function RoleStudio(props: {
                       <label class="checkbox-inline">
                         <input
                           type="checkbox"
-                          checked={Boolean(role.can_record)}
+                          checked={Boolean(role().can_record)}
                           onChange={(e) =>
-                            updateRole(idx(), {
+                            updateRole(idx, {
                               can_record: e.currentTarget.checked,
                             })
                           }
@@ -1621,9 +1621,9 @@ export default function RoleStudio(props: {
                       <label class="checkbox-inline">
                         <input
                           type="checkbox"
-                          checked={Boolean(role.can_delegate)}
+                          checked={Boolean(role().can_delegate)}
                           onChange={(e) =>
-                            updateRole(idx(), {
+                            updateRole(idx, {
                               can_delegate: e.currentTarget.checked,
                             })
                           }
@@ -1635,22 +1635,22 @@ export default function RoleStudio(props: {
                       <span class="muted">MCP tools:</span>
                       <Show
                         when={
-                          role.kernel_access && props.kernelEnabled !== false
+                          role().kernel_access && props.kernelEnabled !== false
                         }
                       >
                         <span class="pill ok-pill">kernel_*</span>
                       </Show>
-                      <Show when={role.can_search_records}>
+                      <Show when={role().can_search_records}>
                         <span class="pill ok-pill">ledger_search/get</span>
                       </Show>
-                      <Show when={role.can_record}>
+                      <Show when={role().can_record}>
                         <span class="pill ok-pill">ledger_record</span>
                       </Show>
                       <Show when={props.artifactsEnabled !== false}>
                         <span class="pill">artifact_list/verify/link</span>
                       </Show>
                       <span class="pill">ask_user</span>
-                      <Show when={role.can_delegate}>
+                      <Show when={role().can_delegate}>
                         <span class="pill model-pill">delegate_to_role</span>
                       </Show>
                     </div>
@@ -1659,18 +1659,18 @@ export default function RoleStudio(props: {
                   <div class="binding-pool">
                     <div class="binding-pool-hdr">
                       <span class="muted">
-                        Model Pool ({(role.models ?? []).length || "single-model"})
+                        Model Pool ({(role().models ?? []).length || "single-model"})
                       </span>
                       <Show
-                        when={(role.models?.length ?? 0) > 0}
+                        when={(role().models?.length ?? 0) > 0}
                         fallback={
                           <button
                             type="button"
                             class="secondary-btn"
                             onClick={() =>
-                              updateRole(idx(), {
-                                models: seedModelPoolFromRole(role),
-                                routing: role.routing ?? defaultRoleRoutingPolicy(),
+                              updateRole(idx, {
+                                models: seedModelPoolFromRole(role()),
+                                routing: role().routing ?? defaultRoleRoutingPolicy(),
                               })
                             }
                           >
@@ -1682,11 +1682,11 @@ export default function RoleStudio(props: {
                           type="button"
                           class="secondary-btn"
                           onClick={() => {
-                            const cur = role.models ?? [];
+                            const cur = role().models ?? [];
                             const nextIdx = cur.length + 1;
                             const nextBinding: RoleModelBinding = {
                               id: `model-${nextIdx}`,
-                              provider: role.provider,
+                              provider: role().provider,
                               model: null,
                               thinking_level: null,
                               agent_mode: null,
@@ -1699,7 +1699,7 @@ export default function RoleStudio(props: {
                               enabled: true,
                               description: null,
                             };
-                            updateRole(idx(), {
+                            updateRole(idx, {
                               models: [...cur, nextBinding],
                             });
                           }}
@@ -1709,33 +1709,33 @@ export default function RoleStudio(props: {
                       </Show>
                     </div>
 
-                    <Show when={(role.models?.length ?? 0) > 0}>
-                      <For each={role.models ?? []}>
+                    <Show when={(role().models?.length ?? 0) > 0}>
+                      <Index each={role().models ?? []}>
                         {(binding, bIdx) => {
                           const updateBinding = (
                             patch: Partial<RoleModelBinding>
                           ) => {
-                            const next = (role.models ?? []).map((item, i) =>
-                              i === bIdx() ? { ...item, ...patch } : item
+                            const next = (role().models ?? []).map((item, i) =>
+                              i === bIdx ? { ...item, ...patch } : item
                             );
-                            updateRole(idx(), { models: next });
+                            updateRole(idx, { models: next });
                           };
                           const cat = () =>
                             catalogByProvider().get(
-                              formatProvider(binding.provider)
+                              formatProvider(binding().provider)
                             );
                           return (
                             <div class="binding-row">
                               <input
                                 type="text"
                                 placeholder="id (e.g. hydrogen)"
-                                value={binding.id}
+                                value={binding().id}
                                 onInput={(e) =>
                                   updateBinding({ id: e.currentTarget.value })
                                 }
                               />
                               <select
-                                value={binding.tier}
+                                value={binding().tier}
                                 onChange={(e) =>
                                   updateBinding({
                                     tier: e.currentTarget.value as ModelTier,
@@ -1747,7 +1747,7 @@ export default function RoleStudio(props: {
                                 <option value="heavy">heavy</option>
                               </select>
                               <select
-                                value={formatProvider(binding.provider)}
+                                value={formatProvider(binding().provider)}
                                 onChange={(e) =>
                                   updateBinding({
                                     provider: toAcpProviderValue(
@@ -1762,16 +1762,16 @@ export default function RoleStudio(props: {
                               </select>
                               <input
                                 type="text"
-                                list={`models-${idx()}-${bIdx()}`}
+                                list={`models-${idx}-${bIdx}`}
                                 placeholder="model id"
-                                value={binding.model ?? ""}
+                                value={binding().model ?? ""}
                                 onInput={(e) =>
                                   updateBinding({
                                     model: e.currentTarget.value || null,
                                   })
                                 }
                               />
-                              <datalist id={`models-${idx()}-${bIdx()}`}>
+                              <datalist id={`models-${idx}-${bIdx}`}>
                                 <For each={cat()?.models ?? []}>
                                   {(m) => <option value={m.model_id}>{m.name}</option>}
                                 </For>
@@ -1779,7 +1779,7 @@ export default function RoleStudio(props: {
                               <input
                                 type="text"
                                 placeholder="family (auto)"
-                                value={binding.family ?? ""}
+                                value={binding().family ?? ""}
                                 onInput={(e) =>
                                   updateBinding({
                                     family: e.currentTarget.value || null,
@@ -1789,7 +1789,7 @@ export default function RoleStudio(props: {
                               <input
                                 type="number"
                                 title="Priority (lower = preferred)"
-                                value={binding.priority}
+                                value={binding().priority}
                                 onInput={(e) =>
                                   updateBinding({
                                     priority: Number(e.currentTarget.value) || 0,
@@ -1799,7 +1799,7 @@ export default function RoleStudio(props: {
                               <label class="checkbox-inline">
                                 <input
                                   type="checkbox"
-                                  checked={binding.enabled}
+                                  checked={binding().enabled}
                                   onChange={(e) =>
                                     updateBinding({
                                       enabled: e.currentTarget.checked,
@@ -1812,10 +1812,10 @@ export default function RoleStudio(props: {
                                 type="button"
                                 class="link-btn danger-text"
                                 onClick={() => {
-                                  const rest = (role.models ?? []).filter(
-                                    (_, i) => i !== bIdx()
+                                  const rest = (role().models ?? []).filter(
+                                    (_, i) => i !== bIdx
                                   );
-                                  updateRole(idx(), {
+                                  updateRole(idx, {
                                     models: rest.length > 0 ? rest : undefined,
                                   });
                                 }}
@@ -1825,7 +1825,7 @@ export default function RoleStudio(props: {
                             </div>
                           );
                         }}
-                      </For>
+                      </Index>
 
                       <details class="routing-policy-box">
                         <summary class="muted">Routing Policy</summary>
@@ -1834,13 +1834,13 @@ export default function RoleStudio(props: {
                             <span>Default Tier</span>
                             <select
                               value={
-                                (role.routing ?? defaultRoleRoutingPolicy())
+                                (role().routing ?? defaultRoleRoutingPolicy())
                                   .default_tier
                               }
                               onChange={(e) =>
-                                updateRole(idx(), {
+                                updateRole(idx, {
                                   routing: {
-                                    ...(role.routing ??
+                                    ...(role().routing ??
                                       defaultRoleRoutingPolicy()),
                                     default_tier: e.currentTarget
                                       .value as ModelTier,
@@ -1857,13 +1857,13 @@ export default function RoleStudio(props: {
                             <span>Quota Mode</span>
                             <select
                               value={
-                                (role.routing ?? defaultRoleRoutingPolicy())
+                                (role().routing ?? defaultRoleRoutingPolicy())
                                   .quota_mode
                               }
                               onChange={(e) =>
-                                updateRole(idx(), {
+                                updateRole(idx, {
                                   routing: {
-                                    ...(role.routing ??
+                                    ...(role().routing ??
                                       defaultRoleRoutingPolicy()),
                                     quota_mode: e.currentTarget
                                       .value as QuotaRoutingMode,
@@ -1884,18 +1884,18 @@ export default function RoleStudio(props: {
                               <option value="ignore-quota">ignore-quota</option>
                             </select>
                           </label>
-                          <Show when={role.role_class === "reviewer"}>
+                          <Show when={role().role_class === "reviewer"}>
                             <label class="field">
                               <span>Cross-Family Review</span>
                               <select
                                 value={
-                                  (role.routing ?? defaultRoleRoutingPolicy())
+                                  (role().routing ?? defaultRoleRoutingPolicy())
                                     .cross_family_review
                                 }
                                 onChange={(e) =>
-                                  updateRole(idx(), {
+                                  updateRole(idx, {
                                     routing: {
-                                      ...(role.routing ??
+                                      ...(role().routing ??
                                         defaultRoleRoutingPolicy()),
                                       cross_family_review: e.currentTarget
                                         .value as CrossFamilyReviewPolicy,
@@ -1922,9 +1922,9 @@ export default function RoleStudio(props: {
                     <span>Standing Discipline</span>
                     <textarea
                       rows={2}
-                      value={role.standing_discipline}
+                      value={role().standing_discipline}
                       onInput={(e) =>
-                        updateRole(idx(), {
+                        updateRole(idx, {
                           standing_discipline: e.currentTarget.value,
                         })
                       }
@@ -1933,7 +1933,7 @@ export default function RoleStudio(props: {
                 </article>
               );
             }}
-          </For>
+          </Index>
         </div>
       </div>
 
