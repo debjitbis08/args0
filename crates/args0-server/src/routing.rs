@@ -72,6 +72,11 @@ pub struct RouteRequest {
     pub is_new_slice: bool,
     pub warm_bindings: Vec<WarmBindingInfo>,
     pub author_families: Vec<String>,
+    /// Active transient rate-limit cooldowns keyed by lowercase `binding.id` -> `expires_at_ms`.
+    pub cooled_down_bindings: HashMap<String, i64>,
+    /// Bindings explicitly excluded from this route resolution (e.g. a binding that just
+    /// failed with a zero-progress rate-limit error during auto-failover).
+    pub exclude_binding_ids: Vec<String>,
     pub now_ms: i64,
 }
 
@@ -555,6 +560,8 @@ where
         config_index: usize,
         family: String,
         available: bool,
+        excluded: bool,
+        cooldown_expires_at_ms: Option<i64>,
         health: BindingQuotaHealth,
         warm: bool,
         skip_reason: Option<String>,
@@ -564,6 +571,15 @@ where
     for (idx, b) in bindings.into_iter().enumerate() {
         let family = b.effective_family();
         let available = b.enabled && provider_available(&b.provider, b.runner_node.as_deref());
+        let excluded = req
+            .exclude_binding_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&b.id));
+        let cooldown_expires_at_ms = req
+            .cooled_down_bindings
+            .get(&b.id.to_ascii_lowercase())
+            .copied()
+            .filter(|&exp| exp > req.now_ms);
         let (health, warn) = if b.enabled && available {
             evaluate_binding_quota_health(&b, &family, policy, provider_quotas, req.now_ms)
         } else {
@@ -583,8 +599,12 @@ where
             Some("disabled".to_string())
         } else if !available {
             Some("provider-unavailable".to_string())
+        } else if excluded {
+            Some("excluded".to_string())
         } else if health.state == QuotaHealthState::Exhausted {
             Some("quota-exhausted".to_string())
+        } else if cooldown_expires_at_ms.is_some() {
+            Some("rate-limit-cooldown".to_string())
         } else {
             None
         };
@@ -593,6 +613,8 @@ where
             config_index: idx,
             family,
             available,
+            excluded,
+            cooldown_expires_at_ms,
             health,
             warm,
             skip_reason,
@@ -675,7 +697,17 @@ where
                 found.binding.id, role.name
             ));
         }
-        if found.health.state != QuotaHealthState::Exhausted {
+        let explicit_cooled = found.cooldown_expires_at_ms.is_some();
+        if found.health.state != QuotaHealthState::Exhausted
+            && (!explicit_cooled || !req.allow_failover_on_explicit)
+        {
+            if let Some(exp_ms) = found.cooldown_expires_at_ms {
+                let rem_secs = (exp_ms - req.now_ms).max(1) / 1000;
+                warnings.push(format!(
+                    "Explicit binding `{}` is in transient rate-limit cooldown (~{rem_secs}s remaining)",
+                    found.binding.id
+                ));
+            }
             let telemetry = build_telemetry(None);
             return Ok(ResolvedBinding {
                 binding: found.binding.clone(),
@@ -694,10 +726,17 @@ where
                 },
             });
         }
-        warnings.push(format!(
-            "Explicit binding `{}` is exhausted; failing over to healthy peer",
-            found.binding.id
-        ));
+        if found.health.state == QuotaHealthState::Exhausted {
+            warnings.push(format!(
+                "Explicit binding `{}` is exhausted; failing over to healthy peer",
+                found.binding.id
+            ));
+        } else {
+            warnings.push(format!(
+                "Explicit binding `{}` is in transient rate-limit cooldown; failing over to healthy peer",
+                found.binding.id
+            ));
+        }
     }
 
     // Step 2 — Warm-session affinity (Continue && non-Reviewer, within provider cache TTL).
@@ -709,7 +748,7 @@ where
             else {
                 continue;
             };
-            if !ev.binding.enabled || !ev.available {
+            if !ev.binding.enabled || !ev.available || ev.excluded {
                 continue;
             }
             if req.requested_tier.is_some_and(|t| ev.binding.tier != t) {
@@ -732,6 +771,13 @@ where
             if ev.health.state == QuotaHealthState::Exhausted {
                 warnings.push(format!(
                     "Warm session `{}` for @{} is quota-exhausted; failing over",
+                    ev.binding.id, role.name
+                ));
+                continue;
+            }
+            if ev.cooldown_expires_at_ms.is_some() {
+                warnings.push(format!(
+                    "Warm session `{}` for @{} is in transient rate-limit cooldown; failing over",
                     ev.binding.id, role.name
                 ));
                 continue;
@@ -827,16 +873,24 @@ where
                 .unwrap();
 
             // Determine selection reason.
-            let any_exhausted_in_tiers = evaluated
+            let any_exhausted_or_cooled_in_tiers = evaluated.iter().any(|e| {
+                tiers.contains(&e.binding.tier)
+                    && (e.health.state == QuotaHealthState::Exhausted
+                        || e.cooldown_expires_at_ms.is_some())
+            });
+            let default_by_priority = evaluated
                 .iter()
-                .any(|e| tiers.contains(&e.binding.tier) && e.health.state == QuotaHealthState::Exhausted);
-            let default_by_priority = candidates
-                .iter()
-                .min_by_key(|c| (c.binding.priority, c.config_index))
-                .map(|c| c.config_index);
+                .filter(|e| {
+                    e.binding.enabled
+                        && e.available
+                        && !e.excluded
+                        && tiers.contains(&e.binding.tier)
+                })
+                .min_by_key(|e| (e.binding.priority, e.config_index))
+                .map(|e| e.config_index);
             let reason = if cross_family_overrode {
                 SelectionReason::CrossFamilyReview
-            } else if any_exhausted_in_tiers
+            } else if any_exhausted_or_cooled_in_tiers
                 && default_by_priority.is_some_and(|dp| dp != chosen.config_index)
             {
                 SelectionReason::QuotaFailover
@@ -899,9 +953,11 @@ where
 
     // Step 5 — Adjacent-tier fallback.
     if policy.allow_tier_fallback_on_exhaustion {
-        let had_exhausted = evaluated
-            .iter()
-            .any(|e| e.binding.tier == target_tier && e.health.state == QuotaHealthState::Exhausted);
+        let had_exhausted = evaluated.iter().any(|e| {
+            e.binding.tier == target_tier
+                && (e.health.state == QuotaHealthState::Exhausted
+                    || e.cooldown_expires_at_ms.is_some())
+        });
         for fb_tier in adjacent_tiers(target_tier) {
             if let Some((eval_idx, _, propensity)) = select_from_tiers(&[fb_tier], &mut warnings)? {
                 let ev = &evaluated[eval_idx];
@@ -936,6 +992,55 @@ where
                 });
             }
         }
+    }
+
+    // Step 6 — Cooldown safety net: if every otherwise-healthy candidate across allowed tiers
+    // is in transient rate-limit cooldown, pick the earliest-expiring non-excluded binding
+    // instead of hard-failing the turn.
+    let mut allowed_tiers = vec![target_tier];
+    if policy.allow_tier_fallback_on_exhaustion {
+        allowed_tiers.extend(adjacent_tiers(target_tier));
+    }
+    if let Some(ev) = evaluated
+        .iter()
+        .filter(|e| {
+            e.binding.enabled
+                && e.available
+                && !e.excluded
+                && e.health.state != QuotaHealthState::Exhausted
+                && e.cooldown_expires_at_ms.is_some()
+                && allowed_tiers.contains(&e.binding.tier)
+        })
+        .min_by_key(|e| {
+            (
+                e.cooldown_expires_at_ms.unwrap_or(i64::MAX),
+                e.binding.tier != target_tier,
+                e.binding.priority,
+                e.config_index,
+            )
+        })
+    {
+        warnings.push(format!(
+            "All eligible bindings for @{} are in transient rate-limit cooldown; retrying earliest-expiring binding `{}`",
+            role.name, ev.binding.id
+        ));
+        let telemetry = build_telemetry(None);
+        return Ok(ResolvedBinding {
+            binding: ev.binding.clone(),
+            effective_family: ev.family.clone(),
+            quota_health: ev.health.clone(),
+            selection_reason: SelectionReason::QuotaFailover,
+            warnings,
+            refresh_quota_providers,
+            decision_log: RoutingDecisionLog {
+                decision_id,
+                role: role.name.clone(),
+                chosen_binding_id: ev.binding.id.clone(),
+                selection_reason: SelectionReason::QuotaFailover,
+                propensity: 1.0,
+                candidates: telemetry,
+            },
+        });
     }
 
     let details: Vec<String> = evaluated
@@ -1067,6 +1172,8 @@ mod tests {
             is_new_slice: false,
             warm_bindings: Vec::new(),
             author_families: Vec::new(),
+            cooled_down_bindings: HashMap::new(),
+            exclude_binding_ids: Vec::new(),
             now_ms,
         }
     }
@@ -1465,5 +1572,124 @@ mod tests {
             evaluate_binding_quota_health(&bad_explicit, "claude", &policy, &claude_quotas, now_ms);
         assert_eq!(health_bad.state, QuotaHealthState::Unknown);
         assert!(warn_bad.is_some_and(|w| w.contains("unknown quota pool `nonexistent`")));
+    }
+
+    #[test]
+    fn transient_cooldown_routes_around_and_respects_expiry_and_exclusions() {
+        let now_ms = Utc::now().timestamp_millis();
+        let role = make_role(
+            RoleClass::Worker,
+            vec![
+                make_binding(
+                    "go-kimi",
+                    ModelTier::Standard,
+                    AcpProvider::Custom("opencode".into()),
+                    "opencode-go/kimi-k3.1-pro",
+                    0,
+                ),
+                make_binding(
+                    "go-glm",
+                    ModelTier::Standard,
+                    AcpProvider::Custom("opencode".into()),
+                    "opencode-go/glm-5.3",
+                    1,
+                ),
+            ],
+            RoleRoutingPolicy::default(),
+        );
+
+        // 1. Active cooldown on primary routes to peer with QuotaFailover.
+        let mut req = base_req(now_ms);
+        req.cooled_down_bindings
+            .insert("go-kimi".into(), now_ms + 120_000);
+        let res = resolve_role_binding(
+            &role,
+            &req,
+            |_, _| true,
+            &HashMap::new(),
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(res.binding.id, "go-glm");
+        assert_eq!(res.selection_reason, SelectionReason::QuotaFailover);
+
+        // 2. Warm session on cooled-down binding is bypassed.
+        req.warm_bindings.push(WarmBindingInfo {
+            binding_id: "go-kimi".into(),
+            provider: "opencode".into(),
+            last_used_at_ms: now_ms - 5_000,
+            last_turn_finished_at_ms: now_ms - 5_000,
+            last_input_tokens: 1_000,
+            turn_count: 1,
+            last_slice_id: None,
+        });
+        let warm_res = resolve_role_binding(
+            &role,
+            &req,
+            |_, _| true,
+            &HashMap::new(),
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(warm_res.binding.id, "go-glm");
+        assert!(warm_res
+            .warnings
+            .iter()
+            .any(|w| w.contains("transient rate-limit cooldown")));
+
+        // 3. Expired cooldown is ignored and primary is chosen again.
+        let mut exp_req = base_req(now_ms);
+        exp_req
+            .cooled_down_bindings
+            .insert("go-kimi".into(), now_ms - 1);
+        let exp_res = resolve_role_binding(
+            &role,
+            &exp_req,
+            |_, _| true,
+            &HashMap::new(),
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(exp_res.binding.id, "go-kimi");
+        assert_eq!(exp_res.selection_reason, SelectionReason::DefaultPriority);
+
+        // 4. All bindings cooled down -> picks earliest-expiring non-excluded binding.
+        let mut all_cooled = base_req(now_ms);
+        all_cooled
+            .cooled_down_bindings
+            .insert("go-kimi".into(), now_ms + 180_000);
+        all_cooled
+            .cooled_down_bindings
+            .insert("go-glm".into(), now_ms + 60_000);
+        let earliest = resolve_role_binding(
+            &role,
+            &all_cooled,
+            |_, _| true,
+            &HashMap::new(),
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(earliest.binding.id, "go-glm");
+        assert!(earliest
+            .warnings
+            .iter()
+            .any(|w| w.contains("earliest-expiring")));
+
+        // 5. Excluded bindings are never chosen even by the cooldown safety net.
+        all_cooled.exclude_binding_ids = vec!["go-kimi".into(), "go-glm".into()];
+        let err = resolve_role_binding(
+            &role,
+            &all_cooled,
+            |_, _| true,
+            &HashMap::new(),
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap_err();
+        assert!(err.contains("excluded"));
     }
 }

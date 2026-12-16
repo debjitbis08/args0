@@ -9492,6 +9492,49 @@ while True:
         assert_eq!(act(StaleSessionCheck { continue_mode: false, ..base }), A::Evict);
     }
 
+    #[test]
+    fn rate_limit_detection_retry_after_and_failover_gating() {
+        use dispatch::{
+            extract_retry_after_ms, is_rate_limit_or_quota_error, should_auto_failover_rate_limit,
+            turn_made_non_error_progress, RateLimitFailoverCheck,
+        };
+
+        assert!(is_rate_limit_or_quota_error(Some("HTTP 429 Too Many Requests"), ""));
+        assert!(is_rate_limit_or_quota_error(Some("RESOURCE_EXHAUSTED: quota exceeded"), ""));
+        assert!(is_rate_limit_or_quota_error(None, "Error 429: rate limit exceeded, try again in 45s"));
+        assert!(is_rate_limit_or_quota_error(None, "5-hour usage limit reached"));
+        // Normal prose mentioning 429 or multi-paragraph responses must not false-positive.
+        assert!(!is_rate_limit_or_quota_error(None, "Updated handler.\n\nNow returns HTTP 429 on abuse."));
+        assert!(!is_rate_limit_or_quota_error(None, "```rs\nconst CODE: u16 = 429;\n```"));
+        assert!(!is_rate_limit_or_quota_error(Some("line 14290 syntax error"), ""));
+
+        assert_eq!(extract_retry_after_ms(Some("Retry-After: 45"), ""), Some(45_000));
+        assert_eq!(extract_retry_after_ms(Some("try again in 2m"), ""), Some(120_000));
+        // Clamped to [30s, 600s].
+        assert_eq!(extract_retry_after_ms(Some("retry after 5s"), ""), Some(30_000));
+        assert_eq!(extract_retry_after_ms(Some("retry after 30m"), ""), Some(600_000));
+        assert_eq!(extract_retry_after_ms(Some("generic 429"), ""), None);
+
+        assert!(!turn_made_non_error_progress("Error 429: rate limit exceeded", 0, true));
+        assert!(turn_made_non_error_progress("I started editing...", 0, true));
+        assert!(turn_made_non_error_progress("", 1, true));
+
+        let base = RateLimitFailoverCheck {
+            rate_limited: true,
+            policy_enabled: true,
+            already_retried: false,
+            explicit_binding_pinned: false,
+            made_text_or_tool_progress: false,
+            cancelled: false,
+        };
+        assert!(should_auto_failover_rate_limit(base));
+        assert!(!should_auto_failover_rate_limit(RateLimitFailoverCheck { policy_enabled: false, ..base }));
+        assert!(!should_auto_failover_rate_limit(RateLimitFailoverCheck { already_retried: true, ..base }));
+        assert!(!should_auto_failover_rate_limit(RateLimitFailoverCheck { explicit_binding_pinned: true, ..base }));
+        assert!(!should_auto_failover_rate_limit(RateLimitFailoverCheck { made_text_or_tool_progress: true, ..base }));
+        assert!(!should_auto_failover_rate_limit(RateLimitFailoverCheck { cancelled: true, ..base }));
+    }
+
     #[tokio::test]
     async fn stale_session_404_evicts_and_retries_once_on_fresh_session() {
         let root = std::env::temp_dir().join(format!("args0-stale-404-{}", Uuid::new_v4()));

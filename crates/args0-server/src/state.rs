@@ -701,6 +701,7 @@ pub struct HubServices {
     pub worktrees: WorktreeManager,
     pub provider_catalogs: Arc<Mutex<HashMap<String, ProviderCatalog>>>,
     pub provider_quotas: Arc<Mutex<HashMap<String, ProviderQuota>>>,
+    pub binding_cooldowns: Arc<Mutex<HashMap<String, i64>>>,
     pub agents_dir: PathBuf,
     pub registry_url: String,
     pub registry_cache: Arc<Mutex<Option<(RegistryIndex, bool, Option<String>)>>>,
@@ -736,6 +737,7 @@ impl HubServices {
             worktrees: self.worktrees.clone(),
             provider_catalogs: Arc::clone(&self.provider_catalogs),
             provider_quotas: Arc::clone(&self.provider_quotas),
+            binding_cooldowns: Arc::clone(&self.binding_cooldowns),
             agents_dir: self.agents_dir.clone(),
             registry_url: self.registry_url.clone(),
             registry_cache: Arc::clone(&self.registry_cache),
@@ -779,6 +781,7 @@ pub struct AppState {
     pub worktrees: WorktreeManager,
     pub provider_catalogs: Arc<Mutex<HashMap<String, ProviderCatalog>>>,
     pub provider_quotas: Arc<Mutex<HashMap<String, ProviderQuota>>>,
+    pub binding_cooldowns: Arc<Mutex<HashMap<String, i64>>>,
     pub agents_dir: PathBuf,
     pub registry_url: String,
     pub registry_cache: Arc<Mutex<Option<(RegistryIndex, bool, Option<String>)>>>,
@@ -901,6 +904,7 @@ impl AppState {
             worktrees,
             provider_catalogs: Arc::new(Mutex::new(catalogs)),
             provider_quotas: Arc::new(Mutex::new(quotas)),
+            binding_cooldowns: Arc::new(Mutex::new(HashMap::new())),
             agents_dir: global_agents_dir(),
             registry_url: DEFAULT_REGISTRY_URL.to_string(),
             registry_cache: Arc::new(Mutex::new(None)),
@@ -931,6 +935,7 @@ impl AppState {
             worktrees: state.worktrees.clone(),
             provider_catalogs: Arc::clone(&state.provider_catalogs),
             provider_quotas: Arc::clone(&state.provider_quotas),
+            binding_cooldowns: Arc::clone(&state.binding_cooldowns),
             agents_dir: state.agents_dir.clone(),
             registry_url: state.registry_url.clone(),
             registry_cache: Arc::clone(&state.registry_cache),
@@ -1063,6 +1068,52 @@ impl AppState {
         for key in custom_keys {
             if let Some(q) = map.get(key) {
                 out.push(q.clone());
+            }
+        }
+        out
+    }
+
+    pub fn binding_cooldown_key(
+        provider: &args0_core::models::AcpProvider,
+        model: Option<&str>,
+    ) -> String {
+        format!(
+            "{}:{}",
+            provider.as_str().to_ascii_lowercase(),
+            model.unwrap_or("").trim().to_ascii_lowercase()
+        )
+    }
+
+    pub fn record_binding_cooldown(
+        &self,
+        provider: &args0_core::models::AcpProvider,
+        model: Option<&str>,
+        expires_at_ms: i64,
+    ) {
+        let key = Self::binding_cooldown_key(provider, model);
+        let mut map = self.binding_cooldowns.lock().unwrap();
+        let now_ms = unix_now_ms();
+        map.retain(|_, exp| *exp > now_ms);
+        let entry = map.entry(key).or_insert(expires_at_ms);
+        if expires_at_ms > *entry {
+            *entry = expires_at_ms;
+        }
+    }
+
+    pub fn active_binding_cooldowns_for_role(
+        &self,
+        role: &args0_core::models::Role,
+        now_ms: i64,
+    ) -> HashMap<String, i64> {
+        let mut map = self.binding_cooldowns.lock().unwrap();
+        map.retain(|_, exp| *exp > now_ms);
+        let mut out = HashMap::new();
+        for b in role.effective_bindings() {
+            let key = Self::binding_cooldown_key(&b.provider, b.model.as_deref());
+            if let Some(&exp) = map.get(&key) {
+                if exp > now_ms {
+                    out.insert(b.id.to_ascii_lowercase(), exp);
+                }
             }
         }
         out

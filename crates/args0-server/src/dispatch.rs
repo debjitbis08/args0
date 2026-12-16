@@ -801,6 +801,7 @@ pub fn run_role_dispatch_with_provenance(
         Vec::new()
     };
     let quotas_snapshot = state.provider_quotas.lock().unwrap().clone();
+    let cooled_down_bindings = state.active_binding_cooldowns_for_role(&role, now_ms);
     let route_req = crate::routing::RouteRequest {
         explicit_binding_id: effective_provenance.explicit_binding_id.clone(),
         requested_tier: effective_provenance.requested_tier,
@@ -809,10 +810,12 @@ pub fn run_role_dispatch_with_provenance(
         slice_id: effective_provenance.slice_id.clone(),
         is_new_slice: effective_provenance.is_new_slice,
         warm_bindings,
-        author_families,
+        author_families: author_families.clone(),
+        cooled_down_bindings,
+        exclude_binding_ids: Vec::new(),
         now_ms,
     };
-    let resolved = match crate::routing::resolve_role_binding(
+    let mut resolved = match crate::routing::resolve_role_binding(
         &role,
         &route_req,
         |provider, binding_runner| {
@@ -853,9 +856,10 @@ pub fn run_role_dispatch_with_provenance(
             );
         }
     };
-    let active_binding = resolved.binding.clone();
-    let binding_config_sig = role.materialized_config_signature(&active_binding);
-    let role = role.materialize(&active_binding);
+    let orig_role = role;
+    let mut active_binding = resolved.binding.clone();
+    let mut binding_config_sig = orig_role.materialized_config_signature(&active_binding);
+    let mut role = orig_role.materialize(&active_binding);
 
     let target_node = runner_override
         .as_deref()
@@ -1058,8 +1062,8 @@ pub fn run_role_dispatch_with_provenance(
         );
     };
 
-    for (k, v) in expanded_env {
-        spec.env.entry(k).or_insert(v);
+    for (k, v) in &expanded_env {
+        spec.env.entry(k.clone()).or_insert_with(|| v.clone());
     }
 
     if !binary_exists(&spec.program) {
@@ -1179,7 +1183,10 @@ pub fn run_role_dispatch_with_provenance(
 
     // A Continue turn whose upstream session went stale (provider answers 404 NOT_FOUND) is
     // evicted and retried once on a freshly spawned session; see `stale_session_action`.
+    // Similarly, a zero-progress rate-limit/quota failure can fail over once to a healthy
+    // fallback binding when `auto_failover_on_zero_progress_rate_limit` is enabled.
     let mut stale_retry_used = false;
+    let mut rate_limit_failover_used = false;
     let (
         mut session,
         already_sent_refs,
@@ -1607,6 +1614,206 @@ pub fn run_role_dispatch_with_provenance(
                 );
             }
             StaleSessionAction::Evict | StaleSessionAction::None => {
+                // Detect rate-limit / quota failures: always record a transient cooldown so
+                // subsequent turns route around the throttled binding, and optionally auto-fail
+                // over once if the turn made zero progress (no text, no tool calls, no diff).
+                let (rl_err_str, rl_text_str, rl_cancelled_stop) = match &prompt_result {
+                    Ok(outcome) => (
+                        None,
+                        outcome.full_text.as_str(),
+                        outcome.stop_reason == "cancelled",
+                    ),
+                    Err(err) => (Some(err.to_string()), "", false),
+                };
+                let rate_limited = !rl_cancelled_stop
+                    && is_rate_limit_or_quota_error(rl_err_str.as_deref(), rl_text_str);
+                if rate_limited {
+                    let now_rl_ms = Utc::now().timestamp_millis();
+                    let cooldown_ms =
+                        extract_retry_after_ms(rl_err_str.as_deref(), rl_text_str)
+                            .unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN_MS);
+                    state.record_binding_cooldown(
+                        &active_binding.provider,
+                        active_binding.model.as_deref(),
+                        now_rl_ms + cooldown_ms,
+                    );
+                    tracing::warn!(
+                        conversation = %conversation_id,
+                        role = %role.name,
+                        binding = %active_binding.id,
+                        cooldown_secs = cooldown_ms / 1000,
+                        "Binding hit rate-limit/quota error; recorded transient cooldown"
+                    );
+
+                    let made_rl_progress = {
+                        let runs = state.active_runs.lock().unwrap();
+                        runs.get(&run_id).is_some_and(|r| {
+                            turn_made_non_error_progress(&r.view.text, r.view.tool_calls.len(), true)
+                        })
+                    };
+                    let can_attempt_failover = should_auto_failover_rate_limit(
+                        RateLimitFailoverCheck {
+                            rate_limited: true,
+                            policy_enabled: orig_role.routing.auto_failover_on_zero_progress_rate_limit,
+                            already_retried: rate_limit_failover_used,
+                            explicit_binding_pinned: effective_provenance.explicit_binding_id.is_some(),
+                            made_text_or_tool_progress: made_rl_progress,
+                            cancelled: *cancel_rx.borrow() || rl_cancelled_stop,
+                        },
+                    );
+                    if can_attempt_failover {
+                        let worktree_unchanged = if wt.is_git {
+                            match &before_tree {
+                                Some(before) => state
+                                    .worktrees
+                                    .snapshot_tree(&wt.path)
+                                    .await
+                                    .ok()
+                                    .is_some_and(|after| after == *before),
+                                None => false,
+                            }
+                        } else {
+                            true
+                        };
+                        if worktree_unchanged {
+                            let fb_quotas = state.provider_quotas.lock().unwrap().clone();
+                            let fb_warm = state
+                                .sessions
+                                .warm_bindings_for_role(&conversation_id, &orig_role.name);
+                            let fb_cooldowns =
+                                state.active_binding_cooldowns_for_role(&orig_role, now_rl_ms);
+                            let fb_req = crate::routing::RouteRequest {
+                                explicit_binding_id: None,
+                                requested_tier: effective_provenance.requested_tier,
+                                effective_mode: effective_mode.clone(),
+                                allow_failover_on_explicit: false,
+                                slice_id: effective_provenance.slice_id.clone(),
+                                is_new_slice: effective_provenance.is_new_slice,
+                                warm_bindings: fb_warm,
+                                author_families: author_families.clone(),
+                                cooled_down_bindings: fb_cooldowns,
+                                exclude_binding_ids: vec![active_binding.id.clone()],
+                                now_ms: now_rl_ms,
+                            };
+                            let fb_resolved = crate::routing::resolve_role_binding(
+                                &orig_role,
+                                &fb_req,
+                                |provider, binding_runner| {
+                                    if orig_role.models.is_empty() {
+                                        return true;
+                                    }
+                                    let eff_runner = runner_override
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .or_else(|| {
+                                            binding_runner.map(str::trim).filter(|s| !s.is_empty())
+                                        })
+                                        .or_else(|| {
+                                            orig_role
+                                                .runner_node
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                        });
+                                    if eff_runner
+                                        .is_some_and(|n| !n.eq_ignore_ascii_case("local"))
+                                    {
+                                        return false;
+                                    }
+                                    resolve_effective_command(&cfg.acp, provider)
+                                        .is_some_and(|s| binary_exists(&s.program))
+                                },
+                                &fb_quotas,
+                                &cfg.optimizer.session,
+                                &crate::routing::DeterministicScorer,
+                            );
+                            if let Ok(mut next_resolved) = fb_resolved {
+                                if let Some(mut next_spec) =
+                                    resolve_effective_command(&cfg.acp, &next_resolved.binding.provider)
+                                {
+                                    if binary_exists(&next_spec.program) {
+                                        for (k, v) in &expanded_env {
+                                            next_spec
+                                                .env
+                                                .entry(k.clone())
+                                                .or_insert_with(|| v.clone());
+                                        }
+                                        let failed_id = active_binding.id.clone();
+                                        let next_id = next_resolved.binding.id.clone();
+                                        next_resolved.warnings.push(format!(
+                                            "Auto-failed over from `{failed_id}` to `{next_id}` after zero-progress rate-limit error (cooldown {}s)",
+                                            cooldown_ms / 1000
+                                        ));
+                                        tracing::warn!(
+                                            conversation = %conversation_id,
+                                            role = %orig_role.name,
+                                            from_binding = %failed_id,
+                                            to_binding = %next_id,
+                                            "Zero-progress rate-limit error; failing over once to fallback binding"
+                                        );
+                                        if let Some(ref tok) = mcp_token {
+                                            state.mcp.unregister_session(tok);
+                                        }
+                                        session.close_session().await;
+                                        let _ = session.shutdown().await;
+                                        slot_guard = None;
+
+                                        active_binding = next_resolved.binding.clone();
+                                        binding_config_sig =
+                                            orig_role.materialized_config_signature(&active_binding);
+                                        role = orig_role.materialize(&active_binding);
+                                        resolved = next_resolved;
+                                        spec = next_spec;
+                                        if effective_mode == SessionMode::Continue {
+                                            let slot = state.sessions.slot(
+                                                &conversation_id,
+                                                &role.name,
+                                                &active_binding.id,
+                                            );
+                                            slot_guard = Some(slot.lock_owned().await);
+                                        }
+                                        rate_limit_failover_used = true;
+                                        stale_retry_used = false;
+                                        let reset_view = {
+                                            let mut runs = state.active_runs.lock().unwrap();
+                                            runs.get_mut(&run_id).map(|r| {
+                                                r.view.provider =
+                                                    role.provider.as_str().to_string();
+                                                r.view.model = role.model.clone();
+                                                r.view.thinking_level = role.thinking_level.clone();
+                                                r.view.agent_mode = role.agent_mode.clone();
+                                                r.view.binding_id = Some(active_binding.id.clone());
+                                                r.view.tier = Some(active_binding.tier);
+                                                r.view.family =
+                                                    Some(resolved.effective_family.clone());
+                                                r.view.selection_reason = Some(
+                                                    resolved.selection_reason.as_str().to_string(),
+                                                );
+                                                r.view.routing_warnings = resolved.warnings.clone();
+                                                r.view.cache_ttl_ms = cfg
+                                                    .optimizer
+                                                    .session
+                                                    .cache_ttl_ms(role.provider.as_str());
+                                                r.view.text.clear();
+                                                r.view.thinking.clear();
+                                                r.view.tool_calls.clear();
+                                                r.view.clone()
+                                            })
+                                        };
+                                        if let Some(view) = reset_view {
+                                            state.broadcast_json(&serde_json::json!({
+                                                "type": "run_started",
+                                                "run": view,
+                                            }));
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let breaker_reason = breaker_reason_cell.lock().unwrap().clone();
                 break (
                     session,
@@ -2911,6 +3118,149 @@ pub(crate) fn stale_session_action(c: StaleSessionCheck) -> StaleSessionAction {
         return StaleSessionAction::Retry;
     }
     StaleSessionAction::Evict
+}
+
+/// Default transient cooldown applied to a binding after a rate-limit / 429 error (3 minutes).
+pub(crate) const DEFAULT_RATE_LIMIT_COOLDOWN_MS: i64 = 180_000;
+const MIN_RATE_LIMIT_COOLDOWN_MS: i64 = 30_000;
+const MAX_RATE_LIMIT_COOLDOWN_MS: i64 = 600_000;
+
+fn contains_token_429(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] == b"429" {
+            let left_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let right_ok = i + 3 == bytes.len() || !bytes[i + 3].is_ascii_digit();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn matches_rate_limit_markers(lower: &str) -> bool {
+    contains_token_429(lower)
+        || lower.contains("rate_limit")
+        || lower.contains("rate limit")
+        || lower.contains("ratelimit")
+        || lower.contains("too many requests")
+        || lower.contains("resource_exhausted")
+        || lower.contains("resource exhausted")
+        || lower.contains("quota exceeded")
+        || lower.contains("insufficient_quota")
+        || lower.contains("overloaded_error")
+        || lower.contains("usage limit")
+        || (lower.contains("5-hour") && lower.contains("limit"))
+        || (lower.contains("5 hour") && lower.contains("limit"))
+}
+
+/// Returns true when an ACP turn failed due to an upstream rate limit, HTTP 429, or quota exhaustion.
+///
+/// `error_str` is a structured JSON-RPC/provider error string; `final_text` is free-form streamed
+/// text so it is only matched when short and free of multi-paragraph/code-block prose.
+pub(crate) fn is_rate_limit_or_quota_error(error_str: Option<&str>, final_text: &str) -> bool {
+    if let Some(err) = error_str {
+        let lower = err.to_ascii_lowercase();
+        if matches_rate_limit_markers(&lower) {
+            return true;
+        }
+    }
+    let trimmed = final_text.trim();
+    if trimmed.is_empty() || trimmed.len() > 600 || trimmed.contains("```") || trimmed.contains("\n\n")
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches_rate_limit_markers(&lower)
+}
+
+/// Extracts an optional `Retry-After` / `"try again in Ns"` / `"retry after Nm"` duration hint
+/// in milliseconds, clamped to `[30s, 600s]`.
+pub(crate) fn extract_retry_after_ms(error_str: Option<&str>, final_text: &str) -> Option<i64> {
+    let candidates = [error_str.unwrap_or(""), final_text];
+    for raw in candidates {
+        let lower = raw.to_ascii_lowercase();
+        for prefix in [
+            "retry-after:",
+            "retry-after ",
+            "retry after ",
+            "try again in ",
+            "wait ",
+            "reset in ",
+            "resets in ",
+        ] {
+            if let Some(idx) = lower.find(prefix) {
+                let rest = lower[idx + prefix.len()..].trim_start();
+                let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if digits_len == 0 {
+                    continue;
+                }
+                let Ok(val) = rest[..digits_len].parse::<i64>() else {
+                    continue;
+                };
+                if val <= 0 {
+                    continue;
+                }
+                let unit = rest[digits_len..].trim_start();
+                let ms = if unit.starts_with("ms") {
+                    val
+                } else if unit.starts_with('m') {
+                    val.saturating_mul(60_000)
+                } else if unit.starts_with('h') {
+                    val.saturating_mul(3_600_000)
+                } else {
+                    val.saturating_mul(1_000)
+                };
+                return Some(ms.clamp(MIN_RATE_LIMIT_COOLDOWN_MS, MAX_RATE_LIMIT_COOLDOWN_MS));
+            }
+        }
+    }
+    None
+}
+
+/// Whether a turn produced real assistant text or tool calls (ignoring bare stale-session
+/// or rate-limit error text streamed by the provider).
+pub(crate) fn turn_made_non_error_progress(
+    view_text: &str,
+    tool_calls: usize,
+    is_rate_limit: bool,
+) -> bool {
+    if tool_calls > 0 {
+        return true;
+    }
+    let text = view_text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    if is_stale_session_not_found(None, text) {
+        return false;
+    }
+    if is_rate_limit && is_rate_limit_or_quota_error(None, text) {
+        return false;
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RateLimitFailoverCheck {
+    pub rate_limited: bool,
+    pub policy_enabled: bool,
+    pub already_retried: bool,
+    pub explicit_binding_pinned: bool,
+    pub made_text_or_tool_progress: bool,
+    pub cancelled: bool,
+}
+
+pub(crate) fn should_auto_failover_rate_limit(c: RateLimitFailoverCheck) -> bool {
+    c.rate_limited
+        && c.policy_enabled
+        && !c.already_retried
+        && !c.explicit_binding_pinned
+        && !c.made_text_or_tool_progress
+        && !c.cancelled
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

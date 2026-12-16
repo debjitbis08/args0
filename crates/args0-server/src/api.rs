@@ -1528,6 +1528,7 @@ async fn preview_role_route_api(
         Vec::new()
     };
     let quotas = state.provider_quotas.lock().unwrap().clone();
+    let cooled_down_bindings = state.active_binding_cooldowns_for_role(&role, now_ms);
     let route_req = crate::routing::RouteRequest {
         explicit_binding_id: normalize_opt_str(req.binding_id),
         requested_tier: req.tier,
@@ -1537,6 +1538,8 @@ async fn preview_role_route_api(
         is_new_slice: false,
         warm_bindings,
         author_families,
+        cooled_down_bindings,
+        exclude_binding_ids: Vec::new(),
         now_ms,
     };
     match crate::routing::resolve_role_binding(

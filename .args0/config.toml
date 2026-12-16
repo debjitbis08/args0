@@ -41,7 +41,11 @@ args = []
 
 [acp.codex.env]
 
-[acp.custom]
+[acp.custom.opencode]
+program = "opencode"
+args = ["acp"]
+
+[acp.custom.opencode.env]
 
 [kernel]
 enabled = false
@@ -173,6 +177,42 @@ description = "Cross-family 2nd-tier executor for bounded slices"
 [roles.models.acp_config]
 
 [[roles.models]]
+id = "go-deepseek-flash"
+provider = { custom = "opencode" }
+model = "opencode-go/deepseek-v4.1-flash"
+tier = "light"
+family = "deepseek"
+priority = 2
+enabled = true
+description = "OpenCode Go DeepSeek V4.1 Flash light executor ($100/5h pool)"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "go-qwen-flash"
+provider = { custom = "opencode" }
+model = "opencode-go/qwen3.8-flash"
+tier = "light"
+family = "qwen"
+priority = 3
+enabled = true
+description = "OpenCode Go Qwen 3.8 Flash cross-family light backup ($30/5h pool)"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "go-mimo-flash"
+provider = { custom = "opencode" }
+model = "opencode-go/mimo-v2.6-flash"
+tier = "light"
+family = "xiaomi"
+priority = 4
+enabled = true
+description = "OpenCode Go MiMo V2.6 Flash high-volume light backup ($60/5h pool)"
+
+[roles.models.acp_config]
+
+[[roles.models]]
 id = "neon-orch"
 provider = "agy"
 model = "gemini-pro-orchestrator-neon"
@@ -217,6 +257,42 @@ description = "OpenAI standard coder fallback"
 [roles.models.acp_config]
 
 [[roles.models]]
+id = "go-kimi-pro"
+provider = { custom = "opencode" }
+model = "opencode-go/kimi-k3.1-pro"
+tier = "standard"
+family = "kimi"
+priority = 3
+enabled = true
+description = "OpenCode Go Kimi K3.1 Pro 1M-context standard coder ($60/5h pool)"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "go-glm"
+provider = { custom = "opencode" }
+model = "opencode-go/glm-5.3"
+tier = "standard"
+family = "glm"
+priority = 4
+enabled = true
+description = "OpenCode Go GLM-5.3 workhorse standard coder buffer ($200/5h pool)"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "go-qwen-max"
+provider = { custom = "opencode" }
+model = "opencode-go/qwen4-max"
+tier = "standard"
+family = "qwen"
+priority = 5
+enabled = true
+description = "OpenCode Go Qwen 4 Max third-family standard coder fallback ($15/5h pool)"
+
+[roles.models.acp_config]
+
+[[roles.models]]
 id = "astra"
 provider = "codex"
 model = "gpt-6.3-astra"
@@ -254,7 +330,7 @@ hard_block_percent = 98.0
 quota_stale_secs = 900
 allow_tier_fallback_on_exhaustion = true
 allow_tier_downgrade_under_pressure = false
-auto_failover_on_zero_progress_rate_limit = false
+auto_failover_on_zero_progress_rate_limit = true
 slice_fresh_for_light = true
 cross_family_review = "prefer-different-family"
 
@@ -384,6 +460,18 @@ quota_pool = "codex"
 priority = 2
 enabled = true
 description = "OpenAI routine review fallback"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "nvidia-deepseek"
+provider = { custom = "opencode" }
+model = "nvidia/deepseek-ai/deepseek-v3.2"
+tier = "standard"
+family = "deepseek"
+priority = 3
+enabled = true
+description = "Free NVIDIA NIM (build.nvidia.com) cross-family routine reviewer via OpenCode ACP"
 
 [roles.models.acp_config]
 
