@@ -4553,6 +4553,72 @@ for raw in sys.stdin:
     }
 
     #[tokio::test]
+    async fn project_mcp_settings_persist_and_report_effective_policies() {
+        let root = std::env::temp_dir().join(format!("args0-project-mcp-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        let inherited_role = cfg.roles[0].name.clone();
+        let override_role = cfg.roles[1].name.clone();
+        cfg.roles[1].tool_isolation = Some(args0_core::models::ToolIsolationConfig {
+            mode: args0_core::models::ToolIsolationMode::Strict,
+            allow_mcp_servers: vec!["role-server".into()],
+            ..Default::default()
+        });
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        let app = api::router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (code, body) = http_request(
+            addr,
+            "PUT",
+            "/api/project/mcp",
+            Some(r#"{"allow_mcp_servers":[" zeta ","alpha","alpha",""]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+
+        let (code, body) = http_request(addr, "GET", "/api/project/mcp", None).await;
+        assert_eq!(code, 200, "{body}");
+        let settings: Value = serde_json::from_str(&body).unwrap();
+        let project_servers = serde_json::json!(["alpha", "zeta"]);
+        assert_eq!(settings["policy"]["allow_mcp_servers"], project_servers);
+        let agents = settings["agents"].as_array().unwrap();
+        let inherited = agents
+            .iter()
+            .find(|agent| agent["role"] == inherited_role)
+            .unwrap();
+        assert_eq!(inherited["role_override"], false);
+        assert_eq!(inherited["policy"]["allow_mcp_servers"], project_servers);
+        let overridden = agents
+            .iter()
+            .find(|agent| agent["role"] == override_role)
+            .unwrap();
+        assert_eq!(overridden["role_override"], true);
+        assert_eq!(overridden["policy"]["mode"], "strict");
+        assert_eq!(
+            overridden["policy"]["allow_mcp_servers"],
+            serde_json::json!(["role-server"])
+        );
+
+        let saved = ProjectConfig::load_or_default(&repo).unwrap();
+        assert_eq!(
+            saved.acp.tool_isolation.allow_mcp_servers,
+            ["alpha", "zeta"]
+        );
+        server.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn m5_role_delegation_approval_auto_guardrails_cold_reviewer_and_provenance() {
         let root = std::env::temp_dir().join(format!("args0-m5-del-{}", Uuid::new_v4()));
         let repo = root.join("repo");

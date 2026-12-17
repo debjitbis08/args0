@@ -16,6 +16,7 @@ import type {
 } from "../types";
 import AgentsPanel from "./AgentsPanel";
 import BrandLogo from "./BrandLogo";
+import McpServersPanel from "./McpServersPanel";
 import OptimizerPanel from "./OptimizerPanel";
 import RemoteAccess from "./RemoteAccess";
 import RoleStudio from "./RoleStudio";
@@ -27,6 +28,7 @@ export type SettingsSection =
   | "workspace"
   | "roles"
   | "agents"
+  | "mcp"
   | "runners"
   | "optimizer"
   | "backups"
@@ -37,6 +39,7 @@ const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "workspace", label: "Workspace & Profile" },
   { id: "roles", label: "Roles & Models" },
   { id: "agents", label: "Agents" },
+  { id: "mcp", label: "MCP Servers" },
   { id: "runners", label: "Runner Nodes" },
   { id: "optimizer", label: "Tokens & Optimizer" },
   { id: "backups", label: "Hot Backups" },
@@ -559,6 +562,10 @@ export default function SettingsPanel(props: {
             catalogs={props.catalogs}
             onCatalogUpdated={props.onCatalogUpdated}
           />
+        </Show>
+
+        <Show when={props.section === "mcp"}>
+          <McpServersPanel />
         </Show>
 
         <Show when={props.section === "runners"}>

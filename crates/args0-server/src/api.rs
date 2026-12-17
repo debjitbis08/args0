@@ -43,7 +43,7 @@ use args0_core::interaction::{
     QuestionResponse,
 };
 use args0_core::models::{
-    AcpProvider, ArtifactManifest, Conversation, Message, MessageKind, Role, SessionMode, Turn,
+    AcpProvider, ArtifactManifest, Conversation, Message, MessageKind, Role, SessionMode, ToolIsolationConfig, Turn,
     Verdict, VerdictKind, WorkspaceProfile, WorktreeScope,
 };
 use args0_core::optimizer::{
@@ -1039,6 +1039,10 @@ pub fn project_router(state: AppState) -> Router {
         .route(
             "/api/delegations/{request_id}/respond",
             post(respond_delegation_api),
+        )
+        .route(
+            "/api/project/mcp",
+            get(get_project_mcp).put(update_project_mcp),
         )
         .route(
             "/api/delegation/config",
@@ -6038,6 +6042,76 @@ async fn respond_delegation_api(
             (status, msg).into_response()
         }
     }
+}
+
+#[derive(Deserialize)]
+struct ProjectMcpUpdate {
+    allow_mcp_servers: Vec<String>,
+}
+
+fn project_mcp_view(cfg: &args0_core::config::ProjectConfig) -> Value {
+    let agents: Vec<_> = cfg
+        .roles
+        .iter()
+        .flat_map(|role| {
+            let policy = role.effective_tool_isolation(&cfg.acp.tool_isolation);
+            role.effective_bindings().into_iter().map(move |binding| {
+                serde_json::json!({
+                    "role": role.name,
+                    "binding": binding.id,
+                    "provider": binding.provider.as_str(),
+                    "supports_exceptions": binding.provider == AcpProvider::Codex,
+                    "enabled": binding.enabled,
+                    "runner": binding.runner_node.as_ref().or(role.runner_node.as_ref()),
+                    "policy": policy,
+                    "role_override": role.tool_isolation.is_some(),
+                })
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "policy": cfg.acp.tool_isolation,
+        "agents": agents,
+    })
+}
+
+async fn get_project_mcp(State(state): State<AppState>) -> Json<Value> {
+    Json(project_mcp_view(&state.config_snapshot()))
+}
+
+async fn update_project_mcp(
+    State(state): State<AppState>,
+    Json(req): Json<ProjectMcpUpdate>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let mut names: Vec<_> = req
+        .allow_mcp_servers
+        .iter()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.iter().any(|name| name.chars().any(char::is_control)) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Server names cannot contain control characters".into(),
+        ));
+    }
+    names.sort();
+    names.dedup();
+
+    let mut config = state.config.write().unwrap();
+    let mut updated = config.clone();
+    updated.acp.tool_isolation = ToolIsolationConfig {
+        allow_mcp_servers: names,
+        ..updated.acp.tool_isolation
+    };
+    updated.save(&state.project_root).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to save project configuration: {err}"),
+        )
+    })?;
+    *config = updated;
+    Ok(Json(project_mcp_view(&config)))
 }
 
 async fn get_delegation_config_api(State(state): State<AppState>) -> Json<DelegationConfigPayload> {
