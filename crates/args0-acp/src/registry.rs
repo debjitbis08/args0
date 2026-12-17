@@ -95,14 +95,7 @@ pub fn current_platform_key() -> String {
 }
 
 pub fn registry_id_to_provider_key(id: &str) -> String {
-    match id.trim().to_ascii_lowercase().as_str() {
-        "antigravity-acp" | "antigravity" | "agy" => "agy".to_string(),
-        "claude-acp" | "claude-agent-acp" | "claude-code-acp" | "claude-code" => {
-            "claude-code".to_string()
-        }
-        "codex-acp" | "codex" => "codex".to_string(),
-        other => sanitize_segment(other),
-    }
+    args0_core::config::registry_id_to_provider_key(id)
 }
 
 pub fn builtin_fallback_registry() -> RegistryIndex {
@@ -777,22 +770,7 @@ fn package_bin_name(pkg: &str) -> Option<String> {
 }
 
 fn sanitize_segment(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches(['-', '.']);
-    if trimmed.is_empty() {
-        "agent".into()
-    } else {
-        trimmed.to_string()
-    }
+    args0_core::config::sanitize_registry_segment(raw)
 }
 
 #[cfg(test)]

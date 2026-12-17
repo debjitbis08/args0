@@ -174,6 +174,13 @@ export default function AgentsPanel(props: {
     }
   };
 
+  const currentAgent = (provider: string) =>
+    overview()?.agents.find((a) => a.provider === provider);
+  const originalArgsText = (provider: string) =>
+    (currentAgent(provider)?.command.args ?? []).join(" ");
+  const originalEnvText = (provider: string) =>
+    serializeEnv(currentAgent(provider)?.command.env ?? {});
+
   const saveAndTestAgent = async (provider: string) => {
     const d = drafts()[provider];
     if (!d) return;
@@ -184,11 +191,19 @@ export default function AgentsPanel(props: {
       const res = await fetch("/api/acp/agents", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
+        // Only send args/env the user actually edited; omitted fields keep their current
+        // values server-side, so untouched inherited settings never become overrides.
         body: JSON.stringify({
           provider,
           program: d.program,
-          args: parseArgs(d.argsText),
-          env: parseEnv(d.envText),
+          args:
+            d.argsText === originalArgsText(provider)
+              ? undefined
+              : parseArgs(d.argsText),
+          env:
+            d.envText === originalEnvText(provider)
+              ? undefined
+              : parseEnv(d.envText),
         }),
       });
       if (!res.ok) {

@@ -244,7 +244,7 @@ impl DaemonState {
 
     fn load_project(&self, id: String, project_root: PathBuf) -> Result<ProjectEntry> {
         let cfg = &self.0.cfg;
-        let config = ProjectConfig::load_or_default(&project_root)?;
+        let config = ProjectConfig::load_layered(&project_root)?;
         let data_dir = external_data_dir(&project_root);
         let store = Store::open(data_dir.join("state.db"))?;
         if config.profile == Some(WorkspaceProfile::Dev) {

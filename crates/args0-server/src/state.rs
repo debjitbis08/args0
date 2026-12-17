@@ -220,6 +220,10 @@ pub struct LiveSessionEntry {
     pub binding_id: String,
     pub provider: String,
     pub config_signature: String,
+    /// The ACP command this session was spawned with. A warm session is only reused when
+    /// the turn resolves to the same command (user-layer changes can alter it without
+    /// changing `config_signature`).
+    pub command: args0_core::config::AcpCommandSpec,
     pub worktree_path: PathBuf,
     pub sent_ref_hashes: HashMap<i64, String>,
     pub last_cache_prefix_hash: Option<String>,
@@ -1016,7 +1020,7 @@ impl AppState {
         let state = Self {
             project_root,
             data_dir,
-            config: Arc::new(RwLock::new(config)),
+            config: register_open_config(config, &sessions),
             store,
             blobs,
             worktrees,
@@ -1338,6 +1342,91 @@ impl AppState {
         let runs = self.active_runs.lock().unwrap();
         runs.values()
             .any(|r| r.view.worktree == slug && r.view.runner_node == "local")
+    }
+}
+
+/// Every project config open in this process (with its session pool), so a change to the
+/// shared user-level ACP layer made through one project can be applied to the others.
+type OpenConfig = (Weak<RwLock<ProjectConfig>>, Weak<SessionPool>);
+static OPEN_PROJECT_CONFIGS: Mutex<Vec<OpenConfig>> = Mutex::new(Vec::new());
+
+fn register_open_config(
+    config: ProjectConfig,
+    sessions: &Arc<SessionPool>,
+) -> Arc<RwLock<ProjectConfig>> {
+    let arc = Arc::new(RwLock::new(config));
+    let mut open = OPEN_PROJECT_CONFIGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    open.retain(|(c, _)| c.strong_count() > 0);
+    open.push((Arc::downgrade(&arc), Arc::downgrade(sessions)));
+    arc
+}
+
+fn provider_specs(
+    acp: &args0_core::config::AcpConfig,
+) -> Vec<(String, args0_core::config::AcpCommandSpec)> {
+    let mut out = vec![
+        ("agy".to_string(), acp.agy.clone()),
+        ("claude-code".to_string(), acp.claude_code.clone()),
+        ("codex".to_string(), acp.codex.clone()),
+    ];
+    let mut custom: Vec<_> = acp
+        .custom
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    custom.sort_by(|a, b| a.0.cmp(&b.0));
+    out.extend(custom);
+    out
+}
+
+/// Re-reads the user-level ACP layer into every other open project config that uses the
+/// same user config file as `changed`, and resets the live sessions of those whose effective
+/// provider commands changed (warm sessions are not keyed by the command).
+pub async fn propagate_user_acp_layer(changed: &Arc<RwLock<ProjectConfig>>) {
+    let Some(path) = changed
+        .read()
+        .unwrap()
+        .acp
+        .layers
+        .as_ref()
+        .map(|l| l.user_config_path.clone())
+    else {
+        return;
+    };
+    let others: Vec<(Arc<RwLock<ProjectConfig>>, Option<Arc<SessionPool>>)> = {
+        let mut open = OPEN_PROJECT_CONFIGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        open.retain(|(c, _)| c.strong_count() > 0);
+        open.iter()
+            .filter_map(|(c, s)| Some((c.upgrade()?, s.upgrade())))
+            .filter(|(c, _)| !Arc::ptr_eq(c, changed))
+            .collect()
+    };
+    let mut to_reset = Vec::new();
+    for (other, sessions) in others {
+        let specs_changed = {
+            let mut cfg = other.write().unwrap();
+            if !cfg
+                .acp
+                .layers
+                .as_ref()
+                .is_some_and(|l| l.user_config_path == path)
+            {
+                continue;
+            }
+            let before = provider_specs(&cfg.acp);
+            cfg.acp.reload_user_layer();
+            provider_specs(&cfg.acp) != before
+        };
+        if specs_changed {
+            to_reset.extend(sessions);
+        }
+    }
+    for sessions in to_reset {
+        sessions.reset_all_sessions().await;
     }
 }
 

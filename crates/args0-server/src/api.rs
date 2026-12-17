@@ -36,7 +36,7 @@ use args0_acp::worktree::{
 use args0_core::config::{
     detect_repo_dev_defaults, external_data_dir, validate_runner_id, AcpCommandSpec, AcpConfig,
     DelegationConfig, McpBridgeConfig, OptimizerConfig, RunnerNodeConfig, RunnerTransport,
-    WorktreeHydrationConfig,
+    UserSpecWrite, WorktreeHydrationConfig,
 };
 use args0_core::interaction::{
     extract_question_blocks, format_question_response_summary, QaInteractionRecord, QuestionPrompt,
@@ -179,10 +179,13 @@ pub struct AgentsOverviewResponse {
 pub struct UpdateAgentRequest {
     pub provider: String,
     pub program: String,
+    /// Omitted (or null) keeps the provider's current args; the Agents panel omits fields
+    /// the user did not edit so untouched inherited values never become user overrides.
     #[serde(default)]
-    pub args: Vec<String>,
+    pub args: Option<Vec<String>>,
+    /// Omitted (or null) keeps the provider's current env.
     #[serde(default)]
-    pub env: HashMap<String, String>,
+    pub env: Option<HashMap<String, String>>,
     #[serde(default)]
     pub auto_approve_permissions: Option<bool>,
 }
@@ -1824,10 +1827,12 @@ async fn get_agents(State(state): State<AppState>) -> Json<AgentsOverviewRespons
 
     Json(AgentsOverviewResponse {
         auto_approve_permissions: cfg.acp.auto_approve_permissions,
-        config_path: state
-            .project_root
-            .join(".args0")
-            .join("config.toml")
+        config_path: cfg
+            .acp
+            .layers
+            .as_ref()
+            .map(|l| l.user_config_path.clone())
+            .unwrap_or_else(|| state.project_root.join(".args0").join("config.toml"))
             .to_string_lossy()
             .into_owned(),
         agents,
@@ -1851,33 +1856,57 @@ async fn update_agent(
             .into_response();
     }
 
-    let spec = AcpCommandSpec {
-        program: program.clone(),
-        args: req
-            .args
-            .into_iter()
-            .map(|a| a.trim().to_string())
-            .filter(|a| !a.is_empty())
-            .collect(),
-        env: req.env,
-    };
-
-    let cfg_to_save = {
+    let outcome: Result<
+        (args0_core::config::ProjectConfig, AcpCommandSpec),
+        axum::response::Response,
+    > = (|| {
         let mut cfg = state.config.write().unwrap();
-        set_provider_spec(&mut cfg.acp, &provider, spec.clone());
-        if let Some(auto) = req.auto_approve_permissions {
-            cfg.acp.auto_approve_permissions = auto;
+        let spec = merge_agent_update(
+            cfg.acp.provider_spec(&provider),
+            program.clone(),
+            req.args,
+            req.env,
+        );
+        let user_written = match cfg.acp.set_user_provider_spec(
+            &provider,
+            spec.clone(),
+            UserSpecWrite::DiffFromProject,
+        ) {
+            Ok(written) => written.is_some(),
+            Err(err) => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed saving user config: {err:#}"),
+                )
+                    .into_response());
+            }
+        };
+        // Project-scoped changes (always including an explicitly sent permission setting,
+        // so a retry after a failed save cannot report success) are saved while the config
+        // lock is held: the new value is published only after it is on disk, and concurrent
+        // updates publish in the same order they were written.
+        if !user_written || req.auto_approve_permissions.is_some() {
+            let mut next = cfg.clone();
+            if let Some(auto) = req.auto_approve_permissions {
+                next.acp.auto_approve_permissions = auto;
+            }
+            if let Err(err) = next.save(&state.project_root) {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed saving config.toml: {err}"),
+                )
+                    .into_response());
+            }
+            cfg.acp.auto_approve_permissions = next.acp.auto_approve_permissions;
         }
-        cfg.clone()
+        Ok((cfg.clone(), spec))
+    })();
+    // The user-config write (if any) already happened; propagate it either way.
+    crate::state::propagate_user_acp_layer(&state.config).await;
+    let (cfg_to_save, spec) = match outcome {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
-
-    if let Err(err) = cfg_to_save.save(&state.project_root) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed saving config.toml: {err}"),
-        )
-            .into_response();
-    }
 
     let effective = resolve_provider_spec(&cfg_to_save.acp, &provider).unwrap_or(spec);
     let available = binary_exists(&effective.program);
@@ -1918,13 +1947,27 @@ async fn delete_agent(
     }
     let cfg_to_save = {
         let mut cfg = state.config.write().unwrap();
-        if cfg.acp.custom.remove(&provider).is_none() {
-            return (StatusCode::NOT_FOUND, "Custom agent not found").into_response();
+        match cfg.acp.remove_custom_provider(&provider) {
+            Ok(Some(project_changed)) => project_changed.then(|| cfg.clone()),
+            Ok(None) => {
+                return (StatusCode::NOT_FOUND, "Custom agent not found").into_response();
+            }
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed saving user config: {err:#}"),
+                )
+                    .into_response();
+            }
         }
-        cfg.clone()
     };
+    crate::state::propagate_user_acp_layer(&state.config).await;
 
-    if let Err(err) = cfg_to_save.save(&state.project_root) {
+    // Only providers declared in the project file (or unlayered configs) need a project save.
+    if let Some(Err(err)) = cfg_to_save
+        .as_ref()
+        .map(|cfg| cfg.save(&state.project_root))
+    {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed saving config.toml: {err}"),
@@ -2049,11 +2092,30 @@ async fn install_registry(
     let provider_key = registry_id_to_provider_key(&agent.id);
     let cfg_to_save = {
         let mut cfg = state.config.write().unwrap();
-        set_provider_spec(&mut cfg.acp, &provider_key, spec.clone());
-        cfg.clone()
+        // Registry installs are machine-wide by intent: store the complete spec even when
+        // it matches this project's, so every other project gets it too.
+        match cfg
+            .acp
+            .set_user_provider_spec(&provider_key, spec.clone(), UserSpecWrite::Full)
+        {
+            Ok(written) => written.is_none().then(|| cfg.clone()),
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed saving user config: {err:#}"),
+                )
+                    .into_response();
+            }
+        }
     };
 
-    if let Err(err) = cfg_to_save.save(&state.project_root) {
+    crate::state::propagate_user_acp_layer(&state.config).await;
+
+    // Only unlayered (legacy) configs record the provider spec in the project file.
+    if let Some(Err(err)) = cfg_to_save
+        .as_ref()
+        .map(|cfg| cfg.save(&state.project_root))
+    {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed saving config.toml: {err}"),
@@ -2115,14 +2177,25 @@ async fn find_registry_agent(state: &AppState, agent_id: &str) -> Option<Registr
         .find(|a| a.id.eq_ignore_ascii_case(agent_id))
 }
 
-fn set_provider_spec(acp: &mut AcpConfig, provider: &str, spec: AcpCommandSpec) {
-    match provider {
-        "agy" => acp.agy = spec,
-        "claude-code" => acp.claude_code = spec,
-        "codex" => acp.codex = spec,
-        other => {
-            acp.custom.insert(other.to_string(), spec);
-        }
+/// Builds the spec for an Agents-panel update: `None` args/env keep the current values.
+/// Sent args are trimmed and empties dropped.
+fn merge_agent_update(
+    current: Option<&AcpCommandSpec>,
+    program: String,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+) -> AcpCommandSpec {
+    AcpCommandSpec {
+        program,
+        args: match args {
+            Some(args) => args
+                .into_iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect(),
+            None => current.map(|c| c.args.clone()).unwrap_or_default(),
+        },
+        env: env.unwrap_or_else(|| current.map(|c| c.env.clone()).unwrap_or_default()),
     }
 }
 
@@ -6627,5 +6700,32 @@ mod tests {
         assert!(!is_protected_event(r#"{"type":"message","message":{}}"#));
         assert!(!is_protected_event(r#"{"type":"worktrees_updated"}"#));
         assert!(!is_protected_event(r#"{"type":"run_delta","text":"ok"}"#));
+    }
+
+    #[test]
+    fn agent_update_keeps_omitted_fields_verbatim() {
+        let current = AcpCommandSpec {
+            program: "opencode".into(),
+            args: vec!["--flag value".into()],
+            env: [("MULTI".to_string(), " a\nb ".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        let kept = merge_agent_update(Some(&current), "/opt/opencode".into(), None, None);
+        assert_eq!(kept.program, "/opt/opencode");
+        assert_eq!(kept.args, current.args);
+        assert_eq!(kept.env, current.env);
+
+        let edited = merge_agent_update(
+            Some(&current),
+            "opencode".into(),
+            Some(vec![" acp ".into(), "".into()]),
+            Some(HashMap::new()),
+        );
+        assert_eq!(edited.args, vec!["acp".to_string()]);
+        assert!(edited.env.is_empty());
+
+        let new = merge_agent_update(None, "x".into(), None, None);
+        assert!(new.args.is_empty() && new.env.is_empty());
     }
 }

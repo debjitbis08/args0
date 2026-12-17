@@ -2278,6 +2278,7 @@ fn dispatch_single_role(
                         binding_id: active_binding.id.clone(),
                         provider: role.provider.as_str().to_string(),
                         config_signature: binding_config_sig.clone(),
+                        command: spec.clone(),
                         worktree_path: wt.path.clone(),
                         sent_ref_hashes: merged_refs,
                         last_cache_prefix_hash: opt_report.cache_prefix_hash.clone(),
@@ -2788,7 +2789,9 @@ async fn run_remote_dispatch(
         effective_mode: effective_mode.clone(),
         wt_slug: wt_slug.to_string(),
         packet: opt_packet,
-        command_fallback: resolve_effective_command(&cfg.acp, &role.provider),
+        // Send the portable project-layer spec: this machine's user overrides (local paths,
+        // args, env) must not leak to the remote runner, which applies its own user layer.
+        command_fallback: resolve_effective_command(&cfg.acp.project_view(), &role.provider),
         auto_approve,
         mcp_enabled: cfg.mcp.enabled,
         mcp_transport: cfg.mcp.transport,
@@ -3994,6 +3997,7 @@ async fn acquire_or_spawn_session(
                     && live.conversation_incarnation == conversation_incarnation
                     && live.worktree_path == wt_path
                     && live.config_signature == binding_config_sig
+                    && live.command == *spec
                     && mcp_matches
                 {
                     let decision = if live.pending_long_tool_rotation {

@@ -1403,7 +1403,7 @@ async fn handle_runner_cli(
     token_env: Option<String>,
 ) -> Result<()> {
     let project_root = project.canonicalize().unwrap_or(project);
-    let config = ProjectConfig::load_or_default(&project_root)?;
+    let config = ProjectConfig::load_layered(&project_root)?;
     let data_dir = external_data_dir(&project_root).join("runner");
     std::fs::create_dir_all(&data_dir)?;
 

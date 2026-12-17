@@ -255,7 +255,7 @@ pub fn expand_worktree_env(
     out
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AcpCommandSpec {
     pub program: String,
     #[serde(default)]
@@ -286,6 +286,727 @@ pub struct AcpConfig {
     /// (defaults to `project-only`; may be overridden per role).
     #[serde(default)]
     pub tool_isolation: ToolIsolationConfig,
+    /// Machine-local layering state (never serialized into the project file). When set,
+    /// provider specs from the user config overlay the project specs in memory, and
+    /// `ProjectConfig::save` writes the project layer back instead of the merged view.
+    #[serde(skip)]
+    pub layers: Option<AcpLayers>,
+}
+
+/// A machine-local override for one ACP provider command. Unset fields fall back to the
+/// project spec (or the built-in default).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserAcpCommandSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<HashMap<String, String>>,
+}
+
+impl UserAcpCommandSpec {
+    pub fn full(spec: AcpCommandSpec) -> Self {
+        Self {
+            program: Some(spec.program),
+            args: Some(spec.args),
+            env: Some(spec.env),
+        }
+    }
+
+    /// The override that turns `base` into `spec`: only differing fields are set (all
+    /// fields when there is no base).
+    pub fn diff_from(base: Option<&AcpCommandSpec>, spec: AcpCommandSpec) -> Self {
+        let Some(base) = base else {
+            return Self::full(spec);
+        };
+        Self {
+            program: (spec.program != base.program).then_some(spec.program),
+            args: (spec.args != base.args).then_some(spec.args),
+            env: (spec.env != base.env).then_some(spec.env),
+        }
+    }
+
+    pub fn program_only(program: impl Into<String>) -> Self {
+        Self {
+            program: Some(program.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Applies this override on top of `base`. Returns `None` when there is no base and the
+    /// override does not name a program.
+    pub fn overlay(&self, base: Option<&AcpCommandSpec>) -> Option<AcpCommandSpec> {
+        let mut out = match (base, &self.program) {
+            (Some(b), _) => b.clone(),
+            (None, Some(_)) => AcpCommandSpec {
+                program: String::new(),
+                args: Vec::new(),
+                env: HashMap::new(),
+            },
+            (None, None) => return None,
+        };
+        if let Some(p) = &self.program {
+            out.program = p.clone();
+        }
+        if let Some(a) = &self.args {
+            out.args = a.clone();
+        }
+        if let Some(e) = &self.env {
+            out.env = e.clone();
+        }
+        Some(out)
+    }
+}
+
+/// Machine-local ACP provider command overrides, stored under `[acp]` in the user config
+/// (`~/.config/args0/config.toml`). Keys mirror the project `[acp]` table.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserAcpConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy: Option<UserAcpCommandSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_code: Option<UserAcpCommandSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<UserAcpCommandSpec>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub custom: HashMap<String, UserAcpCommandSpec>,
+}
+
+impl UserAcpConfig {
+    pub fn is_empty(&self) -> bool {
+        self.agy.is_none()
+            && self.claude_code.is_none()
+            && self.codex.is_none()
+            && self.custom.is_empty()
+    }
+
+    /// Looks up a provider by its key (`agy`, `claude-code`, `codex`, or a custom name).
+    /// Custom entries that reuse a built-in key are never returned.
+    pub fn get(&self, provider: &str) -> Option<&UserAcpCommandSpec> {
+        match provider {
+            "agy" => self.agy.as_ref(),
+            "claude-code" => self.claude_code.as_ref(),
+            "codex" => self.codex.as_ref(),
+            other => self.custom.get(other),
+        }
+    }
+
+    pub fn set(&mut self, provider: &str, spec: UserAcpCommandSpec) {
+        match provider {
+            "agy" => self.agy = Some(spec),
+            "claude-code" => self.claude_code = Some(spec),
+            "codex" => self.codex = Some(spec),
+            other => {
+                self.custom.insert(other.to_string(), spec);
+            }
+        }
+    }
+
+    pub fn remove(&mut self, provider: &str) -> Option<UserAcpCommandSpec> {
+        match provider {
+            "agy" => self.agy.take(),
+            "claude-code" => self.claude_code.take(),
+            "codex" => self.codex.take(),
+            other => self.custom.remove(other),
+        }
+    }
+
+    /// Provider keys with an override (custom entries reusing a built-in key are skipped).
+    fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = BUILTIN_PROVIDER_KEYS
+            .iter()
+            .filter(|k| self.get(k).is_some())
+            .map(|k| k.to_string())
+            .collect();
+        let mut custom: Vec<String> = self
+            .custom
+            .keys()
+            .filter(|k| !is_builtin_provider_key(k))
+            .cloned()
+            .collect();
+        custom.sort();
+        keys.extend(custom);
+        keys
+    }
+}
+
+/// How `AcpConfig::set_user_provider_spec` records a provider spec in the user layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserSpecWrite {
+    /// Store only the fields that differ from the project spec.
+    DiffFromProject,
+    /// Store the complete spec so it applies in every project.
+    Full,
+}
+
+/// Snapshot of the two ACP provider layers backing an in-memory `AcpConfig`.
+#[derive(Debug, Clone)]
+pub struct AcpLayers {
+    /// Where machine-local provider overrides are persisted.
+    pub user_config_path: PathBuf,
+    /// Provider overrides from the user config.
+    pub user: UserAcpConfig,
+    /// Provider specs from the project file (before overlay).
+    pub project: ProjectAcpSpecs,
+}
+
+/// Provider specs as declared by the project layer.
+#[derive(Debug, Clone)]
+pub struct ProjectAcpSpecs {
+    pub agy: AcpCommandSpec,
+    pub claude_code: AcpCommandSpec,
+    pub codex: AcpCommandSpec,
+    pub custom: HashMap<String, AcpCommandSpec>,
+}
+
+impl ProjectAcpSpecs {
+    pub fn get(&self, provider: &str) -> Option<&AcpCommandSpec> {
+        match provider {
+            "agy" => Some(&self.agy),
+            "claude-code" => Some(&self.claude_code),
+            "codex" => Some(&self.codex),
+            other => self.custom.get(other),
+        }
+    }
+}
+
+const BUILTIN_PROVIDER_KEYS: [&str; 3] = ["agy", "claude-code", "codex"];
+
+/// Sanitizes an ACP Registry id or version into a single safe path segment (the install
+/// layout is `<agents_dir>/<sanitized id>/<version>/...`).
+pub fn sanitize_registry_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(['-', '.']);
+    if trimmed.is_empty() {
+        "agent".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Maps an ACP Registry agent id to the args0 provider key it configures.
+pub fn registry_id_to_provider_key(id: &str) -> String {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "antigravity-acp" | "antigravity" | "agy" => "agy".to_string(),
+        "claude-acp" | "claude-agent-acp" | "claude-code-acp" | "claude-code" => {
+            "claude-code".to_string()
+        }
+        "codex-acp" | "codex" => "codex".to_string(),
+        other => sanitize_registry_segment(other),
+    }
+}
+
+fn is_builtin_provider_key(key: &str) -> bool {
+    BUILTIN_PROVIDER_KEYS.contains(&key)
+}
+
+/// Serializes read-modify-write cycles of the user config within this process (several
+/// projects may be open in one daemon).
+static USER_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl AcpConfig {
+    /// Effective provider spec by key (`agy`, `claude-code`, `codex`, or a custom name).
+    pub fn provider_spec(&self, provider: &str) -> Option<&AcpCommandSpec> {
+        match provider {
+            "agy" => Some(&self.agy),
+            "claude-code" => Some(&self.claude_code),
+            "codex" => Some(&self.codex),
+            other => self.custom.get(other),
+        }
+    }
+
+    /// Sets the effective (in-memory) provider spec without touching any layer.
+    pub fn set_provider_spec(&mut self, provider: &str, spec: AcpCommandSpec) {
+        match provider {
+            "agy" => self.agy = spec,
+            "claude-code" => self.claude_code = spec,
+            "codex" => self.codex = spec,
+            other => {
+                self.custom.insert(other.to_string(), spec);
+            }
+        }
+    }
+
+    fn provider_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = BUILTIN_PROVIDER_KEYS
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
+        let mut custom: Vec<String> = self.custom.keys().cloned().collect();
+        custom.sort();
+        keys.extend(custom);
+        keys
+    }
+
+    fn project_snapshot(&self) -> ProjectAcpSpecs {
+        ProjectAcpSpecs {
+            agy: self.agy.clone(),
+            claude_code: self.claude_code.clone(),
+            codex: self.codex.clone(),
+            custom: self.custom.clone(),
+        }
+    }
+
+    /// Rebuilds the effective provider specs from the project layer plus user overrides.
+    fn recompute_effective(&mut self) {
+        let Some(layers) = self.layers.clone() else {
+            return;
+        };
+        let p = &layers.project;
+        self.agy = p.agy.clone();
+        self.claude_code = p.claude_code.clone();
+        self.codex = p.codex.clone();
+        self.custom = p.custom.clone();
+        for key in layers.user.keys() {
+            let Some(over) = layers.user.get(&key) else {
+                continue;
+            };
+            match over.overlay(self.provider_spec(&key)) {
+                Some(spec) => self.set_provider_spec(&key, spec),
+                None => eprintln!(
+                    "args0: ignoring user ACP override `{key}` in {}: no program and no project spec",
+                    layers.user_config_path.display()
+                ),
+            }
+        }
+    }
+
+    /// Overlays machine-local provider overrides from the user config on top of the project
+    /// specs currently held, remembering the project layer so saves stay portable.
+    pub fn apply_user_layer(&mut self, user: UserAcpConfig, user_config_path: PathBuf) {
+        for key in user.custom.keys().filter(|k| is_builtin_provider_key(k)) {
+            eprintln!(
+                "args0: ignoring [acp.custom.{key}] in {}: `{key}` is a built-in provider; use [acp.{}]",
+                user_config_path.display(),
+                key.replace('-', "_")
+            );
+        }
+        self.layers = Some(AcpLayers {
+            user_config_path,
+            user,
+            project: self.project_snapshot(),
+        });
+        self.recompute_effective();
+    }
+
+    /// Persists a provider spec as a machine-local override in the user config and applies
+    /// it in memory. The user config is re-read under a lock so overrides saved by other
+    /// projects are preserved. Without user layering (ad-hoc configs), only the in-memory
+    /// spec changes and the next project save records it (legacy behaviour).
+    /// `mode` chooses whether only fields differing from the project spec are stored
+    /// (manual edits) or the whole spec (registry installs, which are machine-wide by intent).
+    /// Returns the user config path when it was written.
+    pub fn set_user_provider_spec(
+        &mut self,
+        provider: &str,
+        spec: AcpCommandSpec,
+        mode: UserSpecWrite,
+    ) -> Result<Option<PathBuf>> {
+        let Some(layers) = self.layers.as_mut() else {
+            self.set_provider_spec(provider, spec);
+            return Ok(None);
+        };
+        let path = layers.user_config_path.clone();
+        let over = match mode {
+            UserSpecWrite::DiffFromProject => {
+                UserAcpCommandSpec::diff_from(layers.project.get(provider), spec)
+            }
+            UserSpecWrite::Full => UserAcpCommandSpec::full(spec),
+        };
+        layers.user = update_user_acp_config(&path, |user| {
+            if over == UserAcpCommandSpec::default() {
+                user.remove(provider).is_some()
+            } else {
+                user.set(provider, over);
+                true
+            }
+        })?;
+        self.recompute_effective();
+        Ok(Some(path))
+    }
+
+    /// Removes a custom provider from every layer. Returns `None` when it did not exist,
+    /// otherwise whether the project file needs saving (the provider was declared there, or
+    /// the config is unlayered).
+    pub fn remove_custom_provider(&mut self, provider: &str) -> Result<Option<bool>> {
+        if is_builtin_provider_key(provider) || !self.custom.contains_key(provider) {
+            return Ok(None);
+        }
+        let Some(layers) = self.layers.as_mut() else {
+            self.custom.remove(provider);
+            return Ok(Some(true));
+        };
+        let path = layers.user_config_path.clone();
+        layers.user = update_user_acp_config(&path, |user| user.custom.remove(provider).is_some())?;
+        let project_changed = layers.project.custom.remove(provider).is_some();
+        self.recompute_effective();
+        Ok(Some(project_changed))
+    }
+
+    /// Re-reads the user layer from disk and rebuilds the effective provider specs (used to
+    /// propagate a user-config change made through another open project).
+    pub fn reload_user_layer(&mut self) {
+        let Some(layers) = self.layers.as_mut() else {
+            return;
+        };
+        let path = layers.user_config_path.clone();
+        match read_user_acp_config(&path) {
+            Ok(user) => {
+                layers.user = user;
+                self.recompute_effective();
+            }
+            Err(err) => eprintln!("args0: failed reloading {}: {err:#}", path.display()),
+        }
+    }
+
+    /// The ACP table as it should be written to the project file (or sent to another
+    /// machine): providers whose effective spec is exactly the user overlay of the project
+    /// spec are written with their project-layer value (custom providers only the user
+    /// declared are dropped). Specs that diverged were edited explicitly and are kept.
+    pub fn project_view(&self) -> AcpConfig {
+        let mut out = self.clone();
+        out.layers = None;
+        let Some(layers) = self.layers.as_ref() else {
+            return out;
+        };
+        for key in layers.user.keys() {
+            let project_spec = layers.project.get(&key);
+            let Some(over) = layers.user.get(&key) else {
+                continue;
+            };
+            let expected = over.overlay(project_spec);
+            if expected.is_none() || expected.as_ref() != self.provider_spec(&key) {
+                continue;
+            }
+            match project_spec {
+                Some(spec) => out.set_provider_spec(&key, spec.clone()),
+                None => {
+                    out.custom.remove(&key);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Checks that `program` resolves (after symlinks and `..`) to an existing file inside the
+/// machine-local ACP Registry install directory, under the install folder of the registry
+/// agent that configures `provider` (`<agents_dir>/<registry id>/<version>/...`). This keeps
+/// a repository from pointing one provider at another agent's binary.
+fn is_machine_local_program(provider: &str, program: &str, agents_dir: &Path) -> bool {
+    let program = program.trim();
+    if program.is_empty() {
+        return false;
+    }
+    // `Path::components` silently drops interior `.` segments, so check the raw string.
+    if program
+        .split(['/', '\\'])
+        .any(|seg| seg == "." || seg == "..")
+    {
+        return false;
+    }
+    let path = expand_tilde(Path::new(program));
+    if !path.is_absolute() || !path.starts_with(agents_dir) {
+        return false;
+    }
+    let (Ok(real), Ok(root)) = (path.canonicalize(), agents_dir.canonicalize()) else {
+        return false;
+    };
+    if !real.is_file() {
+        return false;
+    }
+    let Ok(rel) = real.strip_prefix(&root) else {
+        return false;
+    };
+    let Some(id_segment) = rel.components().next() else {
+        return false;
+    };
+    let id_segment = id_segment.as_os_str().to_string_lossy().into_owned();
+    if registry_id_to_provider_key(&id_segment) != provider {
+        return false;
+    }
+    // The configured path itself (before resolving symlinks) must have the shape args0's
+    // registry installer produces, naming the provider's own executable:
+    //   <id>/<version>/<exe>  or  <id>/<version>/node_modules/.bin/<exe>
+    let Ok(lexical) = path.strip_prefix(agents_dir) else {
+        return false;
+    };
+    let parts: Vec<String> = lexical
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if parts.iter().any(|p| p == ".." || p == ".") {
+        return false;
+    }
+    let shape_ok = match parts.as_slice() {
+        [id, _ver, exe] => id == &id_segment && expected_executable(provider, exe),
+        [id, _ver, nm, bin, exe] => {
+            id == &id_segment
+                && nm == "node_modules"
+                && bin == ".bin"
+                && expected_executable(provider, exe)
+        }
+        _ => false,
+    };
+    // The resolved file must stay inside that agent's own install folder.
+    shape_ok && real.starts_with(root.join(&id_segment))
+}
+
+/// Executable names args0 accepts for a provider's registry install.
+fn expected_executable(provider: &str, exe: &str) -> bool {
+    let exe = exe.strip_suffix(".exe").unwrap_or(exe);
+    match provider {
+        "agy" => exe == "agy",
+        "claude-code" => matches!(exe, "claude-agent-acp" | "claude-acp" | "claude-code-acp"),
+        "codex" => exe == "codex-acp",
+        other => exe == other,
+    }
+}
+
+/// Plans moving provider programs that point into the machine-local agents directory out
+/// of the project ACP table. Only the program path moves to `user` (and only when the user
+/// has no override for that provider); args and env stay project-scoped. The project keeps
+/// the bare binary name. Returns `(provider key, portable program)` pairs.
+fn migrate_machine_local_providers(
+    acp: &mut AcpConfig,
+    user: &mut UserAcpConfig,
+    agents_dir: &Path,
+) -> Vec<(String, String)> {
+    let mut migrated = Vec::new();
+    for key in acp.provider_keys() {
+        let Some(spec) = acp.provider_spec(&key).cloned() else {
+            continue;
+        };
+        if !is_machine_local_program(&key, &spec.program, agents_dir) {
+            continue;
+        }
+        merge_migrated_program(user, &key, spec.program.trim());
+        let portable = Path::new(spec.program.trim())
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| key.clone());
+        acp.set_provider_spec(
+            &key,
+            AcpCommandSpec {
+                program: portable.clone(),
+                ..spec
+            },
+        );
+        migrated.push((key, portable));
+    }
+    migrated
+}
+
+/// Records `program` as the user override for `key` unless the user already overrides the
+/// program; an existing args-only / env-only override keeps its fields.
+fn merge_migrated_program(user: &mut UserAcpConfig, key: &str, program: &str) -> bool {
+    match user.get(key) {
+        Some(existing) if existing.program.is_some() => false,
+        Some(existing) => {
+            let mut merged = existing.clone();
+            merged.program = Some(program.to_string());
+            user.set(key, merged);
+            true
+        }
+        None => {
+            user.set(key, UserAcpCommandSpec::program_only(program));
+            true
+        }
+    }
+}
+
+/// Rewrites only the `program` values of migrated providers in the project file, keeping
+/// comments, ordering, and keys args0 does not model.
+fn rewrite_project_programs(cfg_path: &Path, migrated: &[(String, String)]) -> Result<()> {
+    let raw = std::fs::read_to_string(cfg_path)
+        .with_context(|| format!("failed reading {}", cfg_path.display()))?;
+    let mut doc: toml_edit::DocumentMut = raw
+        .parse()
+        .with_context(|| format!("failed parsing {}", cfg_path.display()))?;
+    for (key, program) in migrated {
+        let Some(acp) = doc.get_mut("acp").and_then(|i| i.as_table_like_mut()) else {
+            continue;
+        };
+        let table = match key.as_str() {
+            "agy" => acp.get_mut("agy"),
+            "claude-code" => acp.get_mut("claude_code"),
+            "codex" => acp.get_mut("codex"),
+            other => acp
+                .get_mut("custom")
+                .and_then(|c| c.as_table_like_mut())
+                .and_then(|c| c.get_mut(other)),
+        };
+        if let Some(t) = table.and_then(|t| t.as_table_like_mut()) {
+            match t.get_mut("program").and_then(|i| i.as_value_mut()) {
+                Some(v) => {
+                    let decor = v.decor().clone();
+                    *v = toml_edit::Value::from(program.as_str());
+                    *v.decor_mut() = decor;
+                }
+                None => {
+                    t.insert("program", toml_edit::value(program.as_str()));
+                }
+            }
+        }
+    }
+    write_atomic(cfg_path, doc.to_string().as_bytes(), false)
+}
+
+/// Writes `contents` to a temp file next to `path` and renames it into place. The replacement
+/// keeps the existing file's permissions, except that `private` files are always written
+/// owner-only (0600).
+fn write_atomic(path: &Path, contents: &[u8], private: bool) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed creating {}", parent.display()))?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.toml".into());
+    let tmp = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Start owner-only so secrets are never briefly exposed; widened below if needed.
+        opts.mode(0o600);
+    }
+    let res: Result<()> = (|| {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(contents)?;
+        f.sync_all()?;
+        match existing_perms {
+            // Private files (the user config can hold provider env credentials) are set to
+            // exactly owner read/write, regardless of the prior mode or the umask.
+            _ if private => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+                }
+            }
+            Some(perms) => std::fs::set_permissions(&tmp, perms)?,
+            None => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    // Match what a plain create gives under the common 022 umask.
+                    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+                }
+            }
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res.with_context(|| format!("failed writing {}", path.display()))
+}
+
+/// Holds an exclusive advisory lock on `<path>.lock` (unix) so the daemon, runners, and CLI
+/// processes serialize user-config read-modify-write cycles.
+struct UserConfigFileLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+
+impl UserConfigFileLock {
+    fn acquire(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let lock_path = path.with_extension("toml.lock");
+            if let Some(parent) = lock_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("failed creating {}", parent.display()))?;
+            }
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)
+                .with_context(|| format!("failed opening {}", lock_path.display()))?;
+            // SAFETY: flock on a valid, owned fd; released when `file` is dropped.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("failed locking {}", lock_path.display()));
+            }
+            Ok(Self { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Ok(Self {})
+        }
+    }
+}
+
+fn read_user_config_table(path: &Path) -> Result<toml::Table> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => toml::from_str(&raw).with_context(|| {
+            format!(
+                "refusing to overwrite unparseable user config {}",
+                path.display()
+            )
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
+        Err(err) => Err(err).with_context(|| format!("failed reading {}", path.display())),
+    }
+}
+
+fn user_acp_from_table(table: &toml::Table, path: &Path) -> Result<UserAcpConfig> {
+    match table.get("acp") {
+        Some(v) => v
+            .clone()
+            .try_into()
+            .with_context(|| format!("invalid [acp] table in {}", path.display())),
+        None => Ok(UserAcpConfig::default()),
+    }
+}
+
+/// Reads the user config's `[acp]` table from disk.
+pub fn read_user_acp_config(path: &Path) -> Result<UserAcpConfig> {
+    user_acp_from_table(&read_user_config_table(path)?, path)
+}
+
+/// Reads the user config's `[acp]` table fresh from disk, applies `mutate`, and writes it
+/// back atomically (only if `mutate` reports a change), preserving all other tables.
+/// Refuses to touch a user config that does not parse. Returns the resulting table.
+pub fn update_user_acp_config(
+    path: &Path,
+    mutate: impl FnOnce(&mut UserAcpConfig) -> bool,
+) -> Result<UserAcpConfig> {
+    let _guard = USER_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = UserConfigFileLock::acquire(path)?;
+    let mut table = read_user_config_table(path)?;
+    let mut acp = user_acp_from_table(&table, path)?;
+    if !mutate(&mut acp) {
+        return Ok(acp);
+    }
+    if acp.is_empty() {
+        table.remove("acp");
+    } else {
+        table.insert("acp".into(), toml::Value::try_from(&acp)?);
+    }
+    write_atomic(path, toml::to_string_pretty(&table)?.as_bytes(), true)?;
+    Ok(acp)
 }
 
 impl Default for AcpConfig {
@@ -298,6 +1019,7 @@ impl Default for AcpConfig {
             auto_approve_permissions: false,
             permission_timeout_secs: 0,
             tool_isolation: ToolIsolationConfig::default(),
+            layers: None,
         }
     }
 }
@@ -702,6 +1424,10 @@ pub struct UserOptimizerConfig {
 pub struct UserConfig {
     #[serde(default)]
     pub optimizer: UserOptimizerConfig,
+    /// Machine-local ACP provider commands (installed agent paths etc.). These override the
+    /// project `[acp]` provider specs and are never written back into the project file.
+    #[serde(default, skip_serializing_if = "UserAcpConfig::is_empty")]
+    pub acp: UserAcpConfig,
 }
 
 pub fn args0_user_config_path() -> PathBuf {
@@ -1588,12 +2314,79 @@ impl ProjectConfig {
         Ok(parsed)
     }
 
+    /// Loads the project config and layers the user config's machine-local `[acp]` provider
+    /// specs on top. Provider paths inside the shared agents directory that are still
+    /// recorded in the project file are migrated into the user config once.
+    pub fn load_layered(project_root: &Path) -> Result<Self> {
+        Self::load_layered_with(
+            project_root,
+            &args0_user_config_path(),
+            &global_agents_dir(),
+        )
+    }
+
+    pub fn load_layered_with(
+        project_root: &Path,
+        user_config_path: &Path,
+        agents_dir: &Path,
+    ) -> Result<Self> {
+        let mut cfg = Self::load_or_default(project_root)?;
+        let mut user = UserConfig::load_from_path(user_config_path).acp;
+
+        let mut migrated_acp = cfg.acp.clone();
+        let mut migrated_user = user.clone();
+        let migrated =
+            migrate_machine_local_providers(&mut migrated_acp, &mut migrated_user, agents_dir);
+        if !migrated.is_empty() {
+            let keys: Vec<&str> = migrated.iter().map(|(k, _)| k.as_str()).collect();
+            // Persist to the user config first; only then strip the project file.
+            let user_saved = update_user_acp_config(user_config_path, |current| {
+                let mut changed = false;
+                for key in &keys {
+                    if let Some(program) = migrated_user.get(key).and_then(|o| o.program.clone()) {
+                        changed |= merge_migrated_program(current, key, &program);
+                    }
+                }
+                changed
+            });
+            match user_saved {
+                Ok(saved) => {
+                    cfg.acp = migrated_acp;
+                    user = saved;
+                    let cfg_path = project_root.join(".args0").join("config.toml");
+                    match rewrite_project_programs(&cfg_path, &migrated) {
+                        Ok(()) => eprintln!(
+                            "args0: moved machine-local ACP agent paths ({}) from {} to {}",
+                            keys.join(", "),
+                            cfg_path.display(),
+                            user_config_path.display()
+                        ),
+                        Err(err) => eprintln!(
+                            "args0: saved ACP agent paths to {} but could not update {}: {err:#}",
+                            user_config_path.display(),
+                            cfg_path.display()
+                        ),
+                    }
+                }
+                Err(err) => eprintln!(
+                    "args0: could not migrate machine-local ACP agent paths to {}: {err:#}",
+                    user_config_path.display()
+                ),
+            }
+        }
+        cfg.acp
+            .apply_user_layer(user, user_config_path.to_path_buf());
+        Ok(cfg)
+    }
+
     pub fn save(&self, project_root: &Path) -> Result<PathBuf> {
         let dir = project_root.join(".args0");
         std::fs::create_dir_all(&dir)?;
         let cfg_path = dir.join("config.toml");
-        let serialized = toml::to_string_pretty(self)?;
-        std::fs::write(&cfg_path, serialized)?;
+        let mut portable = self.clone();
+        portable.acp = self.acp.project_view();
+        let serialized = toml::to_string_pretty(&portable)?;
+        write_atomic(&cfg_path, serialized.as_bytes(), false)?;
         Ok(cfg_path)
     }
 
@@ -2511,5 +3304,576 @@ provider = "agy"
                 .tool_isolation,
             planner.tool_isolation
         );
+    }
+
+    fn layered_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("args0-acp-{tag}-{}", uuid::Uuid::new_v4()));
+        let project = base.join("repo");
+        std::fs::create_dir_all(project.join(".args0")).unwrap();
+        (
+            project,
+            base.join("xdg/args0/config.toml"),
+            base.join("data/agents"),
+        )
+    }
+
+    fn spec(program: &str, args: &[&str]) -> AcpCommandSpec {
+        AcpCommandSpec {
+            program: program.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            env: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn user_acp_layer_overrides_project_and_is_not_saved_into_project() {
+        let (project, user_path, agents) = layered_fixture("prec");
+        std::fs::write(
+            project.join(".args0/config.toml"),
+            r#"project_name = "t"
+
+[acp.claude_code]
+program = "claude-agent-acp"
+args = ["--project-arg"]
+
+[acp.custom.shared]
+program = "shared-acp"
+args = ["acp"]
+"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &user_path,
+            r#"
+[optimizer.thinking]
+max_level = "high"
+
+[acp.claude_code]
+program = "/opt/claude/claude-agent-acp"
+
+[acp.codex]
+program = "/opt/codex-acp"
+env = { SECRET = "local-only" }
+
+[acp.custom.local]
+program = "/opt/local-acp"
+
+[acp.custom.agy]
+program = "/opt/reserved-name"
+"#,
+        )
+        .unwrap();
+
+        let cfg = ProjectConfig::load_layered_with(&project, &user_path, &agents).unwrap();
+        // user > project > defaults; unset user fields fall back to the project spec.
+        assert_eq!(cfg.acp.claude_code.program, "/opt/claude/claude-agent-acp");
+        assert_eq!(cfg.acp.claude_code.args, vec!["--project-arg".to_string()]);
+        assert_eq!(cfg.acp.codex.env["SECRET"], "local-only");
+        assert_eq!(cfg.acp.custom["shared"].program, "shared-acp");
+        assert_eq!(cfg.acp.custom["local"].program, "/opt/local-acp");
+        // A custom entry reusing a built-in name is ignored entirely.
+        assert_eq!(cfg.acp.agy.program, "agy");
+        assert!(!cfg.acp.custom.contains_key("agy"));
+
+        // The portable view (project file / remote runners) carries no user values.
+        let view = cfg.acp.project_view();
+        assert_eq!(view.codex.program, "codex-acp");
+        assert!(view.codex.env.is_empty());
+        assert!(!view.custom.contains_key("local"));
+        assert!(!view.custom.contains_key("agy"));
+
+        cfg.save(&project).unwrap();
+        let raw = std::fs::read_to_string(project.join(".args0/config.toml")).unwrap();
+        assert!(
+            !raw.contains("/opt/"),
+            "machine-local value leaked into project file:\n{raw}"
+        );
+        assert!(!raw.contains("local-only"), "{raw}");
+        let reloaded = ProjectConfig::load_or_default(&project).unwrap();
+        assert_eq!(reloaded.acp.claude_code.program, "claude-agent-acp");
+        assert_eq!(
+            reloaded.acp.claude_code.args,
+            vec!["--project-arg".to_string()]
+        );
+        assert_eq!(reloaded.acp.custom["shared"].program, "shared-acp");
+        assert!(!reloaded.acp.custom.contains_key("local"));
+    }
+
+    fn touch(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+    }
+
+    #[test]
+    fn machine_local_agent_paths_migrate_to_user_config_once() {
+        let (project, user_path, agents) = layered_fixture("mig");
+        let claude = agents.join("claude-acp/0.1.0/claude-agent-acp");
+        let opencode = agents.join("opencode/2.0.0/opencode");
+        touch(&claude);
+        touch(&opencode);
+        // Lexically inside the agents dir but resolves outside it: must not migrate.
+        let outside = agents.parent().unwrap().join("outside/codex-acp");
+        touch(&outside);
+        let escaping = agents.join("../outside/codex-acp");
+        std::fs::write(
+            project.join(".args0/config.toml"),
+            format!(
+                r#"# hand-written comment
+project_name = "t"
+future_key = "kept"
+
+[acp.claude_code]
+program = "{}"
+
+[acp.codex]
+program = "{}"
+
+[acp.custom.opencode]
+program = "{}" # inline note
+args = ["acp"]
+env = {{ PROJECT_ONLY = "1" }}
+"#,
+                claude.display(),
+                escaping.display(),
+                opencode.display()
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        std::fs::write(&user_path, "[optimizer.thinking]\nmax_level = \"high\"\n").unwrap();
+
+        let cfg = ProjectConfig::load_layered_with(&project, &user_path, &agents).unwrap();
+        // Effective specs are unchanged on this machine.
+        assert_eq!(cfg.acp.claude_code.program, claude.to_string_lossy());
+        assert_eq!(
+            cfg.acp.custom["opencode"].program,
+            opencode.to_string_lossy()
+        );
+        assert_eq!(cfg.acp.custom["opencode"].args, vec!["acp".to_string()]);
+        assert_eq!(cfg.acp.codex.program, escaping.to_string_lossy());
+
+        // Project file: only migrated program values changed; comments and unknown keys stay.
+        let project_raw = std::fs::read_to_string(project.join(".args0/config.toml")).unwrap();
+        assert!(
+            project_raw.contains("# hand-written comment"),
+            "{project_raw}"
+        );
+        assert!(
+            project_raw.contains("future_key = \"kept\""),
+            "{project_raw}"
+        );
+        assert!(project_raw.contains("PROJECT_ONLY"), "{project_raw}");
+        assert!(
+            project_raw.contains("program = \"opencode\" # inline note"),
+            "{project_raw}"
+        );
+        assert!(
+            !project_raw.contains(&*claude.to_string_lossy()),
+            "{project_raw}"
+        );
+        assert!(
+            !project_raw.contains(&*opencode.to_string_lossy()),
+            "{project_raw}"
+        );
+        let proj = ProjectConfig::load_or_default(&project).unwrap();
+        assert_eq!(proj.acp.claude_code.program, "claude-agent-acp");
+        assert_eq!(proj.acp.custom["opencode"].program, "opencode");
+        assert_eq!(proj.acp.custom["opencode"].args, vec!["acp".to_string()]);
+        assert_eq!(proj.acp.codex.program, escaping.to_string_lossy());
+
+        // User config gets only program paths (no repo-controlled args/env) and keeps other tables.
+        let user = UserConfig::load_from_path(&user_path);
+        assert_eq!(
+            user.acp.claude_code,
+            Some(UserAcpCommandSpec::program_only(claude.to_string_lossy()))
+        );
+        assert_eq!(
+            user.acp.custom["opencode"],
+            UserAcpCommandSpec::program_only(opencode.to_string_lossy())
+        );
+        assert!(user.acp.codex.is_none());
+        assert_eq!(
+            user.optimizer
+                .thinking
+                .as_ref()
+                .unwrap()
+                .max_level
+                .as_deref(),
+            Some("high")
+        );
+
+        // Second load is a no-op and yields the same effective specs.
+        let user_raw = std::fs::read_to_string(&user_path).unwrap();
+        let again = ProjectConfig::load_layered_with(&project, &user_path, &agents).unwrap();
+        assert_eq!(again.acp.claude_code.program, claude.to_string_lossy());
+        assert_eq!(again.acp.custom["opencode"].env["PROJECT_ONLY"], "1");
+        assert_eq!(
+            std::fs::read_to_string(project.join(".args0/config.toml")).unwrap(),
+            project_raw
+        );
+        assert_eq!(std::fs::read_to_string(&user_path).unwrap(), user_raw);
+    }
+
+    #[test]
+    fn migration_leaves_project_untouched_when_user_config_cannot_be_written() {
+        let (project, user_path, agents) = layered_fixture("migfail");
+        let claude = agents.join("claude-acp/0.1.0/claude-agent-acp");
+        touch(&claude);
+        let original = format!(
+            "project_name = \"t\"\n\n[acp.claude_code]\nprogram = \"{}\"\n",
+            claude.display()
+        );
+        std::fs::write(project.join(".args0/config.toml"), &original).unwrap();
+        std::fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        std::fs::write(&user_path, "not = [valid").unwrap();
+
+        let cfg = ProjectConfig::load_layered_with(&project, &user_path, &agents).unwrap();
+        assert_eq!(cfg.acp.claude_code.program, claude.to_string_lossy());
+        assert_eq!(
+            std::fs::read_to_string(project.join(".args0/config.toml")).unwrap(),
+            original
+        );
+        assert_eq!(std::fs::read_to_string(&user_path).unwrap(), "not = [valid");
+    }
+
+    #[test]
+    fn user_provider_edits_persist_to_user_config_only() {
+        let (project, user_path, agents) = layered_fixture("edit");
+        std::fs::write(
+            project.join(".args0/config.toml"),
+            "project_name = \"t\"\n[acp.custom.shared]\nprogram = \"shared-acp\"\n",
+        )
+        .unwrap();
+        let mut cfg = ProjectConfig::load_layered_with(&project, &user_path, &agents).unwrap();
+
+        let written = cfg
+            .acp
+            .set_user_provider_spec(
+                "codex",
+                spec("/opt/codex-acp", &[]),
+                UserSpecWrite::DiffFromProject,
+            )
+            .unwrap();
+        assert_eq!(written.as_deref(), Some(user_path.as_path()));
+        cfg.acp
+            .set_user_provider_spec(
+                "mine",
+                spec("/opt/mine", &["acp"]),
+                UserSpecWrite::DiffFromProject,
+            )
+            .unwrap();
+        cfg.acp
+            .set_user_provider_spec(
+                "shared",
+                spec("/opt/shared-acp", &[]),
+                UserSpecWrite::DiffFromProject,
+            )
+            .unwrap();
+        assert_eq!(cfg.acp.codex.program, "/opt/codex-acp");
+        assert_eq!(cfg.acp.custom["shared"].program, "/opt/shared-acp");
+        cfg.save(&project).unwrap();
+
+        let proj = ProjectConfig::load_or_default(&project).unwrap();
+        assert_eq!(proj.acp.codex.program, "codex-acp");
+        assert_eq!(proj.acp.custom["shared"].program, "shared-acp");
+        assert!(!proj.acp.custom.contains_key("mine"));
+        let user = UserConfig::load_from_path(&user_path);
+        assert_eq!(
+            user.acp.codex,
+            Some(UserAcpCommandSpec::program_only("/opt/codex-acp"))
+        );
+        assert_eq!(
+            user.acp.custom["mine"].program.as_deref(),
+            Some("/opt/mine")
+        );
+
+        // Deleting a custom provider removes it from both layers.
+        // `shared` is declared by the project (needs a project save); `mine` is user-only.
+        assert_eq!(
+            cfg.acp.remove_custom_provider("shared").unwrap(),
+            Some(true)
+        );
+        assert_eq!(cfg.acp.remove_custom_provider("mine").unwrap(), Some(false));
+        assert_eq!(cfg.acp.remove_custom_provider("missing").unwrap(), None);
+        assert_eq!(cfg.acp.remove_custom_provider("codex").unwrap(), None);
+        cfg.save(&project).unwrap();
+        let proj = ProjectConfig::load_or_default(&project).unwrap();
+        assert!(proj.acp.custom.is_empty());
+        let user = UserConfig::load_from_path(&user_path);
+        assert!(user.acp.custom.is_empty());
+        assert!(user.acp.codex.is_some());
+    }
+
+    #[test]
+    fn two_projects_sharing_a_user_config_do_not_clobber_each_other() {
+        let (project_a, user_path, agents) = layered_fixture("share");
+        let project_b = project_a.parent().unwrap().join("repo-b");
+        std::fs::create_dir_all(project_b.join(".args0")).unwrap();
+        let mut a = ProjectConfig::load_layered_with(&project_a, &user_path, &agents).unwrap();
+        let mut b = ProjectConfig::load_layered_with(&project_b, &user_path, &agents).unwrap();
+
+        a.acp
+            .set_user_provider_spec(
+                "codex",
+                spec("/opt/codex-acp", &[]),
+                UserSpecWrite::DiffFromProject,
+            )
+            .unwrap();
+        // `b` still holds a snapshot taken before `a` wrote.
+        b.acp
+            .set_user_provider_spec(
+                "claude-code",
+                spec("/opt/claude", &[]),
+                UserSpecWrite::DiffFromProject,
+            )
+            .unwrap();
+        // `b` picks up `a`'s override after its own read-modify-write.
+        assert_eq!(b.acp.codex.program, "/opt/codex-acp");
+        b.acp
+            .set_user_provider_spec("tmp", spec("/opt/tmp", &[]), UserSpecWrite::DiffFromProject)
+            .unwrap();
+        assert_eq!(b.acp.remove_custom_provider("tmp").unwrap(), Some(false));
+        // `a` has not seen `b`'s write until it reloads the user layer.
+        assert_eq!(a.acp.claude_code.program, "claude-agent-acp");
+        a.acp.reload_user_layer();
+        assert_eq!(a.acp.claude_code.program, "/opt/claude");
+
+        let user = UserConfig::load_from_path(&user_path);
+        assert_eq!(
+            user.acp.codex.unwrap().program.as_deref(),
+            Some("/opt/codex-acp")
+        );
+        assert_eq!(
+            user.acp.claude_code.unwrap().program.as_deref(),
+            Some("/opt/claude")
+        );
+        assert!(user.acp.custom.is_empty());
+    }
+
+    #[test]
+    fn unlayered_config_saves_provider_specs_as_before() {
+        let (project, _, _) = layered_fixture("legacy");
+        let mut cfg = ProjectConfig::default_for_project(&project);
+        assert_eq!(
+            cfg.acp
+                .set_user_provider_spec(
+                    "agy",
+                    spec("python3", &["mock.py"]),
+                    UserSpecWrite::DiffFromProject
+                )
+                .unwrap(),
+            None
+        );
+        cfg.save(&project).unwrap();
+        let proj = ProjectConfig::load_or_default(&project).unwrap();
+        assert_eq!(proj.acp.agy, spec("python3", &["mock.py"]));
+    }
+
+    #[test]
+    fn unparseable_user_config_is_not_overwritten() {
+        let (_, user_path, _) = layered_fixture("bad");
+        std::fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        std::fs::write(&user_path, "not = [valid").unwrap();
+        let res = update_user_acp_config(&user_path, |acp| {
+            acp.set("codex", UserAcpCommandSpec::program_only("/opt/codex-acp"));
+            true
+        });
+        assert!(res.is_err());
+        assert_eq!(std::fs::read_to_string(&user_path).unwrap(), "not = [valid");
+    }
+
+    #[test]
+    fn migration_requires_matching_registry_install_and_keeps_partial_overrides() {
+        let (project, user_path, agents) = layered_fixture("ident");
+        let opencode = agents.join("opencode/2.0.0/opencode");
+        let codex = agents.join("codex-acp/1.0.0/node_modules/.bin/codex-acp");
+        touch(&opencode);
+        touch(&codex);
+        std::fs::write(
+            project.join(".args0/config.toml"),
+            format!(
+                "project_name = \"t\"\n\n[acp.claude_code]\nprogram = \"{}\"\n\n[acp.codex]\nprogram = \"{}\"\n",
+                opencode.display(),
+                codex.display()
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        std::fs::write(&user_path, "[acp.codex]\nargs = [\"--local\"]\n").unwrap();
+
+        let cfg = ProjectConfig::load_layered_with(&project, &user_path, &agents).unwrap();
+        // claude-code pointing at the opencode install is not promoted machine-wide.
+        let user = UserConfig::load_from_path(&user_path);
+        assert!(user.acp.claude_code.is_none());
+        let proj = ProjectConfig::load_or_default(&project).unwrap();
+        assert_eq!(proj.acp.claude_code.program, opencode.to_string_lossy());
+        // codex had an args-only override: the program is merged in, args kept.
+        assert_eq!(
+            user.acp.codex,
+            Some(UserAcpCommandSpec {
+                program: Some(codex.to_string_lossy().into_owned()),
+                args: Some(vec!["--local".into()]),
+                env: None,
+            })
+        );
+        assert_eq!(proj.acp.codex.program, "codex-acp");
+        assert_eq!(cfg.acp.codex.program, codex.to_string_lossy());
+        assert_eq!(cfg.acp.codex.args, vec!["--local".to_string()]);
+    }
+
+    #[test]
+    fn panel_edits_store_only_fields_that_differ_from_the_project() {
+        let (project, user_path, agents) = layered_fixture("diff");
+        std::fs::write(
+            project.join(".args0/config.toml"),
+            "project_name = \"t\"\n[acp.custom.oc]\nprogram = \"opencode\"\nargs = [\"acp\"]\nenv = { K = \"v\" }\n",
+        )
+        .unwrap();
+        let mut cfg = ProjectConfig::load_layered_with(&project, &user_path, &agents).unwrap();
+        let mut edited = cfg.acp.custom["oc"].clone();
+        edited.program = "/opt/opencode".into();
+        cfg.acp
+            .set_user_provider_spec("oc", edited, UserSpecWrite::DiffFromProject)
+            .unwrap();
+        let user = UserConfig::load_from_path(&user_path);
+        assert_eq!(
+            user.acp.custom["oc"],
+            UserAcpCommandSpec::program_only("/opt/opencode")
+        );
+        assert_eq!(cfg.acp.custom["oc"].env["K"], "v");
+        // Setting it back to the project value drops the override entirely.
+        let original = ProjectConfig::load_or_default(&project).unwrap().acp.custom["oc"].clone();
+        cfg.acp
+            .set_user_provider_spec("oc", original, UserSpecWrite::DiffFromProject)
+            .unwrap();
+        assert!(UserConfig::load_from_path(&user_path).acp.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_config_writes_keep_or_restrict_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_, user_path, _) = layered_fixture("perm");
+        let set = |acp: &mut UserAcpConfig| {
+            acp.set("codex", UserAcpCommandSpec::program_only("/opt/codex-acp"));
+            true
+        };
+        // New file: owner-only.
+        update_user_acp_config(&user_path, set).unwrap();
+        let mode = std::fs::metadata(&user_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // Existing, more permissive file: tightened to owner-only (it may hold credentials).
+        std::fs::set_permissions(&user_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        update_user_acp_config(&user_path, |acp| {
+            acp.set("agy", UserAcpCommandSpec::program_only("/opt/agy"));
+            true
+        })
+        .unwrap();
+        let mode = std::fs::metadata(&user_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn concurrent_user_config_writers_do_not_lose_updates() {
+        let (_, user_path, _) = layered_fixture("race");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let path = user_path.clone();
+                std::thread::spawn(move || {
+                    update_user_acp_config(&path, |acp| {
+                        acp.set(
+                            &format!("p{i}"),
+                            UserAcpCommandSpec::program_only(format!("/opt/{i}")),
+                        );
+                        true
+                    })
+                    .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(read_user_acp_config(&user_path).unwrap().custom.len(), 8);
+    }
+
+    #[test]
+    fn migration_rejects_unexpected_executables_inside_an_agent_install() {
+        let (project, user_path, agents) = layered_fixture("exe");
+        // Right install folder, wrong executable (e.g. a dependency's bin shim).
+        let other_bin = agents.join("claude-acp/0.1.0/node_modules/.bin/some-tool");
+        touch(&other_bin);
+        let nested = agents.join("claude-acp/0.1.0/sub/claude-agent-acp");
+        touch(&nested);
+        let ok = agents.join("codex-acp/1.0.0/node_modules/.bin/codex-acp");
+        touch(&ok);
+        std::fs::write(
+            project.join(".args0/config.toml"),
+            format!(
+                "project_name = \"t\"\n[acp.claude_code]\nprogram = \"{}\"\n[acp.agy]\nprogram = \"{}\"\n[acp.codex]\nprogram = \"{}\"\n",
+                other_bin.display(),
+                nested.display(),
+                ok.display()
+            ),
+        )
+        .unwrap();
+        ProjectConfig::load_layered_with(&project, &user_path, &agents).unwrap();
+        let user = UserConfig::load_from_path(&user_path);
+        assert!(user.acp.claude_code.is_none());
+        assert!(user.acp.agy.is_none());
+        assert!(user.acp.codex.is_some());
+    }
+
+    #[test]
+    fn full_writes_record_the_whole_spec_even_when_it_matches_the_project() {
+        let (project, user_path, agents) = layered_fixture("full");
+        std::fs::write(
+            project.join(".args0/config.toml"),
+            "project_name = \"t\"\n[acp.custom.oc]\nprogram = \"opencode\"\nargs = [\"acp\"]\n",
+        )
+        .unwrap();
+        let mut cfg = ProjectConfig::load_layered_with(&project, &user_path, &agents).unwrap();
+        let same = cfg.acp.custom["oc"].clone();
+        cfg.acp
+            .set_user_provider_spec("oc", same.clone(), UserSpecWrite::Full)
+            .unwrap();
+        let user = UserConfig::load_from_path(&user_path);
+        assert_eq!(user.acp.custom["oc"], UserAcpCommandSpec::full(same));
+    }
+
+    #[test]
+    fn migration_rejects_interior_dot_segments() {
+        let (project, user_path, agents) = layered_fixture("dot");
+        let real = agents.join("claude-acp/0.1.0/claude-agent-acp");
+        touch(&real);
+        let dotted = format!("{}/claude-acp/./0.1.0/claude-agent-acp", agents.display());
+        std::fs::write(
+            project.join(".args0/config.toml"),
+            format!("project_name = \"t\"\n[acp.claude_code]\nprogram = \"{dotted}\"\n"),
+        )
+        .unwrap();
+        ProjectConfig::load_layered_with(&project, &user_path, &agents).unwrap();
+        assert!(UserConfig::load_from_path(&user_path)
+            .acp
+            .claude_code
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_writes_are_owner_read_write_even_when_prior_mode_is_restrictive() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_, user_path, _) = layered_fixture("ro");
+        std::fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        std::fs::write(&user_path, "").unwrap();
+        std::fs::set_permissions(&user_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        update_user_acp_config(&user_path, |acp| {
+            acp.set("agy", UserAcpCommandSpec::program_only("/opt/agy"));
+            true
+        })
+        .unwrap();
+        let mode = std::fs::metadata(&user_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

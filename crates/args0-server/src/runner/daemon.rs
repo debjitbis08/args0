@@ -593,6 +593,7 @@ where
                     && live.session.is_alive()
                     && live.worktree_path == wt.path
                     && live.config_signature == req_config_sig
+                    && live.command == spec
                     && mcp_matches
                 {
                     (live.session, true, live.mcp_session_token, live.turn_count)
@@ -815,6 +816,7 @@ where
                         binding_id: binding_id.clone(),
                         provider: req.role.provider.as_str().to_string(),
                         config_signature: req_config_sig.clone(),
+                        command: spec.clone(),
                         worktree_path: wt.path.clone(),
                         sent_ref_hashes: HashMap::new(),
                         last_cache_prefix_hash: None,
