@@ -59,6 +59,7 @@ import {
   fetchAuthStatus,
   getActiveProjectId,
   getApiToken,
+  isDeviceRevocationClose,
   onApiTokenChange,
   onUnauthorized,
   setActiveProjectId,
@@ -885,8 +886,7 @@ export default function App() {
     };
     ws.onclose = (evt) => {
       setConnected(false);
-      if (evt.code === 1008) {
-        // Device revoked (or policy violation): drop the dead credential.
+      if (isDeviceRevocationClose(evt.code, evt.reason)) {
         setApiToken(null);
       }
       if (authLocked()) return;

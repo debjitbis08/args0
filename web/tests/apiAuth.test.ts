@@ -6,6 +6,7 @@ import {
   buildWsAuthMessage,
   captureApiTokenFromUrl,
   getApiToken,
+  isDeviceRevocationClose,
   onApiTokenChange,
   setApiToken,
 } from "../src/utils/apiAuth.ts";
@@ -130,6 +131,13 @@ test("buildWsAuthMessage uses explicit or stored token and normalizes empty valu
   } finally {
     (globalThis as any).window = origWindow;
   }
+});
+
+test("WebSocket shutdown closes preserve credentials; explicit revocation does not", () => {
+  assert.equal(isDeviceRevocationClose(1008, "device revoked"), true);
+  assert.equal(isDeviceRevocationClose(1008, "server shutting down"), false);
+  assert.equal(isDeviceRevocationClose(1001, "device revoked"), false);
+  assert.equal(isDeviceRevocationClose(1006, ""), false);
 });
 
 test("onApiTokenChange notifies subscribers on setApiToken and stops after unsubscribe", () => {

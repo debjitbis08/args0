@@ -233,6 +233,56 @@ async fn ws_tickets_are_single_use_and_revocation_closes_live_sockets() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn graceful_shutdown_is_not_device_revocation_and_pairing_survives() {
+    let mut d = start(Opts {
+        extra_args: vec!["--require-auth".into()],
+        ..Default::default()
+    })
+    .await;
+    let (_device_id, token) = d.pair_device("phone").await;
+    let device_auth = format!("Bearer {token}");
+    let mut ws = ws_connect(d.addr, "/ws", &[("authorization", device_auth.as_str())])
+        .await
+        .expect("device WS");
+    ws.snapshot().await;
+
+    let daemon_pid = d.child.id().unwrap();
+    assert!(std::process::Command::new("kill")
+        .args(["-TERM", &daemon_pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let status = tokio::time::timeout(Duration::from_secs(15), d.child.wait())
+        .await
+        .expect("daemon did not exit after SIGTERM")
+        .unwrap();
+    assert!(status.success(), "daemon exit status {status}");
+
+    let mut close = None;
+    while let Some(frame) = ws.next(Duration::from_secs(1)).await {
+        if let Frame::Close(code, reason) = frame {
+            close = Some((code, reason));
+            break;
+        }
+    }
+    if let Some((code, reason)) = close {
+        assert_ne!(
+            code,
+            Some(1008),
+            "ordinary shutdown must not be reported as a policy violation: {reason}"
+        );
+    }
+
+    let devices_path = d.xdg.join("args0/devices.toml");
+    let reloaded = args0_server::auth::AuthManager::new("admin", Some(devices_path)).unwrap();
+    assert!(
+        reloaded.authenticate(Some(&token)).is_some(),
+        "redeployment must preserve the paired device credential"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn unreadable_device_store_rejects_tokens_and_closes_live_sockets() {
     use std::os::unix::fs::PermissionsExt;
 

@@ -3646,13 +3646,12 @@ async fn ws_handler(
     }
 }
 
-/// Resolves once `revoke` fires (or its sender is dropped); never resolves without one.
-async fn wait_revoked(revoke: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+/// Resolves `true` only for an explicit revocation. A dropped sender means the auth manager is
+/// shutting down; without a revocation receiver this never resolves.
+async fn wait_revoked(revoke: &mut Option<tokio::sync::watch::Receiver<bool>>) -> bool {
     match revoke.as_mut() {
-        Some(rx) => {
-            let _ = rx.wait_for(|revoked| *revoked).await;
-        }
-        None => std::future::pending::<()>().await,
+        Some(rx) => rx.wait_for(|revoked| *revoked).await.is_ok(),
+        None => std::future::pending::<bool>().await,
     }
 }
 
@@ -3729,14 +3728,17 @@ async fn handle_socket(
 
     loop {
         tokio::select! {
-            _ = wait_revoked(&mut revoke) => {
-                // SEC-4: the device was revoked; close immediately.
-                let _ = socket
-                    .send(WsMessage::Close(Some(axum::extract::ws::CloseFrame {
-                        code: axum::extract::ws::close_code::POLICY,
-                        reason: "device revoked".into(),
-                    })))
-                    .await;
+            revoked = wait_revoked(&mut revoke) => {
+                if revoked {
+                    // SEC-4: the device was explicitly revoked; close immediately.
+                    let _ = socket
+                        .send(WsMessage::Close(Some(axum::extract::ws::CloseFrame {
+                            code: axum::extract::ws::close_code::POLICY,
+                            reason: "device revoked".into(),
+                        })))
+                        .await;
+                }
+                // A dropped sender is ordinary daemon shutdown, not a revocation.
                 break;
             }
             recv = rx.recv() => {

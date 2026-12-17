@@ -139,6 +139,11 @@ export function buildWsAuthMessage(token?: string | null): string {
   return JSON.stringify({ type: "authenticate", token: resolved });
 }
 
+/** Whether a WebSocket close explicitly revoked this device's credential. */
+export function isDeviceRevocationClose(code: number, reason: string): boolean {
+  return code === 1008 && reason === "device revoked";
+}
+
 // ---------------------------------------------------------------------------
 // Multi-project daemon + remote access (pairing, WS tickets, project scoping)
 // ---------------------------------------------------------------------------
