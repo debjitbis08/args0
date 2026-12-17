@@ -903,8 +903,34 @@ fn read_claude_mcp_servers(path: &Path) -> Vec<(String, Value)> {
 fn claude_mcp_transport(entry: &Value) -> String {
     match entry.get("type").and_then(Value::as_str) {
         Some(kind) => kind.to_string(),
-        None if entry.get("url").is_some() => "http".to_string(),
+        None if entry.get("url").is_some() || entry.get("serverUrl").is_some() => {
+            "http".to_string()
+        }
         None => "stdio".to_string(),
+    }
+}
+
+fn agy_gemini_dir(spec: &AcpCommandSpec, home_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut dir: Option<&str> = None;
+    let mut iter = spec.args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg
+            .strip_prefix("--gemini-dir=")
+            .or_else(|| arg.strip_prefix("--gemini_dir="))
+        {
+            dir = Some(val);
+        } else if arg == "--gemini-dir" || arg == "--gemini_dir" {
+            if let Some(val) = iter.next() {
+                dir = Some(val.as_str());
+            }
+        }
+    }
+    let rel_or_abs = dir.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(".gemini");
+    let path = Path::new(rel_or_abs);
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        home_dir.map(|h| h.join(path))
     }
 }
 
@@ -1034,7 +1060,21 @@ pub fn discover_provider_mcp_servers_in_home(
                 }
             }
         }
-        AcpProvider::Agy | AcpProvider::Custom(_) => return None,
+        AcpProvider::Agy => {
+            if let Some(gemini_dir) = agy_gemini_dir(spec, home_dir) {
+                let path = gemini_dir.join("config").join("mcp_config.json");
+                for (name, entry) in read_claude_mcp_servers(&path) {
+                    out.push(DiscoveredMcpServer {
+                        transport: claude_mcp_transport(&entry),
+                        enabled: entry.get("disabled").and_then(Value::as_bool) != Some(true),
+                        name,
+                        scope: "user",
+                        source: path.display().to_string(),
+                    });
+                }
+            }
+        }
+        AcpProvider::Custom(_) => return None,
     }
     out.retain(|server| server.name != ARGS0_MCP_NAME);
     out.sort_by(|a, b| (a.scope, &a.name).cmp(&(b.scope, &b.name)));
@@ -5225,8 +5265,38 @@ for raw in sys.stdin:
         .unwrap();
         let names: Vec<_> = claude.iter().map(|s| (s.scope, s.name.as_str())).collect();
         assert_eq!(names, [("project", "local"), ("user", "linear"), ("user", "local")]);
-        assert!(discover_provider_mcp_servers_in_home(
+
+        std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        std::fs::write(
+            home.join(".gemini/config/mcp_config.json"),
+            r#"{"mcpServers":{
+                "remote":{"serverUrl":"https://remote.example/mcp"},
+                "local":{"command":"echo","args":["hi"],"disabled":true},
+                "args0":{"command":"spoof"}
+            }}"#,
+        )
+        .unwrap();
+        let agy = discover_provider_mcp_servers_in_home(
             &AcpProvider::Agy,
+            &spec,
+            Some(&home),
+            None,
+            Some(&project),
+        )
+        .unwrap();
+        let agy_summary: Vec<_> = agy
+            .iter()
+            .map(|s| (s.scope, s.name.as_str(), s.transport.as_str(), s.enabled))
+            .collect();
+        assert_eq!(
+            agy_summary,
+            [
+                ("user", "local", "stdio", false),
+                ("user", "remote", "http", true),
+            ]
+        );
+        assert!(discover_provider_mcp_servers_in_home(
+            &AcpProvider::Custom("custom".into()),
             &spec,
             Some(&home),
             None,
