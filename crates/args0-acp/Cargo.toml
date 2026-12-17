@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 args0-core.workspace = true
+chrono.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

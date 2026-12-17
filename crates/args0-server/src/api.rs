@@ -12,9 +12,10 @@ use crate::runner::protocol::{RunnerKernelOp, RunnerKernelReply, RunnerNodeStatu
 use crate::runner::{RunnerNode, RunnerNodeView};
 use crate::state::{AppState, PendingDelegationView, PendingQuestionView};
 use args0_acp::client::{
-    agy_usage_command_args, binary_exists, detect_native_cli, probe_agy_cli_usage,
-    probe_provider_catalog, probe_provider_quota, provider_display_name, resolve_effective_command,
-    unix_now_ms, AcpAvailability, PermissionDecision, ProviderCatalog, ProviderQuota,
+    agy_usage_command_args, binary_exists, detect_native_cli, opencode_usage_command_args,
+    probe_cli_usage, probe_provider_catalog, probe_provider_quota, provider_display_name,
+    resolve_effective_command, unix_now_ms, AcpAvailability, PermissionDecision, ProviderCatalog,
+    ProviderQuota,
 };
 use args0_acp::files::{
     create_entry, delete_entry, git_status_map_with_excludes, list_files_with_options,
@@ -1765,8 +1766,10 @@ pub(crate) async fn sync_quota_after_catalog_probe(
             "type": "provider_quota",
             "quota": q,
         }));
-    } else if agy_usage_command_args(provider, spec).is_some() {
-        let q = probe_agy_cli_usage(provider, spec, &state.project_root, QUOTA_PROBE_TIMEOUT).await;
+    } else if agy_usage_command_args(provider, spec).is_some()
+        || opencode_usage_command_args(provider, spec).is_some()
+    {
+        let q = probe_cli_usage(provider, spec, &state.project_root, QUOTA_PROBE_TIMEOUT).await;
         state.set_quota(q.clone());
         state.broadcast_json(&serde_json::json!({
             "type": "provider_quota",

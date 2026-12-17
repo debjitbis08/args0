@@ -49,6 +49,7 @@ pub fn detect_native_cli(provider: &str) -> Option<String> {
         "agy" if binary_exists("agy") => Some("agy".into()),
         "claude-code" if binary_exists("claude") => Some("claude".into()),
         "codex" if binary_exists("codex") => Some("codex".into()),
+        "opencode" if binary_exists("opencode") => Some("opencode".into()),
         _ => None,
     }
 }
@@ -364,6 +365,7 @@ pub fn provider_display_name(provider: &str) -> String {
         "agy" => "Antigravity".into(),
         "claude-code" => "Claude Code".into(),
         "codex" => "Codex".into(),
+        "opencode" => "OpenCode".into(),
         other => other.to_string(),
     }
 }
@@ -2086,26 +2088,136 @@ pub fn agy_usage_command_args(provider_name: &str, spec: &AcpCommandSpec) -> Opt
     }
 }
 
-pub async fn probe_agy_cli_usage(
+pub fn opencode_usage_command_args(
+    provider_name: &str,
+    spec: &AcpCommandSpec,
+) -> Option<Vec<String>> {
+    let is_opencode_stem = Path::new(&spec.program).file_stem() == Some(OsStr::new("opencode"));
+    if provider_name != "opencode" && !is_opencode_stem {
+        return None;
+    }
+    let usage_args = || {
+        vec![
+            "api".into(),
+            "get".into(),
+            "/api/experimental/usage/limits".into(),
+        ]
+    };
+    if spec.args.last().map(String::as_str) == Some("acp") {
+        let mut args = spec.args.clone();
+        args.pop();
+        args.extend(usage_args());
+        Some(args)
+    } else if is_opencode_stem && spec.args.is_empty() {
+        Some(usage_args())
+    } else {
+        None
+    }
+}
+
+pub fn parse_opencode_usage_json(raw: &str) -> Result<Vec<QuotaPool>> {
+    let parsed: Value = serde_json::from_str(raw.trim())
+        .context("failed parsing `opencode api get /api/experimental/usage/limits` JSON")?;
+    let data = parsed
+        .get("data")
+        .and_then(Value::as_object)
+        .context("missing `data` in OpenCode usage limits output")?;
+    let Some(go) = data.get("go") else {
+        // Workspaces without an OpenCode Go subscription have no shared allowance meters.
+        return Ok(Vec::new());
+    };
+    let go = go
+        .as_object()
+        .context("invalid `data.go` in OpenCode usage limits output")?;
+
+    let meter_specs = [
+        ("rolling", "5-hour limit", "PT5H"),
+        ("weekly", "Weekly limit", "P7D"),
+        ("monthly", "Monthly limit", "P1M"),
+    ];
+    let mut meters = Vec::with_capacity(meter_specs.len());
+    for (meter_id, label, window) in meter_specs {
+        let raw_meter = go
+            .get(meter_id)
+            .with_context(|| format!("missing `data.go.{meter_id}` in OpenCode usage output"))?;
+        let used_percent = raw_meter
+            .get("percent")
+            .and_then(Value::as_f64)
+            .with_context(|| format!("missing `data.go.{meter_id}.percent`"))?;
+        if !used_percent.is_finite() || !(0.0..=100.0).contains(&used_percent) {
+            anyhow::bail!("invalid `data.go.{meter_id}.percent`: {used_percent}");
+        }
+        let limited = raw_meter
+            .get("limited")
+            .and_then(Value::as_bool)
+            .with_context(|| format!("missing `data.go.{meter_id}.limited`"))?;
+        let resets_at_ms = raw_meter
+            .get("resetsAt")
+            .and_then(Value::as_i64)
+            .with_context(|| format!("missing `data.go.{meter_id}.resetsAt`"))?;
+        let resets_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(resets_at_ms)
+            .with_context(|| format!("invalid `data.go.{meter_id}.resetsAt`: {resets_at_ms}"))?
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        meters.push(QuotaMeter {
+            meter_id: meter_id.to_string(),
+            label: Some(label.to_string()),
+            used_percent: Some(used_percent),
+            used: None,
+            limit: None,
+            remaining: None,
+            unit: None,
+            window: Some(window.to_string()),
+            resets_at: Some(resets_at),
+            status: limited.then(|| "exceeded".to_string()),
+        });
+    }
+
+    let limited = meters
+        .iter()
+        .any(|m| m.status.as_deref() == Some("exceeded"));
+    Ok(vec![QuotaPool {
+        pool_id: "opencode".to_string(),
+        label: Some("OpenCode".to_string()),
+        description: None,
+        url: data
+            .get("workspace")
+            .and_then(|w| w.get("usageURL"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        state: Some(if limited { "exhausted" } else { "available" }.to_string()),
+        meters,
+    }])
+}
+
+pub async fn probe_cli_usage(
     provider_name: &str,
     spec: &AcpCommandSpec,
     cwd: &Path,
     timeout: Duration,
 ) -> ProviderQuota {
-    let Some(args) = agy_usage_command_args(provider_name, spec) else {
-        return ProviderQuota {
-            provider: provider_name.to_string(),
-            display_name: provider_display_name(provider_name),
-            available: binary_exists(&spec.program),
-            supported: false,
-            source: "none".to_string(),
-            loading: false,
-            fetched: true,
-            updated_at_ms: Some(unix_now_ms()),
-            error: None,
-            pools: Vec::new(),
+    let (args, command_label, parse): (Vec<String>, &str, fn(&str) -> Result<Vec<QuotaPool>>) =
+        if let Some(args) = agy_usage_command_args(provider_name, spec) {
+            (args, "usage", parse_agy_usage_json)
+        } else if let Some(args) = opencode_usage_command_args(provider_name, spec) {
+            (
+                args,
+                "api get /api/experimental/usage/limits",
+                parse_opencode_usage_json,
+            )
+        } else {
+            return ProviderQuota {
+                provider: provider_name.to_string(),
+                display_name: provider_display_name(provider_name),
+                available: binary_exists(&spec.program),
+                supported: false,
+                source: "none".to_string(),
+                loading: false,
+                fetched: true,
+                updated_at_ms: Some(unix_now_ms()),
+                error: None,
+                pools: Vec::new(),
+            };
         };
-    };
 
     if !binary_exists(&spec.program) {
         return ProviderQuota {
@@ -2151,7 +2263,7 @@ pub async fn probe_agy_cli_usage(
             );
         }
         let raw = String::from_utf8_lossy(&out.stdout);
-        parse_agy_usage_json(&raw)
+        parse(&raw)
     };
 
     match tokio::time::timeout(timeout, fut).await {
@@ -2189,8 +2301,9 @@ pub async fn probe_agy_cli_usage(
             fetched: true,
             updated_at_ms: Some(unix_now_ms()),
             error: Some(format!(
-                "Timed out running `{} usage` after {}s",
+                "Timed out running `{} {}` after {}s",
                 spec.program,
+                command_label,
                 timeout.as_secs()
             )),
             pools: Vec::new(),
@@ -2200,7 +2313,8 @@ pub async fn probe_agy_cli_usage(
 
 /// Probes an external ACP adapter subprocess for account quota via ACP `quota/status`
 /// (with a `session/new` fallback when pre-session `quota/status` returns empty pools,
-/// as seen in `@agentclientprotocol/claude-agent-acp`) or falls back to `agy usage --json`.
+/// as seen in `@agentclientprotocol/claude-agent-acp`), or falls back to the native
+/// `agy usage --json` / `opencode api get /api/experimental/usage/limits` commands.
 pub async fn probe_provider_quota(
     provider_name: &str,
     spec: &AcpCommandSpec,
@@ -2264,11 +2378,13 @@ pub async fn probe_provider_quota(
         }
 
         let _ = session.shutdown().await;
-        if agy_usage_command_args(provider_name, spec).is_some() {
+        if agy_usage_command_args(provider_name, spec).is_some()
+            || opencode_usage_command_args(provider_name, spec).is_some()
+        {
             let remaining = timeout
                 .saturating_sub(started.elapsed())
                 .max(Duration::from_secs(2));
-            return Ok(probe_agy_cli_usage(provider_name, spec, cwd, remaining).await);
+            return Ok(probe_cli_usage(provider_name, spec, cwd, remaining).await);
         }
 
         Ok(ProviderQuota {
@@ -4179,8 +4295,76 @@ for raw in sys.stdin:
         assert_eq!(pools[1].meters[1].status.as_deref(), Some("exceeded"));
     }
 
+    #[test]
+    fn parses_opencode_usage_json_with_windows_resets_and_explicit_limited_state() {
+        let raw = r#"{"location":{"directory":"/home/example"},"data":{"workspace":{"id":"org_example","usageURL":"https://opencode.ai/console/org_example/activity/overview"},"go":{"rolling":{"percent":35,"limited":true,"resetsAt":1797492442000},"weekly":{"percent":14,"limited":false,"resetsAt":1797811200000},"monthly":{"percent":7,"limited":false,"resetsAt":1800123820000}},"budgets":[]}}"#;
+        let pools = parse_opencode_usage_json(raw).unwrap();
+        assert_eq!(pools.len(), 1);
+        let pool = &pools[0];
+        assert_eq!(pool.pool_id, "opencode");
+        assert_eq!(pool.label.as_deref(), Some("OpenCode"));
+        assert_eq!(pool.state.as_deref(), Some("exhausted"));
+        assert_eq!(
+            pool.url.as_deref(),
+            Some("https://opencode.ai/console/org_example/activity/overview")
+        );
+        assert_eq!(pool.meters.len(), 3);
+        assert_eq!(pool.meters[0].meter_id, "rolling");
+        assert_eq!(pool.meters[0].label.as_deref(), Some("5-hour limit"));
+        assert_eq!(pool.meters[0].used_percent, Some(35.0));
+        assert_eq!(pool.meters[0].window.as_deref(), Some("PT5H"));
+        assert_eq!(
+            pool.meters[0].resets_at.as_deref(),
+            Some("2026-12-17T07:27:22.000Z")
+        );
+        assert_eq!(pool.meters[0].status.as_deref(), Some("exceeded"));
+        assert_eq!(pool.meters[1].window.as_deref(), Some("P7D"));
+        assert_eq!(pool.meters[1].status, None);
+        assert_eq!(pool.meters[2].window.as_deref(), Some("P1M"));
+        assert_eq!(pool.meters[2].used_percent, Some(7.0));
+
+        let no_go = r#"{"data":{"workspace":{"id":"org_example","usageURL":"https://example.test"},"budgets":[]}}"#;
+        assert!(parse_opencode_usage_json(no_go).unwrap().is_empty());
+        let invalid = raw.replace("\"percent\":35", "\"percent\":101");
+        assert!(parse_opencode_usage_json(&invalid)
+            .unwrap_err()
+            .to_string()
+            .contains("percent"));
+    }
+
+    #[test]
+    fn builds_opencode_usage_command_from_acp_and_bare_invocations() {
+        let acp_spec = AcpCommandSpec {
+            program: "/opt/opencode".into(),
+            args: vec!["--verbose".into(), "acp".into()],
+            env: HashMap::new(),
+        };
+        assert_eq!(
+            opencode_usage_command_args("custom", &acp_spec),
+            Some(vec![
+                "--verbose".into(),
+                "api".into(),
+                "get".into(),
+                "/api/experimental/usage/limits".into(),
+            ])
+        );
+        let bare_spec = AcpCommandSpec {
+            program: "opencode".into(),
+            args: Vec::new(),
+            env: HashMap::new(),
+        };
+        assert_eq!(
+            opencode_usage_command_args("opencode", &bare_spec),
+            Some(vec![
+                "api".into(),
+                "get".into(),
+                "/api/experimental/usage/limits".into(),
+            ])
+        );
+    }
+
     #[tokio::test]
-    async fn probes_quota_across_acp_variants_agy_cli_and_streaming_updates() {
+    async fn probes_quota_across_acp_variants_native_cli_and_streaming_updates() {
         let dir = std::env::temp_dir().join(format!("args0-acp-quota-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -4333,7 +4517,53 @@ for raw in sys.stdin:
         assert_eq!(agy_q.pools.len(), 1);
         assert_eq!(agy_q.pools[0].meters[0].used_percent, Some(25.0));
 
-        // (d) Unsupported agent (no quota capability and not agy CLI)
+        // (d) OpenCode CLI fallback (`acp` -> `api get /api/experimental/usage/limits`)
+        let opencode_script = dir.join("mock_opencode.py");
+        std::fs::write(
+            &opencode_script,
+            r#"import json, sys
+mode = sys.argv[1] if len(sys.argv) > 1 else ""
+if mode == "api":
+    assert sys.argv[2:] == ["get", "/api/experimental/usage/limits"]
+    sys.stdout.write(json.dumps({"location": {"directory": "/tmp"}, "data": {"workspace": {"id": "org_test", "usageURL": "https://example.test/usage"}, "go": {"rolling": {"percent": 36, "limited": False, "resetsAt": 1797492442000}, "weekly": {"percent": 14, "limited": False, "resetsAt": 1797811200000}, "monthly": {"percent": 7, "limited": False, "resetsAt": 1800123820000}}, "budgets": []}}) + "\n")
+    sys.stdout.flush()
+    sys.exit(0)
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        let opencode_spec = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![opencode_script.to_string_lossy().into_owned(), "acp".into()],
+            env: HashMap::new(),
+        };
+        let opencode_q =
+            probe_provider_quota("opencode", &opencode_spec, &dir, Duration::from_secs(5)).await;
+        assert!(opencode_q.supported);
+        assert_eq!(opencode_q.display_name, "OpenCode");
+        assert_eq!(opencode_q.source, "cli");
+        assert!(opencode_q.error.is_none());
+        assert_eq!(opencode_q.pools.len(), 1);
+        assert_eq!(opencode_q.pools[0].pool_id, "opencode");
+        assert_eq!(opencode_q.pools[0].meters[0].used_percent, Some(36.0));
+        assert_eq!(
+            opencode_q.pools[0].meters[0].window.as_deref(),
+            Some("PT5H")
+        );
+
+        // (e) Unsupported agent (no quota capability or supported native CLI)
         let unsup_spec = AcpCommandSpec {
             program: "python3".into(),
             args: vec![agy_script.to_string_lossy().into_owned(), "acp".into()],

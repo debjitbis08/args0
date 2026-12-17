@@ -95,6 +95,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "args0-core",
+ "chrono",
  "hex",
  "serde",
  "serde_json",
