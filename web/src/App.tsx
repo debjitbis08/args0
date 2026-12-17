@@ -111,6 +111,12 @@ import {
   computeComposerLayout,
   computeComposerMaxHeight,
 } from "./utils/composerHeight";
+import {
+  increaseMessageRenderLimit,
+  INITIAL_MESSAGE_RENDER_LIMIT,
+  MESSAGE_RENDER_BATCH_SIZE,
+  messageRenderWindow,
+} from "./utils/messageWindow";
 
 type WorkspaceTab =
   | "stream"
@@ -210,6 +216,9 @@ export default function App() {
     { id: "main", title: "Main Research Stream", created_at: 0 },
   ]);
   const [activeConversationId, setActiveConversationId] = createSignal("main");
+  const [messageRenderLimit, setMessageRenderLimit] = createSignal(
+    INITIAL_MESSAGE_RENDER_LIMIT
+  );
   const [creatingThread, setCreatingThread] = createSignal(false);
   const [editingConvId, setEditingConvId] = createSignal<string | null>(null);
   const [editingConvTitle, setEditingConvTitle] = createSignal("");
@@ -446,6 +455,46 @@ export default function App() {
     lastStreamScrollTop = curTop;
   };
 
+  const showEarlierMessages = () => {
+    if (renderedMessageWindow().hiddenCount === 0) return;
+
+    const el = streamEl;
+    const firstVisible = renderedMessageWindow().items[0];
+    const anchor = el && firstVisible
+      ? el.querySelector<HTMLElement>(
+          `article[data-stream-message-id="${firstVisible.id}"]`
+        )
+      : null;
+    const anchorTop = anchor?.getBoundingClientRect().top ?? null;
+
+    cancelPendingScroll();
+    setPinnedToBottom(false);
+    setMessageRenderLimit(
+      increaseMessageRenderLimit(
+        renderedMessageWindow().items.length,
+        messages().length
+      )
+    );
+
+    if (!el) return;
+    scrollRafId = requestAnimationFrame(() => {
+      scrollRafId = null;
+      if (streamEl !== el) return;
+
+      // Account for the prepended cards using the old first card as an anchor. Measuring
+      // the actual delta also composes correctly with native browser scroll anchoring.
+      if (anchor?.isConnected && anchorTop !== null) {
+        const delta = anchor.getBoundingClientRect().top - anchorTop;
+        if (Math.abs(delta) > 0.5) {
+          programmaticScrollUntil = performance.now() + 120;
+          el.scrollTop += delta;
+        }
+      }
+      lastStreamScrollTop = el.scrollTop;
+      savedStreamScrollTop = el.scrollTop;
+    });
+  };
+
   const selectWorkspaceTab = (next: WorkspaceTab) => {
     setLastWorkspaceTab(next);
     setTab(next);
@@ -601,6 +650,7 @@ export default function App() {
   const switchConversation = async (cid: string) => {
     batch(() => {
       setActiveConversationId(cid);
+      setMessageRenderLimit(INITIAL_MESSAGE_RENDER_LIMIT);
       setSelectedDiffId(null);
       setInspectorLive(null);
       setLiveStatus(null);
@@ -2132,10 +2182,57 @@ export default function App() {
     return ids;
   });
 
+  // Include actionable cards in the same synchronous calculation as the bounded window.
+  // Correcting the limit in an effect would let <For> unmount and recreate them on append,
+  // discarding unsent answers or handoff edits.
+  const actionableMessageIds = createMemo(() => {
+    const cid = activeConversationId();
+    const ids = new Set<number>();
+    for (const question of pendingTurnEndQuestions()) {
+      if (question.conversation_id === cid) ids.add(question.message_id);
+    }
+    for (const delegation of pendingDelegations()) {
+      if (
+        delegation.conversation_id === cid &&
+        delegation.delegated_by_message_id != null
+      ) {
+        ids.add(delegation.delegated_by_message_id);
+      }
+    }
+    return ids;
+  });
+  const renderedMessageWindow = createMemo(() =>
+    messageRenderWindow(
+      messages(),
+      messageRenderLimit(),
+      actionableMessageIds()
+    )
+  );
+
   const selectedDiff = createMemo(() => {
     const id = selectedDiffId();
     return id !== null ? diffCache()[id] : undefined;
   });
+
+  // Typing usually leaves the routed role unchanged. Keep the dependent controls from
+  // being torn down and recreated for every character while still tracking @Role edits.
+  const composerTargetRole = createMemo(() => {
+    const match = draft().trimStart().match(/^@([A-Za-z0-9_-]+)/);
+    return (match ? match[1] : defaultRole()).toLowerCase();
+  });
+  const composerWarmth = createMemo(
+    () =>
+      sessionWarmth().find(
+        (session) => session.role.toLowerCase() === composerTargetRole()
+      ) ?? null
+  );
+  const composerModelPool = createMemo(() => {
+    const role = roles().find(
+      (candidate) => candidate.name.toLowerCase() === composerTargetRole()
+    );
+    return (role?.models ?? []).filter((binding) => binding.enabled);
+  });
+  const hasDraft = createMemo(() => Boolean(draft().trim()));
 
   const messageMetaStr = (m: Message, key: string): string | null => {
     const val = m.meta?.[key];
@@ -3005,7 +3102,23 @@ export default function App() {
                     </div>
                   }
                 >
-                <For each={messages()}>
+                <Show when={renderedMessageWindow().hiddenCount > 0}>
+                  <button
+                    type="button"
+                    class="load-earlier-btn"
+                    onClick={showEarlierMessages}
+                  >
+                    Show {Math.min(
+                      MESSAGE_RENDER_BATCH_SIZE,
+                      renderedMessageWindow().hiddenCount
+                    )}{" "}
+                    earlier messages
+                    <span class="load-earlier-count">
+                      {renderedMessageWindow().hiddenCount} hidden
+                    </span>
+                  </button>
+                </Show>
+                <For each={renderedMessageWindow().items}>
                   {(m) => {
                     const provider = messageMetaStr(m, "provider");
                     const model = messageMetaStr(m, "model");
@@ -3050,6 +3163,7 @@ export default function App() {
                     return (
                       <article
                         class={`card kind-${m.kind} ${hasError ? "has-error" : ""}`}
+                        data-stream-message-id={m.id}
                       >
                         <div class="card-meta">
                           <button
@@ -3512,7 +3626,7 @@ export default function App() {
                       ) &&
                       !(
                         d.delegated_by_message_id &&
-                        messages().some(
+                        renderedMessageWindow().items.some(
                           (m) => m.id === d.delegated_by_message_id
                         )
                       )
@@ -3586,11 +3700,7 @@ export default function App() {
                 </div>
                 <div class="composer-selects">
                   {(() => {
-                    const m = draft().trimStart().match(/^@([A-Za-z0-9_-]+)/);
-                    const targetRole = (m ? m[1] : defaultRole()).toLowerCase();
-                    const info = sessionWarmth().find(
-                      (s) => s.role.toLowerCase() === targetRole
-                    );
+                    const info = composerWarmth();
                     if (!info) return null;
                     const pill = formatWarmthPill(info, Date.now());
                     return (
@@ -3624,12 +3734,7 @@ export default function App() {
                     </select>
                   </label>
                   {(() => {
-                    const m = draft().trimStart().match(/^@([A-Za-z0-9_-]+)/);
-                    const targetName = (m ? m[1] : defaultRole()).toLowerCase();
-                    const roleObj = roles().find(
-                      (r) => r.name.toLowerCase() === targetName
-                    );
-                    const pool = (roleObj?.models ?? []).filter((b) => b.enabled);
+                    const pool = composerModelPool();
                     if (pool.length === 0) return null;
                     return (
                       <label class="mode-select-wrap">
@@ -3689,10 +3794,7 @@ export default function App() {
                       : `@${defaultRole()} verify #1...`
                   }
                   value={draft()}
-                  onInput={(e) => {
-                    setDraft(e.currentTarget.value);
-                    syncComposerHeight(e.currentTarget);
-                  }}
+                  onInput={(e) => setDraft(e.currentTarget.value)}
                   onKeyDown={(e) => {
                     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
                       e.preventDefault();
@@ -3709,7 +3811,7 @@ export default function App() {
                     <button
                       type="button"
                       class="secondary"
-                      disabled={!draft().trim()}
+                      disabled={!hasDraft()}
                       onClick={() => sendEvent("post_note")}
                     >
                       Note
@@ -3717,7 +3819,7 @@ export default function App() {
                     <button
                       type="submit"
                       class="primary"
-                      disabled={!draft().trim()}
+                      disabled={!hasDraft()}
                       title={
                         activeThreadBusy()
                           ? "This thread is busy: the message is queued. If it is for the running role it is handed to the agent at its next args0 tool call; otherwise it runs when the current turn finishes."

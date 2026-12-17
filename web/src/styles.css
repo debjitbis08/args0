@@ -307,6 +307,26 @@ body,
   gap: 10px;
 }
 
+/* Skip layout and paint for off-screen history without making it inaccessible. */
+.stream > .card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
+}
+
+.load-earlier-btn {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--accent);
+  font-size: 12px;
+}
+
+.load-earlier-count {
+  color: var(--muted);
+  font-size: 11px;
+}
+
 .scroll-bottom-btn {
   position: absolute;
   right: 18px;
