@@ -84,8 +84,8 @@ check_detach_after_secs = 240
 long_tool_call_action = "warn"
 
 [optimizer.session.provider_cache_ttl_secs]
-claude-code = 300
 codex = 300
+claude-code = 300
 agy = 240
 
 [artifacts]
@@ -433,7 +433,7 @@ want_verdict = true
 verdict_schema = "code-review"
 can_record = false
 can_search_records = true
-can_delegate = false
+can_delegate = true
 standing_discipline = "Act as a cold, independent senior code reviewer in the isolated scratch snapshot. Inspect referenced specs and diffs, run tests and configured checks (`check_list` / `check_run`) when possible, check correctness, security, edge cases, and test coverage, and end with a structured code-review verdict."
 
 [roles.acp_config]
