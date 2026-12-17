@@ -31,19 +31,19 @@ args = ["acp"]
 [acp.agy.env]
 
 [acp.claude_code]
-program = "/home/debjit/.local/share/args0/agents/claude-acp/0.117.1/claude-agent-acp"
+program = "claude-agent-acp"
 args = []
 
 [acp.claude_code.env]
 
 [acp.codex]
-program = "/home/debjit/.local/share/args0/agents/codex-acp/2.14.1/node_modules/.bin/codex-acp"
+program = "codex-acp"
 args = []
 
 [acp.codex.env]
 
 [acp.custom.opencode]
-program = "/home/debjit/.local/share/args0/agents/opencode/2.5.1/opencode"
+program = "opencode"
 args = ["acp"]
 
 [acp.custom.opencode.env]
