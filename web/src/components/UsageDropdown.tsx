@@ -8,6 +8,7 @@ import {
 } from "solid-js";
 import type { ProviderQuota, QuotaMeter, QuotaPool } from "../types";
 import {
+  computeMeterPace,
   formatMeterAmount,
   formatPercent,
   formatRelativeAge,
@@ -16,6 +17,7 @@ import {
   isQuotaStale,
   isSafeHttpUrl,
   meterSeverity,
+  summarizeOverallPace,
   summarizeQuotaHealth,
 } from "../utils/quotaFormat";
 
@@ -82,6 +84,9 @@ export default function UsageDropdown(props: UsageDropdownProps) {
 
   const summary = createMemo(() => summarizeQuotaHealth(props.quotas));
   const isBusy = createMemo(() => summary().anyLoading || refreshingAll());
+  const overallPace = createMemo(() =>
+    summarizeOverallPace(props.quotas, nowMs())
+  );
 
   const triggerRefresh = async (provider?: string) => {
     if (!provider) {
@@ -226,6 +231,36 @@ export default function UsageDropdown(props: UsageDropdownProps) {
               </button>
             </div>
           </div>
+
+          <Show when={overallPace()}>
+            {(op) => (
+              <div
+                class={`usage-forecast ${op().verdict}`}
+                title={`Forecast from ${op().forecastCount} daily-or-longer limit${
+                  op().forecastCount === 1 ? "" : "s"
+                }, assuming you keep using them at your average rate since each window started.`}
+              >
+                <div class="usage-forecast-headline">{op().headline}</div>
+                <Show when={op().atRisk.length > 0}>
+                  <ul class="usage-forecast-list">
+                    <For each={op().atRisk}>
+                      {(item) => (
+                        <li
+                          class={item.verdict}
+                          title={item.pace?.detail ?? undefined}
+                        >
+                          <span class="usage-forecast-meter">
+                            {item.agentName} · {item.meterLabel}
+                          </span>
+                          <span class="usage-forecast-text">{item.text}</span>
+                        </li>
+                      )}
+                    </For>
+                  </ul>
+                </Show>
+              </div>
+            )}
+          </Show>
 
           <Show
             when={props.quotas.length > 0}
@@ -376,6 +411,8 @@ export default function UsageDropdown(props: UsageDropdownProps) {
                                                 meter.resets_at,
                                                 nowMs()
                                               );
+                                            const pace = () =>
+                                              computeMeterPace(meter, nowMs());
                                             return (
                                               <Show
                                                 when={meter.used_percent != null}
@@ -414,6 +451,19 @@ export default function UsageDropdown(props: UsageDropdownProps) {
                                                         )}%`,
                                                       }}
                                                     />
+                                                    <Show when={pace()}>
+                                                      {(p) => (
+                                                        <div
+                                                          class="usage-bar-pace"
+                                                          title={`Time elapsed in this window. ${p().detail}`}
+                                                          style={{
+                                                            left: `${(
+                                                              p().elapsedFraction * 100
+                                                            ).toFixed(1)}%`,
+                                                          }}
+                                                        />
+                                                      )}
+                                                    </Show>
                                                   </div>
                                                   <Show when={countdown()}>
                                                     {(c) => (

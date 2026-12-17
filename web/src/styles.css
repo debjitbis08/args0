@@ -6081,6 +6081,70 @@ button.danger-btn {
   color: var(--muted);
 }
 
+.usage-bar {
+  position: relative;
+}
+
+.usage-bar-pace {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--text);
+  opacity: 0.55;
+}
+
+.usage-forecast {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--ok);
+  font-size: 11.5px;
+}
+
+.usage-forecast.tight {
+  border-left-color: var(--warn);
+}
+
+.usage-forecast.over {
+  border-left-color: var(--danger);
+}
+
+.usage-forecast-headline {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.usage-forecast-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.usage-forecast-list li {
+  display: flex;
+  flex-direction: column;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-forecast-meter {
+  color: var(--text);
+}
+
+.usage-forecast-list li.tight .usage-forecast-text {
+  color: var(--warn);
+}
+
+.usage-forecast-list li.over .usage-forecast-text {
+  color: var(--danger);
+}
+
 @media (max-width: 600px) {
   .usage-popover {
     position: fixed;

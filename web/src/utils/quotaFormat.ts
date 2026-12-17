@@ -232,3 +232,285 @@ export function isQuotaStale(
       nowMs - q.updated_at_ms >= maxAgeMs
   );
 }
+
+/**
+ * Parse a simple ISO-8601 duration (PTnH, PTnM, PnD, PnW) into milliseconds.
+ * Months (PnM) are handled separately by {@link windowStartMs} since their length varies.
+ */
+export function windowDurationMs(window?: string | null): number | null {
+  const w = window?.trim().toUpperCase();
+  if (!w) return null;
+  let m = /^PT(\d+)H$/.exec(w);
+  if (m) return Number(m[1]) * 3_600_000;
+  m = /^PT(\d+)M$/.exec(w);
+  if (m) return Number(m[1]) * 60_000;
+  m = /^P(\d+)D$/.exec(w);
+  if (m) return Number(m[1]) * 86_400_000;
+  m = /^P(\d+)W$/.exec(w);
+  if (m) return Number(m[1]) * 7 * 86_400_000;
+  return null;
+}
+
+function windowStartMs(window: string | null | undefined, resetMs: number): number | null {
+  const w = window?.trim().toUpperCase();
+  const month = w ? /^P(\d+)M$/.exec(w) : null;
+  if (month) {
+    const d = new Date(resetMs);
+    d.setUTCMonth(d.getUTCMonth() - Number(month[1]));
+    return d.getTime();
+  }
+  const dur = windowDurationMs(w);
+  return dur == null ? null : resetMs - dur;
+}
+
+export function formatDurationShort(ms: number): string {
+  const totalMins = Math.max(0, Math.floor(ms / 60_000));
+  const days = Math.floor(totalMins / 1440);
+  const hours = Math.floor((totalMins % 1440) / 60);
+  const mins = totalMins % 60;
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  return `${Math.max(1, mins)}m`;
+}
+
+export type PaceVerdict = "ok" | "tight" | "over";
+
+export interface MeterPace {
+  verdict: PaceVerdict;
+  /** Linear projection of `used_percent` at reset time (may exceed 100). */
+  projectedPercent: number;
+  /** Fraction of the window elapsed, 0..1. */
+  elapsedFraction: number;
+  /** When `verdict === "over"`: ms from now until the meter hits 100% at the current rate. */
+  exhaustInMs: number | null;
+  /** When `verdict === "over"`: ms between projected exhaustion and the reset. */
+  shortfallMs: number | null;
+  /** Percent of the window consumed per day so far (only for windows >= 2 days). */
+  ratePerDay: number | null;
+  /** Percent per day you can afford for the rest of the window (only for windows >= 2 days). */
+  budgetPerDay: number | null;
+  shortLabel: string;
+  detail: string;
+}
+
+/** Below this fraction of the window elapsed, the burn rate is too noisy to extrapolate. */
+const MIN_ELAPSED_FRACTION = 0.05;
+const TIGHT_THRESHOLD = 85;
+
+/**
+ * Project whether a meter will last until its reset at the current average burn rate.
+ * Returns null when the window/reset is unknown, too little of the window has elapsed,
+ * or the meter is already exhausted.
+ */
+export function computeMeterPace(meter: QuotaMeter, nowMs = Date.now()): MeterPace | null {
+  const used = meter.used_percent;
+  if (typeof used !== "number" || !Number.isFinite(used)) return null;
+  if (used >= 100) return null;
+  const resetMs = meter.resets_at ? Date.parse(meter.resets_at) : Number.NaN;
+  if (Number.isNaN(resetMs) || resetMs <= nowMs) return null;
+  const startMs = windowStartMs(meter.window, resetMs);
+  if (startMs == null || startMs >= resetMs) return null;
+
+  const windowMs = resetMs - startMs;
+  const elapsedMs = Math.min(windowMs, Math.max(0, nowMs - startMs));
+  const elapsedFraction = elapsedMs / windowMs;
+  if (elapsedFraction < MIN_ELAPSED_FRACTION) return null;
+
+  const usedPct = Math.max(0, used);
+  const remainingMs = resetMs - nowMs;
+  const projectedPercent = usedPct / elapsedFraction;
+  const ratePerMs = usedPct / elapsedMs;
+
+  const multiDay = windowMs >= 2 * 86_400_000;
+  const ratePerDay = multiDay ? ratePerMs * 86_400_000 : null;
+  const budgetPerDay = multiDay ? ((100 - usedPct) / remainingMs) * 86_400_000 : null;
+
+  let verdict: PaceVerdict;
+  let exhaustInMs: number | null = null;
+  let shortfallMs: number | null = null;
+  if (projectedPercent > 100) {
+    verdict = "over";
+    exhaustInMs = ratePerMs > 0 ? (100 - usedPct) / ratePerMs : null;
+    shortfallMs = exhaustInMs != null ? Math.max(0, remainingMs - exhaustInMs) : null;
+  } else if (projectedPercent >= TIGHT_THRESHOLD) {
+    verdict = "tight";
+  } else {
+    verdict = "ok";
+  }
+
+  const proj = formatPercent(Math.round(projectedPercent));
+  let shortLabel: string;
+  if (verdict === "over" && exhaustInMs != null) {
+    shortLabel = `Slow down · runs out in ${formatDurationShort(exhaustInMs)}`;
+    if (shortfallMs != null && shortfallMs >= 60_000) {
+      shortLabel += ` (${formatDurationShort(shortfallMs)} early)`;
+    }
+  } else if (verdict === "tight") {
+    shortLabel = `Tight · ~${proj} by reset`;
+  } else {
+    shortLabel = `On pace · ~${proj} by reset`;
+  }
+  if (verdict !== "ok" && budgetPerDay != null) {
+    shortLabel += ` · ≤${formatPercent(Math.round(budgetPerDay * 10) / 10)}/day`;
+  }
+
+  const parts = [
+    `${formatPercent(usedPct)} used in ${formatDurationShort(elapsedMs)} (${formatPercent(
+      Math.round(elapsedFraction * 100)
+    )} of window).`,
+    `At this average rate you'd reach ~${proj} by reset.`,
+  ];
+  if (ratePerDay != null && budgetPerDay != null) {
+    parts.push(
+      `Current pace ${formatPercent(Math.round(ratePerDay * 10) / 10)}/day; ` +
+        `budget to last ${formatPercent(Math.round(budgetPerDay * 10) / 10)}/day ` +
+        `for the remaining ${formatDurationShort(remainingMs)}.`
+    );
+  }
+  parts.push("Linear projection of average usage since the window started.");
+
+  return {
+    verdict,
+    projectedPercent,
+    elapsedFraction,
+    exhaustInMs,
+    shortfallMs,
+    ratePerDay,
+    budgetPerDay,
+    shortLabel,
+    detail: parts.join(" "),
+  };
+}
+
+export interface PaceRiskItem {
+  provider: string;
+  agentName: string;
+  meterLabel: string;
+  verdict: PaceVerdict;
+  /** Already at/over 100% (no projection possible). */
+  exhausted: boolean;
+  pace: MeterPace | null;
+  text: string;
+}
+
+export interface OverallPace {
+  verdict: PaceVerdict;
+  headline: string;
+  /** Meters that are tight or over, worst first. */
+  atRisk: PaceRiskItem[];
+  /** Number of long-window meters that had enough data to forecast. */
+  forecastCount: number;
+}
+
+/** Only windows at least this long feed the overall forecast; 5-hour limits reset too fast to matter. */
+const OVERALL_MIN_WINDOW_MS = 86_400_000;
+
+function meterWindowMs(meter: QuotaMeter): number | null {
+  const resetMs = meter.resets_at ? Date.parse(meter.resets_at) : Number.NaN;
+  if (Number.isNaN(resetMs)) return windowDurationMs(meter.window);
+  const start = windowStartMs(meter.window, resetMs);
+  return start == null ? null : resetMs - start;
+}
+
+const VERDICT_RANK: Record<PaceVerdict, number> = { ok: 0, tight: 1, over: 2 };
+
+/**
+ * Combine every agent's daily-or-longer quota meters into one forecast:
+ * will current usage last until each limit resets?
+ */
+export function summarizeOverallPace(
+  quotas: ProviderQuota[],
+  nowMs = Date.now()
+): OverallPace | null {
+  const atRisk: PaceRiskItem[] = [];
+  let forecastCount = 0;
+
+  for (const agent of quotas) {
+    if (!agent.available || agent.error || !agent.fetched) continue;
+    for (const pool of agent.pools) {
+      for (const meter of pool.meters) {
+        const winMs = meterWindowMs(meter);
+        if (winMs == null || winMs < OVERALL_MIN_WINDOW_MS) continue;
+        const label = formatWindowLabel(meter.window, meter.label, meter.meter_id);
+        const meterLabel =
+          agent.pools.length > 1 && pool.label ? `${pool.label} ${label.toLowerCase()}` : label;
+
+        const resetMs = meter.resets_at ? Date.parse(meter.resets_at) : Number.NaN;
+        const used = meter.used_percent;
+        if (
+          typeof used === "number" &&
+          used >= 100 &&
+          !Number.isNaN(resetMs) &&
+          resetMs > nowMs
+        ) {
+          forecastCount++;
+          atRisk.push({
+            provider: agent.provider,
+            agentName: agent.display_name,
+            meterLabel,
+            verdict: "over",
+            exhausted: true,
+            pace: null,
+            text: `limit reached, resets in ${formatDurationShort(resetMs - nowMs)}`,
+          });
+          continue;
+        }
+
+        const pace = computeMeterPace(meter, nowMs);
+        if (!pace) continue;
+        forecastCount++;
+        if (pace.verdict === "ok") continue;
+
+        const budget =
+          pace.budgetPerDay != null
+            ? ` · keep under ${formatPercent(Math.round(pace.budgetPerDay * 10) / 10)}/day`
+            : "";
+        const text =
+          pace.verdict === "over" && pace.exhaustInMs != null
+            ? `runs out in ${formatDurationShort(pace.exhaustInMs)}` +
+              (pace.shortfallMs != null && pace.shortfallMs >= 60_000
+                ? ` (${formatDurationShort(pace.shortfallMs)} before reset)`
+                : "") +
+              budget
+            : `~${formatPercent(Math.round(pace.projectedPercent))} by reset${budget}`;
+        atRisk.push({
+          provider: agent.provider,
+          agentName: agent.display_name,
+          meterLabel,
+          verdict: pace.verdict,
+          exhausted: false,
+          pace,
+          text,
+        });
+      }
+    }
+  }
+
+  if (forecastCount === 0) return null;
+
+  atRisk.sort((a, b) => {
+    const r = VERDICT_RANK[b.verdict] - VERDICT_RANK[a.verdict];
+    if (r !== 0) return r;
+    // Sooner exhaustion / higher projection first.
+    const ax = a.exhausted ? -1 : a.pace?.exhaustInMs ?? Infinity;
+    const bx = b.exhausted ? -1 : b.pace?.exhaustInMs ?? Infinity;
+    if (ax !== bx) return ax - bx;
+    return (b.pace?.projectedPercent ?? 0) - (a.pace?.projectedPercent ?? 0);
+  });
+
+  const verdict: PaceVerdict = atRisk[0]?.verdict ?? "ok";
+  const overCount = atRisk.filter((i) => i.verdict === "over").length;
+  let headline: string;
+  if (verdict === "ok") {
+    headline = "On pace — all limits should last until they reset";
+  } else if (verdict === "tight") {
+    headline = "Tight — you'll make it, but with little to spare";
+  } else {
+    headline =
+      overCount === 1
+        ? "Slow down — 1 limit will run out before it resets"
+        : `Slow down — ${overCount} limits will run out before they reset`;
+  }
+
+  return { verdict, headline, atRisk, forecastCount };
+}
