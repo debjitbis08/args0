@@ -855,6 +855,9 @@ pub struct Conversation {
     #[serde(default)]
     pub group_name: Option<String>,
     pub created_at: i64,
+    /// Newest message time (falls back to `created_at`); the sidebar sorts on it.
+    #[serde(default)]
+    pub last_activity_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

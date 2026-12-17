@@ -237,6 +237,49 @@ pub struct DiffSummaryItem {
 }
 
 #[derive(Deserialize)]
+struct ConversationsQuery {
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+/// Sidebar page size: the snapshot and each scroll load fetch this many threads.
+pub(crate) const CONVERSATION_PAGE_SIZE: usize = 50;
+
+fn encode_conversation_cursor(cursor: Option<(i64, String)>) -> Option<String> {
+    cursor.map(|(ts, id)| format!("{ts}:{id}"))
+}
+
+fn decode_conversation_cursor(raw: &str) -> Option<(i64, &str)> {
+    let (ts, id) = raw.split_once(':')?;
+    Some((ts.parse().ok()?, id))
+}
+
+/// First sidebar page: `main` pinned on top, then the newest threads.
+pub(crate) fn conversations_first_page(state: &AppState) -> (Vec<Conversation>, Option<String>) {
+    let mut conversations: Vec<Conversation> = state
+        .store
+        .get_conversation("main")
+        .ok()
+        .flatten()
+        .into_iter()
+        .collect();
+    let (page, next) = state
+        .store
+        .list_conversations_page(CONVERSATION_PAGE_SIZE, None)
+        .unwrap_or_default();
+    conversations.extend(page);
+    (conversations, encode_conversation_cursor(next))
+}
+
+/// Tells clients one thread changed; they merge it into whatever pages they hold.
+pub(crate) fn broadcast_conversation_upsert(state: &AppState, conversation: &Conversation) {
+    state.broadcast_json(&serde_json::json!({
+        "type": "conversations_updated",
+        "conversation": conversation,
+    }));
+}
+
+#[derive(Deserialize)]
 struct MessagesQuery {
     conversation_id: Option<String>,
     limit: Option<usize>,
@@ -938,7 +981,9 @@ pub fn project_router(state: AppState) -> Router {
         )
         .route(
             "/api/conversations/{id}",
-            patch(update_conversation_api).delete(delete_conversation_api),
+            get(get_conversation_api)
+                .patch(update_conversation_api)
+                .delete(delete_conversation_api),
         )
         .route("/api/messages", get(list_messages_api))
         .route("/api/messages/{id}/diff", get(get_message_diff))
@@ -1158,11 +1203,8 @@ async fn update_project_profile_api(
                 .update_conversation("main", Some(target_main_title), None)
                 .is_ok()
         {
-            if let Ok(convs) = state.store.list_conversations() {
-                state.broadcast_json(&serde_json::json!({
-                    "type": "conversations_updated",
-                    "conversations": convs,
-                }));
+            if let Ok(Some(main_conv)) = state.store.get_conversation("main") {
+                broadcast_conversation_upsert(&state, &main_conv);
             }
         }
     }
@@ -2430,8 +2472,41 @@ async fn list_worktrees(State(state): State<AppState>) -> Json<Vec<WorktreeInfo>
     Json(wts)
 }
 
-async fn list_conversations_api(State(state): State<AppState>) -> Json<Vec<Conversation>> {
-    Json(state.store.list_conversations().unwrap_or_default())
+/// Without `limit`: every conversation (main first, newest activity next). With
+/// `limit`: one page of non-main threads after `cursor`, as `{conversations, next_cursor}`.
+async fn list_conversations_api(
+    State(state): State<AppState>,
+    Query(query): Query<ConversationsQuery>,
+) -> axum::response::Response {
+    let Some(limit) = query.limit else {
+        return Json(state.store.list_conversations().unwrap_or_default()).into_response();
+    };
+    let after = match query.cursor.as_deref().filter(|c| !c.is_empty()) {
+        Some(raw) => match decode_conversation_cursor(raw) {
+            Some(cursor) => Some(cursor),
+            None => return (StatusCode::BAD_REQUEST, "invalid cursor").into_response(),
+        },
+        None => None,
+    };
+    match state.store.list_conversations_page(limit, after) {
+        Ok((conversations, next)) => Json(serde_json::json!({
+            "conversations": conversations,
+            "next_cursor": encode_conversation_cursor(next),
+        }))
+        .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn get_conversation_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.store.get_conversation(&id) {
+        Ok(Some(conv)) => Json(conv).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "conversation not found").into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
 }
 
 async fn create_conversation_api(
@@ -2444,11 +2519,7 @@ async fn create_conversation_api(
         req.group_name.as_deref(),
     ) {
         Ok(conv) => {
-            let conversations = state.store.list_conversations().unwrap_or_default();
-            state.broadcast_json(&serde_json::json!({
-                "type": "conversations_updated",
-                "conversations": conversations,
-            }));
+            broadcast_conversation_upsert(&state, &conv);
             (StatusCode::CREATED, Json(conv)).into_response()
         }
         Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
@@ -2466,11 +2537,7 @@ async fn update_conversation_api(
         req.group_name.as_ref().map(|g| g.as_deref()),
     ) {
         Ok(Some(conv)) => {
-            let conversations = state.store.list_conversations().unwrap_or_default();
-            state.broadcast_json(&serde_json::json!({
-                "type": "conversations_updated",
-                "conversations": conversations,
-            }));
+            broadcast_conversation_upsert(&state, &conv);
             Json(conv).into_response()
         }
         Ok(None) => (StatusCode::NOT_FOUND, "conversation not found").into_response(),
@@ -2488,16 +2555,12 @@ async fn update_conversation_group_api(
         .rename_conversation_group(&name, req.new_name.as_deref())
     {
         Ok(updated) => {
-            let conversations = state.store.list_conversations().unwrap_or_default();
+            // Many threads may change; clients refetch the pages they hold.
             state.broadcast_json(&serde_json::json!({
                 "type": "conversations_updated",
-                "conversations": conversations,
+                "reload": true,
             }));
-            Json(serde_json::json!({
-                "updated": updated,
-                "conversations": conversations,
-            }))
-            .into_response()
+            Json(serde_json::json!({ "updated": updated })).into_response()
         }
         Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
     }
@@ -2551,7 +2614,6 @@ async fn delete_conversation_api(
                     }
                 }
             }
-            let conversations = state.store.list_conversations().unwrap_or_default();
             for scratch_slug in state.worktrees.list_scratch_worktree_slugs() {
                 let owned = || state.worktrees.scratch_owner(&scratch_slug)
                     .is_some_and(|(owner, _)| owner == deleted_owner || owner == id);
@@ -2584,7 +2646,6 @@ async fn delete_conversation_api(
             }
             state.broadcast_json(&serde_json::json!({
                 "type": "conversations_updated",
-                "conversations": conversations,
                 "deleted_id": id,
             }));
             StatusCode::NO_CONTENT.into_response()
@@ -3771,6 +3832,7 @@ async fn handle_socket(
     let config_exists = cfg_path.is_file();
     let detected = detect_repo_dev_defaults(&state.project_root);
     let queue_snapshot = state.thread_queue.snapshot();
+    let (first_conversations, first_conversations_cursor) = conversations_first_page(&state);
     let mut snapshot = serde_json::json!({
         "type": "snapshot",
         "project": cfg.project_name,
@@ -3791,7 +3853,8 @@ async fn handle_socket(
         "acp": state.acp_availability(),
         "provider_catalogs": state.snapshot_catalogs(),
         "provider_quotas": state.snapshot_quotas(),
-        "conversations": state.store.list_conversations().unwrap_or_default(),
+        "conversations": first_conversations,
+        "conversations_next_cursor": first_conversations_cursor,
         "messages": state.store.list_messages(Some("main"), 200).unwrap_or_default(),
         "active_runs": state.snapshot_active_runs(),
         "pending_permissions": state.snapshot_pending_permissions(),

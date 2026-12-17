@@ -332,6 +332,8 @@ export interface Conversation {
   title: string;
   group_name?: string | null;
   created_at: number;
+  /** Newest message time; the sidebar sorts on it. */
+  last_activity_at?: number;
 }
 
 export interface Message {

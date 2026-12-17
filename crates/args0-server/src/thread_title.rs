@@ -22,21 +22,13 @@ pub fn name_new_thread(state: &AppState, conversation_id: &str, prompt: &str) {
     match state.store.provisional_title_conversation(conversation_id, prompt) {
         // Only the untitled -> provisional transition starts an AI run, so a thread
         // gets at most one.
-        Ok(Some(_)) => {
-            broadcast_conversations(state);
+        Ok(Some(conv)) => {
+            crate::api::broadcast_conversation_upsert(state, &conv);
             spawn_ai_title(state.clone(), conversation_id.to_string(), prompt.to_string());
         }
         Ok(None) => {}
         Err(err) => tracing::warn!(error = %err, "Failed setting provisional thread title"),
     }
-}
-
-fn broadcast_conversations(state: &AppState) {
-    let conversations = state.store.list_conversations().unwrap_or_default();
-    state.broadcast_json(&serde_json::json!({
-        "type": "conversations_updated",
-        "conversations": conversations,
-    }));
 }
 
 fn spawn_ai_title(state: AppState, conversation_id: String, prompt: String) {
@@ -54,7 +46,7 @@ fn spawn_ai_title(state: AppState, conversation_id: String, prompt: String) {
             }
         };
         match state.store.apply_ai_conversation_title(&conversation_id, &title) {
-            Ok(Some(_)) => broadcast_conversations(&state),
+            Ok(Some(conv)) => crate::api::broadcast_conversation_upsert(&state, &conv),
             Ok(None) => {}
             Err(err) => tracing::warn!(error = %err, "Failed storing AI thread title"),
         }

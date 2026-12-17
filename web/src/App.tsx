@@ -33,6 +33,11 @@ import { cleanMessageSlice, resolveMessageDisplay } from "./utils/markdown";
 import { emitServerEvent } from "./utils/serverEvents";
 import { conversationOwningWorktree } from "./utils/worktreeOwner";
 import {
+  bumpThreadActivity,
+  mergeThreads,
+  threadIdFromWorktreeSlug,
+} from "./utils/threadList";
+import {
   decodeSelection,
   defaultInspectorSelection,
   encodeSelection,
@@ -137,6 +142,9 @@ const STREAM_MIN_WIDTH = 360;
 const SIDEBAR_WIDTH = 260;
 const RESIZER_WIDTH = 6;
 
+/** Threads per sidebar page; matches the server's snapshot page size. */
+const THREAD_PAGE_SIZE = 50;
+
 function loadStoredBool(key: string, fallback: boolean): boolean {
   try {
     if (typeof localStorage === "undefined") return fallback;
@@ -216,6 +224,9 @@ export default function App() {
     { id: "main", title: "Main Research Stream", created_at: 0 },
   ]);
   const [activeConversationId, setActiveConversationId] = createSignal("main");
+  // Cursor for the next sidebar page of threads; null once every thread is loaded.
+  const [threadsCursor, setThreadsCursor] = createSignal<string | null>(null);
+  const [loadingMoreThreads, setLoadingMoreThreads] = createSignal(false);
   const [messageRenderLimit, setMessageRenderLimit] = createSignal(
     INITIAL_MESSAGE_RENDER_LIMIT
   );
@@ -621,6 +632,33 @@ export default function App() {
     });
   });
 
+  /** Worktrees grouped by owning thread (thread- or role-scoped), for the row icons. */
+  const worktreesByThread = createMemo(() => {
+    const map = new Map<string, WorktreeInfo[]>();
+    const convs = conversations();
+    for (const wt of worktrees()) {
+      const owner = conversationOwningWorktree(wt.slug, convs, defaultRole());
+      if (!owner) continue;
+      const list = map.get(owner);
+      if (list) list.push(wt);
+      else map.set(owner, [wt]);
+    }
+    return map;
+  });
+
+  /** Sentinel at the end of the thread list: loads the next page as it scrolls into view. */
+  const observeThreadListEnd = (el: HTMLDivElement) => {
+    if (typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) void loadMoreThreads();
+      },
+      { rootMargin: "200px" }
+    );
+    observer.observe(el);
+    onCleanup(() => observer.disconnect());
+  };
+
   const activeThreadWorktree = createMemo(() => {
     const slug = `thread-${activeConversationId()}`;
     return worktrees().find((w) => w.slug === slug) ?? null;
@@ -647,7 +685,58 @@ export default function App() {
     });
   };
 
+  const fetchThread = async (cid: string): Promise<Conversation | null> => {
+    const res = await fetch(`/api/conversations/${encodeURIComponent(cid)}`);
+    return res.ok ? ((await res.json()) as Conversation) : null;
+  };
+
+  /** Adds a thread outside the loaded pages (activity, deep links) to the sidebar. */
+  const ensureThreadLoaded = async (cid: string) => {
+    if (conversations().some((c) => c.id === cid)) return;
+    const conv = await fetchThread(cid);
+    if (conv) setConversations((prev) => mergeThreads(prev, [conv]));
+  };
+
+  const loadMoreThreads = async () => {
+    const cursor = threadsCursor();
+    if (!cursor || loadingMoreThreads()) return;
+    setLoadingMoreThreads(true);
+    try {
+      const res = await fetch(
+        `/api/conversations?limit=${THREAD_PAGE_SIZE}&cursor=${encodeURIComponent(cursor)}`
+      );
+      if (!res.ok) return;
+      const data: { conversations: Conversation[]; next_cursor: string | null } =
+        await res.json();
+      // A reload while this was in flight replaced the cursor; drop the stale page.
+      if (threadsCursor() !== cursor) return;
+      batch(() => {
+        setConversations((prev) => mergeThreads(prev, data.conversations));
+        setThreadsCursor(data.next_cursor ?? null);
+      });
+    } finally {
+      setLoadingMoreThreads(false);
+    }
+  };
+
+  /** Refetches the first page (after changes too broad to merge, e.g. a group rename). */
+  const reloadThreads = async () => {
+    const [mainConv, res] = await Promise.all([
+      fetchThread("main"),
+      fetch(`/api/conversations?limit=${THREAD_PAGE_SIZE}`),
+    ]);
+    if (!res.ok) return;
+    const data: { conversations: Conversation[]; next_cursor: string | null } =
+      await res.json();
+    batch(() => {
+      setConversations(mergeThreads([], [...(mainConv ? [mainConv] : []), ...data.conversations]));
+      setThreadsCursor(data.next_cursor ?? null);
+    });
+    void ensureThreadLoaded(activeConversationId());
+  };
+
   const switchConversation = async (cid: string) => {
+    void ensureThreadLoaded(cid);
     batch(() => {
       setActiveConversationId(cid);
       setMessageRenderLimit(INITIAL_MESSAGE_RENDER_LIMIT);
@@ -683,9 +772,7 @@ export default function App() {
       if (created.group_name && collapsedGroups()[created.group_name]) {
         toggleGroupCollapsed(created.group_name);
       }
-      setConversations((prev) =>
-        prev.some((c) => c.id === created.id) ? prev : [...prev, created]
-      );
+      setConversations((prev) => mergeThreads(prev, [created]));
       setMobileEditConvOpen(false);
       await switchConversation(created.id);
       selectWorkspaceTab("stream");
@@ -763,10 +850,7 @@ export default function App() {
       }
     );
     if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data.conversations)) {
-        setConversations(data.conversations);
-      }
+      void reloadThreads();
       if (new_name && oldName !== new_name) {
         setCollapsedGroups((prev) => {
           if (!(oldName in prev)) return prev;
@@ -989,7 +1073,13 @@ export default function App() {
             setProviderQuotas(data.provider_quotas);
           }
           if (Array.isArray(data.conversations) && data.conversations.length > 0) {
-            setConversations(data.conversations);
+            setConversations(mergeThreads([], data.conversations));
+            setThreadsCursor(
+              typeof data.conversations_next_cursor === "string"
+                ? data.conversations_next_cursor
+                : null
+            );
+            void ensureThreadLoaded(activeConversationId());
           }
           if (activeConversationId() === "main") {
             setMessages(data.messages ?? []);
@@ -1056,11 +1146,18 @@ export default function App() {
           }
           break;
         case "conversations_updated":
-          if (Array.isArray(data.conversations)) {
-            setConversations(data.conversations);
+          if (data.reload) {
+            void reloadThreads();
+          } else if (data.conversation) {
+            const conv: Conversation = data.conversation;
+            setConversations((prev) => mergeThreads(prev, [conv]));
+          } else if (Array.isArray(data.conversations)) {
+            setConversations(mergeThreads([], data.conversations));
+            setThreadsCursor(null);
           }
           if (typeof data.deleted_id === "string") {
             const deleted: string = data.deleted_id;
+            setConversations((prev) => prev.filter((c) => c.id !== deleted));
             setPendingTurnEndQuestions((prev) =>
               prev.filter((q) => q.conversation_id !== deleted)
             );
@@ -1153,6 +1250,13 @@ export default function App() {
             setPendingTurnEndQuestions((prev) =>
               applyTurnEndQuestionEvent(prev, "created", msg)
             );
+            const bumped = bumpThreadActivity(
+              conversations(),
+              msg.conversation_id,
+              msg.created_at
+            );
+            if (bumped) setConversations(bumped);
+            else void ensureThreadLoaded(msg.conversation_id);
             if (msg.conversation_id === activeConversationId()) {
               setMessages((prev) =>
                 prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
@@ -1760,7 +1864,8 @@ export default function App() {
     const targetConv =
       target.conversationId ||
       (target.worktree
-        ? conversationOwningWorktree(target.worktree, conversations(), defaultRole())
+        ? conversationOwningWorktree(target.worktree, conversations(), defaultRole()) ??
+          threadIdFromWorktreeSlug(target.worktree)
         : null);
     const placeInComposer = (why: string) => {
       setDraft(trimmed);
@@ -2454,6 +2559,49 @@ export default function App() {
             <span class="muted mono-small">#{c.id}</span>
           </span>
         </button>
+        <Show when={worktreesByThread().get(c.id)}>
+          {(wts) => (
+            <div class="thread-wt-row">
+              <For each={wts()}>
+                {(wt) => (
+                  <button
+                    type="button"
+                    class={`thread-wt-chip ${
+                      wt.dirty_files > 0 || (wt.ahead_of_repo_head ?? 0) > 0
+                        ? "has-changes"
+                        : ""
+                    }`}
+                    title={`Open worktree ${wt.slug} in Review (${wt.head ?? "?"})`}
+                    onClick={() => openWorktreeInReview(wt.slug)}
+                  >
+                    <svg
+                      class="thread-wt-icon"
+                      viewBox="0 0 16 16"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M5 3v10M5 6c0 2 6 1 6 4v3M5 3a1.5 1.5 0 1 0 0 .01M11 13a1.5 1.5 0 1 0 0 .01"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.4"
+                        stroke-linecap="round"
+                      />
+                    </svg>
+                    <span>
+                      {wt.dirty_files}d
+                      {(wt.ahead_of_repo_head ?? 0) > 0
+                        ? ` · +${wt.ahead_of_repo_head}`
+                        : ""}
+                      {(wt.behind_repo_head ?? 0) > 0
+                        ? ` · ↓${wt.behind_repo_head}`
+                        : ""}
+                    </span>
+                  </button>
+                )}
+              </For>
+            </div>
+          )}
+        </Show>
         <div class="thread-item-btns">
           <button
             type="button"
@@ -2880,53 +3028,19 @@ export default function App() {
                   )}
                 </For>
               </Show>
+              <Show when={threadsCursor()}>
+                <div class="thread-list-more" ref={observeThreadListEnd}>
+                  <button
+                    type="button"
+                    class="link-btn"
+                    disabled={loadingMoreThreads()}
+                    onClick={() => void loadMoreThreads()}
+                  >
+                    {loadingMoreThreads() ? "Loading…" : "Load older threads"}
+                  </button>
+                </div>
+              </Show>
             </div>
-          </div>
-
-          <div class="side-section">
-            <div class="side-section-hdr">
-              <span>Worktrees</span>
-              <button
-                type="button"
-                class="link-btn"
-                onClick={() => void refreshReviewData()}
-              >
-                Refresh
-              </button>
-            </div>
-            <Show
-              when={worktrees().length > 0}
-              fallback={<p class="muted side-empty">No isolated worktrees yet.</p>}
-            >
-              <div class="side-wt-list">
-                <For each={worktrees()}>
-                  {(wt) => {
-                    const isActiveThread = () =>
-                      wt.slug === `thread-${activeConversationId()}`;
-                    return (
-                      <button
-                        type="button"
-                        class={`side-wt-item side-wt-btn ${
-                          isActiveThread() ? "active-wt" : ""
-                        }`}
-                        onClick={() => openWorktreeInReview(wt.slug)}
-                      >
-                        <span class="wt-slug">{wt.slug}</span>
-                        <span class="muted">
-                          {wt.head ?? "?"} · {wt.dirty_files}d
-                          {(wt.ahead_of_repo_head ?? 0) > 0
-                            ? ` · +${wt.ahead_of_repo_head}`
-                            : ""}
-                          {(wt.behind_repo_head ?? 0) > 0
-                            ? ` · ↓${wt.behind_repo_head}`
-                            : ""}
-                        </span>
-                      </button>
-                    );
-                  }}
-                </For>
-              </div>
-            </Show>
           </div>
           </aside>
         </Show>

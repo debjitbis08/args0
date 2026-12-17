@@ -371,6 +371,17 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_check_runs_wt_name ON check_runs(worktree, name, created_at DESC);
 
+            -- Result metadata kept after its thread is hard-deleted, so usage analytics
+            -- (session hygiene, entry-point accuracy) still count those runs. Metadata
+            -- only: message content is not retained.
+            CREATE TABLE IF NOT EXISTS deleted_result_telemetry (
+                message_id INTEGER PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                role TEXT,
+                meta_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS job_followups (
                 run_id TEXT PRIMARY KEY,
                 conversation_id TEXT NOT NULL,
@@ -442,6 +453,22 @@ impl Store {
         if !conv_cols.iter().any(|c| c == "auto_title") {
             conn.execute("ALTER TABLE conversations ADD COLUMN auto_title INTEGER NOT NULL DEFAULT 0", [])?;
         }
+        if !conv_cols.iter().any(|c| c == "last_activity_at") {
+            conn.execute(
+                "ALTER TABLE conversations ADD COLUMN last_activity_at INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE conversations SET last_activity_at = MAX(created_at, COALESCE(
+                    (SELECT MAX(m.created_at) FROM messages m WHERE m.conversation_id = conversations.id),
+                    0))",
+                [],
+            )?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_conversations_activity ON conversations(last_activity_at DESC, id DESC)",
+            [],
+        )?;
         let mut stmt = conn.prepare("SELECT id FROM conversations WHERE incarnation = ''")?;
         let ids = stmt.query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -926,44 +953,63 @@ impl Store {
             conn.query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0))?;
         if count == 0 {
             conn.execute(
-                "INSERT INTO conversations (id, title, created_at, incarnation) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO conversations (id, title, created_at, incarnation, last_activity_at) VALUES (?1, ?2, ?3, ?4, ?3)",
                 params!["main", "Main Research Stream", Utc::now().timestamp(), uuid::Uuid::new_v4().to_string()],
             )?;
         }
         Ok(())
     }
 
+    /// All conversations: `main` first, then newest activity first.
     pub fn list_conversations(&self) -> Result<Vec<Conversation>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, title, group_name, created_at, incarnation FROM conversations ORDER BY created_at ASC",
+            "SELECT id, title, group_name, created_at, incarnation, last_activity_at FROM conversations
+             ORDER BY (id = 'main') DESC, last_activity_at DESC, id DESC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(Conversation {
-                incarnation: r.get(4)?,
-                id: r.get(0)?,
-                title: r.get(1)?,
-                group_name: r.get(2)?,
-                created_at: r.get(3)?,
-            })
-        })?;
+        let rows = stmt.query_map([], row_to_conversation)?;
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// One page of non-main conversations, newest activity first. `after` is the
+    /// `(last_activity_at, id)` of the last row of the previous page. Returns the page
+    /// and the cursor for the next one (`None` when this was the last page).
+    pub fn list_conversations_page(
+        &self,
+        limit: usize,
+        after: Option<(i64, &str)>,
+    ) -> Result<(Vec<Conversation>, Option<(i64, String)>)> {
+        let limit = limit.clamp(1, 500);
+        let conn = self.conn.lock().unwrap();
+        let (cursor_ts, cursor_id) = match after {
+            Some((ts, id)) => (Some(ts), Some(id)),
+            None => (None, None),
+        };
+        let mut stmt = conn.prepare(
+            "SELECT id, title, group_name, created_at, incarnation, last_activity_at FROM conversations
+             WHERE id != 'main'
+               AND (?1 IS NULL OR last_activity_at < ?1 OR (last_activity_at = ?1 AND id < ?2))
+             ORDER BY last_activity_at DESC, id DESC
+             LIMIT ?3",
+        )?;
+        let mut rows = stmt
+            .query_map(params![cursor_ts, cursor_id, (limit + 1) as i64], row_to_conversation)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let next = if rows.len() > limit {
+            rows.truncate(limit);
+            rows.last().map(|c| (c.last_activity_at, c.id.clone()))
+        } else {
+            None
+        };
+        Ok((rows, next))
     }
 
     pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, title, group_name, created_at, incarnation FROM conversations WHERE id = ?1",
+            "SELECT id, title, group_name, created_at, incarnation, last_activity_at FROM conversations WHERE id = ?1",
         )?;
-        match stmt.query_row(params![id], |r| {
-            Ok(Conversation {
-                incarnation: r.get(4)?,
-                id: r.get(0)?,
-                title: r.get(1)?,
-                group_name: r.get(2)?,
-                created_at: r.get(3)?,
-            })
-        }) {
+        match stmt.query_row(params![id], row_to_conversation) {
             Ok(c) => Ok(Some(c)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),
@@ -1042,7 +1088,7 @@ impl Store {
         let created_at = Utc::now().timestamp();
         let incarnation = uuid::Uuid::new_v4().to_string();
         conn.execute(
-            "INSERT INTO conversations (id, title, group_name, created_at, incarnation, auto_title) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO conversations (id, title, group_name, created_at, incarnation, auto_title, last_activity_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?4)",
             params![
                 conv_id,
                 clean_title,
@@ -1058,6 +1104,7 @@ impl Store {
             title: clean_title.to_string(),
             group_name: clean_group,
             created_at,
+            last_activity_at: created_at,
         })
     }
 
@@ -1088,17 +1135,9 @@ impl Store {
 
         let conn = self.conn.lock().unwrap();
         let existing = match conn.query_row(
-            "SELECT id, title, group_name, created_at, incarnation FROM conversations WHERE id = ?1",
+            "SELECT id, title, group_name, created_at, incarnation, last_activity_at FROM conversations WHERE id = ?1",
             params![id],
-            |r| {
-                Ok(Conversation {
-                    incarnation: r.get(4)?,
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    group_name: r.get(2)?,
-                    created_at: r.get(3)?,
-                })
-            },
+            row_to_conversation,
         ) {
             Ok(c) => c,
             Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
@@ -1120,6 +1159,7 @@ impl Store {
             title: final_title,
             group_name: final_group,
             created_at: existing.created_at,
+            last_activity_at: existing.last_activity_at,
         }))
     }
 
@@ -1167,17 +1207,9 @@ impl Store {
             return Ok(None);
         }
         let conv = conn.query_row(
-            "SELECT id, title, group_name, created_at, incarnation FROM conversations WHERE id = ?1",
+            "SELECT id, title, group_name, created_at, incarnation, last_activity_at FROM conversations WHERE id = ?1",
             params![id],
-            |r| {
-                Ok(Conversation {
-                    incarnation: r.get(4)?,
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    group_name: r.get(2)?,
-                    created_at: r.get(3)?,
-                })
-            },
+            row_to_conversation,
         )?;
         Ok(Some(conv))
     }
@@ -1262,6 +1294,12 @@ impl Store {
         )?;
         tx.execute(
             "DELETE FROM job_followups WHERE conversation_id = ?1",
+            params![id],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO deleted_result_telemetry (message_id, conversation_id, role, meta_json, created_at)
+             SELECT id, conversation_id, role, meta_json, created_at FROM messages
+             WHERE conversation_id = ?1 AND kind = 'result' AND meta_json IS NOT NULL AND meta_json != '{}'",
             params![id],
         )?;
         tx.execute(
@@ -1405,6 +1443,10 @@ impl Store {
             ],
         )?;
         let id = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE conversations SET last_activity_at = MAX(last_activity_at, ?2) WHERE id = ?1",
+            params![conversation_id, now],
+        )?;
         Ok(Message {
             id,
             conversation_id: conversation_id.to_string(),
@@ -2709,7 +2751,11 @@ impl Store {
 
         let mut hygiene = SessionHygieneSummary::default();
         let mut msg_sql = String::from(
-            "SELECT meta_json FROM messages WHERE kind = 'result' AND meta_json IS NOT NULL",
+            "SELECT meta_json FROM (
+                SELECT meta_json, created_at, conversation_id FROM messages WHERE kind = 'result'
+                UNION ALL
+                SELECT meta_json, created_at, conversation_id FROM deleted_result_telemetry
+             ) WHERE meta_json IS NOT NULL",
         );
         let mut msg_params: Vec<SqlValue> = Vec::new();
         if days > 0 {
@@ -2916,9 +2962,12 @@ fn entry_point_accuracy(
         "WITH samples AS (
             SELECT CASE WHEN json_valid(meta_json)
                         THEN json_extract(meta_json, '$.entry_points') END AS sample
-            FROM messages
-            WHERE kind = 'result'
-              AND (?1 IS NULL OR created_at >= ?1)
+            FROM (
+                SELECT meta_json, created_at, conversation_id FROM messages WHERE kind = 'result'
+                UNION ALL
+                SELECT meta_json, created_at, conversation_id FROM deleted_result_telemetry
+            )
+            WHERE (?1 IS NULL OR created_at >= ?1)
               AND (?2 IS NULL OR conversation_id = ?2)
          ), numeric AS (
             SELECT json_extract(sample, '$.mode') AS mode,
@@ -2946,6 +2995,17 @@ fn entry_point_accuracy(
         },
     )?;
     Ok(accuracy)
+}
+
+fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
+    Ok(Conversation {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        group_name: r.get(2)?,
+        created_at: r.get(3)?,
+        incarnation: r.get(4)?,
+        last_activity_at: r.get(5)?,
+    })
 }
 
 const CHECK_RUN_COLUMNS: &str = "id, worktree, name, cmd, required, tree_sha, status, exit_code, created_at, started_at, finished_at, duration_ms, output, output_truncated, triggered_by, error, spec_fingerprint";
@@ -4084,6 +4144,95 @@ mod tests {
         let payload = serde_json::to_string(&scoped).unwrap();
         assert!(!payload.contains("predicted_files"));
         assert!(!payload.contains("src/local_prediction.rs"));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn conversation_pages_sort_by_activity_with_stable_cursor() {
+        let dir = std::env::temp_dir().join(format!("args0-conv-pages-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.join("state.db")).unwrap();
+        let ids: Vec<String> = (0..5)
+            .map(|i| store.create_conversation(None, &format!("Thread {i}")).unwrap().id)
+            .collect();
+        {
+            let conn = store.conn.lock().unwrap();
+            for (i, id) in ids.iter().enumerate() {
+                conn.execute(
+                    "UPDATE conversations SET last_activity_at = ?1 WHERE id = ?2",
+                    params![100 + i as i64, id],
+                )
+                .unwrap();
+            }
+            // A tie on activity is broken by id, so no row is skipped or repeated.
+            conn.execute("UPDATE conversations SET last_activity_at = 103 WHERE id = ?1", params![ids[2]])
+                .unwrap();
+        }
+        // A new message moves its thread to the top.
+        store
+            .insert_message(&ids[0], MessageKind::Note, None, "hi", &[], None, None, None, &HashMap::new())
+            .unwrap();
+
+        let mut seen = Vec::new();
+        let mut cursor: Option<(i64, String)> = None;
+        loop {
+            let (page, next) = store
+                .list_conversations_page(2, cursor.as_ref().map(|(ts, id)| (*ts, id.as_str())))
+                .unwrap();
+            assert!(page.len() <= 2);
+            seen.extend(page.into_iter().map(|c| c.id));
+            match next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        let mut tied = vec![ids[2].clone(), ids[3].clone()];
+        tied.sort();
+        tied.reverse();
+        let expected = vec![ids[0].clone(), ids[4].clone(), tied[0].clone(), tied[1].clone(), ids[1].clone()];
+        assert_eq!(seen, expected);
+        assert!(!seen.iter().any(|id| id == "main"));
+
+        let all = store.list_conversations().unwrap();
+        assert_eq!(all[0].id, "main");
+        assert_eq!(all[1].id, ids[0]);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_thread_keeps_its_result_telemetry() {
+        let dir = std::env::temp_dir().join(format!("args0-del-telemetry-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.join("state.db")).unwrap();
+        let conv = store.create_conversation(None, "Doomed").unwrap();
+        let meta = HashMap::from([
+            ("entry_points".into(), serde_json::json!({"mode": "turn0_index", "hit_at_5": true, "precision_at_5": 0.4, "pre_edit_tool_calls": 3})),
+            ("session_rotation_reason".into(), serde_json::json!("cold-cache-ttl")),
+        ]);
+        store
+            .insert_message(&conv.id, MessageKind::Result, Some("Coder"), "secret content", &[], None, None, None, &meta)
+            .unwrap();
+        store.delete_conversation(&conv.id).unwrap();
+
+        let accuracy = store.query_entry_point_accuracy().unwrap();
+        assert_eq!(accuracy.turns_with_hints, 1);
+        assert_eq!(accuracy.live_hit_at_5_pct, Some(100.0));
+        let metrics = store.query_token_metrics(0, None, None, 80).unwrap();
+        assert_eq!(metrics.hygiene.cold_cache_rotations, 1);
+        let scoped = store.query_token_metrics(0, Some(&conv.id), None, 80).unwrap();
+        assert_eq!(scoped.entry_point_hints_shown, 1);
+        // Only metadata survives the delete, never the message body.
+        let kept: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM deleted_result_telemetry WHERE meta_json LIKE '%secret content%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 0);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -1427,8 +1427,7 @@ button.danger-btn {
     color: var(--muted);
   }
 
-  .side-role-list,
-  .side-wt-list {
+  .side-role-list {
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -1465,16 +1464,6 @@ button.danger-btn {
     color: var(--muted);
   }
 
-  .side-wt-item {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: 6px 8px;
-    border: 1px solid var(--border);
-    border-radius: 7px;
-    background: var(--surface);
-    font-size: 11px;
-  }
 
   .wt-slug {
     font-family: ui-monospace, SFMono-Regular, monospace;
@@ -1896,12 +1885,46 @@ button.danger-btn {
   gap: 10px;
 }
 
-.side-wt-btn {
-  text-align: left;
-  width: 100%;
+
+.thread-wt-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
-.side-wt-btn:hover {
+
+.thread-wt-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+}
+
+.thread-wt-chip:hover {
   border-color: var(--accent);
+  color: var(--text);
+}
+
+.thread-wt-chip.has-changes {
+  border-color: color-mix(in srgb, var(--ok) 55%, var(--border));
+  color: var(--text);
+}
+
+.thread-wt-icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
+.thread-list-more {
+  display: flex;
+  justify-content: center;
+  padding: 4px 0;
 }
 
 @media (min-width: 960px) {
@@ -2436,10 +2459,6 @@ button.danger-btn {
   border-color: color-mix(in srgb, var(--ok) 55%, var(--border));
 }
 
-.side-wt-btn.active-wt {
-  border-color: color-mix(in srgb, var(--ok) 55%, var(--border));
-  background: color-mix(in srgb, var(--ok) 8%, var(--surface-alt));
-}
 
 .behind-pill {
   border-color: color-mix(in srgb, var(--warn) 55%, transparent);
