@@ -4591,6 +4591,11 @@ for raw in sys.stdin:
         let settings: Value = serde_json::from_str(&body).unwrap();
         let project_servers = serde_json::json!(["alpha", "zeta"]);
         assert_eq!(settings["policy"]["allow_mcp_servers"], project_servers);
+        assert!(settings["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["servers"].is_array() && p["discoverable"].is_boolean()));
         let agents = settings["agents"].as_array().unwrap();
         let inherited = agents
             .iter()

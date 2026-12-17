@@ -847,6 +847,198 @@ fn agent_workspace_extra_args(spec: &AcpCommandSpec, git_common_dir: Option<&Pat
 pub struct ProviderIsolationArgs {
     pub extra_args: Vec<String>,
     pub session_meta: Option<Value>,
+    /// Allowlisted ambient MCP servers re-injected through ACP `session/new` / `session/load`
+    /// for providers whose isolation drops them wholesale (Claude Code).
+    pub mcp_servers: Vec<McpServerSpec>,
+}
+
+/// An MCP server declared in an agent CLI's own configuration files.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DiscoveredMcpServer {
+    pub name: String,
+    /// `user` for CLI-global config, `project` for repository-local config.
+    pub scope: &'static str,
+    /// `stdio`, `http`, or `sse`.
+    pub transport: String,
+    /// `false` when the provider config itself disables the server.
+    pub enabled: bool,
+    pub source: String,
+}
+
+/// Name reserved for the args0 workbench MCP server injected into every session.
+const ARGS0_MCP_NAME: &str = "args0";
+
+fn codex_home_dir(
+    spec: &AcpCommandSpec,
+    home_dir: Option<&Path>,
+    env_codex_home: Option<&Path>,
+) -> Option<PathBuf> {
+    expand_acp_env(&spec.env)
+        .get("CODEX_HOME")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env_codex_home.map(Path::to_path_buf))
+        .or_else(|| home_dir.map(|h| h.join(".codex")))
+}
+
+fn read_codex_mcp_servers(path: &Path) -> Vec<(String, toml::Value)> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+        .and_then(|parsed| parsed.get("mcp_servers").and_then(toml::Value::as_table).cloned())
+        .map(|table| table.into_iter().collect())
+        .unwrap_or_default()
+}
+
+fn read_claude_mcp_servers(path: &Path) -> Vec<(String, Value)> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|parsed| parsed.get("mcpServers").and_then(Value::as_object).cloned())
+        .map(|map| map.into_iter().collect())
+        .unwrap_or_default()
+}
+
+fn claude_mcp_transport(entry: &Value) -> String {
+    match entry.get("type").and_then(Value::as_str) {
+        Some(kind) => kind.to_string(),
+        None if entry.get("url").is_some() => "http".to_string(),
+        None => "stdio".to_string(),
+    }
+}
+
+/// Convert a Claude Code `mcpServers` entry into an ACP server spec, expanding `${VAR}`
+/// placeholders from the spawning process environment.
+fn claude_mcp_spec(name: &str, entry: &Value) -> Option<McpServerSpec> {
+    let lookup = |k: &str| std::env::var(k).ok();
+    let expand = |v: &str| expand_env_value_with(v, &lookup);
+    let pairs = |key: &str| -> Vec<(String, String)> {
+        entry
+            .get(key)
+            .and_then(Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), expand(v))))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    match claude_mcp_transport(entry).as_str() {
+        "stdio" => {
+            let command = entry.get("command")?.as_str()?;
+            let args = entry
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(expand).collect())
+                .unwrap_or_default();
+            let env = pairs("env")
+                .into_iter()
+                .map(|(name, value)| McpEnvVar { name, value })
+                .collect();
+            Some(McpServerSpec::stdio(name, expand(command), args, env))
+        }
+        kind @ ("http" | "sse") => {
+            let url = expand(entry.get("url")?.as_str()?);
+            let headers = pairs("headers")
+                .into_iter()
+                .map(|(name, value)| McpHttpHeader { name, value })
+                .collect();
+            Some(if kind == "http" {
+                McpServerSpec::http(name, url, headers)
+            } else {
+                McpServerSpec::Sse {
+                    kind: "sse".to_string(),
+                    name: name.to_string(),
+                    url,
+                    headers,
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
+/// List MCP servers configured in a provider's own user-level and project-level config,
+/// using `$HOME` / `$CODEX_HOME`.
+pub fn discover_provider_mcp_servers(
+    provider: &AcpProvider,
+    spec: &AcpCommandSpec,
+    project_dir: Option<&Path>,
+) -> Option<Vec<DiscoveredMcpServer>> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let env_codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    discover_provider_mcp_servers_in_home(
+        provider,
+        spec,
+        home.as_deref(),
+        env_codex_home.as_deref(),
+        project_dir,
+    )
+}
+
+/// Pure variant of `discover_provider_mcp_servers`. Returns `None` for providers whose
+/// MCP configuration args0 cannot read.
+pub fn discover_provider_mcp_servers_in_home(
+    provider: &AcpProvider,
+    spec: &AcpCommandSpec,
+    home_dir: Option<&Path>,
+    env_codex_home: Option<&Path>,
+    project_dir: Option<&Path>,
+) -> Option<Vec<DiscoveredMcpServer>> {
+    let mut out = Vec::new();
+    match provider {
+        AcpProvider::Codex => {
+            let mut sources = Vec::new();
+            if let Some(ch) = codex_home_dir(spec, home_dir, env_codex_home) {
+                sources.push(("user", ch.join("config.toml")));
+            }
+            if let Some(dir) = project_dir {
+                sources.push(("project", dir.join(".codex").join("config.toml")));
+            }
+            for (scope, path) in sources {
+                for (name, entry) in read_codex_mcp_servers(&path) {
+                    out.push(DiscoveredMcpServer {
+                        name,
+                        scope,
+                        transport: if entry.get("url").is_some() { "http" } else { "stdio" }
+                            .to_string(),
+                        enabled: entry
+                            .get("enabled")
+                            .and_then(toml::Value::as_bool)
+                            .unwrap_or(true),
+                        source: path.display().to_string(),
+                    });
+                }
+            }
+        }
+        AcpProvider::ClaudeCode => {
+            let mut sources = Vec::new();
+            if let Some(home) = home_dir {
+                sources.push(("user", home.join(".claude.json")));
+            }
+            if let Some(dir) = project_dir {
+                sources.push(("project", dir.join(".mcp.json")));
+            }
+            for (scope, path) in sources {
+                for (name, entry) in read_claude_mcp_servers(&path) {
+                    out.push(DiscoveredMcpServer {
+                        transport: claude_mcp_transport(&entry),
+                        enabled: entry.get("disabled").and_then(Value::as_bool) != Some(true),
+                        name,
+                        scope,
+                        source: path.display().to_string(),
+                    });
+                }
+            }
+        }
+        AcpProvider::Agy | AcpProvider::Custom(_) => return None,
+    }
+    out.retain(|server| server.name != ARGS0_MCP_NAME);
+    out.sort_by(|a, b| (a.scope, &a.name).cmp(&(b.scope, &b.name)));
+    Some(out)
 }
 
 /// Resolve provider-specific ambient MCP/skill isolation arguments using `$HOME` / `$CODEX_HOME`.
@@ -912,6 +1104,38 @@ pub fn resolve_provider_isolation_in_home(
                     opts.insert("settingSources".to_string(), serde_json::json!([]));
                 }
             }
+            if policy.mode != ToolIsolationMode::Inherit {
+                let allow: HashSet<&str> = policy
+                    .allow_mcp_servers
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && *s != ARGS0_MCP_NAME)
+                    .collect();
+                // `project-only` keeps `.mcp.json` via `settingSources`; `strict` drops it, so
+                // allowlisted project servers are re-injected too (project wins on name clash).
+                let mut sources = Vec::new();
+                if let Some(home) = home_dir {
+                    sources.push(home.join(".claude.json"));
+                }
+                if policy.mode == ToolIsolationMode::Strict {
+                    if let Some(work_dir) = cwd {
+                        sources.push(work_dir.join(".mcp.json"));
+                    }
+                }
+                let mut selected = std::collections::BTreeMap::new();
+                if !allow.is_empty() {
+                    for path in sources {
+                        for (name, entry) in read_claude_mcp_servers(&path) {
+                            if allow.contains(name.as_str()) {
+                                if let Some(server) = claude_mcp_spec(&name, &entry) {
+                                    selected.insert(name, server);
+                                }
+                            }
+                        }
+                    }
+                }
+                out.mcp_servers = selected.into_values().collect();
+            }
             if !disallowed.is_empty() {
                 opts.insert(
                     "disallowedTools".to_string(),
@@ -961,14 +1185,7 @@ pub fn resolve_provider_isolation_in_home(
                     .filter(|s| !s.is_empty())
                     .collect();
 
-                let expanded_env = expand_acp_env(&spec.env);
-                let codex_home = expanded_env
-                    .get("CODEX_HOME")
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-                    .or_else(|| env_codex_home.map(Path::to_path_buf))
-                    .or_else(|| home_dir.map(|h| h.join(".codex")));
+                let codex_home = codex_home_dir(spec, home_dir, env_codex_home);
 
                 let mut config_paths = Vec::new();
                 let mut skill_roots = Vec::new();
@@ -989,16 +1206,8 @@ pub fn resolve_provider_isolation_in_home(
 
                 let mut server_names = std::collections::BTreeSet::new();
                 for cfg_path in config_paths {
-                    if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
-                        if let Ok(parsed) = toml::from_str::<toml::Value>(&raw) {
-                            if let Some(servers) =
-                                parsed.get("mcp_servers").and_then(toml::Value::as_table)
-                            {
-                                for name in servers.keys() {
-                                    server_names.insert(name.clone());
-                                }
-                            }
-                        }
+                    for (name, _) in read_codex_mcp_servers(&cfg_path) {
+                        server_names.insert(name);
                     }
                 }
 
@@ -4943,6 +5152,142 @@ for raw in sys.stdin:
         assert_eq!(expanded["NON_RECURSIVE"], "${NVIDIA_API_KEY}");
         assert_eq!(expanded["PLAIN"], "literal-value");
         assert_eq!(expanded["UTF8"], "ключ=tok-123→é");
+    }
+
+    #[test]
+    fn discovers_provider_mcp_servers_and_injects_allowlisted_claude_servers() {
+        let tmp = std::env::temp_dir().join(format!(
+            "args0_mcp_discover_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let home = tmp.join("home");
+        let project = tmp.join("project");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(project.join(".codex")).unwrap();
+        std::fs::write(
+            home.join(".codex/config.toml"),
+            "[mcp_servers.posthog]\ncommand = \"npx\"\n\n[mcp_servers.docs]\nurl = \"https://docs.example/mcp\"\nenabled = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".codex/config.toml"),
+            "[mcp_servers.repo]\ncommand = \"repo-mcp\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"mcpServers":{
+                "linear":{"type":"http","url":"https://linear.example/mcp","headers":{"Authorization":"Bearer x"}},
+                "local":{"command":"node","args":["srv.js"],"env":{"K":"v"}},
+                "args0":{"command":"spoof"}
+            }}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".mcp.json"),
+            r#"{"mcpServers":{"local":{"type":"sse","url":"https://proj.example/sse"}}}"#,
+        )
+        .unwrap();
+        let spec = AcpCommandSpec {
+            program: "x".into(),
+            args: vec![],
+            env: HashMap::new(),
+        };
+
+        let codex = discover_provider_mcp_servers_in_home(
+            &AcpProvider::Codex,
+            &spec,
+            Some(&home),
+            None,
+            Some(&project),
+        )
+        .unwrap();
+        let summary: Vec<_> = codex
+            .iter()
+            .map(|s| (s.scope, s.name.as_str(), s.transport.as_str(), s.enabled))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("project", "repo", "stdio", true),
+                ("user", "docs", "http", false),
+                ("user", "posthog", "stdio", true),
+            ]
+        );
+
+        let claude = discover_provider_mcp_servers_in_home(
+            &AcpProvider::ClaudeCode,
+            &spec,
+            Some(&home),
+            None,
+            Some(&project),
+        )
+        .unwrap();
+        let names: Vec<_> = claude.iter().map(|s| (s.scope, s.name.as_str())).collect();
+        assert_eq!(names, [("project", "local"), ("user", "linear"), ("user", "local")]);
+        assert!(discover_provider_mcp_servers_in_home(
+            &AcpProvider::Agy,
+            &spec,
+            Some(&home),
+            None,
+            Some(&project)
+        )
+        .is_none());
+
+        let allow = |mode| ToolIsolationConfig {
+            mode,
+            allow_mcp_servers: vec!["linear".into(), "local".into(), "args0".into()],
+            ..Default::default()
+        };
+        let project_only = resolve_provider_isolation_in_home(
+            &AcpProvider::ClaudeCode,
+            &spec,
+            &allow(ToolIsolationMode::ProjectOnly),
+            Some(&home),
+            None,
+            Some(&project),
+        );
+        assert_eq!(
+            project_only.mcp_servers,
+            [
+                McpServerSpec::http(
+                    "linear",
+                    "https://linear.example/mcp",
+                    vec![McpHttpHeader {
+                        name: "Authorization".into(),
+                        value: "Bearer x".into()
+                    }]
+                ),
+                McpServerSpec::stdio(
+                    "local",
+                    "node",
+                    vec!["srv.js".into()],
+                    vec![McpEnvVar {
+                        name: "K".into(),
+                        value: "v".into()
+                    }]
+                ),
+            ]
+        );
+        let strict = resolve_provider_isolation_in_home(
+            &AcpProvider::ClaudeCode,
+            &spec,
+            &allow(ToolIsolationMode::Strict),
+            Some(&home),
+            None,
+            Some(&project),
+        );
+        assert!(matches!(&strict.mcp_servers[1], McpServerSpec::Sse { name, .. } if name == "local"));
+        let inherit = resolve_provider_isolation_in_home(
+            &AcpProvider::ClaudeCode,
+            &spec,
+            &allow(ToolIsolationMode::Inherit),
+            Some(&home),
+            None,
+            Some(&project),
+        );
+        assert!(inherit.mcp_servers.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

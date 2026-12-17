@@ -12,7 +12,7 @@ use crate::runner::protocol::{RunnerKernelOp, RunnerKernelReply, RunnerNodeStatu
 use crate::runner::{RunnerNode, RunnerNodeView};
 use crate::state::{AppState, PendingDelegationView, PendingQuestionView};
 use args0_acp::client::{
-    agy_usage_command_args, binary_exists, detect_native_cli, opencode_usage_command_args,
+    agy_usage_command_args, binary_exists, detect_native_cli, discover_provider_mcp_servers, opencode_usage_command_args,
     probe_cli_usage, probe_provider_catalog, probe_provider_quota, provider_display_name,
     resolve_effective_command, unix_now_ms, AcpAvailability, PermissionDecision, ProviderCatalog,
     ProviderQuota,
@@ -6122,7 +6122,7 @@ struct ProjectMcpUpdate {
     allow_mcp_servers: Vec<String>,
 }
 
-fn project_mcp_view(cfg: &args0_core::config::ProjectConfig) -> Value {
+fn project_mcp_view(cfg: &args0_core::config::ProjectConfig, project_root: &std::path::Path) -> Value {
     let agents: Vec<_> = cfg
         .roles
         .iter()
@@ -6133,7 +6133,6 @@ fn project_mcp_view(cfg: &args0_core::config::ProjectConfig) -> Value {
                     "role": role.name,
                     "binding": binding.id,
                     "provider": binding.provider.as_str(),
-                    "supports_exceptions": binding.provider == AcpProvider::Codex,
                     "enabled": binding.enabled,
                     "runner": binding.runner_node.as_ref().or(role.runner_node.as_ref()),
                     "policy": policy,
@@ -6142,14 +6141,41 @@ fn project_mcp_view(cfg: &args0_core::config::ProjectConfig) -> Value {
             })
         })
         .collect();
+
+    // One entry per distinct provider used by the project's role bindings, listing the
+    // MCP servers already configured in that agent CLI on this machine.
+    let mut providers: Vec<AcpProvider> = Vec::new();
+    for role in &cfg.roles {
+        for binding in role.effective_bindings() {
+            if !providers.contains(&binding.provider) {
+                providers.push(binding.provider);
+            }
+        }
+    }
+    let provider_servers: Vec<_> = providers
+        .iter()
+        .map(|provider| {
+            let servers = resolve_effective_command(&cfg.acp, provider).and_then(|spec| {
+                discover_provider_mcp_servers(provider, &spec, Some(project_root))
+            });
+            serde_json::json!({
+                "provider": provider.as_str(),
+                "display_name": provider_display_name(provider.as_str()),
+                "discoverable": servers.is_some(),
+                "servers": servers.unwrap_or_default(),
+            })
+        })
+        .collect();
+
     serde_json::json!({
         "policy": cfg.acp.tool_isolation,
+        "providers": provider_servers,
         "agents": agents,
     })
 }
 
 async fn get_project_mcp(State(state): State<AppState>) -> Json<Value> {
-    Json(project_mcp_view(&state.config_snapshot()))
+    Json(project_mcp_view(&state.config_snapshot(), &state.project_root))
 }
 
 async fn update_project_mcp(
@@ -6184,7 +6210,7 @@ async fn update_project_mcp(
         )
     })?;
     *config = updated;
-    Ok(Json(project_mcp_view(&config)))
+    Ok(Json(project_mcp_view(&config, &state.project_root)))
 }
 
 async fn get_delegation_config_api(State(state): State<AppState>) -> Json<DelegationConfigPayload> {

@@ -1001,6 +1001,7 @@ async fn spawn_daemon_acp_session(
     } else {
         Vec::new()
     };
+    let mcp_servers = [mcp_servers, iso.mcp_servers.clone()].concat();
 
     if let Err(err) = sess
         .new_session_with_mcp_and_meta(wt_path, &mcp_servers, iso.session_meta.as_ref())

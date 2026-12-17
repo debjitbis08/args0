@@ -4135,6 +4135,7 @@ async fn acquire_or_spawn_session(
         } else {
             Vec::new()
         };
+        let mcp_servers = [mcp_servers, iso.mcp_servers.clone()].concat();
 
         let wt_str = wt_path.to_string_lossy().into_owned();
         if rotation_reason.is_none() {
@@ -4331,6 +4332,7 @@ async fn acquire_or_spawn_session(
     } else {
         Vec::new()
     };
+    let mcp_servers = [mcp_servers, iso.mcp_servers.clone()].concat();
 
     if let Err(err) = session
         .new_session_with_mcp_and_meta(wt_path, &mcp_servers, iso.session_meta.as_ref())
