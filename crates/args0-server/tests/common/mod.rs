@@ -120,6 +120,8 @@ pub async fn start(opts: Opts<'_>) -> Daemon {
     }
     let port = free_port();
     let preview: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let stderr_path = root.join("serve.stderr");
+    let stderr = std::fs::File::create(&stderr_path).unwrap();
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_args0"));
     cmd.arg("serve");
     for p in &projects {
@@ -139,7 +141,7 @@ pub async fn start(opts: Opts<'_>) -> Daemon {
         .current_dir(&root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(stderr))
         .kill_on_drop(true);
     if opts.token_via_env {
         cmd.arg("--auth-token-env")
@@ -164,7 +166,8 @@ pub async fn start(opts: Opts<'_>) -> Daemon {
             break;
         }
         if let Ok(Some(status)) = d.child.try_wait() {
-            panic!("args0 serve exited early: {status}");
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            panic!("args0 serve exited early: {status}\n{stderr}");
         }
         assert!(Instant::now() < deadline, "args0 serve did not start");
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -350,6 +353,26 @@ pub async fn ws_connect(addr: SocketAddr, path: &str, headers: &[(&str, &str)]) 
 }
 
 impl Ws {
+    pub async fn send_json(&mut self, value: Value) {
+        let payload = serde_json::to_vec(&value).unwrap();
+        let mut frame = vec![0x81];
+        if payload.len() < 126 {
+            frame.push(0x80 | payload.len() as u8);
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+        }
+        let mask = [1, 2, 3, 4];
+        frame.extend_from_slice(&mask);
+        frame.extend(
+            payload
+                .into_iter()
+                .enumerate()
+                .map(|(i, byte)| byte ^ mask[i % 4]),
+        );
+        self.stream.write_all(&frame).await.unwrap();
+    }
+
     async fn fill(&mut self, n: usize, deadline: Instant) -> bool {
         while self.buf.len() < n {
             let mut chunk = [0u8; 16384];

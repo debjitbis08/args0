@@ -1,3 +1,4 @@
+use crate::repo_index::RepoAnalysisManager;
 use crate::backup::BackupManager;
 use crate::checks::CheckManager;
 use crate::kernel::KernelManager;
@@ -836,6 +837,7 @@ pub struct HubServices {
     pub pending_delegations: Arc<Mutex<HashMap<String, PendingDelegationEntry>>>,
     pub kernel: Arc<KernelManager>,
     pub backups: Arc<BackupManager>,
+    pub repo_analysis: Arc<RepoAnalysisManager>,
     pub runners: Arc<RunnerManager>,
     pub checks: Arc<CheckManager>,
     pub thread_queue: Arc<crate::thread_queue::ThreadQueue>,
@@ -872,6 +874,7 @@ impl HubServices {
             pending_delegations: Arc::clone(&self.pending_delegations),
             kernel: Arc::clone(&self.kernel),
             backups: Arc::clone(&self.backups),
+            repo_analysis: Arc::clone(&self.repo_analysis),
             runners: Arc::clone(&self.runners),
             checks: Arc::clone(&self.checks),
             thread_queue: Arc::clone(&self.thread_queue),
@@ -916,6 +919,7 @@ pub struct AppState {
     pub pending_delegations: Arc<Mutex<HashMap<String, PendingDelegationEntry>>>,
     pub kernel: Arc<KernelManager>,
     pub backups: Arc<BackupManager>,
+    pub repo_analysis: Arc<RepoAnalysisManager>,
     pub runners: Arc<RunnerManager>,
     pub checks: Arc<CheckManager>,
     pub thread_queue: Arc<crate::thread_queue::ThreadQueue>,
@@ -1017,6 +1021,7 @@ impl AppState {
         let api_token = Arc::new(api_token);
         let allowed_origins = Arc::new(allowed_origins);
         let services = Arc::new(ServiceManager::new(project_id(&project_root)));
+        let repo_analysis = Arc::new(RepoAnalysisManager::new(&project_root, &data_dir, &config));
         let state = Self {
             project_root,
             data_dir,
@@ -1039,6 +1044,7 @@ impl AppState {
             pending_delegations: Arc::new(Mutex::new(HashMap::new())),
             kernel: Arc::new(KernelManager::new()),
             backups: Arc::new(BackupManager::new()),
+            repo_analysis,
             runners,
             checks: Arc::new(CheckManager::new()),
             thread_queue: Arc::new(crate::thread_queue::ThreadQueue::default()),
@@ -1070,6 +1076,7 @@ impl AppState {
             pending_delegations: Arc::clone(&state.pending_delegations),
             kernel: Arc::clone(&state.kernel),
             backups: Arc::clone(&state.backups),
+            repo_analysis: Arc::clone(&state.repo_analysis),
             runners: Arc::clone(&state.runners),
             checks: Arc::clone(&state.checks),
             thread_queue: Arc::clone(&state.thread_queue),

@@ -217,6 +217,16 @@ pub struct BindingTokenStats {
     pub cold_resume_est_prefill_tokens: u64,
 }
 
+/// Numeric-only summary. Prediction paths remain in the originating result.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EntryPointAccuracy {
+    pub turns_with_hints: u64,
+    pub abstained_turns: u64,
+    pub live_hit_at_5_pct: Option<f64>,
+    pub mean_precision_at_5: Option<f64>,
+    pub avg_pre_edit_calls_with_hints: Option<f64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenMetricsDashboard {
     pub days: u32,
@@ -230,6 +240,12 @@ pub struct TokenMetricsDashboard {
     pub recent_runs: Vec<TokenLedgerEntry>,
     #[serde(default)]
     pub hygiene: SessionHygieneSummary,
+    #[serde(default)]
+    pub entry_point_hints_shown: u64,
+    #[serde(default)]
+    pub entry_point_hit_rate: f64,
+    #[serde(default)]
+    pub avg_pre_edit_tool_calls: f64,
 }
 
 /// External SQLite store (WAL + FTS5) — strictly outside the target Git repository.
@@ -1463,6 +1479,39 @@ impl Store {
         }
     }
 
+    /// High-water mark for project-local analysis.
+    pub fn max_message_id(&self) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?)
+    }
+
+    /// Returns the most recent results at the selected watermark in chronological order.
+    pub fn recent_results(
+        &self,
+        conversation_id: Option<&str>,
+        through_id: i64,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        let conn = self.conn.lock().unwrap();
+        let columns = "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth FROM messages";
+        let sql = if conversation_id.is_some() {
+            format!("{columns} WHERE conversation_id = ?3 AND kind = 'result' AND id <= ?1 ORDER BY id DESC LIMIT ?2")
+        } else {
+            format!("{columns} WHERE kind = 'result' AND id <= ?1 ORDER BY id DESC LIMIT ?2")
+        };
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = match conversation_id {
+            Some(id) => stmt.query(params![through_id, limit as i64, id])?,
+            None => stmt.query(params![through_id, limit as i64])?,
+        };
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next()? {
+            messages.push(row_to_message(row)?);
+        }
+        messages.reverse();
+        Ok(messages)
+    }
+
     /// Lists messages that produced a captured diff blob, ordered most recent first.
     pub fn list_messages_with_diffs(
         &self,
@@ -1763,12 +1812,19 @@ impl Store {
         }
         let conn = self.conn.lock().unwrap();
         let scan_limit = (limit.max(10) * 5) as i64;
+        // Routing needs provider identity only. Do not deserialize a worker's tool-call data.
         let mut stmt = conn.prepare(
-            "SELECT role, verdict_json, diff_blob, meta_json
-             FROM messages
-             WHERE conversation_id = ?1 AND kind = 'result'
-             ORDER BY id DESC
-             LIMIT ?2",
+            "SELECT role, verdict_json, diff_blob,
+                    CASE json_type(meta, '$.family') WHEN 'text' THEN json_extract(meta, '$.family') END,
+                    CASE json_type(meta, '$.provider') WHEN 'text' THEN json_extract(meta, '$.provider') END,
+                    CASE json_type(meta, '$.model') WHEN 'text' THEN json_extract(meta, '$.model') END
+             FROM (
+                SELECT id, role, verdict_json, diff_blob,
+                       CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END AS meta
+                FROM messages
+                WHERE conversation_id = ?1 AND kind = 'result'
+                ORDER BY id DESC LIMIT ?2
+             ) ORDER BY id DESC",
         )?;
         let rows = stmt.query_map(params![conversation_id, scan_limit], |r| {
             Ok((
@@ -1776,12 +1832,14 @@ impl Store {
                 r.get::<_, Option<String>>(1)?,
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })?;
 
         let mut families: Vec<String> = Vec::new();
         for row in rows {
-            let (role_opt, verdict_json, diff_blob, meta_json) = row?;
+            let (role_opt, verdict_json, diff_blob, family, provider, model) = row?;
             if let Some(ref vj) = verdict_json {
                 if let Ok(verdict) = serde_json::from_str::<Verdict>(vj) {
                     if verdict.verdict.is_passing() {
@@ -1803,34 +1861,17 @@ impl Store {
             {
                 continue;
             }
-            let meta_val: Option<Value> = meta_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok());
-            let explicit_family = meta_val
-                .as_ref()
-                .and_then(|v| v.get("family"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_ascii_lowercase());
+            let explicit_family = family.as_deref().map(str::trim)
+                .filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
             let family = explicit_family.or_else(|| {
-                let provider_str = meta_val
-                    .as_ref()
-                    .and_then(|v| v.get("provider"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())?;
+                let provider_str = provider.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
                 let provider = match provider_str.to_ascii_lowercase().as_str() {
                     "agy" => args0_core::models::AcpProvider::Agy,
                     "claude-code" => args0_core::models::AcpProvider::ClaudeCode,
                     "codex" => args0_core::models::AcpProvider::Codex,
                     other => args0_core::models::AcpProvider::Custom(other.to_string()),
                 };
-                let model = meta_val
-                    .as_ref()
-                    .and_then(|v| v.get("model"))
-                    .and_then(|v| v.as_str());
-                Some(args0_core::models::infer_model_family(&provider, model))
+                Some(args0_core::models::infer_model_family(&provider, model.as_deref()))
             });
             if let Some(fam) = family {
                 if !families.iter().any(|existing| existing == &fam) {
@@ -2427,6 +2468,11 @@ impl Store {
         today_tokens_total_locked(&conn)
     }
 
+    pub fn query_entry_point_accuracy(&self) -> Result<EntryPointAccuracy> {
+        let conn = self.conn.lock().unwrap();
+        entry_point_accuracy(&conn, 0, None)
+    }
+
     pub fn query_token_metrics(
         &self,
         days: u32,
@@ -2708,6 +2754,7 @@ impl Store {
             }
         }
 
+        let accuracy = entry_point_accuracy(&conn, days, clean_conv.as_deref())?;
         Ok(TokenMetricsDashboard {
             days,
             conversation_id: clean_conv,
@@ -2718,6 +2765,9 @@ impl Store {
             by_stage,
             recent_runs,
             hygiene,
+            entry_point_hints_shown: accuracy.turns_with_hints,
+            entry_point_hit_rate: accuracy.live_hit_at_5_pct.unwrap_or_default() / 100.0,
+            avg_pre_edit_tool_calls: accuracy.avg_pre_edit_calls_with_hints.unwrap_or_default(),
         })
     }
 
@@ -2853,6 +2903,49 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         delegated_by_message_id: r.get(12)?,
         delegation_depth: r.get::<_, i64>(13)?.max(0) as usize,
     })
+}
+
+fn entry_point_accuracy(
+    conn: &Connection,
+    days: u32,
+    conversation_id: Option<&str>,
+) -> Result<EntryPointAccuracy> {
+    let cutoff = (days > 0).then(|| Utc::now().timestamp() - i64::from(days) * 86_400);
+    // Keep old or malformed result metadata from affecting the rollups.
+    let accuracy = conn.query_row(
+        "WITH samples AS (
+            SELECT CASE WHEN json_valid(meta_json)
+                        THEN json_extract(meta_json, '$.entry_points') END AS sample
+            FROM messages
+            WHERE kind = 'result'
+              AND (?1 IS NULL OR created_at >= ?1)
+              AND (?2 IS NULL OR conversation_id = ?2)
+         ), numeric AS (
+            SELECT json_extract(sample, '$.mode') AS mode,
+                   json_extract(sample, '$.hit_at_5') AS hit,
+                   COALESCE(json_extract(sample, '$.precision_at_5'),
+                            json_extract(sample, '$.precision_at_k')) AS precision,
+                   json_extract(sample, '$.pre_edit_tool_calls') AS pre_edit
+            FROM samples WHERE json_valid(sample)
+         )
+         SELECT COUNT(*) FILTER (WHERE mode IN ('turn0_index', 'thread_working_set', 'reviewer_diff')),
+                COUNT(*) FILTER (WHERE mode = 'abstained'),
+                AVG(100.0 * hit) FILTER (WHERE mode IN ('turn0_index', 'thread_working_set', 'reviewer_diff')),
+                AVG(precision) FILTER (WHERE mode IN ('turn0_index', 'thread_working_set', 'reviewer_diff')),
+                AVG(pre_edit) FILTER (WHERE mode IN ('turn0_index', 'thread_working_set', 'reviewer_diff'))
+         FROM numeric",
+        params![cutoff, conversation_id],
+        |row| {
+            Ok(EntryPointAccuracy {
+                turns_with_hints: row.get(0)?,
+                abstained_turns: row.get(1)?,
+                live_hit_at_5_pct: row.get(2)?,
+                mean_precision_at_5: row.get(3)?,
+                avg_pre_edit_calls_with_hints: row.get(4)?,
+            })
+        },
+    )?;
+    Ok(accuracy)
 }
 
 const CHECK_RUN_COLUMNS: &str = "id, worktree, name, cmd, required, tree_sha, status, exit_code, created_at, started_at, finished_at, duration_ms, output, output_truncated, triggered_by, error, spec_fingerprint";
@@ -3949,6 +4042,50 @@ mod tests {
         assert!(store.list_messages(Some(&conv.id), 10).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry_point_metrics_respect_window_and_thread_and_keep_paths_local() {
+        let dir = std::env::temp_dir().join(format!("args0-entry-metrics-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.join("state.db")).unwrap();
+        let other = store.create_conversation(None, "Another thread").unwrap();
+        let write_sample = |cid: &str, mode: &str, hit, precision, calls| {
+            let meta = HashMap::from([("entry_points".into(), serde_json::json!({
+                "mode": mode,
+                "hit_at_5": hit,
+                "precision_at_5": precision,
+                "precision_at_k": 1.0,
+                "pre_edit_tool_calls": calls,
+                "predicted_files": ["src/local_prediction.rs"],
+            }))]);
+            store.insert_message(cid, MessageKind::Result, Some("Coder"), "done", &[], None, None, None, &meta).unwrap()
+        };
+        write_sample("main", "turn0_index", true, 0.2, 4);
+        write_sample("main", "thread_working_set", false, 0.0, 8);
+        write_sample("main", "abstained", false, 0.0, 20);
+        write_sample(&other.id, "reviewer_diff", true, 1.0, 1);
+        let old = write_sample("main", "turn0_index", true, 0.5, 12);
+        store.conn.lock().unwrap().execute(
+            "UPDATE messages SET created_at = 1 WHERE id = ?",
+            params![old.id],
+        ).unwrap();
+
+        let live = store.query_entry_point_accuracy().unwrap();
+        assert_eq!(live.turns_with_hints, 4);
+        assert_eq!(live.abstained_turns, 1);
+        assert_eq!(live.live_hit_at_5_pct, Some(75.0));
+        assert!((live.mean_precision_at_5.unwrap() - 0.425).abs() < 1e-9);
+        assert_eq!(live.avg_pre_edit_calls_with_hints, Some(6.25));
+
+        let scoped = store.query_token_metrics(7, Some("main"), None, 80).unwrap();
+        assert_eq!(scoped.entry_point_hints_shown, 2);
+        assert_eq!(scoped.entry_point_hit_rate, 0.5);
+        assert_eq!(scoped.avg_pre_edit_tool_calls, 6.0);
+        let payload = serde_json::to_string(&scoped).unwrap();
+        assert!(!payload.contains("predicted_files"));
+        assert!(!payload.contains("src/local_prediction.rs"));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

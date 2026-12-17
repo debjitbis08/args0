@@ -1,9 +1,10 @@
-import { createEffect, createMemo, createSignal, For, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, onMount, Show } from "solid-js";
 import type {
   ExternalPluginProbeResponse,
   OptimizerConfig,
   OptimizerConfigView,
   OptimizerTestResult,
+  RepoAnalysisStatus,
   Role,
   TokenMetricsDashboard,
   TurnSample,
@@ -65,6 +66,155 @@ function linesToEnv(raw: string): Record<string, string> {
     }
   }
   return out;
+}
+
+const repoAnalysisUrl = "/api/optimizer/repo-analysis";
+
+function analysisDate(seconds: number | null) {
+  return seconds == null ? "—" : new Date(seconds * 1000).toLocaleString();
+}
+
+function analysisNumber(value: number | null, suffix = "") {
+  return value == null ? "—" : `${value.toFixed(1)}${suffix}`;
+}
+
+function RepoAnalysisCard(props: { optimizerTick?: number }) {
+  const [status, { refetch }] = createResource(
+    () => props.optimizerTick ?? 0,
+    async () => {
+      try {
+        const response = await fetch(repoAnalysisUrl);
+        if (!response.ok) throw new Error(await response.text() || "Failed loading repo analysis");
+        return { status: await response.json() as RepoAnalysisStatus, error: null };
+      } catch (error) {
+        return { status: null, error: String(error) };
+      }
+    }
+  );
+  const [analyzing, setAnalyzing] = createSignal(false);
+  const [refreshError, setRefreshError] = createSignal<string | null>(null);
+
+  const analyze = async () => {
+    setAnalyzing(true);
+    setRefreshError(null);
+    try {
+      const response = await fetch(`${repoAnalysisUrl}/refresh`, { method: "POST" });
+      if (!response.ok) throw new Error(await response.text() || "Analysis refresh failed");
+    } catch (error) {
+      setRefreshError(String(error));
+    } finally {
+      await refetch();
+      setAnalyzing(false);
+    }
+  };
+
+  return (
+    <section class="card opt-section">
+      <div class="opt-section-hdr">
+        <h3>Repo Analysis &amp; Entry Points</h3>
+        <button
+          type="button"
+          class="secondary compact-btn"
+          disabled={analyzing() || status.latest?.status?.running}
+          onClick={() => void analyze()}
+        >
+          {analyzing() || status.latest?.status?.running ? "Analyzing…" : "Analyze Now"}
+        </button>
+      </div>
+      <Show when={refreshError() ?? status.latest?.error ?? status.latest?.status?.last_error}>
+        {(error) => <div class="alert-err" role="alert">{error()}</div>}
+      </Show>
+      <Show when={status.latest?.status}>
+        {(analysis) => {
+          const accuracy = () => analysis().entry_points;
+          const precision = () => accuracy().mean_precision_at_5;
+          return (
+            <>
+              <div class="opt-controls-left muted">
+                <span>Last run {analysisDate(analysis().last_run_at)}</span>
+                <span>Next run {analysisDate(analysis().next_run_at)}</span>
+                <span>
+                  {analysis().enabled && analysis().interval_mins > 0
+                    ? `Interval ${analysis().interval_mins}m`
+                    : "Scheduled analysis off"}
+                </span>
+              </div>
+              <Show when={analysis().snapshot} fallback={<div class="muted">No repository snapshot yet.</div>}>
+                {(snapshot) => (
+                  <>
+                    <div class="opt-controls-left muted">
+                      <span>HEAD <code title={snapshot().head_sha}>{snapshot().head_sha.slice(0, 12)}</code></span>
+                      <span>{snapshot().indexed_files.toLocaleString()} files</span>
+                      <span>{snapshot().indexed_symbols.toLocaleString()} symbols</span>
+                      <span>{snapshot().git_commits.toLocaleString()} commits</span>
+                      <span>{snapshot().threads_mined.toLocaleString()} tasks mined</span>
+                    </div>
+                    <Show when={snapshot().repo_orientation}>
+                      <div class="muted">{snapshot().repo_orientation}</div>
+                    </Show>
+                  </>
+                )}
+              </Show>
+              <div class="kpi-grid">
+                <div class="card kpi-card">
+                  <span class="kpi-label">Live Hit@5</span>
+                  <strong class="kpi-value">{analysisNumber(accuracy().live_hit_at_5_pct, "%")}</strong>
+                  <span class="kpi-sub muted">{accuracy().turns_with_hints} hinted · {accuracy().abstained_turns} abstained</span>
+                </div>
+                <div class="card kpi-card">
+                  <span class="kpi-label">Mean Precision@5</span>
+                  <strong class="kpi-value">
+                    {analysisNumber(precision() == null ? null : Number(precision()) * 100, "%")}
+                  </strong>
+                </div>
+                <div class="card kpi-card">
+                  <span class="kpi-label">Pre-edit tool calls</span>
+                  <strong class="kpi-value">{analysisNumber(accuracy().avg_pre_edit_calls_with_hints)}</strong>
+                  <span class="kpi-sub muted">With hints · Historical cold baseline {analysisNumber(analysis().avg_pre_edit_calls_baseline)}</span>
+                </div>
+              </div>
+              <Show when={analysis().usage_profile}>
+                {(profile) => (
+                  <div class="card kpi-card">
+                    <strong>Repo Waste Profile</strong>
+                    <span class="muted">{analysisNumber(profile().unique_reads > 0 ? profile().unused_read_pct : null, "%")} unused reads across {profile().turns_analyzed} analyzed turns</span>
+                    <Show when={profile().chunk_hunted_files.length > 0}>
+                      <span class="kpi-label">Most repeated ranged reads</span>
+                      <For each={profile().chunk_hunted_files.slice(0, 5)}>
+                        {([path, count]) => <div><code>{path}</code> <span class="muted">· {count} reads</span></div>}
+                      </For>
+                    </Show>
+                    <Show when={analysis().calibrated_weights}>
+                      {(weights) => (
+                        <div class="opt-controls-left muted">
+                          <span>Signal weights</span>
+                          <For each={Object.entries(weights())}>
+                            {([signal, weight]) => <span>{signal} {weight.toFixed(1)}</span>}
+                          </For>
+                        </div>
+                      )}
+                    </Show>
+                    <Show when={analysis().backtest_summary}>
+                      {(test) => (
+                        <div class="opt-controls-left muted">
+                          <span>Backtest · {test().evaluated_tasks} tasks</span>
+                          <Show when={test().evaluated_tasks > 0}>
+                            <span>Hit@1 {test().hit_at_1}/{test().evaluated_tasks}</span>
+                            <span>Hit@3 {test().hit_at_3}/{test().evaluated_tasks}</span>
+                            <span>Hit@5 {test().hit_at_5}/{test().evaluated_tasks}</span>
+                          </Show>
+                        </div>
+                      )}
+                    </Show>
+                  </div>
+                )}
+              </Show>
+            </>
+          );
+        }}
+      </Show>
+    </section>
+  );
 }
 
 export default function OptimizerPanel(props: {
@@ -433,6 +583,8 @@ export default function OptimizerPanel(props: {
         <Show when={metricsErr()}>
           {(err) => <div class="alert-err">{err()}</div>}
         </Show>
+
+        <RepoAnalysisCard optimizerTick={props.optimizerTick} />
 
         <Show when={dashboard()}>
           {(dash) => {

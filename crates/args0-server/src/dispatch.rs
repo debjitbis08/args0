@@ -1,3 +1,4 @@
+use crate::repo_index::AnalysisPathPolicy;
 use crate::mcp::McpTurnContext;
 use crate::runner::protocol::{RunnerDispatchRequest, RunnerStreamEvent};
 use crate::runner::{McpToolCallback, McpToolReply, PermissionCallback, QuestionCallback, RunnerNode};
@@ -11,6 +12,12 @@ use args0_acp::client::{
 };
 use args0_acp::worktree::{scratch_worktree_slug, thread_worktree_slug, TurnDiff};
 use args0_core::config::{expand_worktree_env, ProjectConfig};
+use args0_core::entry_points::{
+    build_review_card, build_thread_working_set, evaluate_entry_points, extract_prompt_query, extract_symbols,
+    EntryPointMode, EntryPointPlan,
+    IndexedFile, RepoAnalysisSnapshot, ReviewEntryFile,
+};
+use args0_core::git_diff::split_unified_diff_sections;
 use args0_core::interaction::{
     extract_delegation_blocks, extract_question_blocks, DelegationProvenance, QaInteractionRecord,
     QuestionPrompt, QuestionResponse,
@@ -21,7 +28,8 @@ use args0_core::models::{
 };
 use args0_core::optimizer::{OptimizationPipeline, OptimizationReport};
 use args0_core::packet::{
-    assemble_packet_with_options, ContextPacket, PacketAssembleOptions, WorktreeContext,
+    assemble_packet_with_options, format_worktree_prepack, ContextPacket, PacketAssembleOptions,
+    ReviewerPrepack, WorktreeContext,
 };
 use args0_core::parser::parse_tokens;
 use args0_core::policy::normalize_rel_path;
@@ -29,7 +37,7 @@ use args0_core::verdict::{extract_explicit_verdict, extract_ledger_entries, extr
 use args0_store::db::{SavedAgentSession, TokenLedgerEntry};
 use chrono::Utc;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -1554,6 +1562,7 @@ fn dispatch_single_role(
         mcp_token,
         opt_packet,
         opt_report,
+        entry_point_plan,
         packet_blob,
         prompt_result,
         stale_hint,
@@ -1656,7 +1665,11 @@ fn dispatch_single_role(
             );
         }
 
+        let isolated_review = cold_reviewer_enforced || role.role_class == RoleClass::Reviewer;
         let prev_cache_hash = live_cache_hash.or_else(|| {
+            if isolated_review {
+                return None;
+            }
             state
                 .store
                 .last_cache_prefix_hash(&conversation_id, &role.name)
@@ -1679,7 +1692,7 @@ fn dispatch_single_role(
         };
 
         // Assemble & optimize minimal #ID packet (including bounded referenced diffs & stepped window).
-        let (opt_packet, opt_report) = match assemble_and_optimize_packet(
+        let (opt_packet, opt_report, entry_point_plan) = match assemble_and_optimize_packet(
             &state,
             &cfg,
             &conversation_id,
@@ -1688,7 +1701,9 @@ fn dispatch_single_role(
             &refs,
             &effective_mode,
             include_system,
+            isolated_review,
             raw_prior_turns,
+            rotation_reason.map(|reason| (reason, estimated_prefill_avoided)),
             already_sent_refs.clone(),
             prev_cache_hash,
             Some(&wt_ctx),
@@ -1963,6 +1978,7 @@ fn dispatch_single_role(
                     mcp_token,
                     opt_packet,
                     opt_report,
+                    entry_point_plan,
                     packet_blob,
                     prompt_result,
                     Some(format!(
@@ -2194,6 +2210,7 @@ fn dispatch_single_role(
                     mcp_token,
                     opt_packet,
                     opt_report,
+                    entry_point_plan,
                     packet_blob,
                     prompt_result,
                     None,
@@ -2446,6 +2463,8 @@ fn dispatch_single_role(
         &refs,
         packet_blob,
         &opt_report,
+        entry_point_plan,
+        Some(&wt.path),
         final_text,
         stop_reason,
         usage,
@@ -2520,7 +2539,8 @@ async fn run_remote_dispatch(
         );
     }
 
-    let raw_prior_turns = if *effective_mode == SessionMode::Continue {
+    let isolated_review = cold_reviewer_enforced || role.role_class == RoleClass::Reviewer;
+    let raw_prior_turns = if *effective_mode == SessionMode::Continue && !isolated_review {
         let mut turns = state
             .store
             .list_role_turns(conversation_id, &role.name, 0)
@@ -2536,11 +2556,9 @@ async fn run_remote_dispatch(
         Vec::new()
     };
 
-    let prev_cache_hash = state
-        .store
-        .last_cache_prefix_hash(conversation_id, &role.name)
-        .ok()
-        .flatten();
+    let prev_cache_hash = (!isolated_review).then(|| {
+        state.store.last_cache_prefix_hash(conversation_id, &role.name).ok().flatten()
+    }).flatten();
 
     let remote_scratch_src = if role.git_policy == GitPolicy::Scratch {
         resolve_remote_scratch_source_hint(state, conversation_id, refs)
@@ -2561,7 +2579,7 @@ async fn run_remote_dispatch(
         snapshot_from_worktree: None,
     };
 
-    let (opt_packet, opt_report) = match assemble_and_optimize_packet(
+    let (opt_packet, opt_report, entry_point_plan) = match assemble_and_optimize_packet(
         state,
         cfg,
         conversation_id,
@@ -2570,7 +2588,9 @@ async fn run_remote_dispatch(
         refs,
         effective_mode,
         true,
+        isolated_review,
         raw_prior_turns,
+        None,
         HashMap::new(),
         prev_cache_hash,
         Some(&wt_ctx),
@@ -2922,6 +2942,8 @@ async fn run_remote_dispatch(
         refs,
         packet_blob,
         &opt_report,
+        entry_point_plan,
+        None,
         final_text,
         stop_reason,
         usage,
@@ -2940,56 +2962,323 @@ async fn run_remote_dispatch(
     )
 }
 
-/// Collects the worktree's diff (vs. the repo branch) and latest check results for packet
-/// pre-packing. With `with_diff == false` only the stat and checks are filled in.
+/// Capture one tree for the diff, review pointers, and check freshness.
 async fn build_worktree_prepack(
     state: &AppState,
     cfg: &ProjectConfig,
     wt_ctx: &WorktreeContext,
     wt_root: &Path,
-    with_diff: bool,
-) -> args0_core::packet::ReviewerPrepack {
-    let mut prepack = args0_core::packet::ReviewerPrepack::default();
-    if let Ok(to_tree) = state.worktrees.snapshot_tree(wt_root).await {
+    include_checks: bool,
+) -> (Option<TurnDiff>, Option<String>) {
+    let tree = state.worktrees.snapshot_tree(wt_root).await.ok();
+    let mut diff = None;
+    if let Some(tree) = &tree {
         let from_ref = wt_ctx
             .repo_branch
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|branch| !branch.is_empty())
             .unwrap_or("HEAD");
-        if let Ok(td) = state
+        let mut ignores = cfg.ignore_paths.clone();
+        ignores.extend([".env*", "**/.env*/**", "**/.args0/state.db*"].map(str::to_owned));
+        diff = state
             .worktrees
-            .diff_trees_filtered(wt_root, from_ref, &to_tree, None, &cfg.ignore_paths)
+            .diff_trees_filtered(wt_root, from_ref, tree, None, &ignores)
             .await
-        {
-            if !td.files.is_empty() || !td.unified_diff.trim().is_empty() {
-                prepack.diff_stat = Some(format!(
-                    "{} file(s), +{} / -{} ({})",
-                    td.files.len(),
-                    td.total_additions,
-                    td.total_deletions,
-                    td.files
-                        .iter()
-                        .take(12)
-                        .map(|f| f.path.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-                if with_diff {
-                    prepack.unified_diff = Some(td.unified_diff);
+            .ok();
+    }
+    let checks = if include_checks {
+        worktree_check_summary(state, wt_ctx, tree.as_deref())
+    } else {
+        None
+    };
+    (diff, checks)
+}
+
+fn worktree_check_summary(
+    state: &AppState,
+    worktree: &WorktreeContext,
+    tree: Option<&str>,
+) -> Option<String> {
+    let mut runs = state
+        .store
+        .latest_check_runs(&worktree.slug)
+        .unwrap_or_default();
+    if runs.is_empty() && worktree.git_policy == GitPolicy::Scratch {
+        if let (Some(parent), Some(tree)) = (&worktree.snapshot_from_worktree, tree) {
+            runs = state.store.latest_check_runs(parent).unwrap_or_default();
+            runs.retain(|run| run.tree_sha.as_deref() == Some(tree));
+        }
+    }
+    let rows: Vec<_> = runs
+        .iter()
+        .map(|run| {
+            if tree.is_some() && run.tree_sha.as_deref() == tree {
+                format!("{}: {:?}", run.name, run.status)
+            } else if tree.is_some() && run.tree_sha.is_some() {
+                format!("{}: stale", run.name)
+            } else {
+                format!("{}: freshness unknown", run.name)
+            }
+        })
+        .collect();
+    (!rows.is_empty()).then(|| rows.join(", "))
+}
+
+/// New-side line ranges for actual edits, using the adjacent live line for deletions.
+fn diff_changed_lines(section: &str) -> Vec<usize> {
+    let mut changed = Vec::new();
+    let mut line = None;
+    for text in section.lines() {
+        if let Some(header) = text.strip_prefix("@@ ") {
+            line = header
+                .split_whitespace()
+                .nth(1)
+                .and_then(|range| range.strip_prefix('+'))
+                .and_then(|range| range.split(',').next()?.parse::<usize>().ok());
+        } else if let Some(current) = line {
+            match text.as_bytes().first() {
+                Some(b'+') => {
+                    changed.push(current);
+                    line = Some(current.saturating_add(1));
                 }
+                Some(b'-') => changed.push(current.max(1)),
+                Some(b' ') => line = Some(current.saturating_add(1)),
+                _ => {}
             }
         }
     }
-    let latest_checks = state.store.latest_check_runs(&wt_ctx.slug).unwrap_or_default();
-    if !latest_checks.is_empty() {
-        let summary_lines: Vec<String> = latest_checks
-            .iter()
-            .map(|r| format!("{}: {:?}", r.name, r.status))
-            .collect();
-        prepack.checks_summary = Some(summary_lines.join(", "));
+    changed.sort_unstable();
+    changed.dedup();
+    changed
+}
+
+fn reviewer_entry_points(
+    policy: &AnalysisPathPolicy<'_>,
+    root: &Path,
+    live: &TurnDiff,
+    content: &str,
+    cited_texts: &[&str],
+) -> EntryPointPlan {
+    let sections: HashMap<_, _> = split_unified_diff_sections(&live.unified_diff)
+        .into_iter()
+        .filter_map(|(path, section)| Some((path?, section)))
+        .collect();
+    let mut candidates: Vec<_> = live
+        .files
+        .iter()
+        .filter(|file| !file.binary && policy.allows(&file.path))
+        .collect();
+    let paths: Vec<_> = candidates.iter().map(|file| file.path.as_str()).collect();
+    let query = extract_prompt_query(content, cited_texts, &paths);
+    let anchors: HashSet<_> = query
+        .anchors
+        .iter()
+        .map(|anchor| anchor.path.as_str())
+        .collect();
+    candidates.sort_by_key(|file| {
+        (
+            !anchors.contains(file.path.as_str()),
+            std::cmp::Reverse(file.additions.saturating_add(file.deletions)),
+            file.path.as_str(),
+        )
+    });
+    let mut files = Vec::new();
+    for file in candidates {
+        if files.len() >= policy.cfg.max_files {
+            break;
+        }
+        let symbols = if let Some(source) = policy.read(root, &file.path) {
+            let changed = sections
+                .get(&file.path)
+                .map_or_else(Vec::new, |section| diff_changed_lines(section));
+            extract_symbols(&file.path, &source)
+                .into_iter()
+                .filter(|symbol| {
+                    let start = changed.partition_point(|&line| line < symbol.start_line);
+                    changed
+                        .get(start)
+                        .is_some_and(|&line| line <= symbol.end_line)
+                })
+                .collect()
+        } else if !root.join(&file.path).exists()
+            && sections.get(&file.path).is_some_and(|section| {
+                section
+                    .lines()
+                    .any(|line| line.starts_with("deleted file mode 100"))
+            })
+        {
+            Vec::new()
+        } else {
+            continue;
+        };
+        files.push(ReviewEntryFile {
+            path: file.path.clone(),
+            additions: file.additions,
+            deletions: file.deletions,
+            symbols,
+        });
     }
-    prepack
+    build_review_card(files, &query, policy.cfg)
+}
+
+async fn worker_entry_points(
+    state: &AppState,
+    policy: &AnalysisPathPolicy<'_>,
+    snapshot: &RepoAnalysisSnapshot,
+    conversation_id: &str,
+    content: &str,
+    cited_texts: &[&str],
+    worktree_root: Option<&Path>,
+) -> (EntryPointPlan, Vec<String>) {
+    let mut overlay = BTreeMap::new();
+    if let Some(root) = worktree_root {
+        let dirty = state
+            .worktrees
+            .porcelain_status_in(root)
+            .await
+            .unwrap_or_default();
+        let mut changed: BTreeSet<_> = dirty.into_iter().map(|(_, path)| path).collect();
+        if !snapshot.head_sha.is_empty() && snapshot.head_sha != "non-git" {
+            // Include committed changes and both sides of renames since the indexed base.
+            if let Ok(diff) = tokio::process::Command::from(crate::repo_index::git(root))
+                .args([
+                    "diff",
+                    "--name-only",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "-z",
+                    &snapshot.head_sha,
+                    "--",
+                ])
+                .output()
+                .await
+            {
+                if diff.status.success() {
+                    changed.extend(
+                        diff.stdout
+                            .split(|&b| b == 0)
+                            .filter_map(|raw| Some(std::str::from_utf8(raw).ok()?.to_owned())),
+                    );
+                }
+            }
+        }
+        let mut indexed = 0;
+        for path in changed.into_iter().filter(|path| policy.allows(path)) {
+            let replacement = if indexed < policy.cfg.max_indexed_files {
+                policy
+                    .read(root, &path)
+                    .map(|text| IndexedFile::from_text(&path, &text))
+            } else {
+                None
+            };
+            indexed += usize::from(replacement.is_some());
+            overlay.insert(path, replacement);
+        }
+    }
+
+    let overrides = overlay
+        .iter()
+        .map(|(path, file)| (path.clone(), file.as_ref()))
+        .collect();
+    let view = snapshot.with_overrides(&overrides);
+    let paths = view.paths();
+    let query = extract_prompt_query(content, cited_texts, &paths);
+    let working_set = if policy.cfg.include_thread_working_set {
+        let prior = state
+            .store
+            .recent_results(Some(conversation_id), i64::MAX, 64)
+            .unwrap_or_default();
+        build_thread_working_set(conversation_id, &prior, &paths, worktree_root)
+    } else {
+        Default::default()
+    };
+    let touched = working_set
+        .files
+        .iter()
+        .take(policy.cfg.max_files)
+        .map(|f| {
+            f.path
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect()
+        })
+        .collect();
+    (
+        view.build_working_set_card(&query, &working_set, policy.cfg),
+        touched,
+    )
+}
+
+/// Returns the rendered prepack and the bytes of live patch that can replace cited sections.
+fn render_live_prepack(
+    prepack: &ReviewerPrepack,
+    diff_limit: usize,
+    budget: usize,
+    heading: &str,
+) -> (String, usize) {
+    let diff_len = prepack.unified_diff.as_ref().map_or(0, String::len);
+    let mut limit = diff_len
+        .min(if diff_limit == 0 {
+            diff_len
+        } else {
+            diff_limit
+        })
+        .min(budget);
+    if limit > 0 {
+        let rendered = format_worktree_prepack(prepack, limit, heading);
+        if rendered.len() <= budget {
+            return (rendered, limit);
+        }
+        limit = limit.saturating_sub(rendered.len() - budget + 128);
+        if limit > 0 {
+            let rendered = format_worktree_prepack(prepack, limit, heading);
+            if rendered.len() <= budget {
+                return (rendered, limit);
+            }
+        }
+    }
+    let summary = ReviewerPrepack {
+        diff_stat: prepack.diff_stat.clone(),
+        checks_summary: prepack.checks_summary.clone(),
+        unified_diff: None,
+    };
+    let mut rendered = format_worktree_prepack(&summary, 0, heading);
+    if diff_len > 0 && !rendered.is_empty() {
+        rendered.push_str(&format!(
+            "\n_Diff omitted ({diff_len} bytes); inspect the changed files for details._\n"
+        ));
+    }
+    if rendered.len() > budget {
+        rendered.clear();
+    }
+    (rendered, 0)
+}
+
+fn remove_duplicate_ref_sections(
+    ref_diffs: &mut HashMap<i64, String>,
+    live: &str,
+    shown_bytes: usize,
+) {
+    let mut shown = HashSet::new();
+    for (_, section) in split_unified_diff_sections(live) {
+        let offset = section.as_ptr() as usize - live.as_ptr() as usize;
+        if offset + section.len() <= shown_bytes {
+            shown.insert(section.trim_end());
+        }
+    }
+    ref_diffs.retain(|_, diff| {
+        let sections = split_unified_diff_sections(diff);
+        if sections.is_empty() || sections.iter().any(|(path, _)| path.is_none()) {
+            return true;
+        }
+        let remaining: String = sections
+            .into_iter()
+            .map(|(_, section)| section)
+            .filter(|section| !shown.contains(section.trim_end()))
+            .collect();
+        *diff = remaining;
+        !diff.is_empty()
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3002,12 +3291,14 @@ async fn assemble_and_optimize_packet(
     refs: &[i64],
     effective_mode: &SessionMode,
     include_system: bool,
+    isolated_review: bool,
     raw_prior_turns: Vec<Turn>,
+    handoff: Option<(SessionRotationReason, u64)>,
     already_sent_refs: HashMap<i64, String>,
     prev_cache_prefix_hash: Option<String>,
     worktree_ctx: Option<&WorktreeContext>,
     worktree_root: Option<&Path>,
-) -> anyhow::Result<(ContextPacket, OptimizationReport)> {
+) -> anyhow::Result<(ContextPacket, OptimizationReport, Option<EntryPointPlan>)> {
     let ref_msgs = state.store.get_messages_by_ids(refs).unwrap_or_default();
     let mut ref_diffs = HashMap::new();
     for m in ref_msgs.iter().filter(|m| should_inline_ref_diff(m)) {
@@ -3017,7 +3308,144 @@ async fn assemble_and_optimize_packet(
             }
         }
     }
-    let project_memory = load_project_memory(worktree_root, &state.project_root, &cfg.context_files);
+    let policy = AnalysisPathPolicy::new(&cfg.ignore_paths, &cfg.optimizer.entry_points);
+    let snapshot = include_system
+        .then(|| state.repo_analysis.snapshot(cfg))
+        .flatten();
+    let workspace_repo = worktree_ctx.is_some_and(|ctx| ctx.git_policy == GitPolicy::WorkspaceRepo);
+    let repo_orientation = snapshot
+        .as_ref()
+        .filter(|_| !workspace_repo)
+        .and_then(|snapshot| snapshot.orientation(policy.cfg));
+    let session_cfg = &cfg.optimizer.session;
+    let prepack_mode = if isolated_review {
+        (include_system && session_cfg.prepack_reviewer_diff)
+            .then_some((true, "Pre-Packed Review Context"))
+    } else if session_cfg.prepack_worker_diff && ref_diffs.is_empty() {
+        Some((include_system, "Current Worktree State"))
+    } else {
+        None
+    };
+    let needs_review_card = isolated_review && include_system && policy.cfg.enabled;
+    let (live, checks) = match (worktree_ctx, worktree_root) {
+        (Some(ctx), Some(root)) if prepack_mode.is_some() || needs_review_card => {
+            build_worktree_prepack(state, cfg, ctx, root, prepack_mode.is_some()).await
+        }
+        _ => (None, None),
+    };
+
+    let mut attachment = String::new();
+    let mut touched_files = Vec::new();
+    let max_packet = cfg.optimizer.effective_max_packet_chars();
+    // Reserve at least half the packet and room for the instruction before adding optional context.
+    let attachment_budget = if max_packet > 0 {
+        max_packet.saturating_sub((max_packet / 2).max(content.len().saturating_add(256)))
+    } else {
+        usize::MAX
+    };
+    let mut entry_point_plan = None;
+    if include_system && policy.cfg.enabled {
+        let mut cited_texts: Vec<_> = ref_msgs.iter().map(|m| m.content.as_str()).collect();
+        for verdict in ref_msgs.iter().filter_map(|m| m.verdict.as_ref()) {
+            cited_texts.push(&verdict.summary);
+            cited_texts.extend(
+                verdict
+                    .findings
+                    .iter()
+                    .filter_map(|finding| finding.file.as_deref()),
+            );
+        }
+        let card = if isolated_review {
+            worktree_root.zip(live.as_ref()).map(|(root, live)| {
+                reviewer_entry_points(&policy, root, live, content, &cited_texts)
+            })
+        } else {
+            let empty = RepoAnalysisSnapshot::default();
+            let base = if workspace_repo {
+                &empty
+            } else {
+                snapshot.as_deref().unwrap_or(&empty)
+            };
+            let (card, touched) = worker_entry_points(
+                state,
+                &policy,
+                base,
+                conversation_id,
+                content,
+                &cited_texts,
+                worktree_root,
+            )
+            .await;
+            touched_files = touched;
+            Some(card)
+        };
+        if let Some(mut card) = card {
+            if card.markdown.len().saturating_add(2) > attachment_budget {
+                card.mode = EntryPointMode::Abstained;
+                card.markdown.clear();
+                card.predicted_files.clear();
+            }
+            if !card.markdown.is_empty() {
+                attachment.push_str(&card.markdown);
+                attachment.push_str("\n\n");
+            }
+            entry_point_plan = Some(card);
+        }
+    }
+
+    if let Some((include_diff, heading)) = prepack_mode {
+        let diff_stat = live
+            .as_ref()
+            .filter(|diff| !diff.files.is_empty())
+            .map(|diff| {
+                format!(
+                    "{} file(s), +{} / -{} ({})",
+                    diff.files.len(),
+                    diff.total_additions,
+                    diff.total_deletions,
+                    diff.files
+                        .iter()
+                        .take(12)
+                        .map(|file| file.path.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            });
+        let prepack = ReviewerPrepack {
+            diff_stat,
+            checks_summary: checks,
+            unified_diff: live.and_then(|diff| include_diff.then_some(diff.unified_diff)),
+        };
+        let (markdown, shown_bytes) = render_live_prepack(
+            &prepack,
+            cfg.optimizer.max_tool_output_chars.saturating_mul(2),
+            attachment_budget.saturating_sub(attachment.len()),
+            heading,
+        );
+        let historical = content.split(|ch: char| !ch.is_alphabetic()).any(|word| {
+            [
+                "compare",
+                "comparison",
+                "historical",
+                "history",
+                "previous",
+                "prior",
+                "earlier",
+                "before",
+            ]
+            .iter()
+            .any(|term| word.eq_ignore_ascii_case(term))
+        });
+        if isolated_review && !historical && shown_bytes > 0 {
+            if let Some(diff) = &prepack.unified_diff {
+                remove_duplicate_ref_sections(&mut ref_diffs, diff, shown_bytes);
+            }
+        }
+        attachment.push_str(&markdown);
+    }
+
+    let project_memory =
+        load_project_memory(worktree_root, &state.project_root, &cfg.context_files);
     let max_diff_inline = if cfg.optimizer.enable_diff_compaction {
         0
     } else {
@@ -3035,52 +3463,32 @@ async fn assemble_and_optimize_packet(
             profile: cfg.profile,
             kernel_enabled: cfg.kernel.enabled,
             artifacts_enabled: cfg.artifacts.enabled,
+            include_system,
+            repo_orientation,
         },
     );
-    packet.include_system = include_system;
-    packet.history_turns = raw_prior_turns;
+    packet.history_turns = if isolated_review && include_system {
+        Vec::new()
+    } else if let Some((reason, tokens)) = handoff {
+        build_compact_handoff_turns(&raw_prior_turns, reason, tokens, &touched_files)
+    } else {
+        raw_prior_turns
+    };
     packet.context.conversation_id = Some(conversation_id.to_string());
     packet.context.session_mode = Some(effective_mode.clone());
     packet.context.already_sent_refs = already_sent_refs;
     packet.context.prev_cache_prefix_hash = prev_cache_prefix_hash;
-
-    let is_reviewer = role.role_class == args0_core::models::RoleClass::Reviewer;
-    let session_cfg = &cfg.optimizer.session;
-    // Reviewers: cold turns only. Workers: cold turns get the full prepack; continue turns
-    // get stat + checks only, since the live session already holds its own edits.
-    let prepack_mode = if !ref_diffs.is_empty() {
-        None
-    } else if is_reviewer {
-        (include_system && session_cfg.prepack_reviewer_diff)
-            .then_some((true, "Pre-Packed Review Context"))
-    } else if session_cfg.prepack_worker_diff {
-        Some((include_system, "Current Worktree State"))
-    } else {
-        None
-    };
-    if let (Some((with_diff, heading)), Some(wt_ctx), Some(wt_root)) =
-        (prepack_mode, worktree_ctx, worktree_root)
-    {
-        let prepack = build_worktree_prepack(state, cfg, wt_ctx, wt_root, with_diff).await;
-        let prepack_md = args0_core::packet::format_worktree_prepack(
-            &prepack,
-            cfg.optimizer.max_tool_output_chars.saturating_mul(2),
-            heading,
-        );
-        if !prepack_md.is_empty() {
-            packet.user_prompt = format!("{prepack_md}\n{}", packet.user_prompt);
-        }
-    }
-
-    let pipeline = OptimizationPipeline::from_config(&cfg.optimizer);
-    let (opt_packet, opt_report) = pipeline.run(packet).await?;
+    let (opt_packet, opt_report) = OptimizationPipeline::from_config(&cfg.optimizer)
+        .with_worktree_prepack(attachment.trim_end().to_owned(), max_packet)
+        .run(packet)
+        .await?;
     if opt_report.external_plugin_fallback {
         tracing::warn!(
             role = %role.name,
             "External optimizer plugin failed; falling back to built-in optimized packet"
         );
     }
-    Ok((opt_packet, opt_report))
+    Ok((opt_packet, opt_report, entry_point_plan))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3101,6 +3509,8 @@ fn finalize_turn_output(
     refs: &[i64],
     packet_blob: Option<String>,
     opt_report: &OptimizationReport,
+    entry_point_plan: Option<EntryPointPlan>,
+    worktree_root: Option<&Path>,
     final_text: String,
     stop_reason: String,
     mut usage: Option<TokenUsage>,
@@ -3292,6 +3702,26 @@ fn finalize_turn_output(
             }
         }
         child_message_ids = fs.child_message_ids;
+    }
+
+    if let Some(plan) = entry_point_plan {
+        let calls = meta
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let changed_paths = turn_diff
+            .iter()
+            .flat_map(|diff| diff.files.iter().map(|file| file.path.as_str()));
+        let root = worktree_root.or_else(|| {
+            turn_diff
+                .as_ref()
+                .map(|diff| diff.worktree_path.as_path())
+                .filter(|path| path.is_absolute())
+        });
+        let telemetry = evaluate_entry_points(plan, calls, changed_paths, &final_text, root);
+        if let Ok(value) = serde_json::to_value(telemetry) {
+            meta.insert("entry_points".into(), value);
+        }
     }
 
     let is_clean_completion = error_str.is_none() && stop_reason != "cancelled";
@@ -3926,8 +4356,9 @@ fn build_compact_handoff_turns(
     turns: &[Turn],
     reason: SessionRotationReason,
     prev_input_tokens: u64,
+    touched_files: &[String],
 ) -> Vec<Turn> {
-    if turns.is_empty() {
+    if turns.is_empty() && touched_files.is_empty() {
         return Vec::new();
     }
     let last_user = turns
@@ -3951,6 +4382,9 @@ fn build_compact_handoff_turns(
     }
     if let Some(a) = last_assistant {
         sections.push(format!("Last assistant outcome:\n{a}"));
+    }
+    if !touched_files.is_empty() {
+        sections.push(format!("Working-set files: {}", touched_files.join(", ")));
     }
     let combined = args0_core::optimizer::compact_head_tail(
         &sections.join("\n\n"),
@@ -4258,21 +4692,14 @@ async fn acquire_or_spawn_session(
             config_signature: Some(binding_config_sig.to_string()),
         }, conversation_incarnation);
 
-        let mut turns = state
-            .store
-            .list_role_turns(conversation_id, &role.name, 0)
-            .unwrap_or_default();
-        if turns
-            .last()
-            .is_some_and(|t| t.role == "user" && t.content == current_prompt)
-        {
-            turns.pop();
-        }
-        let prior_turns = if let Some(reason) = rotation_reason {
-            build_compact_handoff_turns(&turns, reason, estimated_prefill_avoided)
+        let mut prior_turns = if role.role_class == RoleClass::Reviewer {
+            Vec::new()
         } else {
-            turns
+            state.store.list_role_turns(conversation_id, &role.name, 0).unwrap_or_default()
         };
+        if prior_turns.last().is_some_and(|t| t.role == "user" && t.content == current_prompt) {
+            prior_turns.pop();
+        }
 
         return Ok(AcquiredSession {
             session,
@@ -5572,7 +5999,7 @@ mod tool_timing_tests {
         assert!(should_skip_saved_session_load(&cfg, "claude-code", 600, now_ms));
 
         assert!(
-            build_compact_handoff_turns(&[], SessionRotationReason::ColdCacheTtl, 50_000)
+            build_compact_handoff_turns(&[], SessionRotationReason::ColdCacheTtl, 50_000, &[])
                 .is_empty()
         );
         let turns = vec![
@@ -5586,7 +6013,7 @@ mod tool_timing_tests {
             },
         ];
         let handoff =
-            build_compact_handoff_turns(&turns, SessionRotationReason::ContextCeiling, 110_000);
+            build_compact_handoff_turns(&turns, SessionRotationReason::ContextCeiling, 110_000, &[]);
         assert_eq!(handoff.len(), 1);
         assert_eq!(handoff[0].role, "system");
         assert!(handoff[0].content.contains("context-ceiling"));
@@ -5838,5 +6265,148 @@ for line in sys.stdin:
         assert_eq!(calls[2]["method"], "session/new");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod entry_point_tests {
+    use super::*;
+    use args0_acp::worktree::WorktreeManager;
+    use args0_core::entry_points::EntryPointMode;
+    use args0_store::{blobs::BlobStore, db::Store};
+    use serde_json::json;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_worker_overlays_checkout_and_builds_a_scoped_working_set() {
+        use std::{fs, os::unix::fs::symlink, process::Command};
+
+        let temp = std::env::temp_dir().join(format!("args0-entry-overlay-{}", Uuid::new_v4()));
+        let repo = temp.join("repo");
+        let data = temp.join("data");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("active.rs"), "fn original() {}\n").unwrap();
+        fs::write(repo.join("gone.rs"), "fn removed() {}\n").unwrap();
+        fs::write(repo.join("read.rs"), "fn other() {}\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "initial",
+        ]);
+        let cfg = ProjectConfig::default_for_project(&repo);
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let wt = worktrees.ensure_worktree("thread-main").await.unwrap();
+        fs::write(wt.join("active.rs"), "fn live_edition() {}\n").unwrap();
+        fs::write(wt.join("extra.rs"), "fn untracked_symbol() {}\n").unwrap();
+        fs::write(wt.join(".env.local"), "fn secret() {}\n").unwrap();
+        fs::write(temp.join("outside.rs"), "fn escaped() {}\n").unwrap();
+        symlink(temp.join("outside.rs"), wt.join("link.rs")).unwrap();
+        fs::remove_file(wt.join("gone.rs")).unwrap();
+        let store = Store::open(data.join("state.db")).unwrap();
+        let state = AppState::new(
+            repo.clone(),
+            cfg.clone(),
+            store,
+            BlobStore::open(data.join("blobs")).unwrap(),
+            worktrees,
+        );
+        let mut base = RepoAnalysisSnapshot {
+            head_sha: git(&["rev-parse", "HEAD"]).trim().to_owned(),
+            indexed_files: [
+                ("active.rs", "fn original() {}"),
+                ("gone.rs", "fn removed() {}"),
+                ("read.rs", "fn other() {}"),
+            ]
+            .map(|(path, content)| IndexedFile::from_text(path, content))
+            .to_vec(),
+            ..Default::default()
+        };
+        base.rebuild_statistics(&cfg.optimizer.entry_points);
+        let policy = AnalysisPathPolicy::new(&cfg.ignore_paths, &cfg.optimizer.entry_points);
+        let query = "Inspect `active.rs` `live_edition` and `extra.rs` `untracked_symbol`; ignore `gone.rs`, `link.rs`, and `.env.local`";
+        let (local, _) =
+            worker_entry_points(&state, &policy, &base, "main", query, &[], Some(&wt)).await;
+        assert_eq!(local.mode, EntryPointMode::Turn0Index);
+        for expected in ["active.rs", "live_edition", "extra.rs", "untracked_symbol"] {
+            assert!(local.markdown.contains(expected), "{local:?}");
+        }
+        for absent in ["gone.rs", "link.rs", ".env.local", "escaped", "original"] {
+            assert!(!local.markdown.contains(absent), "{local:?}");
+        }
+        let (remote, _) = worker_entry_points(
+            &state,
+            &policy,
+            &base,
+            "main",
+            "Inspect `active.rs` `original`",
+            &[],
+            None,
+        )
+        .await;
+        assert!(remote.markdown.contains("fn original"), "{remote:?}");
+        assert!(!remote.markdown.contains("live_edition"), "{remote:?}");
+
+        state.store.insert_message(
+            "main", MessageKind::Result, Some("Coder"), "Inspected the implementation",
+            &[], None, None, None, &HashMap::from([("tool_calls".into(), json!([
+                {"kind":"read","input":{"path": wt.join("read.rs"), "start_line":4, "end_line":13}}
+            ]))]),
+        ).unwrap();
+        let (mid_thread, touched) = worker_entry_points(
+            &state,
+            &policy,
+            &base,
+            "main",
+            "Continue checking",
+            &[],
+            Some(&wt),
+        )
+        .await;
+        assert_eq!(mid_thread.mode, EntryPointMode::ThreadWorkingSet);
+        assert!(
+            mid_thread.markdown.contains("`read.rs` [read] — L4-13"),
+            "{mid_thread:?}"
+        );
+        assert_eq!(touched, ["read.rs"]);
+        let handoff = build_compact_handoff_turns(
+            &[],
+            SessionRotationReason::ContextCeiling,
+            80_000,
+            &touched,
+        );
+        assert!(handoff[0].content.contains("Working-set files: read.rs"));
+        state.worktrees.cleanup_worktree(&wt).await.unwrap();
+        fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn cited_patch_keeps_stale_sections_and_sections_outside_the_live_budget() {
+        let first = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n";
+        let second = "diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-1\n+2\n";
+        let live = format!("{first}{second}");
+        let stale = second.replace("+2", "+3");
+        let mut refs =
+            HashMap::from([(1, live.clone()), (2, stale.clone()), (3, first.to_owned())]);
+        remove_duplicate_ref_sections(&mut refs, &live, first.len() + 1);
+        assert_eq!(refs, HashMap::from([(1, second.to_owned()), (2, stale)]));
     }
 }

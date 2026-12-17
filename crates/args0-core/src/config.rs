@@ -1133,6 +1133,51 @@ pub fn default_token_pricing(provider: &str, model: Option<&str>) -> TokenPricin
     }
 }
 
+/// Controls repository analysis and cold-turn navigation hints.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct EntryPointsConfig {
+    pub enabled: bool,
+    /// Periodic analysis interval. Zero disables the timer.
+    pub analyze_interval_mins: u64,
+    pub max_files: usize,
+    pub max_symbols_per_file: usize,
+    pub max_commits: usize,
+    /// Maximum Unicode characters in a Pointer Card.
+    pub max_chars: usize,
+    pub min_confidence: f32,
+    pub include_repo_orientation: bool,
+    pub include_thread_working_set: bool,
+    pub include_git_history: bool,
+    pub include_thread_history: bool,
+    pub auto_calibrate_weights: bool,
+    pub git_log_depth: usize,
+    pub max_indexed_files: usize,
+    pub max_file_bytes: usize,
+}
+
+impl Default for EntryPointsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            analyze_interval_mins: 15,
+            max_files: 5,
+            max_symbols_per_file: 3,
+            max_commits: 2,
+            max_chars: 1_400,
+            min_confidence: 0.08,
+            include_repo_orientation: true,
+            include_thread_working_set: true,
+            include_git_history: true,
+            include_thread_history: true,
+            auto_calibrate_weights: true,
+            git_log_depth: 150,
+            max_indexed_files: 5_000,
+            max_file_bytes: 256 * 1024,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OptimizerConfig {
     /// Maximum turns replayed on `continue` (0 = unlimited).
@@ -1186,6 +1231,8 @@ pub struct OptimizerConfig {
     /// Cache-TTL and live-session context ceiling hygiene settings.
     #[serde(default)]
     pub session: SessionOptimizerConfig,
+    #[serde(default)]
+    pub entry_points: EntryPointsConfig,
     /// Optional project-level override for the dynamic thinking decision ladder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingLadderConfig>,
@@ -1660,6 +1707,7 @@ impl Default for OptimizerConfig {
             budget_warn_pct: default_budget_warn_pct(),
             pricing: HashMap::new(),
             session: SessionOptimizerConfig::default(),
+            entry_points: EntryPointsConfig::default(),
             thinking: None,
         }
     }
@@ -2545,6 +2593,39 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optimizer_entry_points_default_and_partial_config_round_trip() {
+        let legacy: OptimizerConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.entry_points, EntryPointsConfig::default());
+
+        let configured: OptimizerConfig = toml::from_str(
+            "[entry_points]\nenabled = false\nanalyze_interval_mins = 0\nmax_files = 2",
+        )
+        .unwrap();
+        let cfg = &configured.entry_points;
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.analyze_interval_mins, 0);
+        assert_eq!(cfg.max_files, 2);
+        assert_eq!(cfg.max_symbols_per_file, 3);
+        assert_eq!(cfg.max_commits, 2);
+        assert_eq!(cfg.max_chars, 1400);
+        assert_eq!(cfg.min_confidence, 0.08);
+        assert!(cfg.include_git_history && cfg.include_thread_history);
+        assert!(
+            cfg.include_repo_orientation
+                && cfg.include_thread_working_set
+                && cfg.auto_calibrate_weights
+        );
+        assert_eq!(cfg.git_log_depth, 150);
+        assert_eq!(cfg.max_indexed_files, 5000);
+        assert_eq!(cfg.max_file_bytes, 256 * 1024);
+        let serialized = toml::to_string(&configured).unwrap();
+        assert_eq!(
+            toml::from_str::<OptimizerConfig>(&serialized).unwrap(),
+            configured
+        );
+    }
 
     #[test]
     fn roundtrips_role_with_model_thinking_mode_and_acp_config() {

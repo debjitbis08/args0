@@ -1,6 +1,6 @@
 use crate::models::{
-    GitPolicy, Message, Role, SessionMode, Turn, Verdict, VerdictSchema, WorkspaceProfile,
-    WorktreeScope,
+    GitPolicy, Message, Role, RoleClass, SessionMode, Turn, Verdict, VerdictSchema,
+    WorkspaceProfile, WorktreeScope,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,18 +31,23 @@ pub struct PacketContextMeta {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PacketAssembleOptions {
+pub struct PacketAssembleOptions<'a> {
     pub profile: Option<WorkspaceProfile>,
     pub kernel_enabled: bool,
     pub artifacts_enabled: bool,
+    pub include_system: bool,
+    /// Snapshot orientation selected using the project entry-point settings.
+    pub repo_orientation: Option<&'a str>,
 }
 
-impl Default for PacketAssembleOptions {
+impl Default for PacketAssembleOptions<'_> {
     fn default() -> Self {
         Self {
             profile: None,
             kernel_enabled: true,
             artifacts_enabled: true,
+            include_system: true,
+            repo_orientation: None,
         }
     }
 }
@@ -87,7 +92,7 @@ const QUESTION_BLOCK_INSTRUCTION: &str = "\nInteractive user choices: when askin
 
 const DELEGATION_INSTRUCTION: &str = "\nRole delegation: to hand off work to another `@Role`, call MCP `delegate_to_role` or emit a fenced `args0-delegate` JSON block (`{\"target_role\": \"...\", \"instruction\": \"...\", \"refs\": [...]}`). Cold reviewer roles only receive explicitly cited `#ID` references. Delegate only when it gains something (a cheaper tier for a mechanical slice, a stronger tier, or an isolated review); a same-tier worker handoff is rejected, so implement in-thread instead.";
 
-fn build_mcp_workbench_instruction(role: &Role, opts: PacketAssembleOptions) -> String {
+fn build_mcp_workbench_instruction(role: &Role, opts: PacketAssembleOptions<'_>) -> String {
     let mut tools = Vec::new();
     if role.kernel_access && opts.kernel_enabled {
         tools.push("Kernel (`kernel_status`, `kernel_start`, `kernel_fork`, `kernel_exec`, `kernel_inspect`, `kernel_promote`, `kernel_close_fork`)");
@@ -116,7 +121,7 @@ fn build_mcp_workbench_instruction(role: &Role, opts: PacketAssembleOptions) -> 
     )
 }
 
-fn build_worktree_workflow_instruction(wt: &WorktreeContext) -> String {
+fn build_worktree_workflow_instruction(wt: &WorktreeContext, is_reviewer: bool) -> String {
     let branch = wt
         .repo_branch
         .as_deref()
@@ -125,6 +130,10 @@ fn build_worktree_workflow_instruction(wt: &WorktreeContext) -> String {
         .unwrap_or("main");
     let detail = match wt.git_policy {
         GitPolicy::ReviewGated => match wt.scope {
+            WorktreeScope::Thread if is_reviewer => format!(
+                "You are reviewing in the shared thread worktree `{slug}` (`{branch}`). Inspect files and run checks read-only; do not modify tracked files or create commits unless explicitly asked.",
+                slug = wt.slug
+            ),
             WorktreeScope::Thread => format!(
                 "You are working in the shared thread worktree `{}`. All worker roles in this thread edit the same working tree directly, so no cross-worktree merging is needed. Edit files without creating commits; the human reviews diffs and merges to `{branch}` via the Review Console. If asked to commit, use the MCP `git_commit` tool (commits land on the worktree branch, `args0/{slug}` when detached). Never checkout or modify `{branch}` directly and never run `git push`.",
                 wt.slug,
@@ -307,7 +316,7 @@ pub fn assemble_packet_with_options(
     ref_diffs: &HashMap<i64, String>,
     max_diff_chars: usize,
     worktree: Option<&WorktreeContext>,
-    opts: PacketAssembleOptions,
+    opts: PacketAssembleOptions<'_>,
 ) -> ContextPacket {
     let mut sys = String::new();
     if let Some(mem) = project_memory {
@@ -337,11 +346,25 @@ pub fn assemble_packet_with_options(
     }
     sys.push_str(&build_mcp_workbench_instruction(role, opts));
     if let Some(wt) = worktree {
-        sys.push_str(&build_worktree_workflow_instruction(wt));
+        sys.push_str(&build_worktree_workflow_instruction(
+            wt,
+            role.role_class == RoleClass::Reviewer,
+        ));
     }
     sys.push_str(QUESTION_BLOCK_INSTRUCTION);
     if role.can_delegate {
         sys.push_str(DELEGATION_INSTRUCTION);
+    }
+    if let Some(orientation) = opts.repo_orientation.filter(|_| opts.include_system) {
+        if let Some(line) = orientation
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sys.push_str("\n\n");
+            sys.push_str(line);
+        }
     }
 
     let mut body = String::new();
@@ -472,7 +495,7 @@ pub fn assemble_packet_with_options(
         referenced_ids: ref_ids,
         estimated_input_chars,
         history_turns: Vec::new(),
-        include_system: true,
+        include_system: opts.include_system,
         context: PacketContextMeta {
             role: Some(role.name.clone()),
             provider: Some(role.provider.as_str().to_string()),
@@ -525,15 +548,20 @@ fn truncate_utf8_with_marker(text: &str, max_chars: usize) -> String {
     if max_chars == 0 || text.len() <= max_chars {
         return text.to_string();
     }
-    let mut end = max_chars.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = utf8_prefix_end(text, max_chars);
     let omitted = text.len().saturating_sub(end);
     format!(
         "{}\n... [diff truncated: {omitted} bytes omitted]",
         &text[..end]
     )
+}
+
+fn utf8_prefix_end(text: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 #[derive(Debug, Clone, Default)]
@@ -572,11 +600,51 @@ pub fn format_worktree_prepack(
     if let Some(diff) = prepack
         .unified_diff
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|diff| !diff.trim().is_empty())
     {
-        let bounded = truncate_utf8_with_marker(diff, max_diff_chars);
-        sections.push(format!("### Worktree Diff\n```diff\n{bounded}\n```"));
+        let budget = if max_diff_chars == 0 {
+            diff.len()
+        } else {
+            max_diff_chars
+        };
+        let end = utf8_prefix_end(diff, budget);
+        let bounded = truncate_utf8_with_marker(diff, budget);
+        let file_sections = crate::git_diff::split_unified_diff_sections(diff);
+        let footer = if end < diff.len() {
+            let mut files = Vec::new();
+            let mut unresolved = false;
+            let mut named_bytes = 0;
+            for (path, section) in &file_sections {
+                let section_end = section.as_ptr() as usize - diff.as_ptr() as usize + section.len();
+                if section_end > end {
+                    match path {
+                        Some(path) if files.len() < 12 && named_bytes + path.len() <= 400 => {
+                            let name = crate::entry_points::inline_code(path);
+                            named_bytes += name.len();
+                            files.push(name);
+                        }
+                        Some(_) => unresolved = true,
+                        None => unresolved = true,
+                    }
+                }
+            }
+            let omitted = diff.len() - end;
+            if files.is_empty() || unresolved {
+                format!("_Diff truncated ({omitted} bytes omitted; use `git diff -- <file>` for files whose diff is unshown or incomplete)._")
+            } else {
+                format!("_Diff truncated ({omitted} bytes omitted; run git diff -- <file> only for unshown files: {})._",
+                    files.join(", "))
+            }
+        } else if file_sections.iter().all(|(path, _)| path.is_some()) {
+            format!("_Complete worktree diff attached (all {} changed file(s)); skip git status / git diff --stat._",
+                file_sections.len())
+        } else {
+            "_Complete worktree diff attached; skip git status / git diff --stat._".to_owned()
+        };
+        sections.push(format!(
+            "### Worktree Diff\n```diff\n{}\n```\n\n{footer}",
+            bounded.trim_end_matches('\n')
+        ));
     }
     if sections.is_empty() {
         return String::new();
@@ -660,6 +728,98 @@ mod tests {
             delegation_depth: 0,
             created_at: 0,
         }
+    }
+
+    #[test]
+    fn orientation_only_changes_the_cold_system_prompt() {
+        let role = test_role();
+        let snapshot = crate::entry_points::RepoAnalysisSnapshot {
+            repo_orientation: "Repo layout: crates, web | Instruction files: AGENTS.md=none".into(),
+            ..Default::default()
+        };
+        let mut cfg = crate::config::EntryPointsConfig::default();
+        let assemble = |instruction, include_system, repo_orientation| {
+            assemble_packet_with_options(
+                &role,
+                None,
+                instruction,
+                &[],
+                &HashMap::new(),
+                0,
+                None,
+                PacketAssembleOptions {
+                    include_system,
+                    repo_orientation,
+                    ..Default::default()
+                },
+            )
+        };
+        let orientation = snapshot.orientation(&cfg);
+        let first = assemble("First instruction", true, orientation);
+        let second = assemble("New instruction", true, orientation);
+        assert!(first.system_prompt.ends_with(&snapshot.repo_orientation));
+        assert_eq!(first.system_prompt, second.system_prompt);
+        assert!(!first.user_prompt.contains("Repo layout"));
+        let warm = assemble("New instruction", false, orientation);
+        assert!(!warm.include_system);
+        assert!(!warm.system_prompt.contains("Repo layout"));
+        cfg.include_repo_orientation = false;
+        assert!(snapshot.orientation(&cfg).is_none());
+    }
+
+    #[test]
+    fn shared_reviewer_gets_read_only_worktree_guidance() {
+        let mut reviewer = test_role();
+        reviewer.git_policy = GitPolicy::ReviewGated;
+        let worktree = WorktreeContext {
+            slug: "thread-shared".into(),
+            scope: WorktreeScope::Thread,
+            git_policy: GitPolicy::ReviewGated,
+            repo_branch: Some("develop".into()),
+            ..Default::default()
+        };
+        let packet = assemble_packet_with_options(
+            &reviewer,
+            None,
+            "Review",
+            &[],
+            &HashMap::new(),
+            0,
+            Some(&worktree),
+            PacketAssembleOptions::default(),
+        );
+        assert!(packet
+            .system_prompt
+            .contains("reviewing in the shared thread worktree `thread-shared` (`develop`)"));
+        assert!(packet
+            .system_prompt
+            .contains("Inspect files and run checks read-only"));
+        assert!(!packet
+            .system_prompt
+            .contains("Edit files without creating commits"));
+        assert!(!packet.system_prompt.contains("git_commit"));
+    }
+
+    #[test]
+    fn prepack_accounts_for_utf8_and_reports_incomplete_or_unshown_files() {
+        let first = "diff --git a/first.rs b/first.rs\n--- a/first.rs\n+++ b/first.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        let second = "diff --git a/second file.rs b/second file.rs\n--- a/second file.rs\t\n+++ b/second file.rs\t\n@@ -1 +1 @@\n-a\n+日本語\n";
+        let third = "diff --git \"a/\\303\\251.txt\" \"b/\\303\\251.txt\"\nold mode 100644\nnew mode 100755\n";
+        let diff = [first, second, third].concat();
+        let prepack = ReviewerPrepack {
+            unified_diff: Some(diff.clone()),
+            ..Default::default()
+        };
+        let full = format_reviewer_prepack(&prepack, diff.len());
+        assert!(full.contains("Complete worktree diff attached (all 3 changed file(s))"));
+        let second_unicode = first.len() + second.find('日').unwrap();
+        let cut = format_reviewer_prepack(&prepack, second_unicode + 1);
+        let omitted = diff.len() - second_unicode;
+        assert!(cut.contains(&format!("Diff truncated ({omitted} bytes omitted")));
+        assert!(cut.contains("unshown files: `second file.rs`, `é.txt`"));
+        assert!(!cut.contains("unshown files: `first.rs`"));
+        assert!(!cut.contains('日'));
+        assert!(!cut.contains("Complete worktree diff"));
     }
 
     #[test]
@@ -774,7 +934,10 @@ mod tests {
 
     #[test]
     fn includes_cache_stable_worktree_workflow_guidance() {
-        let role = test_role();
+        let role = Role {
+            role_class: RoleClass::Worker,
+            ..test_role()
+        };
         let thread_wt = WorktreeContext {
             slug: "thread-main".into(),
             scope: WorktreeScope::Thread,
@@ -918,6 +1081,7 @@ mod tests {
             profile: Some(WorkspaceProfile::Dev),
             kernel_enabled: false,
             artifacts_enabled: false,
+            ..Default::default()
         };
         let pkt = assemble_packet_with_options(
             &reviewer,
@@ -1063,18 +1227,23 @@ mod tests {
             snapshot_from_worktree: None,
         };
         for scope in [WorktreeScope::Thread, WorktreeScope::Role] {
-            let gated = build_worktree_workflow_instruction(&mk(GitPolicy::ReviewGated, scope));
+            let gated =
+                build_worktree_workflow_instruction(&mk(GitPolicy::ReviewGated, scope), false);
             assert!(gated.contains("MCP `git_commit` tool"), "{gated}");
             assert!(gated.contains("`args0/thread-x`"), "{gated}");
             assert!(gated.contains("never run `git push`"), "{gated}");
         }
-        let auto =
-            build_worktree_workflow_instruction(&mk(GitPolicy::BranchAuto, WorktreeScope::Thread));
+        let auto = build_worktree_workflow_instruction(
+            &mk(GitPolicy::BranchAuto, WorktreeScope::Thread),
+            false,
+        );
         assert!(
             auto.contains("commit checkpoints on `args0/thread-x` with the MCP `git_commit` tool")
         );
-        let scratch =
-            build_worktree_workflow_instruction(&mk(GitPolicy::Scratch, WorktreeScope::Thread));
+        let scratch = build_worktree_workflow_instruction(
+            &mk(GitPolicy::Scratch, WorktreeScope::Thread),
+            false,
+        );
         assert!(!scratch.contains("git_commit"));
         assert!(scratch.contains("Do not create commits"));
     }

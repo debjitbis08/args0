@@ -48,6 +48,7 @@ pub struct ProjectEntry {
     pub state: AppState,
     pub router: Router,
     backup_scheduler: tokio::task::JoinHandle<()>,
+    analysis_scheduler: tokio::task::JoinHandle<()>,
 }
 
 /// Static daemon configuration.
@@ -293,6 +294,7 @@ impl DaemonState {
             .services
             .add_credential_env_names(cfg.credential_env_names.clone());
         let backup_scheduler = state.backups.spawn_scheduler(state.clone(), None);
+        let analysis_scheduler = state.repo_analysis.spawn_scheduler(state.clone());
         crate::spawn_startup_catalog_probe(state.clone());
         let router = api::project_router(state.clone());
         Ok(ProjectEntry {
@@ -301,6 +303,7 @@ impl DaemonState {
             state,
             router,
             backup_scheduler,
+            analysis_scheduler,
         })
     }
 
@@ -325,6 +328,8 @@ impl DaemonState {
             entry
         };
         entry.backup_scheduler.abort();
+        entry.analysis_scheduler.abort();
+        entry.state.repo_analysis.drain().await;
         entry.state.services.shutdown_all().await;
         if let Some(reg) = &self.0.cfg.registry_path {
             if let Err(err) = update_registry(reg, |list| list.retain(|p| p.path != entry.root)) {
@@ -338,7 +343,12 @@ impl DaemonState {
     /// Stops every project's supervised services.
     pub async fn shutdown_all(&self) {
         let entries: Vec<_> = self.0.projects.read().unwrap().values().cloned().collect();
+        for e in &entries {
+            e.backup_scheduler.abort();
+            e.analysis_scheduler.abort();
+        }
         for e in entries {
+            e.state.repo_analysis.drain().await;
             e.state.services.shutdown_all().await;
         }
     }

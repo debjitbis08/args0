@@ -1028,6 +1028,7 @@ export default function App() {
           }
           break;
         case "optimizer_updated":
+        case "repo_analysis_updated":
         case "token_metrics_updated":
           setOptimizerTick((n) => n + 1);
           break;

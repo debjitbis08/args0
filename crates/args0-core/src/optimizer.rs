@@ -271,6 +271,37 @@ impl PacketOptimizer for HeadTailCompactor {
     }
 }
 
+/// Attach an already bounded worktree diff after prompt optimization so its completeness
+/// footer stays accurate even when referenced diffs or the instruction are compacted.
+struct WorktreePrepackStage {
+    markdown: String,
+    max_packet_chars: usize,
+}
+
+#[async_trait]
+impl PacketOptimizer for WorktreePrepackStage {
+    fn name(&self) -> &str {
+        "builtin:worktree-prepack"
+    }
+
+    async fn optimize(&self, mut packet: ContextPacket) -> Result<ContextPacket> {
+        if self.max_packet_chars > 0 {
+            let remaining = self
+                .max_packet_chars
+                .saturating_sub(self.markdown.len() + 1);
+            if remaining == 0 {
+                return Ok(packet);
+            }
+            packet.user_prompt =
+                compact_head_tail(&packet.user_prompt, remaining, "args0 compacted");
+        }
+
+        packet.user_prompt = format!("{}\n{}", self.markdown, packet.user_prompt);
+        packet.estimated_input_chars = packet.total_estimated_chars();
+        Ok(packet)
+    }
+}
+
 /// External/proprietary optimizer hook speaking single-line JSON-RPC 2.0 over stdio
 /// (with backwards compatibility for legacy `{"packet": <ContextPacket>}` plugins):
 /// - `optimizer/info`     -> `{"name":..., "version":..., "protocol_version":"1.0", "capabilities":[...]}`
@@ -553,6 +584,16 @@ impl OptimizationPipeline {
             stages,
             fail_open: cfg.external_plugin_fail_open,
         }
+    }
+
+    pub fn with_worktree_prepack(mut self, markdown: String, max_packet_chars: usize) -> Self {
+        if !markdown.is_empty() {
+            self.stages.push(Box::new(WorktreePrepackStage {
+                markdown,
+                max_packet_chars,
+            }));
+        }
+        self
     }
 
     pub async fn run(&self, mut packet: ContextPacket) -> Result<(ContextPacket, OptimizationReport)> {
@@ -1181,6 +1222,38 @@ mod tests {
     use super::*;
     use crate::models::Turn;
     use crate::packet::PacketContextMeta;
+
+    #[tokio::test]
+    async fn optimization_preserves_the_bounded_worktree_diff_and_its_footer() {
+        let diff = format!(
+            "diff --git a/test.rs b/test.rs\nindex abc123..def456 100644\n--- a/test.rs\n+++ b/test.rs\n@@ -1,12 +1,12 @@\n{}-old\n+new\n",
+            " context\n".repeat(11)
+        );
+        let prepack = crate::packet::ReviewerPrepack {
+            unified_diff: Some(diff.clone()),
+            ..Default::default()
+        };
+        let markdown = crate::packet::format_reviewer_prepack(&prepack, 1000);
+        let cfg = OptimizerConfig {
+            max_tool_output_chars: 80,
+            max_packet_chars: 600,
+            ..Default::default()
+        };
+        let (packet, _) = OptimizationPipeline::from_config(&cfg)
+            .with_worktree_prepack(markdown.clone(), cfg.effective_max_packet_chars())
+            .run(sample_packet(format!(
+                "{}\nPlease review.",
+                "notes ".repeat(150)
+            )))
+            .await
+            .unwrap();
+        assert!(packet.user_prompt.starts_with(&markdown));
+        assert!(packet
+            .user_prompt
+            .contains("Complete worktree diff attached"));
+        assert!(packet.user_prompt.contains(&diff));
+        assert!(packet.user_prompt.ends_with("Please review."));
+    }
 
     fn sample_packet(user_prompt: String) -> ContextPacket {
         let len = user_prompt.len();

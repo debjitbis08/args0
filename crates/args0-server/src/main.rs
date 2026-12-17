@@ -7,6 +7,7 @@ mod dispatch;
 mod git_readonly;
 mod kernel;
 mod mcp;
+mod repo_index;
 mod routing;
 mod runner;
 mod services;
@@ -202,6 +203,15 @@ enum OptimizerCommands {
         project: PathBuf,
         #[arg(long, default_value_t = 14)]
         days: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect repository entry-point analysis or force a rebuild.
+    Analyze {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        refresh: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1465,6 +1475,54 @@ async fn handle_runner_cli(
 
 async fn handle_optimizer_cli(action: OptimizerCommands) -> Result<()> {
     match action {
+        OptimizerCommands::Analyze {
+            project,
+            refresh,
+            json,
+        } => {
+            let project_root = project.canonicalize()?;
+            let cfg = ProjectConfig::load_or_default(&project_root)?;
+            let data_dir = external_data_dir(&project_root);
+            let store = Store::open(data_dir.join("state.db"))?;
+            let manager = Arc::new(repo_index::RepoAnalysisManager::new(&project_root, &data_dir, &cfg));
+            manager.refresh(cfg.clone(), store, refresh).await?;
+            let snapshot = manager.saved_snapshot(&cfg);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snapshot.as_deref())?);
+            } else if let Some(snapshot) = snapshot {
+                let symbols: usize = snapshot.indexed_files.iter().map(|file| file.symbols.len()).sum();
+                println!("HEAD {}", snapshot.head_sha);
+                println!(
+                    "{} indexed files, {symbols} symbols, {} commits, {} completed tasks mined",
+                    snapshot.indexed_files.len(),
+                    snapshot.git_commits.len(),
+                    snapshot.thread_history.len(),
+                );
+                if !snapshot.repo_orientation.is_empty() {
+                    println!("{}", snapshot.repo_orientation);
+                }
+                let usage = &snapshot.usage_profile;
+                println!(
+                    "Unused reads {:.1}% ({} of {} across {} turns)",
+                    usage.unused_read_pct, usage.unused_reads, usage.unique_reads, usage.turns_analyzed,
+                );
+                println!(
+                    "Mean pre-edit tool calls: {:.1} cold, {:.1} warm",
+                    usage.avg_pre_edit_calls_cold, usage.avg_pre_edit_calls_warm,
+                );
+                for (path, count) in usage.chunk_hunted_files.iter().take(5) {
+                    println!("Chunk-hunted file {path} ({count} ranged reads)");
+                }
+                println!("Signal weights {}", serde_json::to_string(&snapshot.calibrated_weights)?);
+                let test = &snapshot.backtest_summary;
+                println!(
+                    "Backtest across {} tasks: Hit@1 {}, Hit@3 {}, Hit@5 {}",
+                    test.evaluated_tasks, test.hit_at_1, test.hit_at_3, test.hit_at_5,
+                );
+            } else {
+                println!("Repository analysis is disabled.");
+            }
+        }
         OptimizerCommands::Status {
             project,
             days,
@@ -8830,6 +8888,28 @@ for raw in sys.stdin:
             .unwrap()
             .to_string();
         let _ = state.checks.wait_for(&echo_id).await;
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/optimizer/repo-analysis/refresh",
+            &token,
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let analysis: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(analysis["snapshot"]["indexed_files"], 1);
+        assert_eq!(analysis["entry_points"]["turns_with_hints"], 0);
+        let (code, body) = http_request_auth(
+            addr,
+            "GET",
+            "/api/optimizer/repo-analysis",
+            &token,
+            None,
+        ).await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), analysis);
+
         state.broadcast_json(&serde_json::json!({ "type": "worktrees_updated", "seq": 1 }));
 
         let auth_events = drain_until_sentinel(&mut auth_ws, 1, timeout).await;
@@ -8846,6 +8926,12 @@ for raw in sys.stdin:
                 && e["run_id"] == echo_id.as_str()
                 && e.to_string().contains("secret-log-line")
         }));
+
+        let analysis_update = auth_events
+            .iter()
+            .find(|e| e["type"] == "repo_analysis_updated")
+            .expect("authorized WebSocket receives the repo analysis update");
+        assert_eq!(analysis_update["status"], analysis);
 
         let unauth_events = drain_until_sentinel(&mut unauth_ws, 1, timeout).await;
         assert!(unauth_events.is_empty(), "unexpected unauth events: {unauth_events:?}");

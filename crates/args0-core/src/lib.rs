@@ -1,5 +1,7 @@
 pub mod checks;
 pub mod config;
+pub mod entry_points;
+pub mod git_diff;
 pub mod interaction;
 pub mod models;
 pub mod optimizer;

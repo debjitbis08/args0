@@ -271,3 +271,283 @@ async fn two_projects_in_one_daemon_stay_isolated() {
         .await;
     assert_eq!(r.status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn cold_reviewers_pack_live_diff_and_exclude_parent_tool_history() {
+    use args0_core::checks::{CheckRun, CheckStatus};
+    use args0_core::models::MessageKind;
+    use args0_store::{blobs::BlobStore, db::Store};
+    use common::Frame;
+    use std::{collections::HashMap, fs};
+
+    let script = r#"
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if "id" not in msg:
+        continue
+    method = msg.get("method")
+    if method == "initialize":
+        out = {"protocolVersion": 1, "agentCapabilities": {}}
+    elif method == "session/new":
+        out = {"sessionId": "review"}
+    elif method == "session/prompt":
+        prompt = json.dumps(msg["params"]["prompt"])
+        assert "worker_history_only" not in prompt, prompt
+        assert "WORKER_TRANSCRIPT_ONLY" not in prompt, prompt
+        out = {"stopReason": "end_turn"}
+    else:
+        out = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": out}), flush=True)
+"#;
+    let mut config = format!(
+        "[acp.custom.review-fixture]\nprogram = \"python3\"\nargs = [\"-c\", {}]\n[mcp]\nenabled = false\n",
+        json!(script)
+    );
+    for (name, policy) in [
+        ("ScratchReview", "scratch"),
+        ("SharedReview", "review-gated"),
+    ] {
+        config.push_str(&format!(
+            r#"
+[[roles]]
+name = "{name}"
+provider = {{ custom = "review-fixture" }}
+role_class = "reviewer"
+git_policy = "{policy}"
+worktree_scope = "thread"
+default_mode = "fresh"
+"#
+        ));
+    }
+    let d = start(Opts {
+        projects: vec![("alpha", config)],
+        extra_args: vec!["--require-auth".into()],
+        ..Default::default()
+    })
+    .await;
+    let project = &d.projects[0];
+    fs::write(
+        project.join("worker_history_only.rs"),
+        "fn worker_history_only() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("review.rs"),
+        "fn review_target() {\n    let value = 1;\n}\n",
+    )
+    .unwrap();
+    git(project, &["add", "worker_history_only.rs", "review.rs"]);
+    git(
+        project,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "add review fixtures",
+        ],
+    );
+
+    let project_id = d.project_ids().await[0].0.clone();
+    let data = d.xdg.join("args0/projects").join(&project_id);
+    let worktree = data.join("worktrees/thread-main");
+    git(
+        project,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "thread-main",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    fs::write(
+        worktree.join("review.rs"),
+        "fn review_target() {\n    let value = 2;\n}\n",
+    )
+    .unwrap();
+    let store = Store::open(data.join("state.db")).unwrap();
+    let blobs = BlobStore::open(data.join("blobs")).unwrap();
+    let worker_meta = HashMap::from([(
+        "tool_calls".to_owned(),
+        json!([{"kind":"read", "input":{"path":"worker_history_only.rs"}, "status":"completed"}]),
+    )]);
+    store
+        .insert_message(
+            "main",
+            MessageKind::Result,
+            Some("Coder"),
+            "WORKER_TRANSCRIPT_ONLY",
+            &[],
+            None,
+            None,
+            None,
+            &worker_meta,
+        )
+        .unwrap();
+
+    // A cited, stale patch must not suppress the live worktree prepack.
+    let referenced_patch = b"diff --git a/review.rs b/review.rs\n--- a/review.rs\n+++ b/review.rs\n@@ -2 +2 @@\n-    let value = 1;\n+    let value = 0;\n";
+    let patch_hash = blobs.put(referenced_patch).unwrap();
+    let cited = store
+        .insert_message(
+            "main",
+            MessageKind::Result,
+            Some("Coder"),
+            "CITED_REVIEW_PROSE",
+            &[],
+            None,
+            Some(&patch_hash),
+            None,
+            &HashMap::from([("worktree".into(), json!("thread-main"))]),
+        )
+        .unwrap();
+
+    // Compute the same tree a check would record, then leave the worktree's real index clean.
+    git(&worktree, &["add", "review.rs"]);
+    let tree = std::process::Command::new("git")
+        .current_dir(&worktree)
+        .arg("write-tree")
+        .output()
+        .unwrap();
+    assert!(tree.status.success());
+    let tree = String::from_utf8(tree.stdout).unwrap().trim().to_owned();
+    git(&worktree, &["reset", "-q", "HEAD", "--", "review.rs"]);
+    for (name, tree_sha) in [("fresh-check", tree), ("old-check", "old-tree".into())] {
+        store
+            .upsert_check_run(&CheckRun {
+                id: name.into(),
+                worktree: "thread-main".into(),
+                name: name.into(),
+                cmd: "true".into(),
+                required: false,
+                tree_sha: Some(tree_sha),
+                status: CheckStatus::Passed,
+                exit_code: Some(0),
+                created_at: 1,
+                started_at: Some(1),
+                finished_at: Some(2),
+                duration_ms: Some(1),
+                output: String::new(),
+                output_truncated: false,
+                triggered_by: "test".into(),
+                spec_fingerprint: None,
+                error: None,
+            })
+            .unwrap();
+    }
+
+    let auth = d.bearer();
+    let mut ws = ws_connect(
+        d.addr,
+        &format!("/api/p/{project_id}/ws"),
+        &[("authorization", &auth)],
+    )
+    .await
+    .unwrap();
+    ws.snapshot().await;
+    for role in ["ScratchReview", "SharedReview"] {
+        ws.send_json(json!({"type":"dispatch","conversation_id":"main","content":format!("@{role} review #{}", cited.id)})).await;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let result = loop {
+            let frame = ws
+                .next(deadline.saturating_duration_since(Instant::now()))
+                .await
+                .expect("review result");
+            if let Frame::Text(text) = frame {
+                let event: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let message = &event["message"];
+                if message["kind"] == "result" && message["role"] == role {
+                    break message.clone();
+                }
+            }
+        };
+        let meta = &result["meta"];
+        assert_eq!(meta["stop_reason"], "end_turn", "{result}");
+        assert_eq!(meta["optimization"]["history_turns_before"], 0);
+        let telemetry = &meta["entry_points"];
+        assert_eq!(telemetry["mode"], "reviewer_diff");
+        assert!(telemetry["chars"].as_u64().unwrap() > 0);
+        assert_eq!(telemetry["predicted_files"], json!(["review.rs"]));
+        assert_eq!(telemetry["hit_read_count"], 0);
+        let prompt = blobs.get(meta["packet_blob"].as_str().unwrap()).unwrap();
+        let prompt = String::from_utf8(prompt).unwrap();
+        for marker in [
+            "## Review Entry Points (active diff symbols)",
+            "`fn review_target` (L1-3)",
+            "Pre-Packed Review Context",
+            "Complete worktree diff attached",
+            "fresh-check: Passed",
+            "CITED_REVIEW_PROSE",
+            "+    let value = 2;",
+            "+    let value = 0;",
+        ] {
+            assert!(prompt.contains(marker), "{role} missing {marker}: {prompt}");
+        }
+        assert!(!prompt.contains("worker_history_only"), "{role}: {prompt}");
+        assert!(
+            !prompt.contains("WORKER_TRANSCRIPT_ONLY"),
+            "{role}: {prompt}"
+        );
+        if role == "ScratchReview" {
+            assert!(!prompt.contains("old-check"), "{prompt}");
+        } else {
+            assert!(prompt.contains("old-check: stale"), "{prompt}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn optimizer_analyze_cli_loads_and_refreshes_project_snapshots() {
+    let daemon = start(Opts {
+        projects: vec![("alpha", "[optimizer.entry_points]\nanalyze_interval_mins = 0".into())],
+        ..Default::default()
+    })
+    .await;
+    let project = &daemon.projects[0];
+    let analyze = |json: bool, refresh: bool| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_args0"));
+        command
+            .env("XDG_DATA_HOME", &daemon.xdg)
+            .args(["optimizer", "analyze", "--project"])
+            .arg(project);
+        if json {
+            command.arg("--json");
+        }
+        if refresh {
+            command.arg("--refresh");
+        }
+        async move {
+            let output = command.output().await.unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        }
+    };
+    let initial: serde_json::Value = serde_json::from_str(&analyze(true, false).await).unwrap();
+    assert!(initial["indexed_files"].as_array().unwrap().iter().any(|file| file["path"] == "README.md"));
+    let initial_symbols: usize = initial["indexed_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["symbols"].as_array().unwrap().len())
+        .sum();
+    let cached: serde_json::Value = serde_json::from_str(&analyze(true, false).await).unwrap();
+    assert_eq!(cached, initial);
+
+    std::fs::write(project.join("new.rs"), "fn new_entry_point() {}\n").unwrap();
+    git(project, &["add", "new.rs"]);
+    git(project, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "Add source"]);
+    let refreshed: serde_json::Value = serde_json::from_str(&analyze(true, true).await).unwrap();
+    assert_ne!(refreshed["head_sha"], initial["head_sha"]);
+    let human = analyze(false, false).await;
+    assert!(human.contains(refreshed["head_sha"].as_str().unwrap()));
+    assert!(refreshed["indexed_files"].as_array().unwrap().iter().any(|file| {
+        file["path"] == "new.rs" && file["symbols"][0]["name"] == "fn new_entry_point"
+    }));
+    assert!(human.contains(&format!(", {} symbols,", initial_symbols + 1)), "{human}");
+    assert!(human.contains("Hit@5"));
+}

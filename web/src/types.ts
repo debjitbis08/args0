@@ -1106,6 +1106,51 @@ export interface TokenMetricsDashboard {
   by_stage: StageTokenStats[];
   recent_runs: TokenLedgerEntry[];
   hygiene?: SessionHygieneSummary;
+  entry_point_hints_shown?: number;
+  entry_point_hit_rate?: number;
+  avg_pre_edit_tool_calls?: number;
+}
+
+export interface RepoAnalysisStatus {
+  enabled: boolean;
+  interval_mins: number;
+  running: boolean;
+  last_run_at: number | null;
+  last_checked_at: number | null;
+  next_run_at: number | null;
+  last_error: string | null;
+  snapshot: {
+    head_sha: string;
+    generated_at: number;
+    indexed_files: number;
+    indexed_symbols: number;
+    git_commits: number;
+    threads_mined: number;
+    build_ms: number;
+    repo_orientation: string;
+    instruction_files: Record<string, boolean>;
+  } | null;
+  usage_profile: {
+    turns_analyzed: number;
+    unused_read_pct: number;
+    unique_reads: number;
+    chunk_hunted_files: [path: string, rangedReads: number][];
+  } | null;
+  calibrated_weights: Record<string, number> | null;
+  backtest_summary: {
+    evaluated_tasks: number;
+    hit_at_1: number;
+    hit_at_3: number;
+    hit_at_5: number;
+  } | null;
+  entry_points: {
+    turns_with_hints: number;
+    abstained_turns: number;
+    live_hit_at_5_pct: number | null;
+    mean_precision_at_5: number | null;
+    avg_pre_edit_calls_with_hints: number | null;
+  };
+  avg_pre_edit_calls_baseline: number | null;
 }
 
 // M4: Multi-Machine RunnerNode

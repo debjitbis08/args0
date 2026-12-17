@@ -911,6 +911,14 @@ pub fn project_router(state: AppState) -> Router {
             require_api_auth,
         ));
 
+    let repo_analysis_router = Router::new()
+        .route("/api/optimizer/repo-analysis", get(repo_analysis_api))
+        .route("/api/optimizer/repo-analysis/refresh", post(refresh_repo_analysis_api))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_api_auth,
+        ));
+
     Router::new()
         .route("/api/health", get(health))
         .route(
@@ -1054,6 +1062,7 @@ pub fn project_router(state: AppState) -> Router {
         .route("/ws", get(ws_handler))
         .merge(checks_router)
         .merge(services_router)
+        .merge(repo_analysis_router)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             enforce_trusted_origin,
@@ -1124,6 +1133,7 @@ async fn update_project_profile_api(
         }
     };
 
+    state.repo_analysis.wake();
     state.sessions.reset_all_sessions().await;
     if !cfg_to_save.kernel.enabled {
         let _ = state.kernel.stop(&state).await;
@@ -3279,6 +3289,10 @@ async fn promote_worktree_api(
         }
     };
 
+    if req.mode == PromoteMode::Head {
+        state.repo_analysis.wake();
+    }
+
     if req.mode == PromoteMode::Head
         && req.remove_worktree_after
         && promoted.synced_to_head
@@ -3458,6 +3472,9 @@ async fn discard_worktree_api(
         .await
     {
         Ok(()) => {
+            if reset_to_repo_head {
+                state.repo_analysis.wake();
+            }
             state.broadcast_json(&serde_json::json!({
                 "type": "worktrees_updated",
             }));
@@ -3618,7 +3635,7 @@ impl<'de> Deserialize<'de> for EventTypeEnvelope {
 /// Event-type prefixes only delivered to WebSocket clients that proved the API token
 /// (checks expose command output; services expose logs, ports and preview URLs).
 const PROTECTED_EVENT_PREFIXES: &[&str] = &[
-    "check_", "checks_", "job_", "jobs_", "service_", "services_",
+    "check_", "checks_", "job_", "jobs_", "service_", "services_", "repo_analysis_",
 ];
 
 fn is_protected_event(raw: &str) -> bool {
@@ -5266,6 +5283,33 @@ fn build_optimizer_config_view(state: &AppState, opt: &OptimizerConfig) -> Optim
     }
 }
 
+async fn repo_analysis_api(State(state): State<AppState>) -> Response {
+    match state.repo_analysis.status(&state.config_snapshot(), &state.store) {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn refresh_repo_analysis_api(State(state): State<AppState>) -> Response {
+    let result = state
+        .repo_analysis
+        .refresh(state.config_snapshot(), state.store.clone(), true)
+        .await;
+    if result.as_ref().is_err_and(|err| err.is::<crate::repo_index::RepoAnalysisBusy>()) {
+        return (StatusCode::CONFLICT, "Repo analysis already running").into_response();
+    }
+    if let Ok(status) = state.repo_analysis.status(&state.config_snapshot(), &state.store) {
+        status.broadcast_update(&state);
+        if result.is_ok() {
+            return Json(status).into_response();
+        }
+    }
+    match result {
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Ok(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Repo analysis status unavailable").into_response(),
+    }
+}
+
 async fn optimizer_metrics_api(
     State(state): State<AppState>,
     Query(query): Query<OptimizerMetricsQuery>,
@@ -5304,10 +5348,19 @@ async fn get_optimizer_config_api(State(state): State<AppState>) -> impl IntoRes
     Json(build_optimizer_config_view(&state, &cfg.optimizer))
 }
 
+#[derive(Deserialize)]
+struct OptimizerConfigUpdate {
+    #[serde(flatten)]
+    optimizer: OptimizerConfig,
+    // Older clients omit this table when saving settings the optimizer panel edits.
+    entry_points: Option<args0_core::config::EntryPointsConfig>,
+}
+
 async fn update_optimizer_config_api(
     State(state): State<AppState>,
-    Json(mut next_opt): Json<OptimizerConfig>,
+    Json(update): Json<OptimizerConfigUpdate>,
 ) -> impl IntoResponse {
+    let mut next_opt = update.optimizer;
     next_opt.external_plugin_cmd = next_opt
         .external_plugin_cmd
         .map(|cmds| {
@@ -5330,6 +5383,9 @@ async fn update_optimizer_config_api(
 
     let cfg_to_save = {
         let mut cfg = state.config.write().unwrap();
+        next_opt.entry_points = update
+            .entry_points
+            .unwrap_or_else(|| cfg.optimizer.entry_points.clone());
         cfg.optimizer = next_opt;
         cfg.clone()
     };
@@ -5340,6 +5396,7 @@ async fn update_optimizer_config_api(
         )
             .into_response();
     }
+    state.repo_analysis.wake();
     let view = build_optimizer_config_view(&state, &cfg_to_save.optimizer);
     state.broadcast_json(&serde_json::json!({
         "type": "optimizer_updated",
@@ -6625,6 +6682,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn optimizer_update_distinguishes_omitted_and_explicit_entry_points() {
+        let legacy: OptimizerConfigUpdate = serde_json::from_value(serde_json::json!({
+            "thread_step": 7,
+        }))
+        .unwrap();
+        assert!(legacy.entry_points.is_none());
+        assert_eq!(legacy.optimizer.thread_step, 7);
+
+        let explicit: OptimizerConfigUpdate = serde_json::from_value(serde_json::json!({
+            "thread_step": 9,
+            "entry_points": { "enabled": false, "max_chars": 990 },
+        }))
+        .unwrap();
+        let entry_points = explicit.entry_points.unwrap();
+        assert!(!entry_points.enabled);
+        assert_eq!(entry_points.max_chars, 990);
+        assert_eq!(explicit.optimizer.thread_step, 9);
+    }
+
+    #[test]
     fn origin_parsing_and_host_matching_validate_strictly() {
         assert_eq!(
             parse_origin("http://127.0.0.1:7420"),
@@ -6695,6 +6772,7 @@ mod tests {
     #[test]
     fn protected_check_event_classification() {
         assert!(is_protected_event(r#"{"type":"check_log","lines":["hi"]}"#));
+        assert!(is_protected_event(r#"{"type":"repo_analysis_updated","status":{}}"#));
         assert!(is_protected_event(r#"{"type":"check_updated","run":{}}"#));
         assert!(is_protected_event(r#"{"type":"checks_config_updated","checks":[]}"#));
         assert!(is_protected_event(r#"{"type":"service_updated","instance":{}}"#));
