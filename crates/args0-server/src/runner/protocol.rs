@@ -4,7 +4,7 @@ use args0_acp::client::{AcpAvailability, AcpEvent, PermissionDecision, Permissio
 use args0_acp::worktree::{TurnDiff, WorktreeInfo, WorktreeStatusDetail};
 use args0_core::config::AcpCommandSpec;
 use args0_core::interaction::{QuestionPrompt, QuestionResponse};
-use args0_core::models::{McpTransport, Role, SessionMode, TokenUsage};
+use args0_core::models::{McpTransport, Role, SessionMode, TokenUsage, ToolIsolationConfig};
 use args0_core::packet::ContextPacket;
 use args0_kernel::{BindingDetail, ForkInfo, PromoteBindingsResult};
 use serde::de::DeserializeOwned;
@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
 
 pub const RUNNER_PROTOCOL_VERSION: &str = "1.0";
+pub const RUNNER_CAP_TOOL_ISOLATION: &str = "tool_isolation";
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 pub async fn write_frame<W, T>(writer: &mut W, msg: &T) -> Result<()>
@@ -152,6 +153,14 @@ pub struct HelloAck {
     pub error: Option<String>,
     #[serde(default)]
     pub node_name: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+impl HelloAck {
+    pub fn supports_capability(&self, cap: &str) -> bool {
+        self.capabilities.iter().any(|c| c == cap)
+    }
 }
 
 fn default_true() -> bool {
@@ -187,6 +196,8 @@ pub struct RunnerDispatchRequest {
     pub parent_run_id: Option<String>,
     #[serde(default)]
     pub scratch_source_worktree: Option<String>,
+    #[serde(default)]
+    pub tool_isolation: ToolIsolationConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

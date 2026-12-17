@@ -2,7 +2,8 @@ use crate::checks::{validate_checks, CheckSpec};
 use crate::services::{validate_services, ServiceSpec};
 use crate::models::{
     AcpProvider, DelegationPolicy, GitPolicy, McpTransport, ModelTier, Role, RoleClass,
-    RoleRoutingPolicy, SessionMode, TokenUsage, VerdictSchema, WorkspaceProfile, WorktreeScope,
+    RoleRoutingPolicy, SessionMode, TokenUsage, ToolIsolationConfig, VerdictSchema,
+    WorkspaceProfile, WorktreeScope,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -281,6 +282,10 @@ pub struct AcpConfig {
     /// args0's own approvals such as `job_run`.
     #[serde(default)]
     pub permission_timeout_secs: u64,
+    /// Project-wide default ambient MCP/skill isolation policy for spawned ACP workers
+    /// (defaults to `project-only`; may be overridden per role).
+    #[serde(default)]
+    pub tool_isolation: ToolIsolationConfig,
 }
 
 impl Default for AcpConfig {
@@ -292,6 +297,7 @@ impl Default for AcpConfig {
             custom: HashMap::new(),
             auto_approve_permissions: false,
             permission_timeout_secs: 0,
+            tool_isolation: ToolIsolationConfig::default(),
         }
     }
 }
@@ -1357,6 +1363,7 @@ pub fn default_roles() -> Vec<Role> {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: "Design principled, domain-general mechanisms. Propose minimal falsifiable experiments and respect the repository's AGENTS.md workflow.".into(),
+            tool_isolation: None,
             models: Vec::new(),
             routing: RoleRoutingPolicy::default(),
         },
@@ -1380,6 +1387,7 @@ pub fn default_roles() -> Vec<Role> {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: "Implement changes cleanly, run unit tests and startup gates first, record compute costs, and never relax tests or gates.".into(),
+            tool_isolation: None,
             models: Vec::new(),
             routing: RoleRoutingPolicy::default(),
         },
@@ -1403,6 +1411,7 @@ pub fn default_roles() -> Vec<Role> {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: "Act as a cold, independent reviewer. Check for shortcuts, seed leakage, or artifacts; recompute discriminating nulls on a kernel fork and end with a structured verdict.".into(),
+            tool_isolation: None,
             models: Vec::new(),
             routing: RoleRoutingPolicy::default(),
         },
@@ -1431,6 +1440,7 @@ pub fn default_dev_roles() -> Vec<Role> {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: "Implement clean, idiomatic changes in the shared thread worktree. Write or update tests, run build/test checks before finishing (use the `check_run` tool when [[checks]] are configured), never relax tests or assertions, and never commit or push directly to main. Never run commands likely to take more than a few minutes in your own shell: use `check_run` for configured [[checks]] and `job_run` for anything else, then end your turn and wait for the follow-up result message.".into(),
+            tool_isolation: None,
             models: Vec::new(),
             routing: RoleRoutingPolicy::default(),
         },
@@ -1454,6 +1464,7 @@ pub fn default_dev_roles() -> Vec<Role> {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: "Inspect the codebase carefully, clarify ambiguous tradeoffs with ask_user, produce concrete implementation specs and architecture decisions (#IDs). When you already hold the context, implement the change yourself; delegate to @Coder only for a cheaper tier (tier=\"light\" for well-specified mechanical slices backed by checks) or a stronger one (tier=\"heavy\" for tricky or high-risk changes), never to a peer at your own tier.".into(),
+            tool_isolation: None,
             models: Vec::new(),
             routing: RoleRoutingPolicy::default(),
         },
@@ -1477,6 +1488,7 @@ pub fn default_dev_roles() -> Vec<Role> {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: "Act as a cold, independent senior code reviewer in the isolated scratch snapshot. Inspect referenced specs and diffs, run tests and configured checks (`check_list` / `check_run`) when possible, check correctness, security, edge cases, and test coverage, and end with a structured code-review verdict.".into(),
+            tool_isolation: None,
             models: Vec::new(),
             routing: RoleRoutingPolicy::default(),
         },
@@ -1870,6 +1882,7 @@ project_path = "~/code/sri"
             output_tokens: 100_000,
             cached_tokens: 400_000,
             saved_tokens_estimate: 200_000,
+            ..Default::default()
         };
         let (cost, saved) = parsed
             .optimizer
@@ -2436,5 +2449,67 @@ max_role_pair_cycles = 5
         assert_eq!(cfg.delegation.max_light_cycles, 3);
         assert_eq!(cfg.delegation.max_role_pair_cycles, 5);
         assert_eq!(DelegationConfig::default().max_role_pair_cycles, 3);
+    }
+
+    #[test]
+    fn tool_isolation_defaults_to_project_only_and_roundtrips_role_override() {
+        let minimal: ProjectConfig = toml::from_str("project_name = \"iso\"\n").unwrap();
+        assert_eq!(
+            minimal.acp.tool_isolation.mode,
+            crate::models::ToolIsolationMode::ProjectOnly
+        );
+
+        let raw = r#"
+project_name = "iso"
+
+[acp.tool_isolation]
+mode = "project-only"
+
+[[roles]]
+name = "Planner"
+provider = "claude-code"
+tool_isolation = { mode = "project-only", allow_mcp_servers = ["posthog"], disallowed_tools = ["WebFetch"] }
+
+[[roles]]
+name = "Reviewer"
+provider = "codex"
+tool_isolation = { mode = "strict" }
+
+[[roles]]
+name = "Coder"
+provider = "agy"
+"#;
+        let cfg: ProjectConfig = toml::from_str(raw).unwrap();
+        let planner = cfg.roles.iter().find(|r| r.name == "Planner").unwrap();
+        let planner_iso = planner.effective_tool_isolation(&cfg.acp.tool_isolation);
+        assert_eq!(planner_iso.mode, crate::models::ToolIsolationMode::ProjectOnly);
+        assert_eq!(planner_iso.allow_mcp_servers, vec!["posthog"]);
+        assert_eq!(planner_iso.disallowed_tools, vec!["WebFetch"]);
+
+        let reviewer = cfg.roles.iter().find(|r| r.name == "Reviewer").unwrap();
+        assert_eq!(
+            reviewer.effective_tool_isolation(&cfg.acp.tool_isolation).mode,
+            crate::models::ToolIsolationMode::Strict
+        );
+
+        let coder = cfg.roles.iter().find(|r| r.name == "Coder").unwrap();
+        assert!(coder.tool_isolation.is_none());
+        assert_eq!(
+            coder.effective_tool_isolation(&cfg.acp.tool_isolation).mode,
+            crate::models::ToolIsolationMode::ProjectOnly
+        );
+
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let roundtrip: ProjectConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip.acp.tool_isolation, cfg.acp.tool_isolation);
+        assert_eq!(
+            roundtrip
+                .roles
+                .iter()
+                .find(|r| r.name == "Planner")
+                .unwrap()
+                .tool_isolation,
+            planner.tool_isolation
+        );
     }
 }

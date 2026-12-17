@@ -6,8 +6,8 @@ use crate::state::{
     PendingPermissionView, PendingQuestionEntry, PendingQuestionView, ToolCallState,
 };
 use args0_acp::client::{
-    binary_exists, resolve_effective_command, AcpEvent, AcpSession, PermissionDecision,
-    PermissionRequest, ProviderCatalog,
+    binary_exists, resolve_effective_command, resolve_provider_isolation_for_cwd, AcpEvent,
+    AcpSession, PermissionDecision, PermissionRequest, ProviderCatalog,
 };
 use args0_acp::worktree::{scratch_worktree_slug, thread_worktree_slug, TurnDiff};
 use args0_core::config::{expand_worktree_env, ProjectConfig};
@@ -1089,7 +1089,8 @@ fn dispatch_single_role(
     };
     let orig_role = role;
     let mut active_binding = resolved.binding.clone();
-    let mut binding_config_sig = orig_role.materialized_config_signature(&active_binding);
+    let mut binding_config_sig = orig_role
+        .materialized_config_signature_with_isolation(&active_binding, &cfg.acp.tool_isolation);
     let mut role = orig_role.materialize(&active_binding);
 
     let target_node = runner_override
@@ -2129,8 +2130,11 @@ fn dispatch_single_role(
                                         slot_guard = None;
 
                                         active_binding = next_resolved.binding.clone();
-                                        binding_config_sig =
-                                            orig_role.materialized_config_signature(&active_binding);
+                                        binding_config_sig = orig_role
+                                            .materialized_config_signature_with_isolation(
+                                                &active_binding,
+                                                &cfg.acp.tool_isolation,
+                                            );
                                         role = orig_role.materialize(&active_binding);
                                         resolved = next_resolved;
                                         spec = next_spec;
@@ -2222,6 +2226,28 @@ fn dispatch_single_role(
                 let finished_at_ms = Utc::now().timestamp_millis();
                 let last_input_tokens = outcome.usage.as_ref().map(|u| u.input_tokens).unwrap_or(0);
                 let last_cached_tokens = outcome.usage.as_ref().map(|u| u.cached_tokens).unwrap_or(0);
+                let last_cache_read_tokens = outcome
+                    .usage
+                    .as_ref()
+                    .map(|u| u.cache_read_tokens)
+                    .unwrap_or(last_cached_tokens);
+                let last_cache_creation_tokens = outcome
+                    .usage
+                    .as_ref()
+                    .map(|u| u.cache_creation_tokens)
+                    .unwrap_or(0);
+                if opt_packet.include_system {
+                    let eff_iso = role.effective_tool_isolation(&cfg.acp.tool_isolation);
+                    tracing::info!(
+                        role = %role.name,
+                        provider = role.provider.as_str(),
+                        tool_isolation_mode = eff_iso.mode.as_str(),
+                        input_tokens = last_input_tokens,
+                        cache_read_tokens = last_cache_read_tokens,
+                        cache_creation_tokens = last_cache_creation_tokens,
+                        "First-turn baseline token usage"
+                    );
+                }
                 let mut merged_refs = already_sent_refs;
                 for (id, fp) in &opt_packet.context.ref_fingerprints {
                     merged_refs.insert(*id, fp.clone());
@@ -2238,6 +2264,7 @@ fn dispatch_single_role(
                         updated_at: finished_at_ms / 1000,
                         last_input_tokens: Some(last_input_tokens),
                         sent_ref_hashes_json: serde_json::to_string(&merged_refs).ok(),
+                        config_signature: Some(binding_config_sig.clone()),
                     }, &conversation_incarnation).unwrap_or(false)
                 } else {
                     state.store.conversation_matches_incarnation(&conversation_id, &conversation_incarnation)
@@ -2769,6 +2796,7 @@ async fn run_remote_dispatch(
         artifacts_enabled: cfg.artifacts.enabled,
         parent_run_id: provenance.parent_run_id.clone(),
         scratch_source_worktree: remote_scratch_src,
+        tool_isolation: role.effective_tool_isolation(&cfg.acp.tool_isolation),
     };
 
     let remote_res = runner
@@ -2832,6 +2860,12 @@ async fn run_remote_dispatch(
             updated_at: finished_at_ms / 1000,
             last_input_tokens: Some(last_input_tokens),
             sent_ref_hashes_json: None,
+            config_signature: Some(
+                role.materialized_config_signature_with_isolation(
+                    &resolved.binding,
+                    &cfg.acp.tool_isolation,
+                ),
+            ),
         };
         if let Ok(true) = state
             .store
@@ -3091,6 +3125,7 @@ fn finalize_turn_output(
             output_tokens: 0,
             cached_tokens: 0,
             saved_tokens_estimate: saved_estimate,
+            ..Default::default()
         });
     }
 
@@ -3353,6 +3388,7 @@ fn finalize_turn_output(
             output_tokens: 0,
             cached_tokens: 0,
             saved_tokens_estimate: opt_report.saved_tokens_estimate,
+            ..Default::default()
         });
         let (cost_usd, saved_cost_usd) = cfg.optimizer.estimate_cost_usd(
             role.provider.as_str(),
@@ -4052,7 +4088,22 @@ async fn acquire_or_spawn_session(
             }
         }
 
-        let mut session = AcpSession::spawn(spec, wt_path).await?;
+        let effective_isolation = role.effective_tool_isolation(&cfg.acp.tool_isolation);
+        let iso = resolve_provider_isolation_for_cwd(
+            &role.provider,
+            spec,
+            &effective_isolation,
+            Some(wt_path),
+        );
+        tracing::info!(
+            role = %role.name,
+            provider = role.provider.as_str(),
+            tool_isolation_mode = effective_isolation.mode.as_str(),
+            extra_args = iso.extra_args.len(),
+            has_session_meta = iso.session_meta.is_some(),
+            "Spawning Continue ACP session"
+        );
+        let mut session = AcpSession::spawn_with_extra_args(spec, wt_path, &iso.extra_args).await?;
         session.initialize().await?;
 
         let mut mcp_token: Option<String> = None;
@@ -4104,12 +4155,23 @@ async fn acquire_or_spawn_session(
                         rotation_reason = Some(SessionRotationReason::ColdCacheTtl);
                         estimated_prefill_avoided = saved_tokens;
                     }
+                } else if saved.config_signature.as_deref() != Some(binding_config_sig) {
+                    tracing::info!(
+                        role = %role.name,
+                        provider = role.provider.as_str(),
+                        "Skipping saved ACP session/load due to config or tool_isolation signature change"
+                    );
                 } else if !saved.acp_session_id.is_empty()
                     && saved.worktree_path == wt_str
                     && saved.provider == role.provider.as_str()
                     && session.supports_load_session()
                     && session
-                        .load_session_with_mcp(&saved.acp_session_id, wt_path, &mcp_servers)
+                        .load_session_with_mcp_and_meta(
+                            &saved.acp_session_id,
+                            wt_path,
+                            &mcp_servers,
+                            iso.session_meta.as_ref(),
+                        )
                         .await
                         .unwrap_or(false)
                 {
@@ -4140,6 +4202,7 @@ async fn acquire_or_spawn_session(
                         updated_at: Utc::now().timestamp(),
                         last_input_tokens: saved.last_input_tokens,
                         sent_ref_hashes_json: saved.sent_ref_hashes_json,
+                        config_signature: Some(binding_config_sig.to_string()),
                     }, conversation_incarnation);
                     return Ok(AcquiredSession {
                         session,
@@ -4159,7 +4222,10 @@ async fn acquire_or_spawn_session(
             }
         }
 
-        let init = match session.new_session_with_mcp(wt_path, &mcp_servers).await {
+        let init = match session
+            .new_session_with_mcp_and_meta(wt_path, &mcp_servers, iso.session_meta.as_ref())
+            .await
+        {
             Ok(i) => i,
             Err(err) => {
                 if let Some(ref tok) = mcp_token {
@@ -4184,6 +4250,7 @@ async fn acquire_or_spawn_session(
             updated_at: Utc::now().timestamp(),
             last_input_tokens: None,
             sent_ref_hashes_json: None,
+            config_signature: Some(binding_config_sig.to_string()),
         }, conversation_incarnation);
 
         let mut turns = state
@@ -4218,7 +4285,22 @@ async fn acquire_or_spawn_session(
         });
     }
 
-    let mut session = AcpSession::spawn(spec, wt_path).await?;
+    let effective_isolation = role.effective_tool_isolation(&cfg.acp.tool_isolation);
+    let iso = resolve_provider_isolation_for_cwd(
+        &role.provider,
+        spec,
+        &effective_isolation,
+        Some(wt_path),
+    );
+    tracing::info!(
+        role = %role.name,
+        provider = role.provider.as_str(),
+        tool_isolation_mode = effective_isolation.mode.as_str(),
+        extra_args = iso.extra_args.len(),
+        has_session_meta = iso.session_meta.is_some(),
+        "Spawning Fresh ACP session"
+    );
+    let mut session = AcpSession::spawn_with_extra_args(spec, wt_path, &iso.extra_args).await?;
     session.initialize().await?;
     let mut mcp_token: Option<String> = None;
     let mcp_servers = if cfg.mcp.enabled {
@@ -4246,7 +4328,10 @@ async fn acquire_or_spawn_session(
         Vec::new()
     };
 
-    if let Err(err) = session.new_session_with_mcp(wt_path, &mcp_servers).await {
+    if let Err(err) = session
+        .new_session_with_mcp_and_meta(wt_path, &mcp_servers, iso.session_meta.as_ref())
+        .await
+    {
         if let Some(ref tok) = mcp_token {
             state.mcp.unregister_session(tok);
         }
@@ -5535,5 +5620,217 @@ mod tool_timing_tests {
         assert!(should_treat_as_check_retry(1, true, false, true));
         assert!(!should_treat_as_check_retry(2, true, true, true));
         assert!(should_treat_as_check_retry(2, true, true, false));
+    }
+
+    #[tokio::test]
+    async fn saved_session_load_respects_config_signature_across_restart() {
+        use args0_acp::worktree::WorktreeManager;
+        use args0_core::config::{AcpCommandSpec, ProjectConfig};
+        use args0_core::models::{AcpProvider, ToolIsolationConfig, ToolIsolationMode};
+        use args0_store::blobs::BlobStore;
+        use args0_store::db::{SavedAgentSession, Store};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "args0_saved_sig_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let script_path = tmp.join("mock_acp.py");
+        let log_path = tmp.join("acp_calls.jsonl");
+        let script = format!(
+            r#"import sys, json
+log_path = {:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}}
+    elif method == "session/load":
+        sid = msg.get("params", {{}}).get("sessionId")
+        with open(log_path, "a") as f:
+            f.write(json.dumps({{"method": "session/load", "sessionId": sid}}) + "\n")
+        resp = {{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid}}}}
+    elif method == "session/new":
+        with open(log_path, "a") as f:
+            f.write(json.dumps({{"method": "session/new"}}) + "\n")
+        resp = {{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "fresh-sess-new"}}}}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": mid, "result": {{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            log_path.to_string_lossy()
+        );
+        std::fs::write(&script_path, script).unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&tmp);
+        cfg.mcp.enabled = false;
+        let store = Store::open(tmp.join("state.db")).unwrap();
+        let blobs = BlobStore::open(tmp.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(tmp.clone(), tmp.join("wt"));
+        let state = AppState::new(tmp.clone(), cfg.clone(), store, blobs, worktrees);
+
+        state.store.ensure_default_conversation().unwrap();
+        let conv = state.store.get_conversation("main").unwrap().unwrap();
+        let mut role = cfg.roles[0].clone();
+        role.provider = AcpProvider::ClaudeCode;
+        let binding = role.default_binding();
+        let sig_project = role.materialized_config_signature_with_isolation(
+            &binding,
+            &ToolIsolationConfig {
+                mode: ToolIsolationMode::ProjectOnly,
+                ..Default::default()
+            },
+        );
+        let sig_strict = role.materialized_config_signature_with_isolation(
+            &binding,
+            &ToolIsolationConfig {
+                mode: ToolIsolationMode::Strict,
+                ..Default::default()
+            },
+        );
+        assert_ne!(sig_project, sig_strict);
+
+        let spec = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![script_path.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+
+        // 1) Saved session with matching signature -> resumes via `session/load`.
+        state
+            .store
+            .upsert_agent_session(&SavedAgentSession {
+                conversation_id: conv.id.clone(),
+                role: role.name.clone(),
+                binding_id: binding.id.clone(),
+                provider: role.provider.as_str().to_string(),
+                model: role.model.clone(),
+                acp_session_id: "saved-sess-1".into(),
+                worktree_path: tmp.to_string_lossy().into_owned(),
+                updated_at: Utc::now().timestamp(),
+                last_input_tokens: Some(1_000),
+                sent_ref_hashes_json: None,
+                config_signature: Some(sig_project.clone()),
+            })
+            .unwrap();
+        let acq_match = acquire_or_spawn_session(
+            &state,
+            &cfg,
+            &conv.id,
+            &conv.incarnation,
+            &role,
+            &binding.id,
+            &sig_project,
+            "continue work",
+            &SessionMode::Continue,
+            &spec,
+            &tmp,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!acq_match.include_system);
+        assert_eq!(acq_match.session.session_id.as_deref(), Some("saved-sess-1"));
+        let _ = acq_match.session.shutdown().await;
+
+        // 2) Isolation policy changes (`sig_strict` != `sig_project`) -> skips `session/load`, calls `session/new`.
+        let acq_changed = acquire_or_spawn_session(
+            &state,
+            &cfg,
+            &conv.id,
+            &conv.incarnation,
+            &role,
+            &binding.id,
+            &sig_strict,
+            "continue work with strict",
+            &SessionMode::Continue,
+            &spec,
+            &tmp,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(acq_changed.include_system);
+        assert_eq!(
+            acq_changed.session.session_id.as_deref(),
+            Some("fresh-sess-new")
+        );
+        let _ = acq_changed.session.shutdown().await;
+
+        // 3) Legacy row with `config_signature: None` -> fails closed (skips `session/load`, calls `session/new`).
+        // Insert under a fresh binding ID so `COALESCE` in `upsert_agent_session` cannot retain an earlier signature.
+        let legacy_binding_id = "legacy-binding-without-sig";
+        state
+            .store
+            .upsert_agent_session(&SavedAgentSession {
+                conversation_id: conv.id.clone(),
+                role: role.name.clone(),
+                binding_id: legacy_binding_id.into(),
+                provider: role.provider.as_str().to_string(),
+                model: role.model.clone(),
+                acp_session_id: "legacy-sess-0".into(),
+                worktree_path: tmp.to_string_lossy().into_owned(),
+                updated_at: Utc::now().timestamp(),
+                last_input_tokens: Some(1_000),
+                sent_ref_hashes_json: None,
+                config_signature: None,
+            })
+            .unwrap();
+        assert_eq!(
+            state
+                .store
+                .get_agent_session(&conv.id, &role.name, legacy_binding_id)
+                .unwrap()
+                .unwrap()
+                .config_signature,
+            None
+        );
+        let acq_legacy = acquire_or_spawn_session(
+            &state,
+            &cfg,
+            &conv.id,
+            &conv.incarnation,
+            &role,
+            legacy_binding_id,
+            &sig_project,
+            "continue legacy",
+            &SessionMode::Continue,
+            &spec,
+            &tmp,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(acq_legacy.include_system);
+        assert_eq!(
+            acq_legacy.session.session_id.as_deref(),
+            Some("fresh-sess-new")
+        );
+        let _ = acq_legacy.session.shutdown().await;
+
+        let calls: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0]["method"], "session/load");
+        assert_eq!(calls[0]["sessionId"], "saved-sess-1");
+        assert_eq!(calls[1]["method"], "session/new");
+        assert_eq!(calls[2]["method"], "session/new");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

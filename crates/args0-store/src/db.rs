@@ -76,6 +76,8 @@ pub struct SavedAgentSession {
     pub last_input_tokens: Option<u64>,
     #[serde(default)]
     pub sent_ref_hashes_json: Option<String>,
+    #[serde(default)]
+    pub config_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -291,6 +293,7 @@ impl Store {
                 updated_at INTEGER NOT NULL,
                 last_input_tokens INTEGER,
                 sent_ref_hashes_json TEXT,
+                config_signature TEXT,
                 PRIMARY KEY (conversation_id, role, binding_id)
             );
 
@@ -468,16 +471,17 @@ impl Store {
                      updated_at INTEGER NOT NULL,
                      last_input_tokens INTEGER,
                      sent_ref_hashes_json TEXT,
+                     config_signature TEXT,
                      PRIMARY KEY (conversation_id, role, binding_id)
                  );
                  INSERT INTO agent_sessions_v2 (
                      conversation_id, role, binding_id, provider, model,
                      acp_session_id, worktree_path, updated_at,
-                     last_input_tokens, sent_ref_hashes_json
+                     last_input_tokens, sent_ref_hashes_json, config_signature
                  )
                  SELECT conversation_id, role, 'default', provider, NULL,
                         acp_session_id, worktree_path, updated_at,
-                        {last_input_expr}, {sent_refs_expr}
+                        {last_input_expr}, {sent_refs_expr}, NULL
                  FROM agent_sessions;
                  DROP TABLE agent_sessions;
                  ALTER TABLE agent_sessions_v2 RENAME TO agent_sessions;
@@ -498,6 +502,12 @@ impl Store {
         if !cols.iter().any(|c| c == "sent_ref_hashes_json") {
             conn.execute(
                 "ALTER TABLE agent_sessions ADD COLUMN sent_ref_hashes_json TEXT",
+                [],
+            )?;
+        }
+        if !cols.iter().any(|c| c == "config_signature") {
+            conn.execute(
+                "ALTER TABLE agent_sessions ADD COLUMN config_signature TEXT",
                 [],
             )?;
         }
@@ -1575,8 +1585,8 @@ impl Store {
         let binding_key = normalize_binding_key(&session.binding_id);
         let last_input_tokens = session.last_input_tokens.map(|v| v as i64);
         conn.execute(
-            "INSERT INTO agent_sessions (conversation_id, role, binding_id, provider, model, acp_session_id, worktree_path, updated_at, last_input_tokens, sent_ref_hashes_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO agent_sessions (conversation_id, role, binding_id, provider, model, acp_session_id, worktree_path, updated_at, last_input_tokens, sent_ref_hashes_json, config_signature)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(conversation_id, role, binding_id) DO UPDATE SET
                  provider = excluded.provider,
                  model = excluded.model,
@@ -1584,7 +1594,8 @@ impl Store {
                  worktree_path = excluded.worktree_path,
                  updated_at = excluded.updated_at,
                  last_input_tokens = COALESCE(excluded.last_input_tokens, agent_sessions.last_input_tokens),
-                 sent_ref_hashes_json = COALESCE(excluded.sent_ref_hashes_json, agent_sessions.sent_ref_hashes_json)",
+                 sent_ref_hashes_json = COALESCE(excluded.sent_ref_hashes_json, agent_sessions.sent_ref_hashes_json),
+                 config_signature = COALESCE(excluded.config_signature, agent_sessions.config_signature)",
             params![
                 session.conversation_id,
                 role_key,
@@ -1596,6 +1607,7 @@ impl Store {
                 session.updated_at,
                 last_input_tokens,
                 session.sent_ref_hashes_json,
+                session.config_signature,
             ],
         )?;
         Ok(())
@@ -1611,7 +1623,7 @@ impl Store {
         let role_key = role.to_ascii_lowercase();
         let binding_key = normalize_binding_key(binding_id);
         let mut stmt = conn.prepare(
-            "SELECT conversation_id, role, binding_id, provider, model, acp_session_id, worktree_path, updated_at, last_input_tokens, sent_ref_hashes_json
+            "SELECT conversation_id, role, binding_id, provider, model, acp_session_id, worktree_path, updated_at, last_input_tokens, sent_ref_hashes_json, config_signature
              FROM agent_sessions
              WHERE conversation_id = ?1 AND role = ?2 AND binding_id = ?3",
         )?;
@@ -1628,6 +1640,7 @@ impl Store {
                 updated_at: r.get(7)?,
                 last_input_tokens: last_input_tokens.and_then(|v| u64::try_from(v).ok()),
                 sent_ref_hashes_json: r.get(9)?,
+                config_signature: r.get(10)?,
             })
         }) {
             Ok(s) => Ok(Some(s)),
@@ -1644,7 +1657,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let role_key = role.to_ascii_lowercase();
         let mut stmt = conn.prepare(
-            "SELECT conversation_id, role, binding_id, provider, model, acp_session_id, worktree_path, updated_at, last_input_tokens, sent_ref_hashes_json
+            "SELECT conversation_id, role, binding_id, provider, model, acp_session_id, worktree_path, updated_at, last_input_tokens, sent_ref_hashes_json, config_signature
              FROM agent_sessions
              WHERE conversation_id = ?1 AND role = ?2
              ORDER BY updated_at DESC",
@@ -1662,6 +1675,7 @@ impl Store {
                 updated_at: r.get(7)?,
                 last_input_tokens: last_input_tokens.and_then(|v| u64::try_from(v).ok()),
                 sent_ref_hashes_json: r.get(9)?,
+                config_signature: r.get(10)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -3436,6 +3450,7 @@ mod tests {
             updated_at: 1,
             last_input_tokens: None,
             sent_ref_hashes_json: None,
+            config_signature: None,
         };
         let insert = |incarnation: &str| {
             store.insert_message_for_incarnation(
@@ -3581,6 +3596,7 @@ mod tests {
             updated_at: 100,
             last_input_tokens: Some(42_000),
             sent_ref_hashes_json: Some(r#"{"12":"abc"}"#.into()),
+            config_signature: Some("sig-1".into()),
         };
         store.upsert_agent_session(&saved).unwrap();
         let loaded = store
@@ -3594,12 +3610,14 @@ mod tests {
             loaded.sent_ref_hashes_json.as_deref(),
             Some(r#"{"12":"abc"}"#)
         );
+        assert_eq!(loaded.config_signature.as_deref(), Some("sig-1"));
 
         let updated = SavedAgentSession {
             acp_session_id: "sess-2".into(),
             updated_at: 200,
             last_input_tokens: None,
             sent_ref_hashes_json: None,
+            config_signature: Some("sig-2".into()),
             ..saved
         };
         store.upsert_agent_session(&updated).unwrap();
@@ -3613,6 +3631,7 @@ mod tests {
             reloaded.sent_ref_hashes_json.as_deref(),
             Some(r#"{"12":"abc"}"#)
         );
+        assert_eq!(reloaded.config_signature.as_deref(), Some("sig-2"));
 
         // Two bindings for the same (conversation_id, role) coexist cleanly and list ordered by updated_at DESC.
         store
@@ -3627,6 +3646,7 @@ mod tests {
                 updated_at: 250,
                 last_input_tokens: Some(1_000),
                 sent_ref_hashes_json: None,
+                config_signature: None,
             })
             .unwrap();
         let listed = store.list_agent_sessions("main", "Runner").unwrap();
@@ -3663,6 +3683,7 @@ mod tests {
                 updated_at: 300,
                 last_input_tokens: None,
                 sent_ref_hashes_json: None,
+                config_signature: None,
             })
             .unwrap();
         store
@@ -3677,6 +3698,7 @@ mod tests {
                 updated_at: 301,
                 last_input_tokens: None,
                 sent_ref_hashes_json: None,
+                config_signature: None,
             })
             .unwrap();
         store
@@ -3762,6 +3784,7 @@ mod tests {
                 updated_at: 95,
                 last_input_tokens: None,
                 sent_ref_hashes_json: None,
+                config_signature: None,
             })
             .unwrap();
         assert_eq!(

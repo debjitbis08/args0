@@ -460,24 +460,94 @@ fn canonicalize_json_value(v: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Controls how spawned ACP workers inherit ambient user-level CLI plugins,
+/// skills, and external MCP servers.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolIsolationMode {
+    /// Inherit all user-level CLI plugins, skills, and MCP servers (legacy behavior).
+    Inherit,
+    /// Drop user-level plugins/skills/MCPs; keep project-local config (e.g. CLAUDE.md, .mcp.json) + args0 MCP.
+    #[default]
+    ProjectOnly,
+    /// Only built-in agent tools + args0 MCP (no user or project-level plugins/MCPs).
+    Strict,
+}
+
+impl ToolIsolationMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ToolIsolationMode::Inherit => "inherit",
+            ToolIsolationMode::ProjectOnly => "project-only",
+            ToolIsolationMode::Strict => "strict",
+        }
+    }
+}
+
+/// Per-project default or per-role override for ambient MCP/skill isolation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolIsolationConfig {
+    #[serde(default)]
+    pub mode: ToolIsolationMode,
+    /// External MCP server names to keep enabled even under `project-only` or `strict`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_mcp_servers: Vec<String>,
+    /// Optional provider tool names to explicitly disallow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disallowed_tools: Vec<String>,
+}
+
+impl ToolIsolationConfig {
+    /// Canonical JSON representation (trimmed, sorted, deduplicated lists) for signature hashing.
+    pub fn canonical_json(&self) -> serde_json::Value {
+        let mut allow: Vec<String> = self
+            .allow_mcp_servers
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        allow.sort();
+        allow.dedup();
+        let mut disallow: Vec<String> = self
+            .disallowed_tools
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        disallow.sort();
+        disallow.dedup();
+        serde_json::json!({
+            "mode": self.mode.as_str(),
+            "allow_mcp_servers": allow,
+            "disallowed_tools": disallow,
+        })
+    }
+}
+
 fn execution_config_signature(
     provider: &AcpProvider,
     model: Option<&str>,
     thinking_level: Option<&str>,
     agent_mode: Option<&str>,
     acp_config: &HashMap<String, serde_json::Value>,
+    tool_isolation: Option<&ToolIsolationConfig>,
 ) -> String {
     let mut sorted_acp = BTreeMap::new();
     for (k, v) in acp_config {
         sorted_acp.insert(k.clone(), canonicalize_json_value(v));
     }
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "provider": provider.as_str(),
         "model": model,
         "thinking_level": thinking_level,
         "agent_mode": agent_mode,
         "acp_config": sorted_acp,
     });
+    if let Some(iso) = tool_isolation {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("tool_isolation".to_string(), iso.canonical_json());
+        }
+    }
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let digest = Sha256::digest(&bytes);
     hex::encode(digest)
@@ -501,6 +571,7 @@ impl RoleModelBinding {
             self.thinking_level.as_deref(),
             self.agent_mode.as_deref(),
             &self.acp_config,
+            None,
         )
     }
 }
@@ -555,6 +626,9 @@ pub struct Role {
     pub runner_node: Option<String>,
     #[serde(default)]
     pub standing_discipline: String,
+    /// Optional per-role override of `AcpConfig::tool_isolation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_isolation: Option<ToolIsolationConfig>,
     /// Multi-model binding pool; when empty, `effective_bindings()` synthesizes `"default"` from top-level fields.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<RoleModelBinding>,
@@ -643,6 +717,16 @@ impl Role {
         out
     }
 
+    /// Effective tool isolation policy for this role, falling back to `project_default`.
+    pub fn effective_tool_isolation(
+        &self,
+        project_default: &ToolIsolationConfig,
+    ) -> ToolIsolationConfig {
+        self.tool_isolation
+            .clone()
+            .unwrap_or_else(|| project_default.clone())
+    }
+
     /// Deterministic SHA-256 signature of the effective execution config produced by `materialize(binding)`.
     pub fn materialized_config_signature(&self, binding: &RoleModelBinding) -> String {
         let mat = self.materialize(binding);
@@ -652,6 +736,25 @@ impl Role {
             mat.thinking_level.as_deref(),
             mat.agent_mode.as_deref(),
             &mat.acp_config,
+            mat.tool_isolation.as_ref(),
+        )
+    }
+
+    /// Deterministic SHA-256 signature including the resolved project/role `ToolIsolationConfig`.
+    pub fn materialized_config_signature_with_isolation(
+        &self,
+        binding: &RoleModelBinding,
+        project_default: &ToolIsolationConfig,
+    ) -> String {
+        let mat = self.materialize(binding);
+        let iso = mat.effective_tool_isolation(project_default);
+        execution_config_signature(
+            &mat.provider,
+            mat.model.as_deref(),
+            mat.thinking_level.as_deref(),
+            mat.agent_mode.as_deref(),
+            &mat.acp_config,
+            Some(&iso),
         )
     }
 
@@ -671,7 +774,15 @@ impl Role {
             && self.can_delegate == other.can_delegate
             && self.auto_approve_permissions == other.auto_approve_permissions
             && self.runner_node == other.runner_node
-            && self.standing_discipline == other.standing_discipline;
+            && self.standing_discipline == other.standing_discipline
+            && self
+                .tool_isolation
+                .as_ref()
+                .map(ToolIsolationConfig::canonical_json)
+                == other
+                    .tool_isolation
+                    .as_ref()
+                    .map(ToolIsolationConfig::canonical_json);
         if !same_behavior {
             return false;
         }
@@ -728,6 +839,10 @@ pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
     pub saved_tokens_estimate: u64,
 }
 
@@ -949,6 +1064,7 @@ mod tests {
             auto_approve_permissions: None,
             runner_node: Some("hub".into()),
             standing_discipline: "Review cold.".into(),
+            tool_isolation: None,
             models: Vec::new(),
             routing: RoleRoutingPolicy::default(),
         };
@@ -1005,6 +1121,7 @@ mod tests {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: String::new(),
+            tool_isolation: None,
             models: Vec::new(),
             routing: RoleRoutingPolicy::default(),
         };
@@ -1070,5 +1187,76 @@ mod tests {
             role.materialized_config_signature(&other_prov_unset),
             sig_other_before
         );
+    }
+
+    #[test]
+    fn tool_isolation_changes_config_signature_and_is_order_independent() {
+        let role = Role {
+            name: "Coder".into(),
+            provider: AcpProvider::ClaudeCode,
+            model: Some("sonnet".into()),
+            thinking_level: None,
+            agent_mode: None,
+            acp_config: HashMap::new(),
+            role_class: RoleClass::Worker,
+            default_mode: SessionMode::Continue,
+            git_policy: GitPolicy::ReviewGated,
+            worktree_scope: None,
+            kernel_access: false,
+            want_verdict: false,
+            verdict_schema: None,
+            can_record: false,
+            can_search_records: true,
+            can_delegate: false,
+            auto_approve_permissions: None,
+            runner_node: None,
+            standing_discipline: String::new(),
+            tool_isolation: None,
+            models: Vec::new(),
+            routing: RoleRoutingPolicy::default(),
+        };
+        let binding = role.default_binding();
+        let proj_default = ToolIsolationConfig::default();
+        assert_eq!(proj_default.mode, ToolIsolationMode::ProjectOnly);
+
+        let sig_project = role.materialized_config_signature_with_isolation(&binding, &proj_default);
+        let sig_strict = role.materialized_config_signature_with_isolation(
+            &binding,
+            &ToolIsolationConfig {
+                mode: ToolIsolationMode::Strict,
+                ..Default::default()
+            },
+        );
+        assert_ne!(sig_project, sig_strict);
+
+        let iso_a = ToolIsolationConfig {
+            mode: ToolIsolationMode::ProjectOnly,
+            allow_mcp_servers: vec!["posthog".into(), "honeycomb".into()],
+            disallowed_tools: vec!["WebFetch".into(), "NotebookEdit".into()],
+        };
+        let iso_b = ToolIsolationConfig {
+            mode: ToolIsolationMode::ProjectOnly,
+            allow_mcp_servers: vec![" honeycomb ".into(), "posthog".into(), "posthog".into()],
+            disallowed_tools: vec!["NotebookEdit".into(), "WebFetch".into()],
+        };
+        assert_eq!(
+            role.materialized_config_signature_with_isolation(&binding, &iso_a),
+            role.materialized_config_signature_with_isolation(&binding, &iso_b)
+        );
+
+        // `role_behavior_key_eq` compares canonical isolation configs so reordered/duplicated
+        // allow/disallow entries do not trigger role-wide session resets, while semantic changes do.
+        let mut role_a = role.clone();
+        role_a.tool_isolation = Some(iso_a);
+        let mut role_b = role.clone();
+        role_b.tool_isolation = Some(iso_b);
+        assert!(role_a.role_behavior_key_eq(&role_b));
+
+        let mut role_c = role.clone();
+        role_c.tool_isolation = Some(ToolIsolationConfig {
+            mode: ToolIsolationMode::Strict,
+            ..Default::default()
+        });
+        assert!(!role_a.role_behavior_key_eq(&role_c));
     }
 }

@@ -2037,6 +2037,7 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(false),
             runner_node: None,
             standing_discipline: "Be concise.".into(),
+            tool_isolation: None,
             models: Vec::new(),
             routing: args0_core::models::RoleRoutingPolicy::default(),
         }];
@@ -6791,6 +6792,7 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(true),
             runner_node: None,
             standing_discipline: "Be concise.".into(),
+            tool_isolation: None,
             models: Vec::new(),
             routing: args0_core::models::RoleRoutingPolicy::default(),
         }];
@@ -9724,6 +9726,7 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(true),
             runner_node: None,
             standing_discipline: "Be concise.".into(),
+            tool_isolation: None,
             models: Vec::new(),
             routing: args0_core::models::RoleRoutingPolicy::default(),
         }];
@@ -9890,6 +9893,7 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(true),
             runner_node: None,
             standing_discipline: "Be concise.".into(),
+            tool_isolation: None,
             models: Vec::new(),
             routing: args0_core::models::RoleRoutingPolicy::default(),
         }];
@@ -10183,6 +10187,7 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(true),
             runner_node: None,
             standing_discipline: "Be concise.".into(),
+            tool_isolation: None,
             models: Vec::new(),
             routing: args0_core::models::RoleRoutingPolicy::default(),
         }];
@@ -11397,6 +11402,7 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(true),
             runner_node: None,
             standing_discipline: "REVIEWER_DISCIPLINE_SENTINEL".into(),
+            tool_isolation: None,
             models: vec![
                 make_binding("opus", AcpProvider::ClaudeCode, "opus", "claude", 0),
                 make_binding("neon", AcpProvider::Agy, "gemini-4-neon", "gemini", 1),
@@ -11990,6 +11996,7 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(true),
             runner_node: None,
             standing_discipline: "REVIEWER_CHECK_SENTINEL".into(),
+            tool_isolation: None,
             models: vec![
                 make_binding("opus", AcpProvider::ClaudeCode, "opus", "claude", 0),
                 make_binding("neon", AcpProvider::Agy, "gemini-4-neon", "gemini", 1),

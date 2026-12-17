@@ -1,7 +1,8 @@
 use crate::runner::protocol::{
     read_frame, write_frame, Hello, HelloAck, HubStreamFrame, RunnerDispatchOutcome,
     RunnerDispatchRequest, RunnerKernelOp, RunnerKernelReply, RunnerNodeStatus, RunnerRequest,
-    RunnerResponse, RunnerStreamEvent, RunnerStreamFrame, RUNNER_PROTOCOL_VERSION,
+    RunnerResponse, RunnerStreamEvent, RunnerStreamFrame, RUNNER_CAP_TOOL_ISOLATION,
+    RUNNER_PROTOCOL_VERSION,
 };
 use crate::runner::{
     BoxFuture, McpToolCallback, PermissionCallback, QuestionCallback, RunnerNode,
@@ -46,21 +47,21 @@ impl RemoteRunnerNode {
         Duration::from_secs(self.config.timeout_secs.max(3))
     }
 
-    async fn connect_tcp(&self, address: &str) -> Result<TcpStream> {
+    async fn connect_tcp(&self, address: &str) -> Result<(TcpStream, HelloAck)> {
         let dur = self.timeout_duration();
         let mut stream = tokio::time::timeout(dur, TcpStream::connect(address))
             .await
             .with_context(|| format!("timed out connecting to runner `{address}`"))?
             .with_context(|| format!("failed connecting to runner `{address}`"))?;
         let _ = stream.set_nodelay(true);
-        {
+        let ack = {
             let (mut r, mut w) = stream.split();
-            self.perform_handshake(&mut r, &mut w).await?;
-        }
-        Ok(stream)
+            self.perform_handshake(&mut r, &mut w).await?
+        };
+        Ok((stream, ack))
     }
 
-    async fn spawn_stdio_proc(&self) -> Result<(Child, ChildStdin, ChildStdout)> {
+    async fn spawn_stdio_proc(&self) -> Result<(Child, ChildStdin, ChildStdout, HelloAck)> {
         let mut cmd = match &self.config.transport {
             RunnerTransport::Ssh {
                 destination,
@@ -107,11 +108,14 @@ impl RemoteRunnerNode {
         let mut stdin = child.stdin.take().context("missing runner child stdin")?;
         let mut stdout = child.stdout.take().context("missing runner child stdout")?;
 
-        if let Err(err) = self.perform_handshake(&mut stdout, &mut stdin).await {
-            let _ = child.kill().await;
-            return Err(err);
-        }
-        Ok((child, stdin, stdout))
+        let ack = match self.perform_handshake(&mut stdout, &mut stdin).await {
+            Ok(ack) => ack,
+            Err(err) => {
+                let _ = child.kill().await;
+                return Err(err);
+            }
+        };
+        Ok((child, stdin, stdout, ack))
     }
 
     async fn perform_handshake<R, W>(&self, reader: &mut R, writer: &mut W) -> Result<HelloAck>
@@ -149,7 +153,7 @@ impl RemoteRunnerNode {
         let dur = self.timeout_duration();
         match &self.config.transport {
             RunnerTransport::Tcp { address } => {
-                let mut stream = self.connect_tcp(address).await?;
+                let (mut stream, _ack) = self.connect_tcp(address).await?;
                 tokio::time::timeout(dur, write_frame(&mut stream, &req))
                     .await
                     .context("runner RPC write timed out")??;
@@ -163,7 +167,7 @@ impl RemoteRunnerNode {
                 let mut guard = self.persistent_rpc.lock().await;
                 let had_cached = guard.is_some();
                 if guard.is_none() {
-                    let (child, stdin, stdout) = self.spawn_stdio_proc().await?;
+                    let (child, stdin, stdout, _ack) = self.spawn_stdio_proc().await?;
                     *guard = Some(PersistentProcConn {
                         _child: child,
                         stdin,
@@ -180,7 +184,7 @@ impl RemoteRunnerNode {
                     Err(first_err) if had_cached => {
                         // Cached persistent SSH/stdio connection died; reconnect once cleanly.
                         *guard = None;
-                        let (child, stdin, stdout) = self.spawn_stdio_proc().await?;
+                        let (child, stdin, stdout, _ack) = self.spawn_stdio_proc().await?;
                         *guard = Some(PersistentProcConn {
                             _child: child,
                             stdin,
@@ -409,7 +413,8 @@ impl RunnerNode for RemoteRunnerNode {
             }
             match &self.config.transport {
                 RunnerTransport::Tcp { address } => {
-                    let stream = self.connect_tcp(address).await?;
+                    let (stream, ack) = self.connect_tcp(address).await?;
+                    ensure_runner_isolation_capability(&self.config.id, &ack, &req.tool_isolation)?;
                     let (reader, writer) = tokio::io::split(stream);
                     self.drive_dispatch_stream(
                         reader,
@@ -424,7 +429,13 @@ impl RunnerNode for RemoteRunnerNode {
                     .await
                 }
                 RunnerTransport::Ssh { .. } | RunnerTransport::Stdio { .. } => {
-                    let (_child, stdin, stdout) = self.spawn_stdio_proc().await?;
+                    let (mut child, stdin, stdout, ack) = self.spawn_stdio_proc().await?;
+                    if let Err(err) =
+                        ensure_runner_isolation_capability(&self.config.id, &ack, &req.tool_isolation)
+                    {
+                        let _ = child.kill().await;
+                        return Err(err);
+                    }
                     self.drive_dispatch_stream(
                         stdout,
                         stdin,
@@ -523,6 +534,21 @@ impl RunnerNode for RemoteRunnerNode {
     }
 }
 
+fn ensure_runner_isolation_capability(
+    runner_id: &str,
+    ack: &HelloAck,
+    policy: &args0_core::models::ToolIsolationConfig,
+) -> Result<()> {
+    let needs_isolation = policy.mode != args0_core::models::ToolIsolationMode::Inherit
+        || !policy.disallowed_tools.is_empty();
+    if needs_isolation && !ack.supports_capability(RUNNER_CAP_TOOL_ISOLATION) {
+        bail!(
+            "remote runner `{runner_id}` does not advertise `{RUNNER_CAP_TOOL_ISOLATION}` capability; upgrade the runner binary or set `tool_isolation.mode = \"inherit\"` for this role"
+        );
+    }
+    Ok(())
+}
+
 fn shell_quote(s: &str) -> String {
     let escaped = s.replace('\'', "'\\''");
     format!("'{escaped}'")
@@ -537,4 +563,78 @@ fn shell_quote_remote_path(path: &str) -> String {
         return format!("\"$HOME\"/{}", shell_quote(rest));
     }
     shell_quote(trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use args0_core::models::{ToolIsolationConfig, ToolIsolationMode};
+
+    fn ack_with_caps(caps: Vec<&str>) -> HelloAck {
+        HelloAck {
+            protocol_version: "1".into(),
+            node_name: Some("gpu-1".into()),
+            ok: true,
+            error: None,
+            capabilities: caps.into_iter().map(String::from).collect(),
+        }
+    }
+
+    #[test]
+    fn mixed_version_runner_gating_fails_closed_when_isolation_requested() {
+        let old_runner = ack_with_caps(vec![]);
+        let new_runner = ack_with_caps(vec![RUNNER_CAP_TOOL_ISOLATION]);
+
+        // Legacy runner rejects project-only, strict, and inherit+disallowed_tools.
+        assert!(ensure_runner_isolation_capability(
+            "gpu-1",
+            &old_runner,
+            &ToolIsolationConfig {
+                mode: ToolIsolationMode::ProjectOnly,
+                ..Default::default()
+            }
+        )
+        .is_err());
+        assert!(ensure_runner_isolation_capability(
+            "gpu-1",
+            &old_runner,
+            &ToolIsolationConfig {
+                mode: ToolIsolationMode::Strict,
+                ..Default::default()
+            }
+        )
+        .is_err());
+        assert!(ensure_runner_isolation_capability(
+            "gpu-1",
+            &old_runner,
+            &ToolIsolationConfig {
+                mode: ToolIsolationMode::Inherit,
+                disallowed_tools: vec!["WebFetch".into()],
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // Legacy runner still permits explicit `inherit` with no disallowed tools.
+        assert!(ensure_runner_isolation_capability(
+            "gpu-1",
+            &old_runner,
+            &ToolIsolationConfig {
+                mode: ToolIsolationMode::Inherit,
+                ..Default::default()
+            }
+        )
+        .is_ok());
+
+        // Upgraded runner advertising `tool_isolation` permits all isolation policies.
+        assert!(ensure_runner_isolation_capability(
+            "gpu-1",
+            &new_runner,
+            &ToolIsolationConfig {
+                mode: ToolIsolationMode::Strict,
+                ..Default::default()
+            }
+        )
+        .is_ok());
+    }
 }

@@ -4,13 +4,13 @@ use crate::runner::protocol::{
     detect_hardware_info, read_frame, verify_auth_token, write_frame, Hello, HelloAck,
     HubStreamFrame, RunnerDispatchOutcome, RunnerDispatchRequest, RunnerKernelOp,
     RunnerKernelReply, RunnerNodeStatus, RunnerRequest, RunnerResponse, RunnerStreamEvent,
-    RunnerStreamFrame, RUNNER_PROTOCOL_VERSION,
+    RunnerStreamFrame, RUNNER_CAP_TOOL_ISOLATION, RUNNER_PROTOCOL_VERSION,
 };
 use crate::state::{LiveSessionEntry, SessionPool, WorktreeLockPool};
 use anyhow::{bail, Context, Result};
 use args0_acp::client::{
-    binary_exists, probe_availability, resolve_effective_command, AcpSession, PermissionDecision,
-    PermissionRequest,
+    binary_exists, probe_availability, resolve_effective_command,
+    resolve_provider_isolation_for_cwd, AcpSession, PermissionDecision, PermissionRequest,
 };
 use args0_acp::worktree::WorktreeManager;
 use args0_core::config::ProjectConfig;
@@ -162,6 +162,7 @@ where
                 protocol_version: RUNNER_PROTOCOL_VERSION.to_string(),
                 error: Some("unauthorized: invalid runner auth token".into()),
                 node_name: Some(state.node_name.clone()),
+                capabilities: Vec::new(),
             },
         )
         .await;
@@ -175,6 +176,7 @@ where
             protocol_version: RUNNER_PROTOCOL_VERSION.to_string(),
             error: None,
             node_name: Some(state.node_name.clone()),
+            capabilities: vec![RUNNER_CAP_TOOL_ISOLATION.to_string()],
         },
     )
     .await?;
@@ -410,7 +412,10 @@ where
         .filter(|s| !s.is_empty())
         .unwrap_or("default")
         .to_string();
-    let req_config_sig = req.role.default_binding().config_signature();
+    let req_config_sig = req.role.materialized_config_signature_with_isolation(
+        &req.role.default_binding(),
+        &req.tool_isolation,
+    );
 
     let fresh = req.effective_mode == SessionMode::Fresh;
     if fresh {
@@ -776,6 +781,28 @@ where
     let (full_text, stop_reason, usage, error_str) = match prompt_res {
         Ok(outcome) => {
             let cancelled = outcome.stop_reason == "cancelled";
+            if !cancelled && prev_turn_count == 0 {
+                let first_input_tokens = outcome.usage.as_ref().map(|u| u.input_tokens).unwrap_or(0);
+                let first_cache_read_tokens = outcome
+                    .usage
+                    .as_ref()
+                    .map(|u| u.cache_read_tokens)
+                    .unwrap_or(0);
+                let first_cache_creation_tokens = outcome
+                    .usage
+                    .as_ref()
+                    .map(|u| u.cache_creation_tokens)
+                    .unwrap_or(0);
+                tracing::info!(
+                    role = %req.role.name,
+                    provider = req.role.provider.as_str(),
+                    tool_isolation_mode = req.tool_isolation.mode.as_str(),
+                    input_tokens = first_input_tokens,
+                    cache_read_tokens = first_cache_read_tokens,
+                    cache_creation_tokens = first_cache_creation_tokens,
+                    "Remote first-turn baseline token usage"
+                );
+            }
             if !cancelled && session.is_alive() {
                 if let Some(guard) = slot_guard.as_mut() {
                     let last_input_tokens = outcome.usage.as_ref().map(|u| u.input_tokens).unwrap_or(0);
@@ -939,7 +966,21 @@ async fn spawn_daemon_acp_session(
     spec: &args0_core::config::AcpCommandSpec,
     wt_path: &std::path::Path,
 ) -> Result<(AcpSession, Option<String>)> {
-    let mut sess = AcpSession::spawn(spec, wt_path).await?;
+    let iso = resolve_provider_isolation_for_cwd(
+        &req.role.provider,
+        spec,
+        &req.tool_isolation,
+        Some(wt_path),
+    );
+    tracing::debug!(
+        role = %req.role.name,
+        provider = req.role.provider.as_str(),
+        tool_isolation_mode = req.tool_isolation.mode.as_str(),
+        extra_args = iso.extra_args.len(),
+        has_session_meta = iso.session_meta.is_some(),
+        "Spawning remote ACP session with tool isolation"
+    );
+    let mut sess = AcpSession::spawn_with_extra_args(spec, wt_path, &iso.extra_args).await?;
     sess.initialize().await?;
     let mut mcp_token = None;
     let mcp_servers = if req.mcp_enabled {
@@ -959,7 +1000,10 @@ async fn spawn_daemon_acp_session(
         Vec::new()
     };
 
-    if let Err(err) = sess.new_session_with_mcp(wt_path, &mcp_servers).await {
+    if let Err(err) = sess
+        .new_session_with_mcp_and_meta(wt_path, &mcp_servers, iso.session_meta.as_ref())
+        .await
+    {
         if let Some(ref tok) = mcp_token {
             state.mcp.unregister_session(tok);
         }

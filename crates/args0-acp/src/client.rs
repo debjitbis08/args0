@@ -4,10 +4,12 @@ use args0_core::interaction::{
     extract_questions_from_json_value, format_question_response_summary, parse_question_option,
     question_prompt_from_object, QuestionOption, QuestionPrompt, QuestionResponse,
 };
-use args0_core::models::{AcpProvider, Role, TokenUsage};
+use args0_core::models::{
+    AcpProvider, Role, TokenUsage, ToolIsolationConfig, ToolIsolationMode,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -839,8 +841,297 @@ fn agent_workspace_extra_args(spec: &AcpCommandSpec, git_common_dir: Option<&Pat
     vec!["--add-dir".into(), dir]
 }
 
+/// Provider-specific spawn arguments and ACP `session/new` / `session/load` `_meta`
+/// derived from a role's effective `ToolIsolationConfig`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProviderIsolationArgs {
+    pub extra_args: Vec<String>,
+    pub session_meta: Option<Value>,
+}
+
+/// Resolve provider-specific ambient MCP/skill isolation arguments using `$HOME` / `$CODEX_HOME`.
+pub fn resolve_provider_isolation(
+    provider: &AcpProvider,
+    spec: &AcpCommandSpec,
+    policy: &ToolIsolationConfig,
+) -> ProviderIsolationArgs {
+    resolve_provider_isolation_for_cwd(provider, spec, policy, None)
+}
+
+/// Resolve provider-specific ambient MCP/skill isolation arguments for a specific worktree `cwd`.
+pub fn resolve_provider_isolation_for_cwd(
+    provider: &AcpProvider,
+    spec: &AcpCommandSpec,
+    policy: &ToolIsolationConfig,
+    cwd: Option<&Path>,
+) -> ProviderIsolationArgs {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let env_codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolve_provider_isolation_in_home(
+        provider,
+        spec,
+        policy,
+        home.as_deref(),
+        env_codex_home.as_deref(),
+        cwd,
+    )
+}
+
+/// Pure, testable variant of `resolve_provider_isolation` with explicit `home_dir`,
+/// `env_codex_home`, and worktree `cwd`.
+pub fn resolve_provider_isolation_in_home(
+    provider: &AcpProvider,
+    spec: &AcpCommandSpec,
+    policy: &ToolIsolationConfig,
+    home_dir: Option<&Path>,
+    env_codex_home: Option<&Path>,
+    cwd: Option<&Path>,
+) -> ProviderIsolationArgs {
+    let mut out = ProviderIsolationArgs::default();
+    let disallowed: Vec<String> = policy
+        .disallowed_tools
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    match provider {
+        AcpProvider::ClaudeCode => {
+            let mut opts = serde_json::Map::new();
+            match policy.mode {
+                ToolIsolationMode::Inherit => {}
+                ToolIsolationMode::ProjectOnly => {
+                    opts.insert(
+                        "settingSources".to_string(),
+                        serde_json::json!(["project", "local"]),
+                    );
+                }
+                ToolIsolationMode::Strict => {
+                    opts.insert("settingSources".to_string(), serde_json::json!([]));
+                }
+            }
+            if !disallowed.is_empty() {
+                opts.insert(
+                    "disallowedTools".to_string(),
+                    Value::Array(disallowed.into_iter().map(Value::String).collect()),
+                );
+            }
+            if !opts.is_empty() {
+                out.session_meta = Some(serde_json::json!({
+                    "claudeCode": {
+                        "options": Value::Object(opts)
+                    }
+                }));
+            }
+        }
+        AcpProvider::Agy => {
+            if matches!(
+                policy.mode,
+                ToolIsolationMode::ProjectOnly | ToolIsolationMode::Strict
+            ) {
+                // Only skip if `--include-default-customizations=false` is already the last
+                // effective setting in `spec.args`; an explicit `=true` must NOT bypass
+                // `project-only` / `strict` isolation.
+                let last_flag = spec
+                    .args
+                    .iter()
+                    .rev()
+                    .find(|a| {
+                        a.as_str() == "--include-default-customizations"
+                            || a.starts_with("--include-default-customizations=")
+                    })
+                    .map(String::as_str);
+                if last_flag != Some("--include-default-customizations=false") {
+                    out.extra_args
+                        .push("--include-default-customizations=false".to_string());
+                }
+            }
+        }
+        AcpProvider::Codex => {
+            if matches!(
+                policy.mode,
+                ToolIsolationMode::ProjectOnly | ToolIsolationMode::Strict
+            ) {
+                let allow: HashSet<String> = policy
+                    .allow_mcp_servers
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+
+                let expanded_env = expand_acp_env(&spec.env);
+                let codex_home = expanded_env
+                    .get("CODEX_HOME")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| env_codex_home.map(Path::to_path_buf))
+                    .or_else(|| home_dir.map(|h| h.join(".codex")));
+
+                let mut config_paths = Vec::new();
+                let mut skill_roots = Vec::new();
+                if let Some(ref ch) = codex_home {
+                    config_paths.push(ch.join("config.toml"));
+                    skill_roots.push(ch.join("skills"));
+                }
+                if let Some(home) = home_dir {
+                    skill_roots.push(home.join(".agents").join("skills"));
+                }
+                if policy.mode == ToolIsolationMode::Strict {
+                    if let Some(work_dir) = cwd {
+                        config_paths.push(work_dir.join(".codex").join("config.toml"));
+                        skill_roots.push(work_dir.join(".codex").join("skills"));
+                        skill_roots.push(work_dir.join(".agents").join("skills"));
+                    }
+                }
+
+                let mut server_names = std::collections::BTreeSet::new();
+                for cfg_path in config_paths {
+                    if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+                        if let Ok(parsed) = toml::from_str::<toml::Value>(&raw) {
+                            if let Some(servers) =
+                                parsed.get("mcp_servers").and_then(toml::Value::as_table)
+                            {
+                                for name in servers.keys() {
+                                    server_names.insert(name.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Use a single TOML inline-table override (`mcp_servers={...}`) instead of
+                // dotted `-c mcp_servers.<name>.enabled=false` paths, because Codex splits `-c`
+                // keys on literal `.` and rejects quoted dotted segments like `mcp_servers."my.server"`.
+                let disabled_entries: Vec<String> = server_names
+                    .into_iter()
+                    .filter(|name| !allow.contains(name.as_str()))
+                    .map(|name| format!("{}={{enabled=false}}", format_toml_key(&name)))
+                    .collect();
+                if !disabled_entries.is_empty() {
+                    let override_expr = format!("mcp_servers={{{}}}", disabled_entries.join(","));
+                    push_codex_config_override(spec, &mut out.extra_args, override_expr);
+                }
+
+                // Disable ambient Codex plugins and apps/connectors under `project-only` / `strict`.
+                push_codex_config_override(
+                    spec,
+                    &mut out.extra_args,
+                    "features.plugins=false".to_string(),
+                );
+                push_codex_config_override(
+                    spec,
+                    &mut out.extra_args,
+                    "features.apps=false".to_string(),
+                );
+
+                // Disable discovered ambient user skills (and project skills under `strict`).
+                let mut skill_files = std::collections::BTreeSet::new();
+                let mut visited_dirs = std::collections::HashSet::new();
+                for root in skill_roots {
+                    collect_codex_skill_files(&root, &mut skill_files, &mut visited_dirs, 6);
+                }
+                if !skill_files.is_empty() {
+                    let entries: Vec<String> = skill_files
+                        .into_iter()
+                        .map(|p| {
+                            format!(
+                                "{{path={},enabled=false}}",
+                                format_toml_string(&p.to_string_lossy())
+                            )
+                        })
+                        .collect();
+                    let override_expr = format!("skills.config=[{}]", entries.join(","));
+                    push_codex_config_override(spec, &mut out.extra_args, override_expr);
+                }
+            }
+        }
+        AcpProvider::Custom(_) => {}
+    }
+
+    out
+}
+
+fn push_codex_config_override(
+    spec: &AcpCommandSpec,
+    extra_args: &mut Vec<String>,
+    override_expr: String,
+) {
+    let already = spec
+        .args
+        .windows(2)
+        .any(|w| (w[0] == "-c" || w[0] == "--config") && w[1] == override_expr);
+    if !already {
+        extra_args.push("-c".to_string());
+        extra_args.push(override_expr);
+    }
+}
+
+fn format_toml_key(name: &str) -> String {
+    let bare_ok = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if bare_ok {
+        name.to_string()
+    } else {
+        format_toml_string(name)
+    }
+}
+
+fn format_toml_string(s: &str) -> String {
+    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+fn collect_codex_skill_files(
+    dir: &Path,
+    out: &mut std::collections::BTreeSet<PathBuf>,
+    visited_dirs: &mut std::collections::HashSet<PathBuf>,
+    depth_remaining: usize,
+) {
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+        return;
+    };
+    if !visited_dirs.insert(canon_dir) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // Follow symlinks (Codex discovers symlinked skill directories and files),
+        // while `visited_dirs` prevents symlink cycles and broken symlinks are skipped.
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_file() {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "SKILL.md")
+            {
+                out.insert(path);
+            }
+        } else if meta.is_dir() && depth_remaining > 0 {
+            collect_codex_skill_files(&path, out, visited_dirs, depth_remaining - 1);
+        }
+    }
+}
+
 impl AcpSession {
     pub async fn spawn(spec: &AcpCommandSpec, cwd: &Path) -> Result<Self> {
+        Self::spawn_with_extra_args(spec, cwd, &[]).await
+    }
+
+    pub async fn spawn_with_extra_args(
+        spec: &AcpCommandSpec,
+        cwd: &Path,
+        caller_extra_args: &[String],
+    ) -> Result<Self> {
         let extra_args = if is_agy_program(&spec.program) {
             agent_workspace_extra_args(spec, external_git_common_dir(cwd).await.as_deref())
         } else {
@@ -849,6 +1140,7 @@ impl AcpSession {
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
             .args(&extra_args)
+            .args(caller_extra_args)
             .current_dir(cwd)
             .envs(expand_acp_env(&spec.env))
             .stdin(std::process::Stdio::piped())
@@ -994,15 +1286,26 @@ impl AcpSession {
         cwd: &Path,
         mcp_servers: &[McpServerSpec],
     ) -> Result<SessionInitInfo> {
-        let (res, pending_cfg) = self
-            .rpc_call_with_updates(
-                "session/new",
-                serde_json::json!({
-                    "cwd": cwd.to_string_lossy(),
-                    "mcpServers": mcp_servers
-                }),
-            )
-            .await?;
+        self.new_session_with_mcp_and_meta(cwd, mcp_servers, None)
+            .await
+    }
+
+    pub async fn new_session_with_mcp_and_meta(
+        &mut self,
+        cwd: &Path,
+        mcp_servers: &[McpServerSpec],
+        session_meta: Option<&Value>,
+    ) -> Result<SessionInitInfo> {
+        let mut params = serde_json::json!({
+            "cwd": cwd.to_string_lossy(),
+            "mcpServers": mcp_servers
+        });
+        if let Some(meta) = session_meta {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("_meta".to_string(), meta.clone());
+            }
+        }
+        let (res, pending_cfg) = self.rpc_call_with_updates("session/new", params).await?;
         let sid = res
             .get("sessionId")
             .and_then(Value::as_str)
@@ -1031,17 +1334,28 @@ impl AcpSession {
         cwd: &Path,
         mcp_servers: &[McpServerSpec],
     ) -> Result<bool> {
-        match self
-            .rpc_call_with_updates(
-                "session/load",
-                serde_json::json!({
-                    "sessionId": session_id,
-                    "cwd": cwd.to_string_lossy(),
-                    "mcpServers": mcp_servers
-                }),
-            )
+        self.load_session_with_mcp_and_meta(session_id, cwd, mcp_servers, None)
             .await
-        {
+    }
+
+    pub async fn load_session_with_mcp_and_meta(
+        &mut self,
+        session_id: &str,
+        cwd: &Path,
+        mcp_servers: &[McpServerSpec],
+        session_meta: Option<&Value>,
+    ) -> Result<bool> {
+        let mut params = serde_json::json!({
+            "sessionId": session_id,
+            "cwd": cwd.to_string_lossy(),
+            "mcpServers": mcp_servers
+        });
+        if let Some(meta) = session_meta {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("_meta".to_string(), meta.clone());
+            }
+        }
+        match self.rpc_call_with_updates("session/load", params).await {
             Ok((res, pending_cfg)) => {
                 let resolved_sid = res
                     .get("sessionId")
@@ -3176,19 +3490,35 @@ fn parse_usage_obj(obj: &Value) -> Option<TokenUsage> {
         .get("outputTokens")
         .or_else(|| obj.get("output_tokens"))
         .and_then(Value::as_u64);
-    let cached_tokens = obj
+    let cache_read_tokens = obj
         .get("cachedReadTokens")
+        .or_else(|| obj.get("cacheReadTokens"))
+        .or_else(|| obj.get("cache_read_input_tokens"))
+        .or_else(|| obj.get("cache_read_tokens"))
         .or_else(|| obj.get("cachedTokens"))
         .or_else(|| obj.get("cached_tokens"))
         .and_then(Value::as_u64);
+    let cache_creation_tokens = obj
+        .get("cachedWriteTokens")
+        .or_else(|| obj.get("cacheCreationTokens"))
+        .or_else(|| obj.get("cache_creation_input_tokens"))
+        .or_else(|| obj.get("cache_creation_tokens"))
+        .and_then(Value::as_u64);
 
-    if input_tokens.is_none() && output_tokens.is_none() && cached_tokens.is_none() {
+    if input_tokens.is_none()
+        && output_tokens.is_none()
+        && cache_read_tokens.is_none()
+        && cache_creation_tokens.is_none()
+    {
         return None;
     }
+    let cache_read = cache_read_tokens.unwrap_or(0);
     Some(TokenUsage {
         input_tokens: input_tokens.unwrap_or(0),
         output_tokens: output_tokens.unwrap_or(0),
-        cached_tokens: cached_tokens.unwrap_or(0),
+        cached_tokens: cache_read,
+        cache_read_tokens: cache_read,
+        cache_creation_tokens: cache_creation_tokens.unwrap_or(0),
         saved_tokens_estimate: 0,
     })
 }
@@ -3626,6 +3956,7 @@ for raw in sys.stdin:
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: String::new(),
+            tool_isolation: None,
             models: Vec::new(),
             routing: args0_core::models::RoleRoutingPolicy::default(),
         };
@@ -4612,5 +4943,346 @@ for raw in sys.stdin:
         assert_eq!(expanded["NON_RECURSIVE"], "${NVIDIA_API_KEY}");
         assert_eq!(expanded["PLAIN"], "literal-value");
         assert_eq!(expanded["UTF8"], "ключ=tok-123→é");
+    }
+
+    #[test]
+    fn resolve_provider_isolation_maps_claude_agy_and_codex() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "args0_iso_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let codex_dir = tmp_dir.join(".codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(
+            codex_dir.join("config.toml"),
+            r#"
+[mcp_servers.posthog]
+command = "npx"
+
+[mcp_servers.honeycomb]
+command = "npx"
+
+[mcp_servers."my.server"]
+command = "npx"
+"#,
+        )
+        .unwrap();
+
+        let claude_spec = AcpCommandSpec {
+            program: "claude-agent-acp".into(),
+            args: vec![],
+            env: HashMap::new(),
+        };
+        let proj = ToolIsolationConfig {
+            mode: ToolIsolationMode::ProjectOnly,
+            allow_mcp_servers: vec!["posthog".into()],
+            disallowed_tools: vec!["WebFetch".into()],
+        };
+        let claude_proj = resolve_provider_isolation_in_home(
+            &AcpProvider::ClaudeCode,
+            &claude_spec,
+            &proj,
+            Some(&tmp_dir),
+            None,
+            None,
+        );
+        assert!(claude_proj.extra_args.is_empty());
+        assert_eq!(
+            claude_proj.session_meta,
+            Some(serde_json::json!({
+                "claudeCode": {
+                    "options": {
+                        "settingSources": ["project", "local"],
+                        "disallowedTools": ["WebFetch"]
+                    }
+                }
+            }))
+        );
+
+        let claude_strict = resolve_provider_isolation_in_home(
+            &AcpProvider::ClaudeCode,
+            &claude_spec,
+            &ToolIsolationConfig {
+                mode: ToolIsolationMode::Strict,
+                ..Default::default()
+            },
+            Some(&tmp_dir),
+            None,
+            None,
+        );
+        assert_eq!(
+            claude_strict.session_meta,
+            Some(serde_json::json!({
+                "claudeCode": {
+                    "options": {
+                        "settingSources": []
+                    }
+                }
+            }))
+        );
+
+        let claude_inherit = resolve_provider_isolation_in_home(
+            &AcpProvider::ClaudeCode,
+            &claude_spec,
+            &ToolIsolationConfig {
+                mode: ToolIsolationMode::Inherit,
+                ..Default::default()
+            },
+            Some(&tmp_dir),
+            None,
+            None,
+        );
+        assert!(claude_inherit.session_meta.is_none());
+
+        let agy_spec = AcpCommandSpec {
+            program: "agy".into(),
+            args: vec!["acp".into()],
+            env: HashMap::new(),
+        };
+        let agy_proj = resolve_provider_isolation_in_home(
+            &AcpProvider::Agy,
+            &agy_spec,
+            &proj,
+            Some(&tmp_dir),
+            None,
+            None,
+        );
+        assert_eq!(
+            agy_proj.extra_args,
+            vec!["--include-default-customizations=false"]
+        );
+        assert!(agy_proj.session_meta.is_none());
+
+        // Explicit `=true` must still be overridden by `project-only`/`strict`.
+        let agy_explicit_true = AcpCommandSpec {
+            program: "agy".into(),
+            args: vec!["acp".into(), "--include-default-customizations=true".into()],
+            env: HashMap::new(),
+        };
+        assert_eq!(
+            resolve_provider_isolation_in_home(
+                &AcpProvider::Agy,
+                &agy_explicit_true,
+                &proj,
+                Some(&tmp_dir),
+                None,
+                None,
+            )
+            .extra_args,
+            vec!["--include-default-customizations=false"]
+        );
+
+        // Explicit `=false` is not duplicated.
+        let agy_already_false = AcpCommandSpec {
+            program: "agy".into(),
+            args: vec!["acp".into(), "--include-default-customizations=false".into()],
+            env: HashMap::new(),
+        };
+        assert!(resolve_provider_isolation_in_home(
+            &AcpProvider::Agy,
+            &agy_already_false,
+            &proj,
+            Some(&tmp_dir),
+            None,
+            None,
+        )
+        .extra_args
+        .is_empty());
+
+        let user_skill = tmp_dir.join(".codex").join("skills").join("user-skill").join("SKILL.md");
+        std::fs::create_dir_all(user_skill.parent().unwrap()).unwrap();
+        std::fs::write(&user_skill, "---\nname: user-skill\n---\n").unwrap();
+
+        #[cfg(unix)]
+        let expected_skill_entries = {
+            let ext_skill_dir = tmp_dir.join("external-skill");
+            std::fs::create_dir_all(&ext_skill_dir).unwrap();
+            std::fs::write(ext_skill_dir.join("SKILL.md"), "---\nname: ext-skill\n---\n").unwrap();
+            let linked_dir = tmp_dir.join(".codex").join("skills").join("linked-skill");
+            std::os::unix::fs::symlink(&ext_skill_dir, &linked_dir).unwrap();
+            // Symlink cycle must not cause infinite recursion.
+            let cycle_link = ext_skill_dir.join("self-loop");
+            std::os::unix::fs::symlink(&ext_skill_dir, &cycle_link).unwrap();
+            let mut paths = vec![linked_dir.join("SKILL.md"), user_skill.clone()];
+            paths.sort();
+            paths
+                .into_iter()
+                .map(|p| format!("{{path={},enabled=false}}", format_toml_string(&p.to_string_lossy())))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        #[cfg(not(unix))]
+        let expected_skill_entries = format!(
+            "{{path={},enabled=false}}",
+            format_toml_string(&user_skill.to_string_lossy())
+        );
+
+        let codex_spec = AcpCommandSpec {
+            program: "codex-acp".into(),
+            args: vec![],
+            env: HashMap::new(),
+        };
+        let codex_proj = resolve_provider_isolation_in_home(
+            &AcpProvider::Codex,
+            &codex_spec,
+            &proj,
+            Some(&tmp_dir),
+            None,
+            None,
+        );
+        // `posthog` is allowlisted; both `honeycomb` and dotted `my.server` are disabled via
+        // a single TOML inline table override, and ambient plugins/apps/user skills (including
+        // symlinked skill directories) are disabled.
+        assert_eq!(
+            codex_proj.extra_args,
+            vec![
+                "-c",
+                "mcp_servers={honeycomb={enabled=false},\"my.server\"={enabled=false}}",
+                "-c",
+                "features.plugins=false",
+                "-c",
+                "features.apps=false",
+                "-c",
+                &format!("skills.config=[{expected_skill_entries}]"),
+            ]
+        );
+        assert!(codex_proj.session_meta.is_none());
+
+        // Alternate CODEX_HOME + project `.codex/config.toml` and project skills under `strict` mode.
+        let alt_codex_home = tmp_dir.join("alt-codex-home");
+        std::fs::create_dir_all(&alt_codex_home).unwrap();
+        std::fs::write(
+            alt_codex_home.join("config.toml"),
+            "[mcp_servers.alt_global]\ncommand = \"npx\"\n",
+        )
+        .unwrap();
+        let proj_dir = tmp_dir.join("repo");
+        std::fs::create_dir_all(proj_dir.join(".codex")).unwrap();
+        std::fs::write(
+            proj_dir.join(".codex").join("config.toml"),
+            "[mcp_servers.repo_local]\ncommand = \"npx\"\n",
+        )
+        .unwrap();
+        let repo_skill = proj_dir.join(".agents").join("skills").join("repo-skill").join("SKILL.md");
+        std::fs::create_dir_all(repo_skill.parent().unwrap()).unwrap();
+        std::fs::write(&repo_skill, "---\nname: repo-skill\n---\n").unwrap();
+
+        let codex_strict = resolve_provider_isolation_in_home(
+            &AcpProvider::Codex,
+            &codex_spec,
+            &ToolIsolationConfig {
+                mode: ToolIsolationMode::Strict,
+                ..Default::default()
+            },
+            Some(&tmp_dir),
+            Some(&alt_codex_home),
+            Some(&proj_dir),
+        );
+        assert_eq!(
+            codex_strict.extra_args,
+            vec![
+                "-c",
+                "mcp_servers={alt_global={enabled=false},repo_local={enabled=false}}",
+                "-c",
+                "features.plugins=false",
+                "-c",
+                "features.apps=false",
+                "-c",
+                &format!(
+                    "skills.config=[{{path={},enabled=false}}]",
+                    format_toml_string(&repo_skill.to_string_lossy())
+                ),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn session_new_and_load_transmit_meta_when_provided() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "args0_meta_acp_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let script_path = tmp_dir.join("mock_meta_acp.py");
+        let log_path = tmp_dir.join("meta_log.jsonl");
+        let script = format!(
+            r#"import sys, json
+log_path = {:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}}
+    elif method in ("session/new", "session/load"):
+        with open(log_path, "a") as f:
+            f.write(json.dumps({{"method": method, "meta": msg.get("params", {{}}).get("_meta")}}) + "\n")
+        resp = {{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "sess-meta-1"}}}}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": mid, "result": {{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            log_path.to_string_lossy()
+        );
+        std::fs::write(&script_path, script).unwrap();
+
+        let spec = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![script_path.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        let mut sess = AcpSession::spawn(&spec, &tmp_dir).await.unwrap();
+        sess.initialize().await.unwrap();
+
+        let meta = serde_json::json!({
+            "claudeCode": { "options": { "settingSources": ["project", "local"] } }
+        });
+        sess.new_session_with_mcp_and_meta(&tmp_dir, &[], Some(&meta))
+            .await
+            .unwrap();
+        let loaded = sess
+            .load_session_with_mcp_and_meta("sess-meta-1", &tmp_dir, &[], Some(&meta))
+            .await
+            .unwrap();
+        assert!(loaded);
+        let _ = sess.shutdown().await;
+
+        let logged: Vec<Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(logged.len(), 2);
+        assert_eq!(logged[0]["method"], "session/new");
+        assert_eq!(logged[0]["meta"], meta);
+        assert_eq!(logged[1]["method"], "session/load");
+        assert_eq!(logged[1]["meta"], meta);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn parse_usage_obj_separates_cache_read_and_cache_creation() {
+        let usage = parse_usage_obj(&serde_json::json!({
+            "inputTokens": 1200,
+            "outputTokens": 300,
+            "cachedReadTokens": 800,
+            "cacheCreationTokens": 250
+        }))
+        .unwrap();
+        assert_eq!(usage.input_tokens, 1200);
+        assert_eq!(usage.output_tokens, 300);
+        assert_eq!(usage.cached_tokens, 800);
+        assert_eq!(usage.cache_read_tokens, 800);
+        assert_eq!(usage.cache_creation_tokens, 250);
     }
 }

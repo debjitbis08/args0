@@ -637,6 +637,7 @@ mod tests {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: "Verify independently.".into(),
+            tool_isolation: None,
             models: Vec::new(),
             routing: RoleRoutingPolicy::default(),
         }
