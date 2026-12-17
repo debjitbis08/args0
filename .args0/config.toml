@@ -79,6 +79,7 @@ max_session_context_tokens = 100000
 coalesce_queued_messages = false
 distill_check_failures = true
 prepack_reviewer_diff = true
+prepack_worker_diff = true
 check_detach_after_secs = 240
 long_tool_call_action = "warn"
 
@@ -95,7 +96,7 @@ interval_hours = 24
 keep_snapshots = 14
 
 [delegation]
-policy = "approval-gated"
+policy = "auto"
 auto_approve_tiers = ["light"]
 auto_approve_escalations = false
 auto_approve_reviews = true
