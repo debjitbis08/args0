@@ -62,6 +62,23 @@ pub struct DaemonConfig {
     pub registry_path: Option<PathBuf>,
     /// `--auth-token-env` names scrubbed from supervised service environments.
     pub credential_env_names: Vec<String>,
+    /// Idle-gated restart into a newly installed binary (`None` in tests).
+    pub self_update: Option<Arc<crate::self_update::SelfUpdater>>,
+}
+
+/// What would be lost if the daemon restarted now.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct Activity {
+    /// Work that blocks an idle restart.
+    pub busy: Vec<String>,
+    /// Informational (restarted or reaped without losing work).
+    pub notes: Vec<String>,
+}
+
+impl Activity {
+    pub fn is_idle(&self) -> bool {
+        self.busy.is_empty()
+    }
 }
 
 struct Inner {
@@ -340,6 +357,48 @@ impl DaemonState {
         Ok(Some(()))
     }
 
+    /// Daemon-wide busy/idle snapshot used to gate self-restarts.
+    pub fn activity(&self) -> Activity {
+        let entries: Vec<_> = self.0.projects.read().unwrap().values().cloned().collect();
+        let mut out = Activity::default();
+        for e in entries {
+            let st = &e.state;
+            let name = st.config_snapshot().project_name;
+            let mut add = |n: usize, what: &str| {
+                if n > 0 {
+                    out.busy.push(format!("{n} {what} in {name}"));
+                }
+            };
+            add(st.active_runs.lock().unwrap().len(), "active run(s)");
+            let (turns, queued, claims) = st.thread_queue.activity_counts();
+            add(turns, "thread(s) mid-turn");
+            add(queued, "queued message(s)");
+            add(claims, "message(s) being delivered");
+            add(st.checks.active_runs(None).len(), "check/job run(s)");
+            add(st.pending_permissions.lock().unwrap().len(), "pending permission prompt(s)");
+            add(st.pending_questions.lock().unwrap().len(), "pending question(s)");
+            add(st.pending_delegations.lock().unwrap().len(), "pending delegation(s)");
+            add(usize::from(st.kernel.summary_snapshot().0), "running Python kernel");
+            let services = st.services.instances(None, true).len();
+            if services > 0 {
+                out.notes.push(format!(
+                    "{services} preview service(s) in {name} will be stopped by a restart"
+                ));
+            }
+        }
+        out
+    }
+
+    /// Directories a deployed binary must never live in (projects, worktrees, data dirs).
+    pub fn self_update_forbidden_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![args0_data_base()];
+        for e in self.0.projects.read().unwrap().values() {
+            roots.push(e.root.clone());
+            roots.push(e.state.data_dir.clone());
+        }
+        roots
+    }
+
     /// Stops every project's supervised services.
     pub async fn shutdown_all(&self) {
         let entries: Vec<_> = self.0.projects.read().unwrap().values().cloned().collect();
@@ -435,7 +494,8 @@ async fn auth_gate(
     let always_protected = path == "/api/devices"
         || path.starts_with("/api/devices/")
         || path == "/api/pair/start"
-        || path == "/api/ws-ticket";
+        || path == "/api/ws-ticket"
+        || path == "/api/system/update";
     let is_ws = is_ws_path(&path);
 
     let mut principal = api::extract_api_token(req.headers())
@@ -488,6 +548,7 @@ pub fn daemon_router(d: DaemonState) -> Router {
         .route("/api/projects/{project_id}", delete(remove_project))
         .route("/api/devices", get(list_devices))
         .route("/api/devices/{id}", delete(revoke_device))
+        .route("/api/system/update", get(self_update_status).post(self_update_request))
         .fallback(dispatch)
         .layer(axum::middleware::from_fn_with_state(d.clone(), auth_gate))
         .layer(axum::middleware::from_fn_with_state(d.clone(), origin_gate))
@@ -999,6 +1060,80 @@ async fn revoke_device(State(d): State<DaemonState>, Path(id): Path<String>) -> 
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to revoke device").into_response()
         }
     }
+}
+
+#[derive(Deserialize, Default)]
+struct SelfUpdateRequest {
+    /// Restart without waiting for idle.
+    #[serde(default)]
+    now: bool,
+}
+
+async fn self_update_status(State(d): State<DaemonState>) -> Response {
+    match d.0.cfg.self_update.clone() {
+        Some(u) => Json(u.status(&d)).into_response(),
+        None => (StatusCode::NOT_FOUND, "self-update not available").into_response(),
+    }
+}
+
+/// `args0 reload`: admin token only (paired devices can read status but not restart the host).
+async fn self_update_request(
+    State(d): State<DaemonState>,
+    principal: Option<Extension<AuthPrincipal>>,
+    body: Option<Json<SelfUpdateRequest>>,
+) -> Response {
+    if !matches!(principal.as_deref(), Some(AuthPrincipal::AdminToken)) {
+        return (StatusCode::FORBIDDEN, "reload requires the admin token").into_response();
+    }
+    let Some(u) = d.0.cfg.self_update.clone() else {
+        return (StatusCode::NOT_FOUND, "self-update not available").into_response();
+    };
+    let now = body.map(|Json(b)| b.now).unwrap_or(false);
+    match u.request(&d, now).await {
+        Ok(view) => Json(view).into_response(),
+        Err(reason) => (StatusCode::CONFLICT, Json(json!({ "error": reason }))).into_response(),
+    }
+}
+
+/// `args0 reload [--now] [--status]`: asks the running daemon to pick up a newly installed
+/// binary (or just prints self-update status).
+pub async fn cli_reload(url: Option<String>, now: bool, status_only: bool) -> Result<()> {
+    let url = resolve_daemon_url(url)?;
+    let token = resolve_cli_token()?;
+    let (code, body) = if status_only {
+        daemon_request(&url, "GET", "/api/system/update", &token, None).await?
+    } else {
+        let payload = json!({ "now": now }).to_string();
+        daemon_request(&url, "POST", "/api/system/update", &token, Some(&payload)).await?
+    };
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(json!({ "raw": body }));
+    if !(200..300).contains(&code) {
+        let msg = v["error"].as_str().map(str::to_string).unwrap_or(body);
+        bail!("daemon at {url} refused ({code}): {msg}");
+    }
+    let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    println!("daemon:   {url} ({})", s("current_version"));
+    println!("binary:   {}", s("exe"));
+    println!("mode:     {}", s("mode"));
+    if let Some(p) = v["pending"].as_object() {
+        let hash = p.get("sha256").and_then(|x| x.as_str()).unwrap_or("?");
+        println!(
+            "pending:  {} (sha256 {})",
+            p.get("version").and_then(|x| x.as_str()).unwrap_or("?"),
+            &hash[..hash.len().min(12)]
+        );
+    }
+    if let Some(r) = v["rejected"].as_str() {
+        println!("rejected: {r}");
+    }
+    println!("state:    {}", s("state"));
+    for b in v["busy"].as_array().into_iter().flatten() {
+        println!("busy:     {}", b.as_str().unwrap_or_default());
+    }
+    for n in v["notes"].as_array().into_iter().flatten() {
+        println!("note:     {}", n.as_str().unwrap_or_default());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

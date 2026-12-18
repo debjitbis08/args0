@@ -12,6 +12,7 @@ mod mcp;
 mod repo_index;
 mod routing;
 mod runner;
+mod self_update;
 mod services;
 mod state;
 mod thread_queue;
@@ -120,6 +121,19 @@ enum Commands {
         /// Code lifetime in seconds.
         #[arg(long, default_value_t = 300)]
         ttl: u64,
+        /// Daemon URL (defaults to the one recorded in `daemon.addr`).
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Tell the running daemon a new binary was installed at its own path; it validates it and
+    /// re-execs (same argv) once idle. See `[self_update]` in `~/.config/args0/config.toml`.
+    Reload {
+        /// Restart immediately instead of waiting for in-flight work to finish.
+        #[arg(long)]
+        now: bool,
+        /// Only print the daemon's self-update status.
+        #[arg(long, conflicts_with = "now")]
+        status: bool,
         /// Daemon URL (defaults to the one recorded in `daemon.addr`).
         #[arg(long)]
         url: Option<String>,
@@ -389,6 +403,9 @@ async fn main() -> Result<()> {
         Commands::Pair { ttl, url } => {
             daemon::cli_pair(url, ttl).await?;
         }
+        Commands::Reload { now, status, url } => {
+            daemon::cli_reload(url, now, status).await?;
+        }
         Commands::Device { action } => match action {
             DeviceCommands::List { url } => daemon::cli_device_list(url).await?,
             DeviceCommands::Revoke { id, url } => daemon::cli_device_revoke(id, url).await?,
@@ -408,6 +425,9 @@ async fn main() -> Result<()> {
             preview_base_url,
         } => {
             let preview = PreviewOptions::from_cli(&preview_bind, no_preview, preview_base_url)?;
+            let updater = Arc::new(self_update::SelfUpdater::new(
+                args0_core::config::UserConfig::load_or_default().self_update,
+            ));
             run_server(ServeOptions {
                 projects,
                 roots,
@@ -419,8 +439,14 @@ async fn main() -> Result<()> {
                 allow_hosts,
                 require_auth,
                 preview,
+                self_update: Arc::clone(&updater),
             })
             .await?;
+            // Everything is shut down (listeners closed, services reaped): swap in the new binary.
+            #[cfg(unix)]
+            if let Some((candidate, exe)) = updater.take_restart() {
+                return Err(self_update::exec_restart(candidate, &exe));
+            }
         }
     }
 
@@ -794,6 +820,7 @@ async fn shutdown_signal() {
 const SERVER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct ServeOptions {
+    self_update: Arc<self_update::SelfUpdater>,
     projects: Vec<PathBuf>,
     roots: Vec<PathBuf>,
     bind: SocketAddr,
@@ -874,6 +901,7 @@ async fn run_server(opts: ServeOptions) -> Result<()> {
         allow_hosts,
         require_auth,
         preview,
+        self_update,
     } = opts;
     let project_roots = resolve_project_roots(projects, roots)?;
     let data_base = args0_core::config::args0_data_base();
@@ -973,6 +1001,7 @@ async fn run_server(opts: ServeOptions) -> Result<()> {
             preview_origin: preview_origin.clone(),
             registry_path: Some(daemon::registry_path()),
             credential_env_names,
+            self_update: Some(Arc::clone(&self_update)),
         },
         web,
     );
@@ -1001,9 +1030,13 @@ async fn run_server(opts: ServeOptions) -> Result<()> {
             }
         }
     };
+    tokio::spawn(Arc::clone(&self_update).run(d.clone()));
+    let mut restart_rx = self_update.restart_signal();
     tokio::spawn(async move {
-        shutdown_signal().await;
-        info!("Shutdown requested; stopping services");
+        tokio::select! {
+            _ = shutdown_signal() => info!("Shutdown requested; stopping services"),
+            _ = restart_rx.wait_for(|r| *r) => info!("Self-update restart; stopping services"),
+        }
         let _ = shutdown_tx.send(true);
     });
 

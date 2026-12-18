@@ -525,6 +525,16 @@ impl ThreadQueue {
         (inner.revision, all)
     }
 
+    /// `(threads with a turn in flight, queued messages, outstanding injection claims)`.
+    pub fn activity_counts(&self) -> (usize, usize, usize) {
+        let inner = self.inner.lock().unwrap();
+        (
+            inner.busy.values().filter(|n| **n > 0).count(),
+            inner.queues.values().map(|q| q.len()).sum(),
+            inner.claims.len(),
+        )
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_busy(&self, conversation_id: &str) -> bool {
         let inner = self.inner.lock().unwrap();

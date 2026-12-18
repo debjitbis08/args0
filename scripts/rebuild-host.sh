@@ -28,6 +28,9 @@ install (default):
   --bin <path>       Install path (default: $HOME/.local/bin/args0)
   --debug            Build the debug profile instead of --release
   --skip-web         Skip the PWA build (binary serves API only unless web/dist is embedded)
+  --no-notify        Don't tell a running daemon about the new binary (`args0 reload`).
+                     By default a daemon started from --bin validates the new binary and
+                     re-execs itself (same serve args) once idle; see [self_update] below.
                      Build cache: $ARGS0_REBUILD_TARGET_DIR (default ~/.cache/args0/rebuild-host-target)
 
 fixture:
@@ -37,8 +40,15 @@ fixture:
 
   -h, --help         Show this help
 
+Self-update ($XDG_CONFIG_HOME/args0/config.toml, machine-local, never in the repo):
+  [self_update]
+  mode = "auto"          # auto: restart once idle | manual: only on `args0 reload` | off
+  poll_secs = 30         # also notice installs without a notification (0 = notify only)
+  idle_grace_secs = 30   # how long the daemon must stay idle before restarting
+  `args0 reload --status` shows what it is waiting for; `args0 reload --now` skips the wait.
+
 Examples:
-  scripts/rebuild-host.sh                      # build main, install ~/.local/bin/args0
+  scripts/rebuild-host.sh                      # build main, install, running daemon reloads when idle
   scripts/rebuild-host.sh fixture              # create ${DATA_DIR}/preview-fixture
   ~/.local/bin/args0 serve --project "<fixture>" --bind 127.0.0.1:7430 --preview-bind 127.0.0.1:7432
 EOF
@@ -72,7 +82,7 @@ external_data_dir() {
 }
 
 cmd_install() {
-  local repo="" ref="main" bin="${HOME:?HOME must be set}/.local/bin/args0" profile="release" skip_web=0
+  local repo="" ref="main" bin="${HOME:?HOME must be set}/.local/bin/args0" profile="release" skip_web=0 notify=1
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --repo) repo="${2:?--repo needs a value}"; shift 2 ;;
@@ -80,6 +90,7 @@ cmd_install() {
       --bin) bin="${2:?--bin needs a value}"; shift 2 ;;
       --debug) profile="debug"; shift ;;
       --skip-web) skip_web=1; shift ;;
+      --no-notify) notify=0; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "unknown install option: $1" ;;
     esac
@@ -140,7 +151,26 @@ cmd_install() {
   install -m 755 -- "$built" "$stage"
   mv -f -- "$stage" "$bin"
   log "Installed $("$bin" --version) from $ref@${commit:0:12} -> $bin"
-  log "Restart the host workbench to pick it up (e.g. \`$bin serve --project $repo\`)."
+  notify_daemon "$bin" "$notify"
+}
+
+# Asks a running daemon to pick up the new binary. The daemon decides: it only re-execs its
+# own startup path after validating the file, and waits until no work is in flight.
+notify_daemon() {
+  local bin="$1" notify="$2"
+  local addr_file="${XDG_DATA_HOME:-$HOME/.local/share}/args0/daemon.addr"
+  if [[ ! -f "$addr_file" ]]; then
+    log "No running daemon found; start it with \`$bin serve ...\` as usual."
+    return 0
+  fi
+  if [[ "$notify" -eq 0 ]]; then
+    log "Not notifying the running daemon (--no-notify); it may still pick up the binary via [self_update] polling."
+    return 0
+  fi
+  log "Notifying running daemon ($(cat -- "$addr_file"))"
+  if ! "$bin" reload >&2; then
+    log "Daemon did not accept the reload; check \`$bin reload --status\` (it only reloads a binary at its own path)."
+  fi
 }
 
 cmd_fixture() {

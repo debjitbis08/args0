@@ -38,6 +38,31 @@ Right now, **args[0]** is best suited for iterative research, ML/scientific expe
 
 3. Open `http://127.0.0.1:7420` in your browser.
 
+## Installing and Updating a Long-Running Host
+
+For day-to-day use, run an installed binary rather than `cargo run`:
+
+```bash
+scripts/rebuild-host.sh            # build `main` in a clean checkout, install ~/.local/bin/args0
+~/.local/bin/args0 serve --root ~/code   # your own flags; they never need to live in the repo
+```
+
+After that, just re-run `scripts/rebuild-host.sh` whenever `main` moves. The script replaces the
+binary atomically and runs `args0 reload`. The running daemon validates the new file and
+re-execs it with the same `serve` arguments once nothing is in flight. "In flight" covers agent
+runs, queued messages, checks/jobs, pending prompts and a live Python kernel. Configure it in
+`~/.config/args0/config.toml`:
+
+```toml
+[self_update]
+mode = "auto"          # auto | manual (restart only on `args0 reload`) | off
+poll_secs = 30         # also notice installs made without `args0 reload` (0 = notify only)
+idle_grace_secs = 30   # required continuous idle time before restarting
+```
+
+`args0 reload --status` shows what a pending update is waiting for. `args0 reload --now` restarts
+without waiting.
+
 ## Project Layout
 
 - `crates/` — Rust workspace crates (`args0-core`, `args0-store`, `args0-acp`, `args0-kernel`, `args0-server`)

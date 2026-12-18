@@ -1582,6 +1582,54 @@ pub struct UserConfig {
     /// project `[acp]` provider specs and are never written back into the project file.
     #[serde(default, skip_serializing_if = "UserAcpConfig::is_empty")]
     pub acp: UserAcpConfig,
+    /// How a running `args0 serve` picks up a newly installed binary (machine-local only).
+    #[serde(default)]
+    pub self_update: UserSelfUpdateConfig,
+}
+
+/// When the daemon restarts into a newly installed binary.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfUpdateMode {
+    /// Restart automatically once the daemon is idle.
+    #[default]
+    Auto,
+    /// Detect and report a new binary, but only restart on `args0 reload` (still once idle).
+    Manual,
+    /// Never restart into a new binary.
+    Off,
+}
+
+/// `[self_update]` in the user config. The daemon only ever re-execs the binary it was started
+/// from (same path, same argv), after validating it; see `crates/args0-server/src/self_update.rs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserSelfUpdateConfig {
+    #[serde(default)]
+    pub mode: SelfUpdateMode,
+    /// How often to check the installed binary for changes; 0 = only on `args0 reload`.
+    #[serde(default = "default_self_update_poll_secs")]
+    pub poll_secs: u64,
+    /// The daemon must stay idle this long before restarting.
+    #[serde(default = "default_self_update_idle_grace_secs")]
+    pub idle_grace_secs: u64,
+}
+
+fn default_self_update_poll_secs() -> u64 {
+    30
+}
+
+fn default_self_update_idle_grace_secs() -> u64 {
+    30
+}
+
+impl Default for UserSelfUpdateConfig {
+    fn default() -> Self {
+        Self {
+            mode: SelfUpdateMode::default(),
+            poll_secs: default_self_update_poll_secs(),
+            idle_grace_secs: default_self_update_idle_grace_secs(),
+        }
+    }
 }
 
 pub fn args0_user_config_path() -> PathBuf {
@@ -3373,6 +3421,22 @@ agy = 180
         let serialized = toml::to_string_pretty(&parsed).unwrap();
         let roundtrip: ProjectConfig = toml::from_str(&serialized).unwrap();
         assert_eq!(roundtrip.optimizer.session, parsed.optimizer.session);
+    }
+
+    #[test]
+    fn user_config_self_update_defaults_and_overrides() {
+        let d = UserConfig::default().self_update;
+        assert_eq!(d.mode, SelfUpdateMode::Auto);
+        assert_eq!((d.poll_secs, d.idle_grace_secs), (30, 30));
+
+        let parsed: UserConfig =
+            toml::from_str("[self_update]\nmode = \"manual\"\npoll_secs = 0\n").unwrap();
+        assert_eq!(parsed.self_update.mode, SelfUpdateMode::Manual);
+        assert_eq!(parsed.self_update.poll_secs, 0);
+        assert_eq!(parsed.self_update.idle_grace_secs, 30);
+
+        let off: UserConfig = toml::from_str("[self_update]\nmode = \"off\"\n").unwrap();
+        assert_eq!(off.self_update.mode, SelfUpdateMode::Off);
     }
 
     #[test]
