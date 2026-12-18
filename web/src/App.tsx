@@ -129,7 +129,7 @@ import {
   resetVirtualStreamCache,
   type VirtualStreamCache,
 } from "./utils/virtualStream";
-import { deriveThreadSteps, stepsStateEquals } from "./utils/stepsTracker";
+import { deriveMessageSteps } from "./utils/stepsTracker";
 
 type WorkspaceTab =
   | "stream"
@@ -2383,12 +2383,6 @@ export default function App() {
   });
   const hasDraft = createMemo(() => Boolean(draft().trim()));
 
-  const activeThreadSteps = createMemo(
-    () => deriveThreadSteps(activeConversationId(), activeRuns(), messages()),
-    undefined,
-    { equals: stepsStateEquals }
-  );
-
   const messageMetaStr = (m: Message, key: string): string | null => {
     const val = m.meta?.[key];
     return typeof val === "string" ? val : null;
@@ -3618,6 +3612,8 @@ export default function App() {
                           />
                         </Show>
 
+                        <StepsTracker state={deriveMessageSteps(m)} />
+
                         <Show
                           when={
                             Array.isArray(m.meta?.qa_interactions) &&
@@ -3834,12 +3830,6 @@ export default function App() {
                 </Show>
               )}
             </Show>
-
-            <StepsTracker
-              state={activeThreadSteps()}
-              conversationId={activeConversationId()}
-              onJumpToMessage={jumpToMessage}
-            />
 
             <BackgroundTasks
               slug={activeThreadWorktree()?.slug ?? null}

@@ -21,6 +21,8 @@ import {
   formatBindingBadge,
   formatRoutingTooltip,
 } from "../utils/roleRouting";
+import { deriveRunSteps, stepsStateEquals } from "../utils/stepsTracker";
+import StepsTracker from "./StepsTracker";
 
 export default function RunCard(props: {
   run: ActiveRunView;
@@ -81,6 +83,9 @@ export default function RunCard(props: {
   );
   const cleanSlice = (slice: string) =>
     stripProtocolBlocks(slice, stripOptions()).text;
+  const steps = createMemo(() => deriveRunSteps(props.run), undefined, {
+    equals: stepsStateEquals,
+  });
 
   const pendingProtocolLabel = () => {
     switch (cleanedText().pendingProtocolTag) {
@@ -180,6 +185,8 @@ export default function RunCard(props: {
         live={true}
         clean={cleanSlice}
       />
+
+      <StepsTracker state={steps()} />
 
       <For each={props.permissions}>
         {(perm) => (

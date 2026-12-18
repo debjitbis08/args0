@@ -8,31 +8,18 @@ import StepChecklist, { StepsProgressBar } from "./StepChecklist";
 
 export interface StepsTrackerProps {
   state: ActiveStepsState | null;
-  conversationId: string;
-  onJumpToMessage?: (messageId: number) => void;
 }
 
-/**
- * Persistent checklist docked at the bottom of the message stream so the user
- * can follow `update_steps` progress across the turn and when a turn pauses/ends.
- */
+/** Persistent checklist attached to the run or result message that owns it. */
 export default function StepsTracker(props: StepsTrackerProps) {
   const [userCollapsed, setUserCollapsed] = createSignal<boolean | null>(null);
   const [dismissedKeys, setDismissedKeys] = createSignal<Set<string>>(new Set());
 
-  let lastRunId: string | null = null;
   createEffect(
     on(
-      () => [props.conversationId, props.state?.runId ?? null] as const,
-      ([cid, runId], prev) => {
-        const prevCid = prev?.[0];
-        if (cid !== prevCid) {
-          lastRunId = runId;
-          setUserCollapsed(null);
-          return;
-        }
-        if (runId !== null && runId !== lastRunId) {
-          lastRunId = runId;
+      () => props.state?.runId ?? null,
+      (runId, previousRunId) => {
+        if (runId !== null && runId !== previousRunId) {
           setUserCollapsed(null);
         }
       }
@@ -110,18 +97,8 @@ export default function StepsTracker(props: StepsTrackerProps) {
               )}
             </Show>
 
-            <div class="steps-tracker-actions">
-              <Show when={s().messageId !== null && props.onJumpToMessage}>
-                <button
-                  type="button"
-                  class="link-btn steps-tracker-ref"
-                  title={`Jump to message #${s().messageId}`}
-                  onClick={() => props.onJumpToMessage?.(s().messageId!)}
-                >
-                  #{s().messageId}
-                </button>
-              </Show>
-              <Show when={!s().live}>
+            <Show when={!s().live}>
+              <div class="steps-tracker-actions">
                 <button
                   type="button"
                   class="link-btn steps-tracker-dismiss"
@@ -137,8 +114,8 @@ export default function StepsTracker(props: StepsTrackerProps) {
                 >
                   ×
                 </button>
-              </Show>
-            </div>
+              </div>
+            </Show>
           </div>
 
           <Show when={!collapsed(s())}>

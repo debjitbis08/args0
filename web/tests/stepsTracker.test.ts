@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   defaultStepsCollapsed,
-  deriveThreadSteps,
+  deriveMessageSteps,
+  deriveRunSteps,
   latestStepsCall,
   stepsHeaderHeadline,
   stepsStateEquals,
@@ -76,7 +77,7 @@ test("latestStepsCall picks newest valid call, skips failed calls, and honors cl
   assert.equal(cleared.steps.length, 0);
 });
 
-test("deriveThreadSteps returns latest live snapshot, ignores failed calls, and clears on empty", () => {
+test("deriveRunSteps returns the run's latest live snapshot, ignores failed calls, and clears on empty", () => {
   const run = makeRun({
     tool_calls: [
       stepsCall("c1", [
@@ -91,7 +92,7 @@ test("deriveThreadSteps returns latest live snapshot, ignores failed calls, and 
     ],
   });
 
-  const live = deriveThreadSteps("conv-1", [run], []);
+  const live = deriveRunSteps(run);
   assert.ok(live);
   assert.equal(live.key, "run:run-1:c2");
   assert.equal(live.live, true);
@@ -104,30 +105,42 @@ test("deriveThreadSteps returns latest live snapshot, ignores failed calls, and 
   const clearedRun = makeRun({
     tool_calls: [...run.tool_calls, stepsCall("c4", [])],
   });
-  assert.equal(deriveThreadSteps("conv-1", [clearedRun], []), null);
+  assert.equal(deriveRunSteps(clearedRun), null);
 });
 
-test("deriveThreadSteps shows newest result message steps and does not look back past newer results", () => {
-  const olderWithSteps = makeMsg({
+test("deriveMessageSteps uses only the originating result message and honors clears", () => {
+  const resultWithSteps = makeMsg({
     id: 1,
     meta: {
       tool_calls: [stepsCall("m1", [{ title: "Pause point", status: "pending" }])],
     },
   });
-  const idle = deriveThreadSteps("conv-1", [], [olderWithSteps]);
+  const idle = deriveMessageSteps(resultWithSteps);
   assert.ok(idle);
   assert.equal(idle.key, "msg:1:m1");
   assert.equal(idle.live, false);
   assert.equal(idle.messageId, 1);
 
-  const newerWithoutSteps = makeMsg({ id: 2, meta: { tool_calls: [] } });
-  assert.equal(
-    deriveThreadSteps("conv-1", [], [olderWithSteps, newerWithoutSteps]),
-    null
-  );
+  const resultWithoutSteps = makeMsg({ id: 2, meta: { tool_calls: [] } });
+  assert.equal(deriveMessageSteps(resultWithoutSteps), null);
+  assert.deepEqual(deriveMessageSteps(resultWithSteps), idle);
+
+  const nonResult = makeMsg({ kind: "note", meta: resultWithSteps.meta });
+  assert.equal(deriveMessageSteps(nonResult), null);
+
+  const cleared = makeMsg({
+    id: 3,
+    meta: {
+      tool_calls: [
+        stepsCall("m3", [{ title: "Old", status: "pending" }]),
+        stepsCall("m4", []),
+      ],
+    },
+  });
+  assert.equal(deriveMessageSteps(cleared), null);
 });
 
-test("deriveThreadSteps handles resuming runs before they emit update_steps", () => {
+test("active runs do not hide or replace persisted message checklists", () => {
   const incompleteMsg = makeMsg({
     id: 5,
     role: "Coder",
@@ -152,29 +165,27 @@ test("deriveThreadSteps handles resuming runs before they emit update_steps", ()
       ],
     },
   });
+  const activeRun = makeRun({
+    run_id: "r2",
+    role: "Reviewer",
+    tool_calls: [
+      stepsCall("live", [{ title: "Review", status: "in_progress" }]),
+    ],
+  });
 
-  // Same role resuming an incomplete checklist keeps it visible until replaced.
-  const sameRoleRun = makeRun({ run_id: "r2", role: "coder", tool_calls: [] });
-  const kept = deriveThreadSteps("conv-1", [sameRoleRun], [incompleteMsg]);
-  assert.ok(kept);
-  assert.equal(kept.key, "msg:5:s1");
-  assert.equal(kept.live, false);
-
-  // Different role running hides the previous role's incomplete checklist.
-  const otherRoleRun = makeRun({ run_id: "r3", role: "Reviewer", tool_calls: [] });
-  assert.equal(
-    deriveThreadSteps("conv-1", [otherRoleRun], [incompleteMsg]),
-    null
-  );
-
-  // Any new run hides an already-complete persisted checklist.
-  assert.equal(
-    deriveThreadSteps("conv-1", [sameRoleRun], [completeMsg]),
-    null
-  );
+  const incomplete = deriveMessageSteps(incompleteMsg);
+  const complete = deriveMessageSteps(completeMsg);
+  const live = deriveRunSteps(activeRun);
+  assert.ok(incomplete && complete && live);
+  assert.equal(incomplete.key, "msg:5:s1");
+  assert.equal(incomplete.live, false);
+  assert.equal(complete.key, "msg:6:s2");
+  assert.equal(complete.summary.allComplete, true);
+  assert.equal(live.key, "run:r2:live");
+  assert.equal(live.role, "Reviewer");
 });
 
-test("deriveThreadSteps picks the latest update_steps call across concurrent active runs", () => {
+test("deriveRunSteps keeps concurrent active run checklists independent", () => {
   const earlierRun = makeRun({
     run_id: "r-early",
     role: "Planner",
@@ -196,12 +207,14 @@ test("deriveThreadSteps picks the latest update_steps call across concurrent act
     ],
   });
 
-  const picked = deriveThreadSteps("conv-1", [earlierRun, laterRun], []);
-  assert.ok(picked);
-  assert.equal(picked.runId, "r-late");
-  assert.equal(picked.role, "Coder");
+  const earlySteps = deriveRunSteps(earlierRun);
+  const lateSteps = deriveRunSteps(laterRun);
+  assert.ok(earlySteps && lateSteps);
+  assert.equal(earlySteps.runId, "r-early");
+  assert.equal(earlySteps.role, "Planner");
+  assert.equal(lateSteps.runId, "r-late");
+  assert.equal(lateSteps.role, "Coder");
 
-  // If the earlier run subsequently emitted a fresher update_steps call, it wins.
   const refreshedEarly = makeRun({
     ...earlierRun,
     tool_calls: [
@@ -211,14 +224,11 @@ test("deriveThreadSteps picks the latest update_steps call across concurrent act
       }),
     ],
   });
-  const pickedRefreshed = deriveThreadSteps(
-    "conv-1",
-    [refreshedEarly, laterRun],
-    []
-  );
-  assert.ok(pickedRefreshed);
-  assert.equal(pickedRefreshed.runId, "r-early");
-  assert.equal(pickedRefreshed.key, "run:r-early:a2");
+  const refreshedEarlySteps = deriveRunSteps(refreshedEarly);
+  assert.ok(refreshedEarlySteps);
+  assert.equal(refreshedEarlySteps.runId, "r-early");
+  assert.equal(refreshedEarlySteps.key, "run:r-early:a2");
+  assert.deepEqual(deriveRunSteps(laterRun), lateSteps);
 });
 
 test("stepsStateEquals, defaultStepsCollapsed, and stepsHeaderHeadline", () => {
@@ -230,29 +240,21 @@ test("stepsStateEquals, defaultStepsCollapsed, and stepsHeaderHeadline", () => {
       ]),
     ],
   });
-  const a = deriveThreadSteps("conv-1", [baseRun], []);
-  const b = deriveThreadSteps(
-    "conv-1",
-    [{ ...baseRun, text: "streaming chunk..." }],
-    []
-  );
+  const a = deriveRunSteps(baseRun);
+  const b = deriveRunSteps({ ...baseRun, text: "streaming chunk..." });
   assert.ok(a && b);
   assert.equal(stepsStateEquals(a, b), true);
   assert.equal(stepsStateEquals(a, null), false);
 
-  const changedStatus = deriveThreadSteps(
-    "conv-1",
-    [
-      makeRun({
-        tool_calls: [
-          stepsCall("c1", [
-            { title: "One", status: "done" },
-            { title: "Two", status: "done" },
-          ]),
-        ],
-      }),
-    ],
-    []
+  const changedStatus = deriveRunSteps(
+    makeRun({
+      tool_calls: [
+        stepsCall("c1", [
+          { title: "One", status: "done" },
+          { title: "Two", status: "done" },
+        ]),
+      ],
+    })
   );
   assert.equal(stepsStateEquals(a, changedStatus), false);
 
@@ -269,7 +271,7 @@ test("stepsStateEquals, defaultStepsCollapsed, and stepsHeaderHeadline", () => {
       ],
     },
   });
-  const doneState = deriveThreadSteps("conv-1", [], [doneMsg]);
+  const doneState = deriveMessageSteps(doneMsg);
   assert.ok(doneState);
   assert.equal(defaultStepsCollapsed(doneState), true);
   assert.equal(stepsHeaderHeadline(doneState), "All steps completed · 1 skipped");
@@ -284,7 +286,7 @@ test("stepsStateEquals, defaultStepsCollapsed, and stepsHeaderHeadline", () => {
       ],
     },
   });
-  const failedState = deriveThreadSteps("conv-1", [], [failedMsg]);
+  const failedState = deriveMessageSteps(failedMsg);
   assert.ok(failedState);
   assert.equal(defaultStepsCollapsed(failedState), false);
   assert.equal(stepsHeaderHeadline(failedState), "Verify fix");
@@ -299,7 +301,7 @@ test("stepsStateEquals, defaultStepsCollapsed, and stepsHeaderHeadline", () => {
       ],
     },
   });
-  const pendingState = deriveThreadSteps("conv-1", [], [pendingMsg]);
+  const pendingState = deriveMessageSteps(pendingMsg);
   assert.ok(pendingState);
   assert.equal(defaultStepsCollapsed(pendingState), false);
   assert.equal(stepsHeaderHeadline(pendingState), "Next: Follow up");

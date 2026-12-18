@@ -21,8 +21,6 @@ export interface LatestStepsMatch {
   steps: StepItem[];
   summary: StepsSummary;
   callKey: string;
-  callIndex: number;
-  startedAtMs: number;
 }
 
 const SKIPPED_CALL_STATUSES = new Set([
@@ -50,100 +48,45 @@ export function latestStepsCall(
       steps,
       summary: summarizeSteps(steps),
       callKey: tc.tool_call_id || String(i),
-      callIndex: i,
-      startedAtMs: tc.started_at_ms ?? 0,
     };
   }
   return null;
 }
 
-/**
- * Derives the active thread's persistent checklist state from running turns
- * and, when idle or resuming, the newest persisted `result` message.
- */
-export function deriveThreadSteps(
-  conversationId: string,
-  activeRuns: readonly ActiveRunView[],
-  messages: readonly Message[]
-): ActiveStepsState | null {
-  const threadRuns = activeRuns.filter(
-    (r) => r.conversation_id === conversationId
-  );
+/** Derives the checklist owned by one executing run. */
+export function deriveRunSteps(run: ActiveRunView): ActiveStepsState | null {
+  const match = latestStepsCall(run.tool_calls);
+  if (!match || match.steps.length === 0) return null;
 
-  let bestRun: ActiveRunView | null = null;
-  let bestMatch: LatestStepsMatch | null = null;
-  let bestTime = -1;
-  let bestRunIndex = -1;
+  return {
+    key: `run:${run.run_id}:${match.callKey}`,
+    steps: match.steps,
+    summary: match.summary,
+    live: true,
+    role: run.role || null,
+    runId: run.run_id,
+    messageId: null,
+  };
+}
 
-  for (let i = 0; i < threadRuns.length; i++) {
-    const run = threadRuns[i];
-    const match = latestStepsCall(run.tool_calls);
-    if (!match) continue;
-    const candidateTime = match.startedAtMs || run.started_at || 0;
-    if (
-      !bestMatch ||
-      candidateTime > bestTime ||
-      (candidateTime === bestTime && i >= bestRunIndex)
-    ) {
-      bestRun = run;
-      bestMatch = match;
-      bestTime = candidateTime;
-      bestRunIndex = i;
-    }
-  }
+/** Derives the checklist persisted on its originating result message. */
+export function deriveMessageSteps(message: Message): ActiveStepsState | null {
+  if (message.kind !== "result") return null;
 
-  if (bestRun && bestMatch) {
-    if (bestMatch.steps.length === 0) return null;
-    return {
-      key: `run:${bestRun.run_id}:${bestMatch.callKey}`,
-      steps: bestMatch.steps,
-      summary: bestMatch.summary,
-      live: true,
-      role: bestRun.role || null,
-      runId: bestRun.run_id,
-      messageId: null,
-    };
-  }
-
-  let latestResult: Message | null = null;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (
-      m.kind === "result" &&
-      (!m.conversation_id || m.conversation_id === conversationId)
-    ) {
-      latestResult = m;
-      break;
-    }
-  }
-  if (!latestResult) return null;
-
-  const toolCalls = Array.isArray(latestResult.meta?.tool_calls)
-    ? (latestResult.meta.tool_calls as ToolCallState[])
+  const toolCalls = Array.isArray(message.meta?.tool_calls)
+    ? (message.meta.tool_calls as ToolCallState[])
     : [];
   const match = latestStepsCall(toolCalls);
   if (!match || match.steps.length === 0) return null;
 
-  if (threadRuns.length > 0) {
-    if (match.summary.allComplete) return null;
-    if (
-      latestResult.role &&
-      !threadRuns.some(
-        (r) => r.role.toLowerCase() === latestResult.role!.toLowerCase()
-      )
-    ) {
-      return null;
-    }
-  }
-
   return {
-    key: `msg:${latestResult.id}:${match.callKey}`,
+    key: `msg:${message.id}:${match.callKey}`,
     steps: match.steps,
     summary: match.summary,
     live: false,
-    role: latestResult.role ?? null,
+    role: message.role ?? null,
     runId: null,
-    messageId: latestResult.id,
+    messageId: message.id,
   };
 }
 
