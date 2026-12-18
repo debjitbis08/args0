@@ -8,6 +8,11 @@ import {
   Show,
 } from "solid-js";
 import type { ScratchpadItem } from "../types";
+import {
+  formatScratchpadThreadText,
+  pruneSelectedIds,
+  sortScratchpadItems,
+} from "../utils/scratchpad";
 
 export interface ScratchpadDropdownProps {
   /** Creates a new thread with `text` pre-populated in the composer. Returns true if created. */
@@ -16,19 +21,14 @@ export interface ScratchpadDropdownProps {
   creatingThread?: boolean;
 }
 
-function sortItems(items: ScratchpadItem[]): ScratchpadItem[] {
-  return [...items].sort((a, b) => {
-    if (a.done !== b.done) return a.done ? 1 : -1;
-    return b.created_at - a.created_at;
-  });
-}
-
 export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
   const [open, setOpen] = createSignal(false);
   const [items, setItems] = createSignal<ScratchpadItem[]>([]);
+  const [selectedIds, setSelectedIds] = createSignal<Set<string>>(new Set());
   const [loading, setLoading] = createSignal(false);
   const [submitting, setSubmitting] = createSignal(false);
   const [startingId, setStartingId] = createSignal<string | null>(null);
+  const [startingSelected, setStartingSelected] = createSignal(false);
   const [newText, setNewText] = createSignal("");
   const [editingId, setEditingId] = createSignal<string | null>(null);
   const [editingText, setEditingText] = createSignal("");
@@ -39,11 +39,20 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
   let inputEl: HTMLTextAreaElement | undefined;
   let editInputEl: HTMLTextAreaElement | undefined;
 
-  const openCount = createMemo(
-    () => items().filter((item) => !item.done).length
+  const totalCount = createMemo(() => items().length);
+  const selectedItems = createMemo(() => {
+    const selected = selectedIds();
+    return items().filter((item) => selected.has(item.id));
+  });
+  const selectedCount = createMemo(() => selectedItems().length);
+  const allSelected = createMemo(
+    () => items().length > 0 && selectedCount() === items().length
   );
-  const doneCount = createMemo(
-    () => items().filter((item) => item.done).length
+  const isStarting = createMemo(
+    () =>
+      startingId() !== null ||
+      startingSelected() ||
+      Boolean(props.creatingThread)
   );
 
   const fetchItems = async (silent = false) => {
@@ -57,7 +66,9 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
         return;
       }
       const data: ScratchpadItem[] = await res.json();
-      setItems(data);
+      const sorted = sortScratchpadItems(data);
+      setItems(sorted);
+      setSelectedIds((prev) => pruneSelectedIds(prev, sorted));
       setError(null);
     } catch {
       if (!silent) setError("Failed to load notes");
@@ -130,7 +141,7 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
         return;
       }
       const created: ScratchpadItem = await res.json();
-      setItems((prev) => sortItems([created, ...prev]));
+      setItems((prev) => sortScratchpadItems([created, ...prev]));
       setNewText("");
       queueMicrotask(() => inputEl?.focus());
     } catch {
@@ -140,37 +151,28 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
     }
   };
 
-  const toggleDone = async (item: ScratchpadItem) => {
-    const nextDone = !item.done;
-    const prevItems = items();
-    setItems((cur) =>
-      sortItems(
-        cur.map((it) => (it.id === item.id ? { ...it, done: nextDone } : it))
-      )
-    );
-    setError(null);
-    try {
-      const res = await fetch(
-        `/api/scratchpad/${encodeURIComponent(item.id)}`,
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ done: nextDone }),
-        }
-      );
-      if (!res.ok) {
-        setItems(prevItems);
-        setError((await res.text()) || "Failed to update note");
-        return;
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
       }
-      const updated: ScratchpadItem = await res.json();
-      setItems((cur) =>
-        sortItems(cur.map((it) => (it.id === updated.id ? updated : it)))
-      );
-    } catch {
-      setItems(prevItems);
-      setError("Failed to update note");
+      return next;
+    });
+  };
+
+  const toggleSelectAll = () => {
+    if (allSelected()) {
+      setSelectedIds(new Set<string>());
+    } else {
+      setSelectedIds(new Set(items().map((item) => item.id)));
     }
+  };
+
+  const clearSelection = () => {
+    setSelectedIds(new Set<string>());
   };
 
   const beginEdit = (item: ScratchpadItem) => {
@@ -216,7 +218,7 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
       }
       const updated: ScratchpadItem = await res.json();
       setItems((cur) =>
-        sortItems(cur.map((it) => (it.id === updated.id ? updated : it)))
+        sortScratchpadItems(cur.map((it) => (it.id === updated.id ? updated : it)))
       );
     } catch {
       setItems(prevItems);
@@ -226,7 +228,13 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
 
   const deleteItem = async (id: string) => {
     const prevItems = items();
+    const prevSelected = selectedIds();
     setItems((cur) => cur.filter((it) => it.id !== id));
+    if (prevSelected.has(id)) {
+      const nextSelected = new Set(prevSelected);
+      nextSelected.delete(id);
+      setSelectedIds(nextSelected);
+    }
     if (editingId() === id) setEditingId(null);
     setError(null);
     try {
@@ -235,34 +243,18 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
       });
       if (!res.ok && res.status !== 404) {
         setItems(prevItems);
+        setSelectedIds(prevSelected);
         setError((await res.text()) || "Failed to delete note");
       }
     } catch {
       setItems(prevItems);
+      setSelectedIds(prevSelected);
       setError("Failed to delete note");
     }
   };
 
-  const clearDone = async () => {
-    const prevItems = items();
-    setItems((cur) => cur.filter((it) => !it.done));
-    setError(null);
-    try {
-      const res = await fetch("/api/scratchpad/clear-done", {
-        method: "POST",
-      });
-      if (!res.ok) {
-        setItems(prevItems);
-        setError((await res.text()) || "Failed to clear completed notes");
-      }
-    } catch {
-      setItems(prevItems);
-      setError("Failed to clear completed notes");
-    }
-  };
-
   const handleStartThread = async (item: ScratchpadItem) => {
-    if (startingId() || props.creatingThread) return;
+    if (isStarting()) return;
     setStartingId(item.id);
     setError(null);
     try {
@@ -273,6 +265,25 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
       }
     } finally {
       setStartingId(null);
+    }
+  };
+
+  const handleStartSelectedThread = async () => {
+    const chosen = selectedItems();
+    if (chosen.length === 0 || isStarting()) return;
+    const combinedText = formatScratchpadThreadText(chosen);
+    if (!combinedText) return;
+    setStartingSelected(true);
+    setError(null);
+    try {
+      const ok = await props.onStartThread(combinedText);
+      if (ok) {
+        setSelectedIds(new Set<string>());
+        setOpen(false);
+        setEditingId(null);
+      }
+    } finally {
+      setStartingSelected(false);
     }
   };
 
@@ -306,8 +317,8 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
           <line x1="9" y1="16" x2="13" y2="16" />
         </svg>
         <span>Notes</span>
-        <Show when={openCount() > 0}>
-          <span class="scratchpad-count-pill">{openCount()}</span>
+        <Show when={totalCount() > 0}>
+          <span class="scratchpad-count-pill">{totalCount()}</span>
         </Show>
       </button>
 
@@ -324,8 +335,21 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
                 Thoughts, bugs &amp; future work
               </span>
             </div>
-            <Show when={openCount() > 0}>
-              <span class="pill muted">{openCount()} open</span>
+            <Show when={totalCount() > 0}>
+              <div class="scratchpad-hdr-actions">
+                <Show when={totalCount() > 1}>
+                  <button
+                    type="button"
+                    class="scratchpad-link-btn"
+                    onClick={toggleSelectAll}
+                  >
+                    {allSelected() ? "Deselect all" : "Select all"}
+                  </button>
+                </Show>
+                <span class="pill muted">
+                  {totalCount()} {totalCount() === 1 ? "note" : "notes"}
+                </span>
+              </div>
             </Show>
           </div>
 
@@ -376,132 +400,147 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
                 when={items().length > 0}
                 fallback={
                   <div class="scratchpad-empty">
-                    No notes yet. Jot down bugs or ideas here, then start a
-                    thread whenever you're ready.
+                    No notes yet. Jot down bugs or ideas here, then select one
+                    or more to start a thread.
                   </div>
                 }
               >
                 <For each={items()}>
-                  {(item) => (
-                    <div
-                      class={`scratchpad-item ${item.done ? "is-done" : ""}`}
-                    >
-                      <input
-                        type="checkbox"
-                        class="scratchpad-checkbox"
-                        checked={item.done}
-                        aria-label={
-                          item.done ? "Mark note open" : "Mark note done"
-                        }
-                        onChange={() => void toggleDone(item)}
-                      />
-                      <Show
-                        when={editingId() === item.id}
-                        fallback={
-                          <div
-                            class="scratchpad-item-text"
-                            title="Double-click to edit"
-                            onDblClick={() => beginEdit(item)}
-                          >
-                            {item.text}
-                          </div>
-                        }
+                  {(item) => {
+                    const isSelected = () => selectedIds().has(item.id);
+                    return (
+                      <div
+                        class={`scratchpad-item ${
+                          isSelected() ? "is-selected" : ""
+                        }`}
                       >
-                        <div class="scratchpad-edit-wrap">
-                          <textarea
-                            ref={editInputEl}
-                            class="scratchpad-edit-input"
-                            rows={2}
-                            value={editingText()}
-                            onInput={(e) =>
-                              setEditingText(e.currentTarget.value)
-                            }
-                            onKeyDown={(e) => {
-                              if (
-                                e.key === "Enter" &&
-                                !e.shiftKey &&
-                                !e.isComposing
-                              ) {
-                                e.preventDefault();
-                                void saveEdit(item);
-                              } else if (e.key === "Escape") {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                setEditingId(null);
+                        <input
+                          type="checkbox"
+                          class="scratchpad-checkbox"
+                          checked={isSelected()}
+                          aria-label={
+                            isSelected() ? "Deselect note" : "Select note"
+                          }
+                          onChange={() => toggleSelect(item.id)}
+                        />
+                        <Show
+                          when={editingId() === item.id}
+                          fallback={
+                            <div
+                              class="scratchpad-item-text"
+                              title="Double-click to edit"
+                              onDblClick={() => beginEdit(item)}
+                            >
+                              {item.text}
+                            </div>
+                          }
+                        >
+                          <div class="scratchpad-edit-wrap">
+                            <textarea
+                              ref={editInputEl}
+                              class="scratchpad-edit-input"
+                              rows={2}
+                              value={editingText()}
+                              onInput={(e) =>
+                                setEditingText(e.currentTarget.value)
                               }
-                            }}
-                          />
-                          <div class="scratchpad-edit-actions">
+                              onKeyDown={(e) => {
+                                if (
+                                  e.key === "Enter" &&
+                                  !e.shiftKey &&
+                                  !e.isComposing
+                                ) {
+                                  e.preventDefault();
+                                  void saveEdit(item);
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setEditingId(null);
+                                }
+                              }}
+                            />
+                            <div class="scratchpad-edit-actions">
+                              <button
+                                type="button"
+                                class="primary compact-btn"
+                                onClick={() => void saveEdit(item)}
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                class="secondary compact-btn"
+                                onClick={() => setEditingId(null)}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        </Show>
+                        <Show when={editingId() !== item.id}>
+                          <div class="scratchpad-item-actions">
                             <button
                               type="button"
-                              class="primary compact-btn"
-                              onClick={() => void saveEdit(item)}
+                              class="scratchpad-thread-btn"
+                              title="Start a new thread with this text in the composer"
+                              disabled={isStarting()}
+                              onClick={() => void handleStartThread(item)}
                             >
-                              Save
+                              {startingId() === item.id ? "…" : "→ Thread"}
                             </button>
                             <button
                               type="button"
-                              class="secondary compact-btn"
-                              onClick={() => setEditingId(null)}
+                              class="scratchpad-icon-btn"
+                              title="Edit note"
+                              aria-label="Edit note"
+                              onClick={() => beginEdit(item)}
                             >
-                              Cancel
+                              ✎
+                            </button>
+                            <button
+                              type="button"
+                              class="scratchpad-icon-btn danger"
+                              title="Delete note"
+                              aria-label="Delete note"
+                              onClick={() => void deleteItem(item.id)}
+                            >
+                              ×
                             </button>
                           </div>
-                        </div>
-                      </Show>
-                      <Show when={editingId() !== item.id}>
-                        <div class="scratchpad-item-actions">
-                          <button
-                            type="button"
-                            class="scratchpad-thread-btn"
-                            title="Start a new thread with this text in the composer"
-                            disabled={
-                              startingId() !== null ||
-                              Boolean(props.creatingThread)
-                            }
-                            onClick={() => void handleStartThread(item)}
-                          >
-                            {startingId() === item.id ? "…" : "→ Thread"}
-                          </button>
-                          <button
-                            type="button"
-                            class="scratchpad-icon-btn"
-                            title="Edit note"
-                            aria-label="Edit note"
-                            onClick={() => beginEdit(item)}
-                          >
-                            ✎
-                          </button>
-                          <button
-                            type="button"
-                            class="scratchpad-icon-btn danger"
-                            title="Delete note"
-                            aria-label="Delete note"
-                            onClick={() => void deleteItem(item.id)}
-                          >
-                            ×
-                          </button>
-                        </div>
-                      </Show>
-                    </div>
-                  )}
+                        </Show>
+                      </div>
+                    );
+                  }}
                 </For>
               </Show>
             </Show>
           </div>
 
-          <Show when={doneCount() > 0}>
+          <Show when={selectedCount() > 0}>
             <div class="scratchpad-footer">
               <span class="scratchpad-footer-meta">
-                {doneCount()} completed
+                {selectedCount()} selected
               </span>
-              <button
-                type="button"
-                class="secondary compact-btn"
-                onClick={() => void clearDone()}
-              >
-                Clear done
-              </button>
+              <div class="scratchpad-footer-actions">
+                <button
+                  type="button"
+                  class="secondary compact-btn"
+                  disabled={startingSelected()}
+                  onClick={clearSelection}
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  class="primary compact-btn"
+                  disabled={isStarting()}
+                  onClick={() => void handleStartSelectedThread()}
+                >
+                  {startingSelected()
+                    ? "Starting…"
+                    : `→ Start thread (${selectedCount()})`}
+                </button>
+              </div>
             </div>
           </Show>
         </div>
