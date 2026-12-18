@@ -73,6 +73,13 @@ budget_warn_pct = 80
 
 [optimizer.session]
 cold_cache_action = "auto-rotate"
+
+[optimizer.entry_points]
+review_strategy_allocation = true
+include_relation_rows = true
+evidence_reuse = true
+context_lookup_roles = ["*"]
+offload_discovery = true
 cold_cache_prefill_threshold_tokens = 30000
 disable_session_load_past_ttl = true
 max_session_context_tokens = 100000
