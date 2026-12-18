@@ -1,0 +1,339 @@
+/* ==========================================================================
+   Optional Tactile Surface Layer (:root[data-ui-style="tactile"])
+   ==========================================================================
+   Theme-agnostic directional bevel lighting derived purely from the active
+   theme's semantic CSS tokens (--bg, --surface, --surface-alt, --border,
+   --accent, --purple, --danger) and data-theme-mode ("dark" | "light").
+   Works automatically across all 10 built-in themes and custom themes.
+   ========================================================================== */
+
+:root[data-ui-style="tactile"] {
+  /* Dark mode lighting physics (softened, subtle highlights) */
+  --tac-highlight-strong: color-mix(in srgb, var(--border) 48%, rgba(255, 255, 255, 0.16));
+  --tac-highlight-soft: color-mix(in srgb, var(--border) 34%, rgba(255, 255, 255, 0.08));
+  --tac-shadow-strong: color-mix(in srgb, var(--surface-alt) 90%, black);
+  --tac-shadow-soft: color-mix(in srgb, var(--surface-alt) 64%, transparent);
+  --tac-raised-top: color-mix(in srgb, var(--surface) 88%, var(--tac-highlight-strong));
+  --tac-raised-bot: color-mix(in srgb, var(--bg) 70%, var(--surface));
+  --tac-sunken-bg: color-mix(in srgb, var(--surface-alt) 86%, var(--surface));
+}
+
+:root[data-ui-style="tactile"][data-theme-mode="light"] {
+  /* Light mode lighting physics (crisp soft white top-left highlight) */
+  --tac-highlight-strong: rgba(255, 255, 255, 0.72);
+  --tac-highlight-soft: rgba(255, 255, 255, 0.44);
+  --tac-shadow-strong: color-mix(in srgb, var(--border) 72%, var(--text));
+  --tac-shadow-soft: color-mix(in srgb, var(--border) 38%, transparent);
+  --tac-raised-top: color-mix(in srgb, var(--bg) 92%, white);
+  --tac-raised-bot: color-mix(in srgb, var(--surface) 88%, var(--border));
+  --tac-sunken-bg: color-mix(in srgb, var(--surface-alt) 90%, var(--surface));
+}
+
+/* ==========================================================================
+   Chrome: Topbar, Sidebar, Inspector, Groove Dividers
+   ========================================================================== */
+
+:root[data-ui-style="tactile"] .topbar {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--purple) 14%, var(--surface)) 0%,
+    color-mix(in srgb, var(--accent) 12%, var(--surface)) 100%
+  );
+  border-bottom: 1px solid var(--tac-shadow-strong);
+  box-shadow:
+    inset 0 1px 0 var(--tac-highlight-soft),
+    0 2px 6px -2px var(--tac-shadow-soft);
+}
+
+:root[data-ui-style="tactile"] .ui-divider {
+  height: 2px;
+  background: linear-gradient(
+    180deg,
+    var(--tac-shadow-strong) 0%,
+    var(--tac-shadow-strong) 50%,
+    var(--tac-highlight-soft) 50%,
+    var(--tac-highlight-soft) 100%
+  );
+}
+
+/* ==========================================================================
+   Raised Beveled Surfaces (Buttons, Chips, Tabs, Triggers)
+   ========================================================================== */
+
+:root[data-ui-style="tactile"] button:not(.link-btn):not(.brand-logo-btn):not(.ui-btn--ghost):not(.ui-tabs-trigger):not(.theme-card),
+:root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost),
+:root[data-ui-style="tactile"] .settings-btn,
+:root[data-ui-style="tactile"] .sidebar-toggle-btn,
+:root[data-ui-style="tactile"] .chip-btn,
+:root[data-ui-style="tactile"] .diff-badge-btn,
+:root[data-ui-style="tactile"] .ui-collapsible-trigger {
+  background: linear-gradient(180deg, var(--tac-raised-top) 0%, var(--tac-raised-bot) 100%);
+  border: 1px solid var(--tac-shadow-strong);
+  box-shadow:
+    inset 1px 1px 0 var(--tac-highlight-strong),
+    inset -1px -1px 0 color-mix(in srgb, var(--surface-alt) 78%, transparent),
+    0 1px 3px -1px var(--tac-shadow-soft);
+  transition: transform 60ms ease, box-shadow 80ms ease, filter 80ms ease;
+}
+
+:root[data-ui-style="tactile"] button:not(.link-btn):not(.brand-logo-btn):not(.ui-btn--ghost):not(.ui-tabs-trigger):not(.theme-card):hover:not(:disabled):not([data-disabled]),
+:root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost):hover:not(:disabled):not([data-disabled]),
+:root[data-ui-style="tactile"] .settings-btn:hover:not(:disabled),
+:root[data-ui-style="tactile"] .sidebar-toggle-btn:hover:not(:disabled),
+:root[data-ui-style="tactile"] .chip-btn:hover:not(:disabled),
+:root[data-ui-style="tactile"] .ui-collapsible-trigger:hover:not([data-disabled]) {
+  filter: brightness(1.05);
+}
+
+/* Pressed / Sunken Reversal */
+:root[data-ui-style="tactile"] button:not(.link-btn):not(.brand-logo-btn):not(.ui-btn--ghost):not(.ui-tabs-trigger):not(.theme-card):active:not(:disabled):not([data-disabled]),
+:root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost):active:not(:disabled):not([data-disabled]),
+:root[data-ui-style="tactile"] .ui-btn[data-pressed="true"],
+:root[data-ui-style="tactile"] .settings-btn.active,
+:root[data-ui-style="tactile"] .sidebar-toggle-btn.collapsed,
+:root[data-ui-style="tactile"] .chip-btn.active-chip,
+:root[data-ui-style="tactile"] .settings-nav button.active,
+:root[data-ui-style="tactile"] .ui-collapsible-trigger[data-state="open"] {
+  background: var(--tac-sunken-bg);
+  box-shadow:
+    inset 2px 2px 4px var(--tac-shadow-strong),
+    inset -1px -1px 0 var(--tac-highlight-soft);
+  transform: translateY(1px);
+}
+
+/* Primary Accent Tactile Button */
+:root[data-ui-style="tactile"] button.primary,
+:root[data-ui-style="tactile"] .ui-btn--primary {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent) 92%, white) 0%,
+    var(--accent) 58%,
+    color-mix(in srgb, var(--purple) 36%, var(--accent)) 100%
+  );
+  color: var(--on-accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, black);
+  box-shadow:
+    inset 1px 1px 0 color-mix(in srgb, white 28%, transparent),
+    inset -1px -1px 0 color-mix(in srgb, black 28%, transparent),
+    0 2px 4px -1px var(--tac-shadow-soft);
+}
+
+:root[data-ui-style="tactile"] button.primary:active:not(:disabled),
+:root[data-ui-style="tactile"] .ui-btn--primary:active:not(:disabled),
+:root[data-ui-style="tactile"] .ui-btn--primary[data-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 82%, black);
+  box-shadow:
+    inset 2px 2px 4px color-mix(in srgb, black 45%, transparent),
+    inset -1px -1px 0 color-mix(in srgb, white 14%, transparent);
+  transform: translateY(1px);
+}
+
+/* Destructive Tactile Button */
+:root[data-ui-style="tactile"] button.danger-btn,
+:root[data-ui-style="tactile"] .ui-btn--destructive {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--danger) 92%, white) 0%,
+    var(--danger) 100%
+  );
+  color: var(--on-accent);
+  border: 1px solid color-mix(in srgb, var(--danger) 48%, black);
+  box-shadow:
+    inset 1px 1px 0 color-mix(in srgb, white 24%, transparent),
+    inset -1px -1px 0 color-mix(in srgb, black 28%, transparent),
+    0 2px 4px -1px var(--tac-shadow-soft);
+}
+
+:root[data-ui-style="tactile"] button.danger-btn:active:not(:disabled),
+:root[data-ui-style="tactile"] .ui-btn--destructive:active:not(:disabled),
+:root[data-ui-style="tactile"] .ui-btn--destructive[data-pressed="true"] {
+  background: color-mix(in srgb, var(--danger) 82%, black);
+  box-shadow:
+    inset 2px 2px 4px color-mix(in srgb, black 45%, transparent),
+    inset -1px -1px 0 color-mix(in srgb, white 14%, transparent);
+  transform: translateY(1px);
+}
+
+/* ==========================================================================
+   Cards, Panels, Dialogs
+   ========================================================================== */
+
+:root[data-ui-style="tactile"] .card,
+:root[data-ui-style="tactile"] .ui-style-bar,
+:root[data-ui-style="tactile"] .theme-card {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--surface) 38%, var(--bg)) 0%,
+    var(--bg) 100%
+  );
+  border: 1px solid var(--tac-shadow-strong);
+  box-shadow:
+    inset 1px 1px 0 var(--tac-highlight-soft),
+    inset -1px -1px 0 color-mix(in srgb, var(--surface-alt) 80%, transparent),
+    0 2px 5px -2px var(--tac-shadow-soft);
+}
+
+:root[data-ui-style="tactile"] .theme-card.active {
+  border-color: var(--accent);
+  box-shadow:
+    inset 2px 2px 4px var(--tac-shadow-strong),
+    inset -1px -1px 0 var(--tac-highlight-soft),
+    0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+:root[data-ui-style="tactile"] .ui-dialog-content {
+  border: 1px solid var(--tac-shadow-strong);
+  box-shadow:
+    inset 1px 1px 0 var(--tac-highlight-strong),
+    inset -1px -1px 0 var(--border),
+    0 18px 40px -10px var(--tac-shadow-strong);
+}
+
+:root[data-ui-style="tactile"] .ui-dialog-header {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--purple) 20%, var(--surface)) 0%,
+    color-mix(in srgb, var(--accent) 16%, var(--surface)) 100%
+  );
+  border-bottom: 1px solid var(--tac-shadow-strong);
+  box-shadow: inset 0 1px 0 var(--tac-highlight-soft);
+}
+
+/* ==========================================================================
+   Carved / Sunken Surfaces (Inputs, Composer, Log Wells, Code Previews)
+   ========================================================================== */
+
+:root[data-ui-style="tactile"] .ui-input,
+:root[data-ui-style="tactile"] .composer-input-box,
+:root[data-ui-style="tactile"] .search-row input,
+:root[data-ui-style="tactile"] .inspector-select,
+:root[data-ui-style="tactile"] .role-name-input,
+:root[data-ui-style="tactile"] .field input,
+:root[data-ui-style="tactile"] .field select,
+:root[data-ui-style="tactile"] .field textarea,
+:root[data-ui-style="tactile"] .theme-preview-code,
+:root[data-ui-style="tactile"] .ui-collapsible-content {
+  background: var(--tac-sunken-bg);
+  border: 1px solid var(--tac-shadow-strong);
+  box-shadow:
+    inset 2px 2px 4px var(--tac-shadow-strong),
+    inset -1px -1px 0 var(--tac-highlight-soft);
+}
+
+:root[data-ui-style="tactile"] .composer-input-box:focus-within,
+:root[data-ui-style="tactile"] .ui-input:focus {
+  border-color: var(--accent);
+  box-shadow:
+    inset 2px 2px 4px var(--tac-shadow-strong),
+    inset -1px -1px 0 var(--tac-highlight-soft),
+    0 0 0 2px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+/* ==========================================================================
+   Ark UI Interactive Controls in Tactile Mode
+   ========================================================================== */
+
+/* Tabs */
+:root[data-ui-style="tactile"] .ui-tabs-trigger {
+  background: linear-gradient(180deg, var(--tac-raised-top) 0%, var(--tac-raised-bot) 100%);
+  border: 1px solid var(--tac-shadow-strong);
+  color: var(--text);
+  box-shadow:
+    inset 1px 1px 0 var(--tac-highlight-strong),
+    inset -1px -1px 0 color-mix(in srgb, var(--surface-alt) 78%, transparent),
+    0 1px 3px -1px var(--tac-shadow-soft);
+  transition: transform 60ms ease, box-shadow 80ms ease, filter 80ms ease;
+}
+
+:root[data-ui-style="tactile"] .ui-tabs-trigger:hover:not([data-disabled]) {
+  filter: brightness(1.06);
+}
+
+:root[data-ui-style="tactile"] .ui-tabs-trigger[data-selected] {
+  background: var(--tac-sunken-bg);
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--tac-shadow-strong));
+  box-shadow:
+    inset 2px 2px 4px var(--tac-shadow-strong),
+    inset -1px -1px 0 var(--tac-highlight-soft);
+  transform: translateY(1px);
+}
+
+/* SegmentGroup */
+:root[data-ui-style="tactile"] .ui-seg-root {
+  background: var(--tac-sunken-bg);
+  border: 1px solid var(--tac-shadow-strong);
+  box-shadow:
+    inset 2px 2px 4px var(--tac-shadow-strong),
+    inset -1px -1px 0 var(--tac-highlight-soft);
+}
+
+:root[data-ui-style="tactile"] .ui-seg-item[data-state="checked"] {
+  background: linear-gradient(180deg, var(--tac-raised-top) 0%, var(--tac-raised-bot) 100%);
+  border: 1px solid var(--tac-shadow-strong);
+  color: var(--accent-text);
+  box-shadow:
+    inset 1px 1px 0 var(--tac-highlight-strong),
+    inset -1px -1px 0 color-mix(in srgb, var(--surface-alt) 80%, transparent),
+    0 1px 2px var(--tac-shadow-soft);
+}
+
+/* Switch */
+:root[data-ui-style="tactile"] .ui-switch-control {
+  width: 44px;
+  height: 22px;
+  background: var(--tac-sunken-bg);
+  border: 1px solid var(--tac-shadow-strong);
+  box-shadow:
+    inset 2px 2px 4px var(--tac-shadow-strong),
+    inset -1px -1px 0 var(--tac-highlight-soft);
+}
+
+:root[data-ui-style="tactile"] .ui-switch-control[data-state="checked"] {
+  background: color-mix(in srgb, var(--purple) 36%, var(--tac-sunken-bg));
+}
+
+:root[data-ui-style="tactile"] .ui-switch-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  background: linear-gradient(180deg, var(--tac-raised-top) 0%, var(--tac-raised-bot) 100%);
+  border: 1px solid var(--tac-shadow-strong);
+  box-shadow:
+    inset 1px 1px 0 var(--tac-highlight-strong),
+    0 1px 2px var(--tac-shadow-soft);
+}
+
+:root[data-ui-style="tactile"] .ui-switch-thumb[data-state="checked"] {
+  transform: translateX(22px);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent) 92%, white) 0%,
+    var(--accent) 100%
+  );
+  border-color: color-mix(in srgb, var(--accent) 45%, black);
+}
+
+/* Checkbox */
+:root[data-ui-style="tactile"] .ui-checkbox-control {
+  width: 17px;
+  height: 17px;
+  background: var(--tac-sunken-bg);
+  border: 1px solid var(--tac-shadow-strong);
+  box-shadow:
+    inset 2px 2px 4px var(--tac-shadow-strong),
+    inset -1px -1px 0 var(--tac-highlight-soft);
+}
+
+:root[data-ui-style="tactile"] .ui-checkbox-control[data-state="checked"],
+:root[data-ui-style="tactile"] .ui-checkbox-control[data-state="indeterminate"] {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent) 94%, white) 0%,
+    var(--accent) 100%
+  );
+  border-color: color-mix(in srgb, var(--accent) 48%, black);
+  box-shadow:
+    inset 1px 1px 0 color-mix(in srgb, white 26%, transparent),
+    inset -1px -1px 0 color-mix(in srgb, black 26%, transparent);
+}

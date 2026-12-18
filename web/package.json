@@ -11,6 +11,7 @@
     "test": "node --import ./tests/ts-resolve.mjs --test tests/*.test.ts"
   },
   "dependencies": {
+    "@ark-ui/solid": "^5.40.3",
     "@codemirror/autocomplete": "^6.20.4",
     "@codemirror/commands": "^6.11.2",
     "@codemirror/lang-cpp": "^6.0.3",

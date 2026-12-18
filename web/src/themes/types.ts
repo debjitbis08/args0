@@ -1,4 +1,5 @@
 export type ThemeMode = "dark" | "light";
+export type UiStyle = "flat" | "tactile";
 
 export interface ThemePalette {
   bg: string;

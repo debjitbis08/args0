@@ -8,6 +8,8 @@ import {
   installApiFetchInterceptor,
 } from "./utils/apiAuth";
 import "./styles.css";
+import "./styles/blueprint.css";
+import "./styles/tactile.css";
 
 initTheme();
 captureApiTokenFromUrl();

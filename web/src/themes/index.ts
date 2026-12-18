@@ -1,19 +1,29 @@
 import { createMemo, createSignal } from "solid-js";
 import { BUILTIN_THEMES } from "./presets";
-import type { ThemeDefinition } from "./types";
+import type { ThemeDefinition, UiStyle } from "./types";
 
-export type { ThemeDefinition, ThemeMode, ThemePalette } from "./types";
+export type {
+  ThemeDefinition,
+  ThemeMode,
+  ThemePalette,
+  UiStyle,
+} from "./types";
 export { BUILTIN_THEMES } from "./presets";
 
 export const THEME_STORAGE_KEY = "args0.theme";
 export const DEFAULT_THEME_ID = "catppuccin-mocha";
+export const UI_STYLE_STORAGE_KEY = "args0.uiStyle";
+export const DEFAULT_UI_STYLE: UiStyle = "flat";
 
 const [registeredThemes, setRegisteredThemes] =
   createSignal<ThemeDefinition[]>(BUILTIN_THEMES);
 const [activeThemeIdSignal, setActiveThemeIdSignal] =
   createSignal<string>(DEFAULT_THEME_ID);
+const [activeUiStyleSignal, setActiveUiStyleSignal] =
+  createSignal<UiStyle>(DEFAULT_UI_STYLE);
 
 export const activeThemeId = activeThemeIdSignal;
+export const activeUiStyle = activeUiStyleSignal;
 
 export const activeTheme = createMemo<ThemeDefinition>(() => {
   const list = registeredThemes();
@@ -130,5 +140,48 @@ export function initTheme(): ThemeDefinition {
     registeredThemes()[0];
   setActiveThemeIdSignal(resolved.id);
   applyTheme(resolved);
+  initUiStyle();
+  return resolved;
+}
+
+export function normalizeUiStyle(raw: string | null | undefined): UiStyle {
+  return raw === "tactile" ? "tactile" : "flat";
+}
+
+export function applyUiStyle(style: UiStyle): void {
+  if (typeof document === "undefined") return;
+  document.documentElement.dataset.uiStyle = style;
+}
+
+export function setUiStyle(style: UiStyle): UiStyle {
+  const normalized = normalizeUiStyle(style);
+  setActiveUiStyleSignal(normalized);
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(UI_STYLE_STORAGE_KEY, normalized);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  applyUiStyle(normalized);
+  return normalized;
+}
+
+export function toggleUiStyle(): UiStyle {
+  return setUiStyle(activeUiStyleSignal() === "tactile" ? "flat" : "tactile");
+}
+
+export function initUiStyle(): UiStyle {
+  let saved: string | null = null;
+  try {
+    if (typeof localStorage !== "undefined") {
+      saved = localStorage.getItem(UI_STYLE_STORAGE_KEY);
+    }
+  } catch {
+    saved = null;
+  }
+  const resolved = normalizeUiStyle(saved);
+  setActiveUiStyleSignal(resolved);
+  applyUiStyle(resolved);
   return resolved;
 }

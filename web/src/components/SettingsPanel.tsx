@@ -1,5 +1,21 @@
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
-import { activeTheme, listThemes, setTheme, type ThemeDefinition } from "../themes";
+import {
+  activeTheme,
+  activeUiStyle,
+  listThemes,
+  setTheme,
+  setUiStyle,
+  type ThemeDefinition,
+  type UiStyle,
+} from "../themes";
+import {
+  Button,
+  Checkbox,
+  Collapsible,
+  SegmentGroup,
+  Switch,
+  Tabs,
+} from "../ui";
 import type {
   BackupStatusView,
   DelegationConfig,
@@ -104,6 +120,9 @@ export default function SettingsPanel(props: {
   const [modeFilter, setModeFilter] = createSignal<"all" | "dark" | "light">(
     "all"
   );
+  const [previewSwitch, setPreviewSwitch] = createSignal(true);
+  const [previewCheck, setPreviewCheck] = createSignal(true);
+  const [previewInput, setPreviewInput] = createSignal("args[0] tactile workbench");
   const [wsProfile, setWsProfile] = createSignal<WorkspaceProfile>(
     props.profile ?? "dev"
   );
@@ -226,21 +245,40 @@ export default function SettingsPanel(props: {
                   automatically in your browser.
                 </p>
               </div>
-              <div class="role-top-btns">
-                <For each={["all", "dark", "light"] as const}>
-                  {(m) => (
-                    <button
-                      type="button"
-                      class={`chip-btn ${
-                        modeFilter() === m ? "active-chip" : ""
-                      }`}
-                      onClick={() => setModeFilter(m)}
-                    >
-                      {m === "all" ? "All" : m === "dark" ? "Dark" : "Light"}
-                    </button>
-                  )}
-                </For>
+              <SegmentGroup
+                aria-label="Filter themes by mode"
+                value={modeFilter()}
+                onValueChange={(v) => setModeFilter(v)}
+                options={[
+                  { value: "all", label: "All" },
+                  { value: "dark", label: "Dark" },
+                  { value: "light", label: "Light" },
+                ]}
+              />
+            </div>
+
+            <div class="ui-style-bar">
+              <div class="ui-style-bar-copy">
+                <div class="ui-style-bar-title">
+                  <span>Surface Style</span>
+                  <span class="pill model-pill">
+                    {activeUiStyle() === "tactile" ? "Tactile Bevel" : "Blueprint Flat"}
+                  </span>
+                </div>
+                <p class="ui-style-bar-desc">
+                  Blueprint-density layout is always active. Optionally layer directional bevels,
+                  recessed wells, and press physics on top of any theme.
+                </p>
               </div>
+              <SegmentGroup<UiStyle>
+                aria-label="Surface style"
+                value={activeUiStyle()}
+                onValueChange={(v) => setUiStyle(v)}
+                options={[
+                  { value: "flat", label: "Blueprint Flat" },
+                  { value: "tactile", label: "Tactile Bevel" },
+                ]}
+              />
             </div>
 
             <div class="card theme-preview-card">
@@ -254,40 +292,98 @@ export default function SettingsPanel(props: {
                 <p class="muted studio-sub">{activeTheme().description}</p>
               </div>
 
-              <pre class="theme-preview-code">
-                <code>
-                  <span class="syn-cmt">
-                    {"// Syntax-highlighted workbench & CodeMirror preview\n"}
-                  </span>
-                  <span class="syn-kw">export async function</span>{" "}
-                  <span class="syn-fn">dispatch</span>
-                  <span class="syn-brk">(</span>
-                  <span class="syn-var">args</span>
-                  <span class="syn-op">:</span>{" "}
-                  <span class="syn-type">ResearchArg</span>
-                  <span class="syn-brk">[]) {"{\n"}</span>
-                  {"  "}
-                  <span class="syn-kw">const</span>{" "}
-                  <span class="syn-var">entry</span>{" "}
-                  <span class="syn-op">=</span>{" "}
-                  <span class="syn-fn">args</span>
-                  <span class="syn-brk">[</span>
-                  <span class="syn-num">0</span>
-                  <span class="syn-brk">]</span>
-                  <span class="syn-op">;</span>
-                  {"\n  "}
-                  <span class="syn-kw">return</span>{" "}
-                  <span class="syn-fn">verifyGate</span>
-                  <span class="syn-brk">(</span>
-                  <span class="syn-var">entry</span>
-                  <span class="syn-op">,</span>{" "}
-                  <span class="syn-str">"confirmed"</span>
-                  <span class="syn-brk">)</span>
-                  <span class="syn-op">;</span>
-                  {"\n"}
-                  <span class="syn-brk">{"}"}</span>
-                </code>
-              </pre>
+              <Tabs
+                defaultValue="controls"
+                items={[
+                  {
+                    value: "controls",
+                    label: "Ark UI Controls",
+                    content: (
+                      <div class="tactile-showcase-grid">
+                        <div class="tactile-showcase-group">
+                          <span class="tactile-showcase-label">Actions</span>
+                          <div class="tactile-showcase-row">
+                            <Button size="sm">Default</Button>
+                            <Button size="sm" variant="primary">
+                              Primary
+                            </Button>
+                            <Button size="sm" variant="destructive">
+                              Destructive
+                            </Button>
+                          </div>
+                          <input
+                            type="text"
+                            class="ui-input"
+                            value={previewInput()}
+                            onInput={(e) => setPreviewInput(e.currentTarget.value)}
+                            aria-label="Preview text input"
+                          />
+                        </div>
+
+                        <div class="tactile-showcase-group">
+                          <span class="tactile-showcase-label">State Primitives</span>
+                          <div class="tactile-showcase-row">
+                            <Switch
+                              checked={previewSwitch()}
+                              onCheckedChange={setPreviewSwitch}
+                              label="Tactile physics"
+                            />
+                            <Checkbox
+                              checked={previewCheck()}
+                              onCheckedChange={setPreviewCheck}
+                              label="Bevel focus"
+                            />
+                          </div>
+                          <Collapsible title="Collapsible inspection well">
+                            Uses Ark UI state attributes (<code>data-state</code>,{" "}
+                            <code>data-selected</code>) derived from the active theme palette.
+                          </Collapsible>
+                        </div>
+                      </div>
+                    ),
+                  },
+                  {
+                    value: "syntax",
+                    label: "Syntax Preview",
+                    content: (
+                      <pre class="theme-preview-code">
+                        <code>
+                          <span class="syn-cmt">
+                            {"// Syntax-highlighted workbench & CodeMirror preview\n"}
+                          </span>
+                          <span class="syn-kw">export async function</span>{" "}
+                          <span class="syn-fn">dispatch</span>
+                          <span class="syn-brk">(</span>
+                          <span class="syn-var">args</span>
+                          <span class="syn-op">:</span>{" "}
+                          <span class="syn-type">ResearchArg</span>
+                          <span class="syn-brk">[]) {"{\n"}</span>
+                          {"  "}
+                          <span class="syn-kw">const</span>{" "}
+                          <span class="syn-var">entry</span>{" "}
+                          <span class="syn-op">=</span>{" "}
+                          <span class="syn-fn">args</span>
+                          <span class="syn-brk">[</span>
+                          <span class="syn-num">0</span>
+                          <span class="syn-brk">]</span>
+                          <span class="syn-op">;</span>
+                          {"\n  "}
+                          <span class="syn-kw">return</span>{" "}
+                          <span class="syn-fn">verifyGate</span>
+                          <span class="syn-brk">(</span>
+                          <span class="syn-var">entry</span>
+                          <span class="syn-op">,</span>{" "}
+                          <span class="syn-str">"confirmed"</span>
+                          <span class="syn-brk">)</span>
+                          <span class="syn-op">;</span>
+                          {"\n"}
+                          <span class="syn-brk">{"}"}</span>
+                        </code>
+                      </pre>
+                    ),
+                  },
+                ]}
+              />
             </div>
 
             <For each={groupedThemes()}>
