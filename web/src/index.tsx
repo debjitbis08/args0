@@ -1,4 +1,6 @@
 import { render } from "solid-js/web";
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
 import "katex/dist/katex.min.css";
 import App from "./App";
 import { initTheme } from "./themes";

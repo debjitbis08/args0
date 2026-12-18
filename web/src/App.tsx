@@ -76,7 +76,6 @@ import {
 } from "./utils/apiAuth";
 import {
   formatProvider,
-  type AcpAvailability,
   type ActiveRunView,
   type BackupStatusView,
   type Conversation,
@@ -223,11 +222,6 @@ export default function App() {
   const [verifyRole, setVerifyRole] = createSignal("");
   const [configPath, setConfigPath] = createSignal("");
   const [roles, setRoles] = createSignal<Role[]>([]);
-  const [acp, setAcp] = createSignal<AcpAvailability>({
-    agy: false,
-    claude_code: false,
-    codex: false,
-  });
   const [catalogs, setCatalogs] = createSignal<ProviderCatalog[]>([]);
   const [providerQuotas, setProviderQuotas] = createSignal<ProviderQuota[]>([]);
   const [messages, setMessages] = createSignal<Message[]>([]);
@@ -1064,7 +1058,6 @@ export default function App() {
           if (typeof data.verify_role === "string") setVerifyRole(data.verify_role);
           if (data.config_path) setConfigPath(data.config_path);
           setRoles(data.roles ?? []);
-          setAcp(data.acp ?? { agy: false, claude_code: false, codex: false });
           if (Array.isArray(data.provider_catalogs)) {
             setCatalogs(data.provider_catalogs);
           }
@@ -1184,9 +1177,6 @@ export default function App() {
           }
           break;
         case "acp_updated":
-          if (data.acp) {
-            setAcp(data.acp);
-          }
           if (data.catalog) {
             upsertCatalog(data.catalog);
           }
@@ -2840,30 +2830,6 @@ export default function App() {
               </Show>
             </button>
           </Show>
-          <button
-            type="button"
-            class={`badge badge-btn ${acp().agy ? "on" : ""}`}
-            title="Configure Antigravity ACP"
-            onClick={() => openSettings("agents")}
-          >
-            agy
-          </button>
-          <button
-            type="button"
-            class={`badge badge-btn ${acp().claude_code ? "on" : ""}`}
-            title="Configure Claude Code ACP"
-            onClick={() => openSettings("agents")}
-          >
-            claude
-          </button>
-          <button
-            type="button"
-            class={`badge badge-btn ${acp().codex ? "on" : ""}`}
-            title="Configure Codex ACP"
-            onClick={() => openSettings("agents")}
-          >
-            codex
-          </button>
           <ScratchpadDropdown
             onStartThread={(text) => createThread(null, text)}
             creatingThread={creatingThread()}

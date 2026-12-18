@@ -57,15 +57,33 @@
 }
 
 /* ==========================================================================
-   Raised Beveled Surfaces (Buttons, Chips, Tabs, Triggers)
+   Raised Beveled Surfaces (Explicit Action Buttons, Chips, Triggers)
+   ==========================================================================
+   Target explicit button classes and plain unclassed <button> elements so
+   inline citations (.id-btn), nav links, menu options, diff gutter buttons,
+   and bare icon buttons keep their compact geometry and never gain unwanted
+   bevels or padding shifts.
    ========================================================================== */
 
-:root[data-ui-style="tactile"] button:not(.link-btn):not(.brand-logo-btn):not(.ui-btn--ghost):not(.ui-tabs-trigger):not(.theme-card),
+:root[data-ui-style="tactile"] button:not([class]),
+:root[data-ui-style="tactile"] button.secondary,
+:root[data-ui-style="tactile"] button.compact-btn,
 :root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost),
 :root[data-ui-style="tactile"] .settings-btn,
 :root[data-ui-style="tactile"] .sidebar-toggle-btn,
 :root[data-ui-style="tactile"] .chip-btn,
 :root[data-ui-style="tactile"] .diff-badge-btn,
+:root[data-ui-style="tactile"] .scroll-bottom-btn,
+:root[data-ui-style="tactile"] .inspector-close-btn,
+:root[data-ui-style="tactile"] .usage-trigger-btn,
+:root[data-ui-style="tactile"] .usage-hdr-btn,
+:root[data-ui-style="tactile"] .folder-picker-icon-btn,
+:root[data-ui-style="tactile"] .scratchpad-add-btn,
+:root[data-ui-style="tactile"] .scratchpad-thread-btn,
+:root[data-ui-style="tactile"] .composer-footer .composer-actions button,
+:root[data-ui-style="tactile"] .delegation-actions button,
+:root[data-ui-style="tactile"] .question-other-row button,
+:root[data-ui-style="tactile"] .folder-picker-actions button,
 :root[data-ui-style="tactile"] .ui-collapsible-trigger {
   background: linear-gradient(180deg, var(--tac-raised-top) 0%, var(--tac-raised-bot) 100%);
   border: 1px solid var(--tac-shadow-strong);
@@ -76,29 +94,75 @@
   transition: transform 60ms ease, box-shadow 80ms ease, filter 80ms ease;
 }
 
-:root[data-ui-style="tactile"] button:not(.link-btn):not(.brand-logo-btn):not(.ui-btn--ghost):not(.ui-tabs-trigger):not(.theme-card):hover:not(:disabled):not([data-disabled]),
+/* Bevel-aware padding so labels stay clear of the 2px highlight/shadow edge */
+:root[data-ui-style="tactile"] button:not([class]),
+:root[data-ui-style="tactile"] button.primary,
+:root[data-ui-style="tactile"] button.secondary,
+:root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost) {
+  padding: 5px 12px;
+}
+
+:root[data-ui-style="tactile"] .ui-btn--sm,
+:root[data-ui-style="tactile"] button.compact-btn,
+:root[data-ui-style="tactile"] button.danger-btn {
+  padding: 3px 9px;
+}
+
+:root[data-ui-style="tactile"] .settings-btn {
+  padding: 3px 10px;
+}
+
+:root[data-ui-style="tactile"] .chip-btn,
+:root[data-ui-style="tactile"] .diff-badge-btn {
+  padding: 3px 9px;
+}
+
+:root[data-ui-style="tactile"] .sidebar-toggle-btn {
+  padding: 0;
+}
+
+:root[data-ui-style="tactile"] button:not([class]):hover:not(:disabled),
+:root[data-ui-style="tactile"] button.secondary:hover:not(:disabled),
+:root[data-ui-style="tactile"] button.compact-btn:hover:not(:disabled),
 :root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost):hover:not(:disabled):not([data-disabled]),
 :root[data-ui-style="tactile"] .settings-btn:hover:not(:disabled),
 :root[data-ui-style="tactile"] .sidebar-toggle-btn:hover:not(:disabled),
 :root[data-ui-style="tactile"] .chip-btn:hover:not(:disabled),
+:root[data-ui-style="tactile"] .diff-badge-btn:hover:not(:disabled),
+:root[data-ui-style="tactile"] .scroll-bottom-btn:hover:not(:disabled),
+:root[data-ui-style="tactile"] .inspector-close-btn:hover:not(:disabled),
+:root[data-ui-style="tactile"] .usage-trigger-btn:hover:not(:disabled),
+:root[data-ui-style="tactile"] .usage-hdr-btn:hover:not(:disabled),
 :root[data-ui-style="tactile"] .ui-collapsible-trigger:hover:not([data-disabled]) {
   filter: brightness(1.05);
 }
 
 /* Pressed / Sunken Reversal */
-:root[data-ui-style="tactile"] button:not(.link-btn):not(.brand-logo-btn):not(.ui-btn--ghost):not(.ui-tabs-trigger):not(.theme-card):active:not(:disabled):not([data-disabled]),
+:root[data-ui-style="tactile"] button:not([class]):active:not(:disabled),
+:root[data-ui-style="tactile"] button.secondary:active:not(:disabled),
+:root[data-ui-style="tactile"] button.compact-btn:active:not(:disabled),
 :root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost):active:not(:disabled):not([data-disabled]),
 :root[data-ui-style="tactile"] .ui-btn[data-pressed="true"],
 :root[data-ui-style="tactile"] .settings-btn.active,
 :root[data-ui-style="tactile"] .sidebar-toggle-btn.collapsed,
 :root[data-ui-style="tactile"] .chip-btn.active-chip,
-:root[data-ui-style="tactile"] .settings-nav button.active,
+:root[data-ui-style="tactile"] .usage-trigger-btn.open,
 :root[data-ui-style="tactile"] .ui-collapsible-trigger[data-state="open"] {
   background: var(--tac-sunken-bg);
   box-shadow:
     inset 2px 2px 4px var(--tac-shadow-strong),
     inset -1px -1px 0 var(--tac-highlight-soft);
   transform: translateY(1px);
+}
+
+/* Active navigation rows get a recessed well without turning inactive links into 3D buttons */
+:root[data-ui-style="tactile"] .settings-nav button.active,
+:root[data-ui-style="tactile"] .side-nav button.active {
+  background: var(--tac-sunken-bg);
+  border: 1px solid var(--tac-shadow-strong);
+  box-shadow:
+    inset 2px 2px 4px var(--tac-shadow-strong),
+    inset -1px -1px 0 var(--tac-highlight-soft);
 }
 
 /* Primary Accent Tactile Button */
@@ -173,12 +237,31 @@
     0 2px 5px -2px var(--tac-shadow-soft);
 }
 
+:root[data-ui-style="tactile"] .card {
+  padding: 12px 14px;
+}
+
+:root[data-ui-style="tactile"] .theme-preview-card {
+  padding: 16px 18px;
+}
+
+:root[data-ui-style="tactile"] .ui-style-bar,
+:root[data-ui-style="tactile"] .theme-card {
+  padding: 12px 14px;
+}
+
 :root[data-ui-style="tactile"] .theme-card.active {
   border-color: var(--accent);
   box-shadow:
     inset 2px 2px 4px var(--tac-shadow-strong),
     inset -1px -1px 0 var(--tac-highlight-soft),
     0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+:root[data-ui-style="tactile"] .tool-log {
+  background: var(--surface-alt);
+  border: 1px solid var(--tac-shadow-strong);
+  box-shadow: var(--tac-inset);
 }
 
 :root[data-ui-style="tactile"] .ui-dialog-content {
@@ -220,6 +303,21 @@
     inset -1px -1px 0 var(--tac-highlight-soft);
 }
 
+:root[data-ui-style="tactile"] .ui-input,
+:root[data-ui-style="tactile"] .search-row input,
+:root[data-ui-style="tactile"] .inspector-select,
+:root[data-ui-style="tactile"] .role-name-input,
+:root[data-ui-style="tactile"] .field input,
+:root[data-ui-style="tactile"] .field select,
+:root[data-ui-style="tactile"] .field textarea {
+  padding: 6px 10px;
+}
+
+:root[data-ui-style="tactile"] .theme-preview-code,
+:root[data-ui-style="tactile"] .ui-collapsible-content {
+  padding: 10px 12px;
+}
+
 :root[data-ui-style="tactile"] .composer-input-box:focus-within,
 :root[data-ui-style="tactile"] .ui-input:focus {
   border-color: var(--accent);
@@ -235,6 +333,7 @@
 
 /* Tabs */
 :root[data-ui-style="tactile"] .ui-tabs-trigger {
+  padding: 4px 11px;
   background: linear-gradient(180deg, var(--tac-raised-top) 0%, var(--tac-raised-bot) 100%);
   border: 1px solid var(--tac-shadow-strong);
   color: var(--text);
@@ -261,11 +360,17 @@
 
 /* SegmentGroup */
 :root[data-ui-style="tactile"] .ui-seg-root {
+  padding: 3px;
+  gap: 3px;
   background: var(--tac-sunken-bg);
   border: 1px solid var(--tac-shadow-strong);
   box-shadow:
     inset 2px 2px 4px var(--tac-shadow-strong),
     inset -1px -1px 0 var(--tac-highlight-soft);
+}
+
+:root[data-ui-style="tactile"] .ui-seg-item {
+  padding: 3px 11px;
 }
 
 :root[data-ui-style="tactile"] .ui-seg-item[data-state="checked"] {
@@ -281,7 +386,8 @@
 /* Switch */
 :root[data-ui-style="tactile"] .ui-switch-control {
   width: 44px;
-  height: 22px;
+  height: 24px;
+  padding: 3px;
   background: var(--tac-sunken-bg);
   border: 1px solid var(--tac-shadow-strong);
   box-shadow:
@@ -305,7 +411,7 @@
 }
 
 :root[data-ui-style="tactile"] .ui-switch-thumb[data-state="checked"] {
-  transform: translateX(22px);
+  transform: translateX(20px);
   background: linear-gradient(
     180deg,
     color-mix(in srgb, var(--accent) 92%, white) 0%,
@@ -316,8 +422,8 @@
 
 /* Checkbox */
 :root[data-ui-style="tactile"] .ui-checkbox-control {
-  width: 17px;
-  height: 17px;
+  width: 18px;
+  height: 18px;
   background: var(--tac-sunken-bg);
   border: 1px solid var(--tac-shadow-strong);
   box-shadow:

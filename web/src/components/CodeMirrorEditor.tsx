@@ -132,8 +132,7 @@ function buildArgs0EditorTheme(isDark: boolean): Extension {
         },
       ".cm-scroller": {
         overflow: "auto",
-        fontFamily:
-          "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+        fontFamily: "var(--font-mono)",
         lineHeight: "1.5",
       },
       ".cm-gutters": {

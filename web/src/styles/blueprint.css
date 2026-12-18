@@ -36,22 +36,22 @@
    ========================================================================== */
 
 .topbar {
-  padding: 6px 10px;
-  gap: 6px;
-  min-height: 38px;
+  padding: 6px 12px;
+  gap: 8px;
+  min-height: 40px;
 }
 
 .pill,
 .badge {
   font-size: 10.5px;
-  line-height: 1.2;
-  padding: 2px 6px;
+  line-height: 1.25;
+  padding: 2px 7px;
   border-radius: var(--bp-radius-xs);
 }
 
 .settings-btn {
   min-height: var(--bp-control-h-sm);
-  padding: 2px 8px;
+  padding: 3px 9px;
   font-size: var(--bp-font-size-xs);
   border-radius: var(--bp-radius-sm);
 }
@@ -59,44 +59,53 @@
 .sidebar-toggle-btn {
   width: var(--bp-control-h-sm);
   height: var(--bp-control-h-sm);
+  min-height: var(--bp-control-h-sm);
+  padding: 0;
   border-radius: var(--bp-radius-sm);
 }
 
 button {
   border-radius: var(--bp-radius-sm);
-  padding: 4px 10px;
+  padding: 5px 10px;
   font-size: var(--bp-font-size-sm);
   line-height: 1.3;
+}
+
+button:not([class]),
+button.primary,
+button.secondary {
   min-height: var(--bp-control-h);
 }
 
 button.compact-btn {
   min-height: var(--bp-control-h-sm);
-  padding: 2px 7px;
+  padding: 3px 8px;
   font-size: var(--bp-font-size-xs);
 }
 
-button.link-btn {
+button.link-btn,
+.id-btn,
+.thread-select-btn {
   min-height: auto;
+  padding: 0;
 }
 
 button.danger-btn {
   min-height: var(--bp-control-h-sm);
-  padding: 3px 8px;
+  padding: 3px 9px;
   font-size: var(--bp-font-size-xs);
 }
 
 .chip-btn,
 .diff-badge-btn {
   min-height: 22px;
-  padding: 2px 7px;
+  padding: 3px 8px;
   font-size: 11px;
   border-radius: var(--bp-radius-xs);
 }
 
 .card {
   border-radius: var(--bp-radius-md);
-  padding: 10px 12px;
 }
 
 .inspector-select,
@@ -106,13 +115,13 @@ button.danger-btn {
 .field select,
 .field textarea {
   border-radius: var(--bp-radius-sm);
-  padding: 4px 8px;
+  padding: 5px 9px;
   font-size: var(--bp-font-size-sm);
 }
 
 .composer {
-  gap: 6px;
-  padding: 8px 10px;
+  gap: 8px;
+  padding: 10px 12px;
 }
 
 .composer-input-box {
@@ -120,50 +129,53 @@ button.danger-btn {
 }
 
 .composer-textarea {
-  padding: 7px 10px 4px;
+  padding: 9px 12px 6px;
   font-size: 13px;
   line-height: 1.48;
-  min-height: 36px;
+  min-height: 38px;
 }
 
 .composer-footer {
-  padding: 4px 6px 6px 10px;
+  padding: 5px 8px 7px 12px;
 }
 
 .composer-footer .composer-actions button {
   min-height: var(--bp-control-h-sm);
-  padding: 3px 10px;
+  padding: 4px 11px;
   font-size: var(--bp-font-size-xs);
   border-radius: var(--bp-radius-sm);
 }
 
 .settings-sidebar {
-  padding: 10px 8px;
+  padding: 12px 10px;
 }
 
 .settings-nav button {
   min-height: var(--bp-control-h);
-  padding: 5px 9px;
+  padding: 6px 10px;
   font-size: var(--bp-font-size-sm);
   border-radius: var(--bp-radius-sm);
 }
 
-.settings-body {
-  padding: 14px 18px;
+.settings-section {
+  padding: 16px 20px;
+  gap: 14px;
 }
 
 .theme-card {
   border-radius: var(--bp-radius-md);
-  padding: 10px;
+  padding: 12px 14px;
 }
 
 .theme-preview-card {
   border-radius: var(--bp-radius-md);
+  padding: 14px 16px;
+  align-items: start;
 }
 
 .inspector {
   gap: 8px;
-  padding: 8px 10px;
+  padding: 10px 12px;
 }
 
 /* ==========================================================================
@@ -177,7 +189,7 @@ button.danger-btn {
   justify-content: center;
   gap: 6px;
   min-height: var(--bp-control-h);
-  padding: 4px 10px;
+  padding: 5px 12px;
   border-radius: var(--bp-radius-sm);
   border: 1px solid var(--border);
   background: var(--bg);
@@ -209,7 +221,7 @@ button.danger-btn {
 
 .ui-btn--sm {
   min-height: var(--bp-control-h-sm);
-  padding: 2px 8px;
+  padding: 3px 9px;
   font-size: var(--bp-font-size-xs);
 }
 
@@ -254,7 +266,7 @@ button.danger-btn {
 .ui-input {
   width: 100%;
   min-height: var(--bp-control-h);
-  padding: 4px 8px;
+  padding: 5px 10px;
   border-radius: var(--bp-radius-sm);
   border: 1px solid var(--border);
   background: var(--surface-alt);
@@ -287,8 +299,8 @@ button.danger-btn {
 .ui-seg-root {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px;
+  gap: 3px;
+  padding: 3px;
   border-radius: var(--bp-radius-sm);
   border: 1px solid var(--border);
   background: var(--surface-alt);
@@ -300,8 +312,8 @@ button.danger-btn {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  min-height: 22px;
-  padding: 2px 9px;
+  min-height: 24px;
+  padding: 3px 10px;
   border-radius: var(--bp-radius-xs);
   border: 1px solid transparent;
   font-size: var(--bp-font-size-xs);
@@ -455,7 +467,7 @@ button.danger-btn {
 
 .ui-tabs-trigger {
   min-height: var(--bp-control-h-sm);
-  padding: 3px 9px;
+  padding: 4px 10px;
   border-radius: var(--bp-radius-sm);
   border: 1px solid transparent;
   background: transparent;
@@ -500,7 +512,7 @@ button.danger-btn {
   gap: 8px;
   width: 100%;
   min-height: var(--bp-control-h);
-  padding: 4px 9px;
+  padding: 6px 10px;
   border-radius: var(--bp-radius-sm);
   border: 1px solid var(--border);
   background: var(--surface);
@@ -531,7 +543,7 @@ button.danger-btn {
 }
 
 .ui-collapsible-content {
-  padding: 8px 10px;
+  padding: 10px 12px;
   border-radius: var(--bp-radius-sm);
   border: 1px solid var(--border);
   background: var(--surface-alt);
@@ -601,8 +613,8 @@ button.danger-btn {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 10px 12px;
+  gap: 12px;
+  padding: 12px 14px;
   border-radius: var(--bp-radius-md);
   border: 1px solid var(--border);
   background: var(--surface);
@@ -632,15 +644,14 @@ button.danger-btn {
 .tactile-showcase-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
+  gap: 12px;
+  padding-top: 4px;
 }
 
 .tactile-showcase-group {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
 }
 
 .tactile-showcase-label {
