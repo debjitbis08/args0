@@ -106,14 +106,14 @@ fn symbols_cover_supported_languages_and_end_at_real_boundaries() {
             ("fn parse", 1, 3, false), ("struct Shape", 4, 4, false),
             ("enum Choice", 5, 5, false), ("trait Render", 6, 6, false),
             ("const COUNT", 7, 7, false), ("type Alias", 8, 8, false),
-            ("impl Shape", 9, 9, false), ("fn draw", 10, 10, false),
+            ("impl Shape", 9, 11, false), ("fn draw", 10, 10, false),
         ]),
         ("src/a.tsx", "export default async function Page() {\n    const internal = () => ({ value: '}' });\n    return internal();\n}\nexport interface Mode { name: string }\nexport type Kind = Mode;\nexport const run = () => 42;\nclass Router {}\n", vec![
             ("function Page", 1, 4, false), ("interface Mode", 5, 5, false),
             ("type Kind", 6, 6, false), ("const run", 7, 7, false), ("class Router", 8, 8, false),
         ]),
         ("src/a.py", "async def run():\n    return 1\n\nclass Suite:\n    def test_case(self):\n        return 1\n    def helper(self):\n        return 2\n", vec![
-            ("def run", 1, 3, false), ("class Suite", 4, 4, false),
+            ("def run", 1, 2, false), ("class Suite", 4, 8, false),
             ("def test_case", 5, 6, true), ("def helper", 7, 8, false),
         ]),
         ("src/a.go", "type Store struct {}\ntype Reader interface {}\nfunc (s *Store) Open() {\n}\nfunc TestStore() {}\n", vec![

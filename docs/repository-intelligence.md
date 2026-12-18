@@ -11,7 +11,14 @@ Implementation design following [the original entry-point specification](repo-en
 | P2 | Implemented | Persisted one-hop references with live overlays, Impact cards, lone Correctness summaries, and opt-in worker rows (`include_relation_rows`, default off). |
 | P3 | Implemented, opt-in | Live batched `context_lookup` and navigation telemetry |
 | P4 | Implemented, opt-in | Worker evidence on compact handoff and deterministic check summary labels |
-| P5–P6 | Not started | |
+| P5 | Implemented, opt-in | Background watermarked category-only sequence mining (`offload_discovery`), ranked top-20 API, and OptimizerPanel proposals table (no execution or packet changes) |
+| P6 | Not started | |
+
+### Symbol and relation extraction
+
+Extractor version 3 uses tree-sitter for Rust, TypeScript (including TSX, MTS and CTS), JavaScript (including JSX, MJS and CJS), Python and Go. Symbol spans use inclusive, one-based lines and keep nested declarations inside their enclosing spans. Imports point to each identifier’s line, including in multiline lists. Comments and string literals contribute no reference postings. A recovered syntax tree can still supply declarations and references around incomplete edits.
+
+TOML, shell scripts and other unsupported extensions retain the lexical scanner. Changing the extractor version invalidates older relation snapshots. References indicate syntactic matches and do not establish call targets.
 
 ## Decisions
 
@@ -78,6 +85,22 @@ Example request
 Support definitions, references, impact, tests and read in the first slice. A read requires a path and bounded span or symbol. Add changes relative to an authorised tree and patterns from similar declarations after the first slice is measured. Limit to eight queries, a 4,000 character default and a 12,000 character hard cap further bounded by configured tool output limits. Allocate fairly across queries. Return per-query status, revision, path, span, evidence kind, optional excerpt, omitted count and coverage flags. Preserve valid JSON and UTF-8. Return ambiguous matches without silently choosing one. Revalidate paths and content at read time. No command execution, arbitrary revision access or raw source persistence.
 
 Test mixed success, stale spans, malicious paths, role denial even on direct calls, remote worktrees, budget boundaries and equivalence to fixture source. Compare batched versus ordinary navigation for tool calls, input tokens and elapsed time including tool schema overhead.
+
+### Optional local language servers
+
+The `lsp_servers` map defaults to empty and survives optimizer updates that omit it. To enable semantic lookup for Rust, configure a trusted local executable and grant the desired roles access to `context_lookup`.
+
+```toml
+[optimizer.entry_points.lsp_servers.rust]
+command = "rust-analyzer"
+args = []
+extensions = [".rs"]
+timeout_ms = 2500
+```
+
+For local `definitions`, `references` and `impact` queries with a unique indexed definition, the hub starts the first matching server in key order. It opens the live worktree text and requests a definition or references. Impact excludes the defining file. Successful queries carry `"provider": "lsp"` and share the normal response budget. Missing anchors, unmatched extensions, startup failures, protocol errors and timeouts silently fall back to the tree-sitter relation index. The per-query deadline covers startup through shutdown and defaults to 2500 ms (allowed range 100–30000 ms).
+
+The hub accepts only local file locations inside the canonical worktree that pass the analysis path policy. It sorts and deduplicates by path and line. The child receives a limited environment without workbench credentials. These filters govern what the hub passes and returns. The executable itself runs with the hub user's filesystem permissions and can read project files or run project tooling. Enable it only for trusted projects and servers.
 
 ## P4 — Evidence reuse across worker sessions
 

@@ -1,10 +1,11 @@
 //! Read-only repository facts scoped to the authenticated turn. No ledger access.
-use super::{AppState, McpTurnContext, Role};
+use super::{lsp_client, AppState, McpTurnContext, Role};
 use crate::dispatch::relations_live::{live_relations, RelationStatus};
 use crate::repo_index::{git, AnalysisPathPolicy};
 use args0_core::config::ProjectConfig;
 use args0_core::entry_points::{
-    bare_symbol_name, extract_symbols, ChangeSide, ChangedSymbol, RelationIndex, RelationKind,
+    bare_symbol_name, extract_symbols, is_test_file, ChangeSide, ChangedSymbol, RelationIndex,
+    RelationKind,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,10 +84,11 @@ pub(super) async fn execute(
             .err()
             .copied()
             .unwrap_or(RelationStatus::Used));
-        queries
-            .iter()
-            .map(|q| query(q, &root, &policy, index.as_ref().map_err(|s| *s)))
-            .collect()
+        let mut results = Vec::with_capacity(queries.len());
+        for q in queries {
+            results.push(query(q, &root, &policy, index.as_ref().map_err(|s| *s)).await);
+        }
+        results
     } else {
         let reason = if turn.target_node != "local" {
             "remote worktree cannot be verified by the hub"
@@ -117,7 +119,52 @@ fn identifier(s: &str) -> Option<&str> {
     .then_some(name)
 }
 
-fn query(
+async fn semantic_rows(
+    root: &Path,
+    policy: &AnalysisPathPolicy<'_>,
+    op: &str,
+    name: &str,
+    path: &str,
+    line: usize,
+) -> Option<Vec<Value>> {
+    let ext = Path::new(path).extension()?.to_str()?;
+    let cfg = policy.cfg.lsp_servers.values().find(|server| {
+        server
+            .extensions
+            .iter()
+            .any(|e| e.strip_prefix('.').unwrap_or(e).eq_ignore_ascii_case(ext))
+    })?;
+    let text = policy.read(root, path)?;
+    let source = text.lines().nth(line.checked_sub(1)?)?;
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    let offset = source.match_indices(name).find_map(|(i, _)| {
+        (!source[..i].ends_with(part) && !source[i + name.len()..].starts_with(part)).then_some(i)
+    })?;
+    let anchor = lsp_client::Anchor {
+        path,
+        text: &text,
+        line,
+        character: source[..offset].encode_utf16().count(),
+    };
+    let hits = lsp_client::lookup(cfg, root, policy, anchor, op == "definitions")
+        .await
+        .ok()?;
+    Some(
+        hits.into_iter()
+            .filter(|(p, _)| op != "impact" || p != path)
+            .map(|(path, line)| {
+                let kind = if is_test_file(&path) {
+                    "test_reference"
+                } else {
+                    "semantic"
+                };
+                json!({"path":path,"line":line,"kind":kind,"symbol":name})
+            })
+            .collect(),
+    )
+}
+
+async fn query(
     q: &Value,
     root: &Path,
     policy: &AnalysisPathPolicy<'_>,
@@ -184,6 +231,22 @@ fn query(
         })
     };
     let definitions = postings(name).filter(|(_, _, kind)| *kind == RelationKind::Definition);
+    if !policy.cfg.lsp_servers.is_empty()
+        && matches!(op, "definitions" | "references" | "impact")
+        && !idx.overflow.contains(name)
+    {
+        let mut anchors = definitions.clone();
+        if let (Some((path, line, _)), None) = (anchors.next(), anchors.next()) {
+            if let Some(rows) = semantic_rows(root, policy, op, name, path, line).await {
+                result["provider"] = json!("lsp");
+                if rows.is_empty() {
+                    result["status"] = json!("not_found");
+                }
+                result["matches"] = Value::Array(rows);
+                return result;
+            }
+        }
+    }
     let mut rows = Vec::new();
     match op {
         "impact" | "references" => {

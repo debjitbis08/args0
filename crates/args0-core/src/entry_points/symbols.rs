@@ -285,12 +285,15 @@ struct Scope {
     is_test: bool,
 }
 
-struct Scan {
-    symbols: Vec<SymbolSpan>,
-    test_lines: Vec<bool>,
+pub(super) struct Scan {
+    pub(super) symbols: Vec<SymbolSpan>,
+    pub(super) test_lines: Vec<bool>,
 }
 
 fn scan(path: &str, text: &str) -> Scan {
+    if let Some(scan) = super::ast::extract_ast_symbols(path, text) {
+        return scan;
+    }
     let language = Language::of(path);
     let file_is_test = is_test_file(path);
     let mut out = Scan {

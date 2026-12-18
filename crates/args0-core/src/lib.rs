@@ -5,6 +5,7 @@ pub mod evidence;
 pub mod git_diff;
 pub mod interaction;
 pub mod models;
+pub mod offload;
 pub mod optimizer;
 pub mod packet;
 pub mod parser;

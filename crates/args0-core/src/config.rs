@@ -8,7 +8,7 @@ use crate::models::{
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1168,6 +1168,26 @@ impl EntryPointsExperimentConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LspServerConfig {
+    pub command: String,
+    pub args: Vec<String>,
+    pub extensions: Vec<String>,
+    pub timeout_ms: u64,
+}
+
+impl Default for LspServerConfig {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            args: Vec::new(),
+            extensions: Vec::new(),
+            timeout_ms: 2500,
+        }
+    }
+}
+
 /// Controls repository analysis and cold-turn navigation hints.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -1201,12 +1221,30 @@ pub struct EntryPointsConfig {
     pub evidence_cache_max_bytes: u64,
     /// Roles allowed to query live repository context. "*" enables all roles.
     pub context_lookup_roles: Vec<String>,
+    #[serde(default)]
+    pub lsp_servers: BTreeMap<String, LspServerConfig>,
+    /// Opt-in: continuous background deterministic offload discovery.
+    pub offload_discovery: bool,
 }
 
 impl EntryPointsConfig {
     pub fn validate(&self) -> Result<()> {
         if self.evidence_reuse && self.evidence_cache_max_bytes < 64 * 1024 {
             bail!("evidence_cache_max_bytes must be at least 65536 when evidence reuse is enabled");
+        }
+        for (name, server) in &self.lsp_servers {
+            if name.trim().is_empty() || server.command.trim().is_empty() {
+                bail!("lsp_servers requires non-empty names and commands");
+            }
+            if server.extensions.is_empty() || server.extensions.iter().any(|ext| {
+                let ext = ext.strip_prefix('.').unwrap_or(ext);
+                ext.is_empty() || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            }) {
+                bail!("lsp_servers.{name} requires ASCII alphanumeric extensions");
+            }
+            if !(100..=30_000).contains(&server.timeout_ms) {
+                bail!("lsp_servers.{name}.timeout_ms must be in 100..=30000");
+            }
         }
         if self.context_lookup_roles.iter().any(|r| r.trim().is_empty()) {
             bail!("context_lookup_roles must contain non-empty names");
@@ -1241,6 +1279,8 @@ impl Default for EntryPointsConfig {
             evidence_reuse: false,
             evidence_cache_max_bytes: 8 * 1024 * 1024,
             context_lookup_roles: Vec::new(),
+            lsp_servers: BTreeMap::new(),
+            offload_discovery: false,
         }
     }
 }
@@ -4152,5 +4192,36 @@ env = {{ PROJECT_ONLY = "1" }}
         .unwrap();
         let mode = std::fs::metadata(&user_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn lsp_servers_round_trip_and_validate() {
+        assert!(EntryPointsConfig::default().lsp_servers.is_empty());
+        let cfg: EntryPointsConfig = toml::from_str(
+            r#"[lsp_servers.rust]
+command = "rust-analyzer"
+extensions = [".rs", "rs2"]"#,
+        ).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.lsp_servers["rust"].timeout_ms, 2500);
+        assert_eq!(toml::from_str::<EntryPointsConfig>(&toml::to_string(&cfg).unwrap()).unwrap(), cfg);
+        for (key, command, extensions, timeout) in [
+            (" ", "cmd", vec!["rs"], 100),
+            ("rust", " ", vec!["rs"], 100),
+            ("rust", "cmd", vec![], 100),
+            ("rust", "cmd", vec!["."], 100),
+            ("rust", "cmd", vec!["rs", "a/b"], 100),
+            ("rust", "cmd", vec!["rs"], 99),
+            ("rust", "cmd", vec!["rs"], 30001),
+        ] {
+            let mut invalid = cfg.clone();
+            invalid.lsp_servers.insert(key.into(), LspServerConfig {
+                command: command.into(),
+                extensions: extensions.into_iter().map(String::from).collect(),
+                timeout_ms: timeout,
+                ..Default::default()
+            });
+            assert!(invalid.validate().is_err());
+        }
     }
 }

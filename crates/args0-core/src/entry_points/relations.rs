@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Current version of the relation extraction rules and index format.
-pub const RELATION_EXTRACTOR_VERSION: u32 = 2;
+pub const RELATION_EXTRACTOR_VERSION: u32 = 3;
 
 /// Maximum postings retained per identifier before marking it overflowed.
 pub const MAX_POSTINGS_PER_IDENT: usize = 64;
@@ -129,7 +129,7 @@ const STOPLIST: &[&str] = &[
     "Vec", "Option", "Result", "new", "the", "and",
 ];
 
-fn is_valid_ident(ident: &str) -> bool {
+pub(super) fn is_valid_ident(ident: &str) -> bool {
     ident.len() >= 3 && !STOPLIST.contains(&ident)
 }
 
@@ -202,10 +202,11 @@ pub fn extract_relations(
     text: &str,
     symbols: &[SymbolSpan],
 ) -> Vec<(String, u32, RelationKind)> {
-    extract_relations_with_test_flag(text, symbols, is_test_file(path))
+    extract_relations_with_test_flag(path, text, symbols, is_test_file(path))
 }
 
 fn extract_relations_with_test_flag(
+    path: &str,
     text: &str,
     symbols: &[SymbolSpan],
     file_is_test: bool,
@@ -237,25 +238,29 @@ fn extract_relations_with_test_flag(
         .map(|span| (span.start_line, span.end_line))
         .collect();
 
-    for (idx, raw_line) in text.lines().enumerate() {
-        let line_no = idx + 1;
-        let Ok(line_u32) = u32::try_from(line_no) else {
-            break;
-        };
-        let trimmed = raw_line.trim_start();
-        let kind = if is_import_line(trimmed) {
+    let mut occurrence = |line: u32, ident: &str, import: bool| {
+        let kind = if import {
             RelationKind::Import
         } else if file_is_test
             || test_spans
                 .iter()
-                .any(|&(start, end)| line_no >= start && line_no <= end)
+                .any(|&(start, end)| (start..=end).contains(&(line as usize)))
         {
             RelationKind::TestReference
         } else {
             RelationKind::Lexical
         };
-        for ident in extract_line_idents(raw_line) {
-            insert(line_u32, ident, kind);
+        insert(line, ident, kind);
+    };
+    if super::ast::extract_ast_relations(path, text, &mut occurrence).is_none() {
+        for (idx, raw_line) in text.lines().enumerate() {
+            let Ok(line) = u32::try_from(idx + 1) else {
+                break;
+            };
+            let import = is_import_line(raw_line.trim_start());
+            for ident in extract_line_idents(raw_line) {
+                occurrence(line, ident, import);
+            }
         }
     }
 
@@ -286,7 +291,7 @@ impl RelationIndex {
             files.map(|(path, text, symbols, file_is_test)| {
                 (
                     path,
-                    extract_relations_with_test_flag(text, symbols, file_is_test),
+                    extract_relations_with_test_flag(path, text, symbols, file_is_test),
                 )
             }),
             policy_fingerprint,
@@ -439,7 +444,7 @@ impl RelationIndex {
                 let file_u32 = new_index_by_path[path.as_str()];
                 extracted_changes.push((
                     file_u32,
-                    extract_relations_with_test_flag(text, symbols, *file_is_test),
+                    extract_relations_with_test_flag(path, text, symbols, *file_is_test),
                 ));
             }
         }
@@ -670,6 +675,116 @@ mod tests {
                 .map(|(p, t, s, is_t)| (*p, *t, s.as_slice(), *is_t)),
             fp,
         )
+    }
+
+    #[test]
+    fn comments_and_literals_never_create_consumers() {
+        let index = build_from_sources(&[
+            ("def.rs", "fn Target() {}"),
+            (
+                "a.rs",
+                "/* use Target; */ fn caller() { let x = r#\"Target\"#; }",
+            ),
+            ("a.ts", "import { Other /* Target */ } from 'Target';"),
+            (
+                "a.jsx",
+                "// Target\nconst view = <div title='Target'>Target</div>;",
+            ),
+            ("a.py", "# import Target\nvalue = '''Target'''"),
+            (
+                "a.go",
+                "package pkg\nimport \"Target\"\n// Target\nvar value = `Target`",
+            ),
+        ]);
+        let postings = &index.postings["Target"];
+        assert_eq!(postings.len(), 1);
+        assert_eq!(postings[0].kind, RelationKind::Definition);
+    }
+
+    #[test]
+    fn multiline_imports_use_identifier_lines() {
+        for (path, source) in [
+            ("a.rs", "use crate::foo::{\n Alpha,\n Beta,\n};"),
+            ("a.ts", "import {\n Alpha,\n Beta,\n} from './a'"),
+            ("a.mjs", "export {\n Alpha,\n Beta,\n} from './a'"),
+            ("a.py", "from foo import (\n Alpha,\n Beta,\n)"),
+            ("a.go", "package pkg\nimport (Alpha \"a\"\n Beta \"b\"\n)"),
+        ] {
+            let rows = extract_relations(path, source, &[]);
+            for (name, line) in [("Alpha", 2), ("Beta", 3)] {
+                assert!(
+                    rows.contains(&(name.into(), line, RelationKind::Import)),
+                    "{path} {rows:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_declarations_keep_complete_spans_and_test_scope() {
+        let src = "#[cfg(test)]\nmod suite {\n impl Thing {\n fn check(\n &self\n ) { Target(); }\n }\n}\n#[tokio::test]\nasync fn second() {}\n#[async_std::test]\nasync fn third() {}\nfn normal() {}";
+        let spans = extract_symbols("a.rs", src);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|s| (s.name.as_str(), s.start_line, s.end_line, s.is_test))
+                .collect::<Vec<_>>(),
+            [
+                ("impl Thing", 3, 7, true),
+                ("fn check", 4, 6, true),
+                ("fn second", 10, 10, true),
+                ("fn third", 12, 12, true),
+                ("fn normal", 13, 13, false)
+            ]
+        );
+        assert!(extract_relations("a.rs", src, &spans).contains(&(
+            "Target".into(),
+            6,
+            RelationKind::TestReference
+        )));
+    }
+
+    #[test]
+    fn recovered_tree_retains_declarations_and_calls() {
+        let src = "fn first() { Alpha(); }\nfn broken() { let value = ; }\nfn last() { Beta(); }\nfn incomplete(";
+        let symbols = extract_symbols("a.rs", src);
+        let rows = extract_relations("a.rs", src, &symbols);
+        for (name, call, line) in [("first", "Alpha", 1), ("last", "Beta", 3)] {
+            assert!(rows.contains(&(name.into(), line, RelationKind::Definition)));
+            assert!(rows.contains(&(call.into(), line, RelationKind::Lexical)));
+        }
+    }
+
+    #[test]
+    fn unsupported_grammars_retain_lexical_behavior() {
+        for (path, src, names) in [
+            ("a.toml", "[section]\nvalue = 'Target'", vec!["[section]"]),
+            ("a.sh", "boot() {\n echo Target\n}", vec!["boot()"]),
+            ("a.unknown", "heading\n# Target", vec![]),
+        ] {
+            let spans = extract_symbols(path, src);
+            assert_eq!(
+                spans.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+                names
+            );
+            assert!(extract_relations(path, src, &spans).contains(&(
+                "Target".into(),
+                2,
+                RelationKind::Lexical
+            )));
+        }
+    }
+
+    #[test]
+    fn mixed_grammar_index_is_byte_stable() {
+        let files = [
+            ("a.tsx", "export function Widget() { return <div/> }"),
+            ("b.cts", "import { Widget } from './a'"),
+            ("c.jsx", "const root = <Widget/>;"),
+        ];
+        let build = || serde_json::to_vec(&build_from_sources(&files)).unwrap();
+        assert_eq!(build_from_sources(&files).postings["Widget"].len(), 3);
+        assert_eq!(build(), build());
     }
 
     #[test]

@@ -1,10 +1,11 @@
 //! Deterministic, in-memory repository indexing and navigation hints.
 
+mod ast;
 mod query;
 mod relations;
 mod review;
 mod symbols;
-mod working_set;
+pub(crate) mod working_set;
 
 pub use query::{
     extract_prompt_query, split_ident_tokens, stem_simple, FileAnchor, LineRange, PromptQuery,

@@ -430,7 +430,7 @@ pub fn score_turn_outcome(
     }
 }
 
-fn is_context_lookup(call: &Value) -> bool {
+pub(crate) fn is_context_lookup(call: &Value) -> bool {
     ["name", "title", "tool_name", "tool"].iter().any(|key| {
         call[*key].as_str().is_some_and(|s| s.contains("context_lookup"))
     })
@@ -573,7 +573,7 @@ fn by_frequency(counts: BTreeMap<String, usize>) -> Vec<(String, usize)> {
     rows
 }
 
-fn tool_command(call: &Value) -> &str {
+pub(crate) fn tool_command(call: &Value) -> &str {
     let input = &call["input"];
     let title = call["title"].as_str().unwrap_or("");
     let command = input["cmd"]
@@ -601,7 +601,7 @@ fn tool_command(call: &Value) -> &str {
     }
 }
 
-fn shell_words(command: &str) -> Vec<String> {
+pub(crate) fn shell_words(command: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote = None;

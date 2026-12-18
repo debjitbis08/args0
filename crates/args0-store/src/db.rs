@@ -263,6 +263,28 @@ pub struct EntryPointCohortRow {
     pub avg_cost_usd: Option<f64>,
 }
 
+/// Ranked deterministic offload opportunity aggregated from completed results.
+///
+/// Aggregates are anonymous counts (no conversation IDs, paths, commands, or secrets);
+/// when a conversation is deleted, its prior contribution is not subtracted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OffloadOpportunityRow {
+    pub sequence: String,
+    pub role_class: String,
+    pub session_kind: String,
+    pub occurrences: u64,
+    pub results: u64,
+    pub avg_calls_in_pattern: f64,
+    pub estimated_avoidable_calls: u64,
+    pub cost_known_results: u64,
+    pub cost_coverage: f64,
+    pub avg_input_tokens: Option<f64>,
+    pub avg_cost_usd: Option<f64>,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub candidate_replacement: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenMetricsDashboard {
     pub days: u32,
@@ -437,6 +459,27 @@ impl Store {
                 role TEXT,
                 meta_json TEXT NOT NULL,
                 created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS offload_watermark (
+                project_id TEXT PRIMARY KEY,
+                last_message_id INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS offload_patterns (
+                project_id TEXT NOT NULL,
+                sequence TEXT NOT NULL,
+                role_class TEXT NOT NULL,
+                session_kind TEXT NOT NULL,
+                occurrences INTEGER NOT NULL,
+                results INTEGER NOT NULL,
+                total_calls INTEGER NOT NULL,
+                cost_known_results INTEGER NOT NULL,
+                sum_input_tokens INTEGER NOT NULL,
+                sum_cost_usd REAL NOT NULL,
+                first_seen INTEGER NOT NULL,
+                last_seen INTEGER NOT NULL,
+                PRIMARY KEY(project_id, sequence, role_class, session_kind)
             );
 
             CREATE TABLE IF NOT EXISTS job_followups (
@@ -3605,6 +3648,293 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
+#[derive(Default)]
+struct OffloadPatternDelta {
+    occurrences: i64,
+    results: i64,
+    total_calls: i64,
+    cost_known_results: i64,
+    sum_input_tokens: i64,
+    sum_cost_usd: f64,
+    first_seen: Option<i64>,
+    last_seen: Option<i64>,
+}
+
+impl Store {
+    /// Incrementally mine completed `result` messages past the project watermark.
+    ///
+    /// Reads only live `messages` (never `deleted_result_telemetry`) in batches of 500,
+    /// aggregating category-only sequences and advancing the watermark atomically.
+    pub fn refresh_offload_patterns(&self, project_id: &str) -> Result<usize> {
+        self.refresh_offload_patterns_with_hook(project_id, || Ok(()))
+    }
+
+    /// Same as [`Self::refresh_offload_patterns`], invoking `before_commit` inside each
+    /// batch transaction before committing (used to test crash/interruption safety).
+    pub fn refresh_offload_patterns_with_hook<F>(
+        &self,
+        project_id: &str,
+        mut before_commit: F,
+    ) -> Result<usize>
+    where
+        F: FnMut() -> Result<()>,
+    {
+        const BATCH_SIZE: i64 = 500;
+        let mut total_processed = 0_usize;
+
+        loop {
+            let mut conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+            let watermark: i64 = conn
+                .query_row(
+                    "SELECT last_message_id FROM offload_watermark WHERE project_id = ?1",
+                    params![project_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.meta_json, m.created_at, t.input_tokens, t.cost_equivalent_usd
+                 FROM messages m
+                 LEFT JOIN (
+                     SELECT message_id,
+                            SUM(input_tokens) AS input_tokens,
+                            SUM(cost_equivalent_usd) AS cost_equivalent_usd
+                     FROM token_ledger
+                     WHERE message_id IS NOT NULL
+                     GROUP BY message_id
+                 ) t ON t.message_id = m.id
+                 WHERE m.kind = 'result' AND m.id > ?1
+                 ORDER BY m.id ASC
+                 LIMIT ?2",
+            )?;
+            let rows: Vec<(i64, String, i64, Option<i64>, Option<f64>)> = stmt
+                .query_map(params![watermark, BATCH_SIZE], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            if rows.is_empty() {
+                break;
+            }
+
+            let batch_len = rows.len();
+            let mut max_id = watermark;
+            let mut deltas: std::collections::BTreeMap<(String, String, String), OffloadPatternDelta> =
+                std::collections::BTreeMap::new();
+
+            for (msg_id, meta_json, created_at, input_tokens, cost_usd) in rows {
+                if msg_id > max_id {
+                    max_id = msg_id;
+                }
+                let meta: serde_json::Value =
+                    serde_json::from_str(&meta_json).unwrap_or(serde_json::Value::Null);
+                let Some(calls) = meta
+                    .get("tool_calls")
+                    .and_then(serde_json::Value::as_array)
+                    .filter(|c| !c.is_empty())
+                else {
+                    continue;
+                };
+
+                let obs = meta.get("entry_point_observation");
+                let role_class = obs
+                    .and_then(|o| o.get("role_class"))
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| meta.get("role_class").and_then(serde_json::Value::as_str))
+                    .unwrap_or("unknown")
+                    .to_string();
+                let session_kind = match obs
+                    .and_then(|o| o.get("cold"))
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    Some(true) => "cold",
+                    Some(false) => "warm",
+                    None => "unknown",
+                }
+                .to_string();
+
+                let mined = args0_core::offload::mine_sequences_with_counts(calls);
+                if mined.is_empty() {
+                    continue;
+                }
+
+                let has_cost = input_tokens.is_some() && cost_usd.is_some();
+                let mut seen_in_result = std::collections::HashSet::new();
+
+                for item in mined {
+                    let seq_str = args0_core::offload::format_sequence(&item.sequence);
+                    let key = (seq_str.clone(), role_class.clone(), session_kind.clone());
+                    let entry = deltas.entry(key).or_default();
+                    entry.occurrences += 1;
+                    entry.total_calls += item.total_calls as i64;
+                    if seen_in_result.insert(seq_str) {
+                        entry.results += 1;
+                        if has_cost {
+                            entry.cost_known_results += 1;
+                            entry.sum_input_tokens += input_tokens.unwrap_or(0);
+                            entry.sum_cost_usd += cost_usd.unwrap_or(0.0);
+                        }
+                    }
+                    entry.first_seen = Some(
+                        entry
+                            .first_seen
+                            .map_or(created_at, |prev| prev.min(created_at)),
+                    );
+                    entry.last_seen = Some(
+                        entry
+                            .last_seen
+                            .map_or(created_at, |prev| prev.max(created_at)),
+                    );
+                }
+            }
+
+            let tx = conn.transaction()?;
+            {
+                let mut upsert = tx.prepare(
+                    "INSERT INTO offload_patterns (
+                         project_id, sequence, role_class, session_kind,
+                         occurrences, results, total_calls, cost_known_results,
+                         sum_input_tokens, sum_cost_usd, first_seen, last_seen
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                     ON CONFLICT(project_id, sequence, role_class, session_kind) DO UPDATE SET
+                         occurrences = offload_patterns.occurrences + excluded.occurrences,
+                         results = offload_patterns.results + excluded.results,
+                         total_calls = offload_patterns.total_calls + excluded.total_calls,
+                         cost_known_results = offload_patterns.cost_known_results + excluded.cost_known_results,
+                         sum_input_tokens = offload_patterns.sum_input_tokens + excluded.sum_input_tokens,
+                         sum_cost_usd = offload_patterns.sum_cost_usd + excluded.sum_cost_usd,
+                         first_seen = MIN(offload_patterns.first_seen, excluded.first_seen),
+                         last_seen = MAX(offload_patterns.last_seen, excluded.last_seen)",
+                )?;
+                for ((sequence, role_class, session_kind), delta) in deltas {
+                    upsert.execute(params![
+                        project_id,
+                        sequence,
+                        role_class,
+                        session_kind,
+                        delta.occurrences,
+                        delta.results,
+                        delta.total_calls,
+                        delta.cost_known_results,
+                        delta.sum_input_tokens,
+                        delta.sum_cost_usd,
+                        delta.first_seen.unwrap_or(0),
+                        delta.last_seen.unwrap_or(0),
+                    ])?;
+                }
+            }
+            tx.execute(
+                "INSERT INTO offload_watermark (project_id, last_message_id)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(project_id) DO UPDATE SET
+                     last_message_id = MAX(offload_watermark.last_message_id, excluded.last_message_id)",
+                params![project_id, max_id],
+            )?;
+            before_commit()?;
+            tx.commit()?;
+
+            total_processed += batch_len;
+            if (batch_len as i64) < BATCH_SIZE {
+                break;
+            }
+        }
+
+        Ok(total_processed)
+    }
+
+    /// Return the current offload watermark for `project_id`, if any.
+    pub fn offload_watermark(&self, project_id: &str) -> Result<Option<i64>> {
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        conn.query_row(
+            "SELECT last_message_id FROM offload_watermark WHERE project_id = ?1",
+            params![project_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Return up to `limit` ranked offload opportunities for `project_id`.
+    pub fn top_offload_opportunities(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<OffloadOpportunityRow>> {
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        let mut stmt = conn.prepare(
+            "SELECT sequence, role_class, session_kind, occurrences, results,
+                    total_calls, cost_known_results, sum_input_tokens, sum_cost_usd,
+                    first_seen, last_seen
+             FROM offload_patterns
+             WHERE project_id = ?1",
+        )?;
+        let mut rows: Vec<OffloadOpportunityRow> = stmt
+            .query_map(params![project_id], |r| {
+                let sequence: String = r.get(0)?;
+                let role_class: String = r.get(1)?;
+                let session_kind: String = r.get(2)?;
+                let occurrences: u64 = r.get::<_, i64>(3)?.max(0) as u64;
+                let results: u64 = r.get::<_, i64>(4)?.max(0) as u64;
+                let total_calls: u64 = r.get::<_, i64>(5)?.max(0) as u64;
+                let cost_known_results: u64 = r.get::<_, i64>(6)?.max(0) as u64;
+                let sum_input_tokens: i64 = r.get(7)?;
+                let sum_cost_usd: f64 = r.get(8)?;
+                let first_seen: i64 = r.get(9)?;
+                let last_seen: i64 = r.get(10)?;
+
+                let seq_len = sequence.split('>').filter(|s| !s.is_empty()).count() as u64;
+                let estimated_avoidable_calls = seq_len.saturating_sub(1).saturating_mul(occurrences);
+                let avg_calls_in_pattern = if occurrences > 0 {
+                    total_calls as f64 / occurrences as f64
+                } else {
+                    0.0
+                };
+                let cost_coverage = if results > 0 {
+                    cost_known_results as f64 / results as f64
+                } else {
+                    0.0
+                };
+                let avg_input_tokens = (cost_known_results > 0)
+                    .then(|| sum_input_tokens as f64 / cost_known_results as f64);
+                let avg_cost_usd = (cost_known_results > 0)
+                    .then(|| sum_cost_usd / cost_known_results as f64);
+                let candidate_replacement =
+                    args0_core::offload::candidate_replacement(&sequence).to_string();
+
+                Ok(OffloadOpportunityRow {
+                    sequence,
+                    role_class,
+                    session_kind,
+                    occurrences,
+                    results,
+                    avg_calls_in_pattern,
+                    estimated_avoidable_calls,
+                    cost_known_results,
+                    cost_coverage,
+                    avg_input_tokens,
+                    avg_cost_usd,
+                    first_seen,
+                    last_seen,
+                    candidate_replacement,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        rows.sort_by(|a, b| {
+            b.estimated_avoidable_calls
+                .cmp(&a.estimated_avoidable_calls)
+                .then_with(|| b.last_seen.cmp(&a.last_seen))
+                .then_with(|| a.sequence.cmp(&b.sequence))
+                .then_with(|| a.role_class.cmp(&b.role_class))
+                .then_with(|| a.session_kind.cmp(&b.session_kind))
+        });
+        rows.truncate(limit);
+        Ok(rows)
+    }
+}
+
 fn sanitize_conv_id(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let mut out = String::new();
@@ -5183,6 +5513,240 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn insert_offload_test_result(
+        store: &Store,
+        conv_id: &str,
+        role_class: &str,
+        cold: Option<bool>,
+        calls: Vec<serde_json::Value>,
+        token_cost: Option<(i64, f64)>,
+    ) -> i64 {
+        let mut obs = serde_json::json!({ "role_class": role_class });
+        if let Some(c) = cold {
+            obs["cold"] = serde_json::json!(c);
+        }
+        let mut meta = HashMap::new();
+        meta.insert("tool_calls".into(), serde_json::json!(calls));
+        meta.insert("entry_point_observation".into(), obs);
+        let msg = store
+            .insert_message(
+                conv_id,
+                MessageKind::Result,
+                Some("Coder"),
+                "done",
+                &[],
+                None,
+                None,
+                None,
+                &meta,
+            )
+            .unwrap();
+        if let Some((input_tokens, cost_usd)) = token_cost {
+            store
+                .insert_token_ledger(&TokenLedgerEntry {
+                    message_id: Some(msg.id),
+                    conversation_id: conv_id.into(),
+                    role: "Coder".into(),
+                    provider: "anthropic".into(),
+                    model: Some("claude".into()),
+                    runner_node: "local".into(),
+                    session_mode: "fresh".into(),
+                    input_tokens: input_tokens.try_into().unwrap(),
+                    output_tokens: 100,
+                    cost_equivalent_usd: cost_usd,
+                    created_at: msg.created_at,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        msg.id
+    }
+
+    #[test]
+    fn offload_watermark_idempotency_and_incremental() {
+        let dir = std::env::temp_dir().join(format!("args0-offload-wm-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.join("state.db")).unwrap();
+        let calls = vec![
+            serde_json::json!({"kind": "execute", "status": "completed", "input": {"cmd": "rg foo src/"}}),
+            serde_json::json!({"kind": "read", "status": "completed", "input": {"path": "a.rs", "StartLine": 1, "EndLine": 5}}),
+        ];
+        let id1 = insert_offload_test_result(&store, "main", "worker", Some(true), calls.clone(), Some((1000, 0.05)));
+
+        assert_eq!(store.refresh_offload_patterns("proj-1").unwrap(), 1);
+        assert_eq!(store.offload_watermark("proj-1").unwrap(), Some(id1));
+        let first = store.top_offload_opportunities("proj-1", 20).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].occurrences, 1);
+
+        // Running again changes nothing
+        assert_eq!(store.refresh_offload_patterns("proj-1").unwrap(), 0);
+        assert_eq!(store.top_offload_opportunities("proj-1", 20).unwrap(), first);
+
+        // New result after watermark is added once
+        let id2 = insert_offload_test_result(&store, "main", "worker", Some(true), calls, Some((2000, 0.15)));
+        assert_eq!(store.refresh_offload_patterns("proj-1").unwrap(), 1);
+        assert_eq!(store.offload_watermark("proj-1").unwrap(), Some(id2));
+        let second = store.top_offload_opportunities("proj-1", 20).unwrap();
+        assert_eq!(second[0].occurrences, 2);
+        assert_eq!(second[0].results, 2);
+        assert_eq!(second[0].avg_input_tokens, Some(1500.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offload_interrupted_refresh_rolls_back_cleanly() {
+        let dir = std::env::temp_dir().join(format!("args0-offload-crash-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.join("state.db")).unwrap();
+        let calls = vec![
+            serde_json::json!({"kind": "execute", "status": "completed", "input": {"cmd": "git status"}}),
+            serde_json::json!({"kind": "execute", "status": "completed", "input": {"cmd": "git diff"}}),
+        ];
+        insert_offload_test_result(&store, "main", "worker", Some(false), calls, None);
+
+        let err = store
+            .refresh_offload_patterns_with_hook("proj-1", || anyhow::bail!("simulated crash"))
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated crash"));
+        assert_eq!(store.offload_watermark("proj-1").unwrap(), None);
+        assert!(store.top_offload_opportunities("proj-1", 20).unwrap().is_empty());
+
+        // Rerun succeeds and counts exactly once
+        assert_eq!(store.refresh_offload_patterns("proj-1").unwrap(), 1);
+        let rows = store.top_offload_opportunities("proj-1", 20).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].occurrences, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offload_concurrent_refresh_never_double_counts() {
+        let dir = std::env::temp_dir().join(format!("args0-offload-conc-{}", uuid::Uuid::new_v4()));
+        let store = std::sync::Arc::new(Store::open(dir.join("state.db")).unwrap());
+        let calls = vec![
+            serde_json::json!({"kind": "execute", "status": "completed", "input": {"cmd": "rg a b"}}),
+            serde_json::json!({"kind": "read", "status": "completed", "input": {"path": "a.rs", "StartLine": 1, "EndLine": 3}}),
+        ];
+        for _ in 0..10 {
+            insert_offload_test_result(&store, "main", "worker", Some(true), calls.clone(), None);
+        }
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let s = store.clone();
+            handles.push(std::thread::spawn(move || s.refresh_offload_patterns("proj-1").unwrap()));
+        }
+        let total: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total, 10);
+        let rows = store.top_offload_opportunities("proj-1", 20).unwrap();
+        assert_eq!(rows[0].occurrences, 10);
+        assert_eq!(rows[0].results, 10);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offload_missing_token_data_and_deleted_telemetry_ignored() {
+        let dir = std::env::temp_dir().join(format!("args0-offload-cost-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.join("state.db")).unwrap();
+        let calls = vec![
+            serde_json::json!({"kind": "execute", "status": "completed", "input": {"cmd": "rg foo"}}),
+            serde_json::json!({"kind": "read", "status": "completed", "input": {"path": "a.rs", "StartLine": 1, "EndLine": 3}}),
+        ];
+
+        // 1 result without token_ledger row
+        insert_offload_test_result(&store, "main", "worker", Some(true), calls.clone(), None);
+        assert_eq!(store.refresh_offload_patterns("proj-1").unwrap(), 1);
+        let rows = store.top_offload_opportunities("proj-1", 20).unwrap();
+        assert_eq!(rows[0].cost_known_results, 0);
+        assert_eq!(rows[0].cost_coverage, 0.0);
+        assert_eq!(rows[0].avg_input_tokens, None);
+        assert_eq!(rows[0].avg_cost_usd, None);
+
+        // Insert a row directly into deleted_result_telemetry — must NEVER be read or counted
+        {
+            let conn = store.conn.lock().unwrap();
+            let meta = serde_json::json!({
+                "tool_calls": calls,
+                "entry_point_observation": { "role_class": "worker", "cold": true }
+            });
+            conn.execute(
+                "INSERT INTO deleted_result_telemetry (message_id, conversation_id, role, meta_json, created_at)
+                 VALUES (999999, 'deleted-conv', 'Coder', ?1, 100)",
+                params![meta.to_string()],
+            )
+            .unwrap();
+        }
+        assert_eq!(store.refresh_offload_patterns("proj-1").unwrap(), 0);
+        let rows_after = store.top_offload_opportunities("proj-1", 20).unwrap();
+        assert_eq!(rows_after[0].occurrences, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offload_ranking_ties_and_allowlist_mapping_exact() {
+        let dir = std::env::temp_dir().join(format!("args0-offload-rank-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.join("state.db")).unwrap();
+
+        // 3-op sequence: avoidable = 2 * 1 = 2
+        let three_op = vec![
+            serde_json::json!({"kind": "execute", "status": "completed", "input": {"cmd": "git status"}}),
+            serde_json::json!({"kind": "execute", "status": "completed", "input": {"cmd": "git diff"}}),
+            serde_json::json!({"kind": "read", "status": "completed", "input": {"path": "a.rs", "StartLine": 1, "EndLine": 5}}),
+        ];
+        insert_offload_test_result(&store, "main", "worker", Some(true), three_op, None);
+
+        // 2-op sequence search>range_read x 2 => avoidable = 1 * 2 = 2, newer last_seen
+        let two_op = vec![
+            serde_json::json!({"kind": "execute", "status": "completed", "input": {"cmd": "rg x"}}),
+            serde_json::json!({"kind": "read", "status": "completed", "input": {"path": "a.rs", "StartLine": 1, "EndLine": 5}}),
+        ];
+        insert_offload_test_result(&store, "main", "worker", Some(true), two_op.clone(), None);
+        insert_offload_test_result(&store, "main", "worker", Some(true), two_op, None);
+
+        store.refresh_offload_patterns("proj-1").unwrap();
+        let rows = store.top_offload_opportunities("proj-1", 20).unwrap();
+        assert!(!rows.is_empty());
+
+        // Verify allowlist mappings
+        assert_eq!(
+            args0_core::offload::candidate_replacement("search>range_read"),
+            "context_lookup read/references (P3)"
+        );
+        assert_eq!(
+            args0_core::offload::candidate_replacement("status>diff"),
+            "live diff prepack"
+        );
+        assert_eq!(
+            args0_core::offload::candidate_replacement("diff>range_read"),
+            "reviewer prepack + context_lookup"
+        );
+        assert_eq!(
+            args0_core::offload::candidate_replacement("range_read>edit>range_read"),
+            "evidence reuse (P4)"
+        );
+        assert_eq!(
+            args0_core::offload::candidate_replacement("status>diff>range_read"),
+            "proposal only"
+        );
+
+        // Check deterministic sort order: avoidable desc, then last_seen desc, then sequence asc
+        for pair in rows.windows(2) {
+            let a = &pair[0];
+            let b = &pair[1];
+            assert!(
+                a.estimated_avoidable_calls > b.estimated_avoidable_calls
+                    || (a.estimated_avoidable_calls == b.estimated_avoidable_calls
+                        && (a.last_seen > b.last_seen
+                            || (a.last_seen == b.last_seen && a.sequence <= b.sequence)))
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -5408,4 +5972,5 @@ mod check_run_migration_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 }

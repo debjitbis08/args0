@@ -230,6 +230,10 @@ impl RepoAnalysisManager {
         })
     }
 
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
     pub fn wake(&self) {
         self.notify.notify_one();
     }
@@ -333,6 +337,11 @@ impl RepoAnalysisManager {
         let cfg = &config.optimizer.entry_points;
         if !cfg.enabled && !force {
             return Ok(Refresh::Disabled);
+        }
+        if cfg.enabled && cfg.offload_discovery {
+            if let Err(err) = store.refresh_offload_patterns(&self.project_id) {
+                tracing::warn!(project = %self.project_id, error = %err, "Offload discovery refresh failed");
+            }
         }
         let started = Instant::now();
         let (head_sha, repo_branch) = repo_revision(&self.root)?;

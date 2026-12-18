@@ -1186,6 +1186,30 @@ export interface EntryPointCohortRow {
   avg_cost_usd: number | null;
 }
 
+/** Ranked deterministic offload opportunity aggregated from completed results. */
+export interface OffloadOpportunityRow {
+  sequence: string;
+  role_class: string;
+  session_kind: string;
+  occurrences: number;
+  results: number;
+  avg_calls_in_pattern: number;
+  estimated_avoidable_calls: number;
+  cost_known_results: number;
+  cost_coverage: number;
+  avg_input_tokens: number | null;
+  avg_cost_usd: number | null;
+  first_seen: number;
+  last_seen: number;
+  candidate_replacement: string;
+}
+
+export interface OffloadOpportunitiesResponse {
+  enabled: boolean;
+  watermark: number | null;
+  opportunities: OffloadOpportunityRow[];
+}
+
 // M4: Multi-Machine RunnerNode
 export type RunnerTransport =
   | { kind: "tcp"; address: string }

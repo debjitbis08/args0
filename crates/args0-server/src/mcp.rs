@@ -1,4 +1,5 @@
 pub(crate) mod context_lookup;
+mod lsp_client;
 use context_lookup::{context_lookup_allowed, context_lookup_tool_spec};
 use crate::api::{broadcast_remote_kernel_status, remote_kernel_op, resolve_remote_node};
 use crate::kernel::{record_cell_to_store, record_promote_to_store, KernelExecRequest};

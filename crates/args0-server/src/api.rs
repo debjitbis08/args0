@@ -957,6 +957,10 @@ pub fn project_router(state: AppState) -> Router {
     let repo_analysis_router = Router::new()
         .route("/api/optimizer/repo-analysis", get(repo_analysis_api))
         .route("/api/optimizer/repo-analysis/refresh", post(refresh_repo_analysis_api))
+        .route(
+            "/api/optimizer/offload-opportunities",
+            get(offload_opportunities_api),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_api_auth,
@@ -5373,6 +5377,40 @@ async fn refresh_repo_analysis_api(State(state): State<AppState>) -> Response {
     }
 }
 
+#[derive(Serialize)]
+struct OffloadOpportunitiesResponse {
+    enabled: bool,
+    watermark: Option<i64>,
+    opportunities: Vec<args0_store::db::OffloadOpportunityRow>,
+}
+
+async fn offload_opportunities_api(State(state): State<AppState>) -> Response {
+    let cfg = state.config_snapshot();
+    let ep = &cfg.optimizer.entry_points;
+    if !(ep.enabled && ep.offload_discovery) {
+        return Json(OffloadOpportunitiesResponse {
+            enabled: false,
+            watermark: None,
+            opportunities: Vec::new(),
+        })
+        .into_response();
+    }
+    let project_id = state.repo_analysis.project_id();
+    let watermark = match state.store.offload_watermark(project_id) {
+        Ok(wm) => wm,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    match state.store.top_offload_opportunities(project_id, 20) {
+        Ok(opportunities) => Json(OffloadOpportunitiesResponse {
+            enabled: true,
+            watermark,
+            opportunities,
+        })
+        .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
 async fn optimizer_metrics_api(
     State(state): State<AppState>,
     Query(query): Query<OptimizerMetricsQuery>,
@@ -5421,6 +5459,8 @@ struct EntryPointsConfigUpdate {
     evidence_reuse: Option<bool>,
     evidence_cache_max_bytes: Option<u64>,
     context_lookup_roles: Option<Vec<String>>,
+    lsp_servers: Option<std::collections::BTreeMap<String, args0_core::config::LspServerConfig>>,
+    offload_discovery: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -5445,6 +5485,8 @@ fn merge_entry_points_update(
                 .unwrap_or(current.evidence_cache_max_bytes);
             next.context_lookup_roles = patch.context_lookup_roles
                 .unwrap_or_else(|| current.context_lookup_roles.clone());
+            next.lsp_servers = patch.lsp_servers.unwrap_or_else(|| current.lsp_servers.clone());
+            next.offload_discovery = patch.offload_discovery.unwrap_or(current.offload_discovery);
             next.experiment = patch.experiment.unwrap_or_else(|| current.experiment.clone());
             next
         }
@@ -6805,9 +6847,17 @@ mod tests {
         current.evidence_cache_max_bytes = 65536;
         assert!(current.validate().is_ok());
         current.context_lookup_roles = vec!["Coder".into()];
+        current.lsp_servers.insert("rust".into(), args0_core::config::LspServerConfig {
+            command: "rust-analyzer".into(),
+            extensions: vec!["rs".into()],
+            ..Default::default()
+        });
+        current.offload_discovery = true;
         let merged = merge_entry_points_update(&current, Some(entry_points));
+        assert_eq!(merged.lsp_servers, current.lsp_servers);
         assert_eq!(merged.context_lookup_roles, current.context_lookup_roles);
         assert!(merged.evidence_reuse);
+        assert!(merged.offload_discovery);
         assert_eq!(merged.evidence_cache_max_bytes, 65536);
         current.context_lookup_roles = vec![" ".into()];
         assert!(current.validate().is_err());
@@ -6831,6 +6881,85 @@ mod tests {
             })
         );
         assert_eq!(explicit.optimizer.thread_step, 9);
+    }
+
+    #[tokio::test]
+    async fn offload_opportunities_api_respects_flag_and_returns_ranked_rows() {
+        let dir = ApiTestDir::new("offload-api");
+        let state = optimizer_test_state(&dir.0, EntryPointsConfig::default());
+        let calls = vec![
+            serde_json::json!({"kind": "execute", "status": "completed", "input": {"cmd": "rg foo"}}),
+            serde_json::json!({"kind": "read", "status": "completed", "input": {"path": "a.rs", "StartLine": 1, "EndLine": 5}}),
+        ];
+        let mut meta = std::collections::HashMap::new();
+        meta.insert("tool_calls".into(), serde_json::json!(calls));
+        meta.insert(
+            "entry_point_observation".into(),
+            serde_json::json!({"role_class": "worker", "cold": true}),
+        );
+        state
+            .store
+            .insert_message(
+                "main",
+                args0_core::models::MessageKind::Result,
+                Some("Coder"),
+                "done",
+                &[],
+                None,
+                None,
+                None,
+                &meta,
+            )
+            .unwrap();
+
+        // Flag off by default: refresh writes nothing and endpoint returns disabled/empty.
+        let cfg_off = state.config_snapshot();
+        assert!(!cfg_off.optimizer.entry_points.offload_discovery);
+        let _ = state
+            .repo_analysis
+            .refresh(cfg_off, state.store.clone(), true)
+            .await;
+        let project_id = state.repo_analysis.project_id().to_string();
+        assert_eq!(state.store.offload_watermark(&project_id).unwrap(), None);
+        assert!(state
+            .store
+            .top_offload_opportunities(&project_id, 20)
+            .unwrap()
+            .is_empty());
+
+        let resp = offload_opportunities_api(State(state.clone())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["enabled"], false);
+        assert!(json["opportunities"].as_array().unwrap().is_empty());
+
+        // Turn flag on: refresh populates watermark & patterns, endpoint returns top rows.
+        {
+            let mut cfg = state.config.write().unwrap();
+            cfg.optimizer.entry_points.offload_discovery = true;
+        }
+        let cfg_on = state.config_snapshot();
+        let _ = state
+            .repo_analysis
+            .refresh(cfg_on, state.store.clone(), true)
+            .await;
+        let resp_on = offload_opportunities_api(State(state.clone())).await;
+        assert_eq!(resp_on.status(), StatusCode::OK);
+        let body_on = axum::body::to_bytes(resp_on.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json_on: serde_json::Value = serde_json::from_slice(&body_on).unwrap();
+        assert_eq!(json_on["enabled"], true);
+        let opps = json_on["opportunities"].as_array().unwrap();
+        assert_eq!(opps.len(), 1);
+        assert_eq!(opps[0]["sequence"], "search>range_read");
+        assert_eq!(
+            opps[0]["candidate_replacement"],
+            "context_lookup read/references (P3)"
+        );
     }
 
     struct ApiTestDir(PathBuf);

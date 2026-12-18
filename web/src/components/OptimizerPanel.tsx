@@ -2,6 +2,7 @@ import { createEffect, createMemo, createResource, createSignal, For, onMount, S
 import type {
   EntryPointCohortRow,
   ExternalPluginProbeResponse,
+  OffloadOpportunitiesResponse,
   OptimizerConfig,
   OptimizerConfigView,
   OptimizerTestResult,
@@ -70,6 +71,7 @@ function linesToEnv(raw: string): Record<string, string> {
 }
 
 const repoAnalysisUrl = "/api/optimizer/repo-analysis";
+const offloadOpportunitiesUrl = "/api/optimizer/offload-opportunities";
 
 function analysisDate(seconds: number | null) {
   return seconds == null ? "—" : new Date(seconds * 1000).toLocaleString();
@@ -152,6 +154,62 @@ function EntryPointCohortTable(props: { cohorts: EntryPointCohortRow[]; legacyTu
           {props.legacyTurns} older turns have legacy hint metrics only and are excluded from cohorts.
         </p>
       </Show>
+    </Show>
+  );
+}
+
+function OffloadOpportunitiesCard(props: { optimizerTick?: number }) {
+  const [data] = createResource(
+    () => props.optimizerTick ?? 0,
+    async (): Promise<OffloadOpportunitiesResponse | null> => {
+      const res = await fetch(offloadOpportunitiesUrl);
+      if (!res.ok) return null;
+      return res.json();
+    },
+  );
+
+  return (
+    <Show when={data()?.enabled && (data()?.opportunities.length ?? 0) > 0}>
+      <div class="card">
+        <div class="section-header-row">
+          <div>
+            <h4>Offload opportunities</h4>
+            <p class="muted">
+              Repeated deterministic tool sequences (estimates only; no commands or paths stored).
+            </p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Sequence</th>
+                <th>Role</th>
+                <th>Session</th>
+                <th>Occurrences</th>
+                <th>Avoidable calls (est.)</th>
+                <th>Cost coverage</th>
+                <th>Candidate</th>
+              </tr>
+            </thead>
+            <tbody>
+              <For each={data()?.opportunities ?? []}>
+                {(row) => (
+                  <tr>
+                    <td class="mono-small">{row.sequence}</td>
+                    <td>{row.role_class}</td>
+                    <td>{row.session_kind}</td>
+                    <td>{row.occurrences}</td>
+                    <td>{row.estimated_avoidable_calls}</td>
+                    <td>{pct(row.cost_coverage)}</td>
+                    <td>{row.candidate_replacement}</td>
+                  </tr>
+                )}
+              </For>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </Show>
   );
 }
@@ -667,6 +725,7 @@ export default function OptimizerPanel(props: {
         </Show>
 
         <RepoAnalysisCard optimizerTick={props.optimizerTick} />
+        <OffloadOpportunitiesCard optimizerTick={props.optimizerTick} />
 
         <Show when={dashboard()}>
           {(dash) => {

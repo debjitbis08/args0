@@ -309,3 +309,158 @@ async fn batch_size_and_missing_index() {
     assert_eq!(r["results"][0]["status"], "index_missing");
     assert_eq!(r["results"][1]["status"], "ok");
 }
+
+const FAKE_LSP: &str = r#"
+import json, os, pathlib, sys, time
+root = pathlib.Path.cwd()
+pathlib.Path(sys.argv[2]).write_text(str(os.getpid()))
+if sys.argv[1] == "sleep": time.sleep(10)
+if sys.argv[1] == "crash": sys.exit(1)
+assert not any(k.startswith("ARGS0_") for k in os.environ)
+def read():
+    size = int(sys.stdin.buffer.readline().split(b":")[1])
+    assert sys.stdin.buffer.readline() == b"\r\n"
+    return json.loads(sys.stdin.buffer.read(size))
+def send(**msg):
+    data = json.dumps(dict(jsonrpc="2.0", **msg)).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+    sys.stdout.buffer.flush()
+init = read()
+assert init["method"] == "initialize" and init["params"]["rootUri"] == root.as_uri()
+send(method="window/logMessage", params={"message":"noise"})
+send(id=99, result=None)
+send(id=init["id"], result={"capabilities":{}})
+assert read()["method"] == "initialized"
+opened = read()
+assert opened["method"] == "textDocument/didOpen"
+doc = opened["params"]["textDocument"]
+assert doc["uri"] == (root/"api.rs").as_uri()
+assert doc["text"] == "\npub fn reconcile() {}\n"
+query = read()
+assert query["params"]["position"] == {"line":1,"character":7}
+def span(line):
+    return {"start":{"line":line,"character":0},"end":{"line":line,"character":1}}
+def loc(path, line=0):
+    return {"uri":(root/path).as_uri(),"range":span(line)}
+if query["method"] == "textDocument/definition":
+    result = [{"targetUri":doc["uri"],"targetRange":span(0),"targetSelectionRange":span(1)}]
+else:
+    assert query["method"] == "textDocument/references"
+    assert query["params"]["context"] == {"includeDeclaration":False}
+    result = [loc("tests/t.rs"),loc("api.rs",1),loc("tests/t.rs"),loc(".env"),loc("/etc/hosts"),loc("escape.rs")]
+send(id=query["id"],result=result)
+shutdown = read()
+assert shutdown["method"] == "shutdown"
+send(id=shutdown["id"], result=None)
+assert read()["method"] == "exit"
+"#;
+
+async fn semantic_fixture() -> DispatchFixture {
+    let fx = DispatchFixture::with_tree(
+        &[
+            ("api.rs", "pub fn reconcile() {}\n"),
+            ("noise.rs", "fn noise() { reconcile(); }\n"),
+            ("tests/t.rs", "fn test_it() { reconcile(); }\n"),
+        ],
+        &[("api.rs", Some("\npub fn reconcile() {}\n"))],
+    )
+    .await;
+    enable(&fx);
+    fx
+}
+
+fn configure_lsp(fx: &DispatchFixture, mode: &str, extension: &str) {
+    fx.state
+        .config
+        .write()
+        .unwrap()
+        .optimizer
+        .entry_points
+        .lsp_servers
+        .insert(
+            "rust".into(),
+            args0_core::config::LspServerConfig {
+                command: "python3".into(),
+                args: vec![
+                    "-I".into(),
+                    "-c".into(),
+                    FAKE_LSP.into(),
+                    mode.into(),
+                    fx.temp.join(mode).display().to_string(),
+                ],
+                extensions: vec![extension.into()],
+                timeout_ms: if mode == "sleep" { 500 } else { 2500 },
+            },
+        );
+}
+
+#[tokio::test]
+async fn semantic_results_use_live_text_and_filter_locations() {
+    let fx = semantic_fixture().await;
+    std::fs::write(fx.wt.join(".env"), "private").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/etc/hosts", fx.wt.join("escape.rs")).unwrap();
+    configure_lsp(&fx, "ok", ".rs");
+    let queries = json!([
+        {"op":"definitions","symbol":"reconcile"},
+        {"op":"references","symbol":"reconcile"},
+        {"op":"impact","symbol":"reconcile"}
+    ]);
+    let r = lookup(&fx, queries.clone()).await;
+    let rows = &r["results"];
+    for i in 0..3 {
+        assert_eq!(rows[i]["provider"], "lsp", "{r}");
+    }
+    let api = json!({"path":"api.rs","line":2,"kind":"semantic","symbol":"reconcile"});
+    let test = json!({"path":"tests/t.rs","line":1,"kind":"test_reference","symbol":"reconcile"});
+    assert_eq!(rows[0]["matches"], json!([api]));
+    assert_eq!(rows[1]["matches"], json!([api, test]));
+    assert_eq!(rows[2]["matches"], json!([test]));
+    let small = call(&fx, &turn(&fx), json!({"queries":queries,"max_chars":300}))
+        .await
+        .unwrap();
+    assert_eq!(small["truncated"], true);
+    assert!(small.to_string().chars().count() <= 300);
+}
+
+#[tokio::test]
+async fn disabled_unmatched_and_failed_servers_preserve_index_results() {
+    let fx = semantic_fixture().await;
+    let q = json!([{"op":"references","symbol":"reconcile"}]);
+    let baseline = lookup(&fx, q.clone()).await;
+    assert!(baseline["results"][0].get("provider").is_none());
+    assert!(baseline["results"][0]["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["path"] == "noise.rs"));
+    configure_lsp(&fx, "unused", "py");
+    assert_eq!(lookup(&fx, q.clone()).await, baseline);
+    assert!(!fx.temp.join("unused").exists());
+    for mode in ["sleep", "crash"] {
+        configure_lsp(&fx, mode, "rs");
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(4), lookup(&fx, q.clone()))
+                .await
+                .unwrap();
+        assert_eq!(result, baseline);
+        assert!(fx.temp.join(mode).exists());
+    }
+}
+
+#[tokio::test]
+async fn remote_turn_never_starts_configured_server() {
+    let fx = semantic_fixture().await;
+    configure_lsp(&fx, "remote", "rs");
+    let mut remote = turn(&fx);
+    remote.target_node = "other".into();
+    let r = call(
+        &fx,
+        &remote,
+        json!({"queries":[{"op":"definitions","symbol":"reconcile"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["results"][0]["status"], "unavailable");
+    assert!(!fx.temp.join("remote").exists());
+}
