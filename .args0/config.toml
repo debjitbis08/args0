@@ -48,6 +48,9 @@ args = ["acp"]
 
 [acp.custom.opencode.env]
 
+[acp.tool_isolation]
+mode = "project-only"
+
 [kernel]
 enabled = false
 kind = "python-cow"
@@ -73,13 +76,6 @@ budget_warn_pct = 80
 
 [optimizer.session]
 cold_cache_action = "auto-rotate"
-
-[optimizer.entry_points]
-review_strategy_allocation = true
-include_relation_rows = true
-evidence_reuse = true
-context_lookup_roles = ["*"]
-offload_discovery = true
 cold_cache_prefill_threshold_tokens = 30000
 disable_session_load_past_ttl = true
 max_session_context_tokens = 100000
@@ -92,8 +88,38 @@ long_tool_call_action = "warn"
 
 [optimizer.session.provider_cache_ttl_secs]
 codex = 300
-claude-code = 300
 agy = 240
+claude-code = 300
+
+[optimizer.entry_points]
+enabled = true
+analyze_interval_mins = 15
+max_files = 5
+max_symbols_per_file = 3
+max_commits = 2
+max_chars = 1400
+min_confidence = 0.07999999821186066
+include_repo_orientation = true
+include_thread_working_set = true
+include_git_history = true
+include_thread_history = true
+auto_calibrate_weights = true
+git_log_depth = 150
+max_indexed_files = 5000
+max_file_bytes = 262144
+review_strategy_allocation = true
+include_relation_rows = true
+evidence_reuse = true
+evidence_cache_max_bytes = 8388608
+context_lookup_roles = ["*"]
+offload_discovery = true
+
+[optimizer.entry_points.experiment]
+id = ""
+control_pct = 0
+shadow_pct = 0
+
+[optimizer.entry_points.lsp_servers]
 
 [artifacts]
 enabled = false
@@ -109,7 +135,7 @@ auto_approve_escalations = false
 auto_approve_reviews = true
 max_light_cycles = 2
 max_role_pair_cycles = 3
-max_depth = 3
+max_depth = 5
 max_chain_runs = 8
 detect_cycles = true
 allow_peer_delegation = false
