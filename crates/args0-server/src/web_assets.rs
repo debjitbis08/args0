@@ -91,11 +91,12 @@ pub async fn serve_embedded(method: Method, uri: Uri) -> Response {
         return asset_response(is_head, target, bytes);
     }
 
-    let looks_like_static_file = target.starts_with("assets/")
-        || target
-            .rsplit('/')
-            .next()
-            .is_some_and(|segment| segment.contains('.'));
+    let looks_like_static_file = !target.starts_with("p/")
+        && (target.starts_with("assets/")
+            || target
+                .rsplit('/')
+                .next()
+                .is_some_and(|segment| segment.contains('.')));
     if looks_like_static_file {
         return StatusCode::NOT_FOUND.into_response();
     }

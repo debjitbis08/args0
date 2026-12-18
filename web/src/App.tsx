@@ -294,11 +294,41 @@ export default function App() {
     Record<string, QaInteractionRecord>
   >({});
   const [draft, setDraft] = createSignal("");
-  const [modeOverride, setModeOverride] = createSignal<"auto" | SessionMode>(
-    "auto"
-  );
-  const [nodeOverride, setNodeOverride] = createSignal<"auto" | string>("auto");
-  const [composerRoute, setComposerRoute] = createSignal<string>("auto");
+  type ComposerOverrides = {
+    mode: "auto" | SessionMode;
+    node: "auto" | string;
+    route: string;
+  };
+  const DEFAULT_COMPOSER_OVERRIDES: ComposerOverrides = {
+    mode: "auto",
+    node: "auto",
+    route: "auto",
+  };
+  const [composerOverridesByThread, setComposerOverridesByThread] =
+    createSignal<Record<string, ComposerOverrides>>({});
+  const activeComposerOverrides = () =>
+    composerOverridesByThread()[activeConversationId()] ??
+    DEFAULT_COMPOSER_OVERRIDES;
+  const updateActiveComposerOverride = <K extends keyof ComposerOverrides>(
+    key: K,
+    value: ComposerOverrides[K]
+  ) => {
+    const cid = activeConversationId();
+    setComposerOverridesByThread((prev) => {
+      const cur = prev[cid] ?? DEFAULT_COMPOSER_OVERRIDES;
+      if (cur[key] === value) return prev;
+      return { ...prev, [cid]: { ...cur, [key]: value } };
+    });
+  };
+  const modeOverride = () => activeComposerOverrides().mode;
+  const setModeOverride = (v: "auto" | SessionMode) =>
+    updateActiveComposerOverride("mode", v);
+  const nodeOverride = () => activeComposerOverrides().node;
+  const setNodeOverride = (v: "auto" | string) =>
+    updateActiveComposerOverride("node", v);
+  const composerRoute = () => activeComposerOverrides().route;
+  const setComposerRoute = (v: string) =>
+    updateActiveComposerOverride("route", v);
   const [runners, setRunners] = createSignal<RunnerNodeView[]>([]);
   const [sessionWarmth, setSessionWarmth] = createSignal<SessionWarmthInfo[]>(
     []
@@ -900,15 +930,21 @@ export default function App() {
     return locked;
   };
 
-  /** Drops a remembered project the daemon no longer serves (falls back to the default). */
+  /** Drops a remembered project the daemon no longer serves, or pins the default project in the URL. */
   const validateActiveProject = async () => {
     const active = getActiveProjectId();
-    if (!active) return;
     try {
       const resp = await fetch("/api/projects");
       if (!resp.ok) return;
-      const list = (await resp.json()) as { id: string }[];
-      if (!list.some((p) => p.id === active)) setActiveProjectId(null);
+      const list = (await resp.json()) as { id: string; default?: boolean }[];
+      const def = list.find((p) => p.default) ?? list[0];
+      if (active) {
+        if (!list.some((p) => p.id === active)) {
+          setActiveProjectId(def?.id ?? null);
+        }
+      } else if (def?.id) {
+        setActiveProjectId(def.id);
+      }
     } catch {
       // Keep the current selection on transient errors.
     }

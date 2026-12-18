@@ -184,9 +184,39 @@ function writeStorage(key: string, value: string | null): void {
 
 let activeProjectId: string | null | undefined;
 
+/** Parses `/p/<id>` (or `/p/<id>/...`) from a URL pathname. */
+export function parseProjectPath(pathname: string): string | null {
+  const match = /^\/p\/([^/?#]+)(?:\/|$)/.exec(pathname || "");
+  if (!match) return null;
+  try {
+    const id = decodeURIComponent(match[1]).trim();
+    return id || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Updates the browser URL path to `/p/<id>` (or `/` when cleared) without reloading. */
+function syncProjectUrl(id: string | null, searchOverride?: string): void {
+  if (typeof window === "undefined" || !window.location) return;
+  if (typeof window.history?.replaceState !== "function") return;
+  const pathname = window.location.pathname || "/";
+  const nextPath = id
+    ? `/p/${encodeURIComponent(id)}`
+    : parseProjectPath(pathname)
+      ? "/"
+      : pathname;
+  const search = searchOverride !== undefined ? searchOverride : window.location.search || "";
+  const hash = window.location.hash || "";
+  const nextUrl = `${nextPath}${search}${hash}`;
+  const currentUrl = `${pathname}${window.location.search || ""}${hash}`;
+  if (nextUrl !== currentUrl) {
+    window.history.replaceState(null, "", nextUrl);
+  }
+}
+
 /**
- * Consumes a one-shot `?project=<id>` selection: stores it and strips it from the URL so it
- * can't override a later switch (which reloads the page) or linger in bookmarks.
+ * Consumes a one-shot `?project=<id>` selection, stripping it from the query string.
  */
 function consumeProjectQuery(): string | null {
   if (typeof window === "undefined" || !window.location) return null;
@@ -194,30 +224,69 @@ function consumeProjectQuery(): string | null {
   if (!params.has("project")) return null;
   const id = params.get("project")?.trim() || null;
   params.delete("project");
-  if (typeof window.history?.replaceState === "function") {
-    const rest = params.toString();
+  const rest = params.toString();
+  const nextSearch = rest ? `?${rest}` : "";
+  if (id) {
+    writeStorage(ACTIVE_PROJECT_STORAGE_KEY, id);
+    syncProjectUrl(id, nextSearch);
+  } else if (typeof window.history?.replaceState === "function") {
     window.history.replaceState(
       null,
       "",
-      `${window.location.pathname}${rest ? `?${rest}` : ""}${window.location.hash || ""}`
+      `${window.location.pathname || "/"}${nextSearch}${window.location.hash || ""}`
     );
   }
-  if (id) writeStorage(ACTIVE_PROJECT_STORAGE_KEY, id);
   return id;
 }
 
-/** Active project (a one-shot `?project=` selection, else `localStorage`). */
+/** Active project (`/p/<id>` path, else one-shot `?project=`, else `localStorage`). */
 export function getActiveProjectId(): string | null {
   if (activeProjectId !== undefined) return activeProjectId;
-  activeProjectId = consumeProjectQuery() || readStorage(ACTIVE_PROJECT_STORAGE_KEY);
+  const fromPath =
+    typeof window !== "undefined" && window.location
+      ? parseProjectPath(window.location.pathname || "")
+      : null;
+  if (fromPath) {
+    // Strip any redundant `?project=` query without overriding the path.
+    if (typeof window !== "undefined" && window.location?.search) {
+      const params = new URLSearchParams(window.location.search);
+      if (params.has("project")) {
+        params.delete("project");
+        const rest = params.toString();
+        syncProjectUrl(fromPath, rest ? `?${rest}` : "");
+      }
+    }
+    activeProjectId = fromPath;
+    writeStorage(ACTIVE_PROJECT_STORAGE_KEY, fromPath);
+    return activeProjectId;
+  }
+  const fromQuery = consumeProjectQuery();
+  if (fromQuery) {
+    activeProjectId = fromQuery;
+    return activeProjectId;
+  }
+  const fromStorage = readStorage(ACTIVE_PROJECT_STORAGE_KEY);
+  activeProjectId = fromStorage;
+  if (fromStorage) {
+    syncProjectUrl(fromStorage);
+  }
   return activeProjectId;
 }
 
 export function setActiveProjectId(id: string | null): void {
   // Drop any pending `?project=` so it can't win over this choice after a reload.
-  consumeProjectQuery();
+  let searchOverride: string | undefined;
+  if (typeof window !== "undefined" && window.location?.search) {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has("project")) {
+      params.delete("project");
+      const rest = params.toString();
+      searchOverride = rest ? `?${rest}` : "";
+    }
+  }
   activeProjectId = id?.trim() || null;
   writeStorage(ACTIVE_PROJECT_STORAGE_KEY, activeProjectId);
+  syncProjectUrl(activeProjectId, searchOverride);
 }
 
 /** Rewrites a same-origin `/api/...` path to `/api/p/{project}/...` for project routes. */

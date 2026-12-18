@@ -1,9 +1,15 @@
 import type { ReviewComment } from "../types";
 import type { NewReviewComment } from "../components/DiffViewer";
+import { getActiveProjectId } from "./apiAuth";
 
 const STORAGE_KEY = "args0.review_basket.v1";
 /** Max chars of the anchored diff line quoted per comment in the prompt. */
 const MAX_QUOTED_LINE_CHARS = 200;
+
+function storageKey(): string {
+  const project = getActiveProjectId();
+  return project ? `${STORAGE_KEY}:${project}` : STORAGE_KEY;
+}
 
 export type ReviewBasket = Record<string, ReviewComment[]>;
 
@@ -17,7 +23,7 @@ export function basketKeyForMessage(messageId: number): string {
 
 export function loadReviewBasket(): ReviewBasket {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(storageKey());
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return {};
@@ -47,7 +53,7 @@ export function saveReviewBasket(basket: ReviewBasket): void {
     for (const [k, v] of Object.entries(basket)) {
       if (v.length > 0) compact[k] = v;
     }
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(compact));
+    localStorage.setItem(storageKey(), JSON.stringify(compact));
   } catch {
     // Storage may be unavailable (private mode / quota); the basket stays in memory.
   }

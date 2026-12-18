@@ -240,20 +240,37 @@ test("project selection survives reload even when the page was opened with ?proj
   try {
     const first = await load();
     assert.equal(first.getActiveProjectId(), "alpha");
+    assert.equal(location.pathname, "/p/alpha", "?project= upgrades to /p/<id>");
     assert.equal(location.search, "?x=1", "one-shot ?project= is stripped");
     assert.equal(location.hash, "#tab=stream");
     first.setActiveProjectId("beta");
+    assert.equal(location.pathname, "/p/beta");
     const second = await load();
     assert.equal(second.getActiveProjectId(), "beta");
 
     // Switching before the query was ever read must also win after reload.
+    location.pathname = "/";
     location.search = "?project=alpha";
     const third = await load();
     third.setActiveProjectId("gamma");
+    assert.equal(location.pathname, "/p/gamma");
     assert.equal(location.search, "");
     const fourth = await load();
     assert.equal(fourth.getActiveProjectId(), "gamma");
     assert.equal(store.get("args0.active_project"), "gamma");
+
+    // A tab pinned to /p/alpha stays on alpha on reload even after another tab writes beta to localStorage.
+    store.set("args0.active_project", "beta");
+    location.pathname = "/p/alpha";
+    location.search = "";
+    const fifth = await load();
+    assert.equal(fifth.getActiveProjectId(), "alpha");
+    assert.equal(location.pathname, "/p/alpha");
+
+    // Clearing the active project returns /p/<id> back to /.
+    fifth.setActiveProjectId(null);
+    assert.equal(location.pathname, "/");
+    assert.equal(store.get("args0.active_project"), undefined);
   } finally {
     (globalThis as any).window = origWindow;
   }
