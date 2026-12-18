@@ -1,0 +1,9 @@
+{
+  "task": "Review the new retry_limit option.",
+  "before": {
+    "src/options.rs": "pub struct Options {\n    pub verbose: bool,\n}\n\nimpl Default for Options {\n    fn default() -> Self {\n        Self { verbose: false }\n    }\n}\n"
+  },
+  "after": {
+    "src/options.rs": "pub struct Options {\n    pub verbose: bool,\n    pub retry_limit: u32,\n}\n\nimpl Default for Options {\n    fn default() -> Self {\n        Self { verbose: false, retry_limit: 0 }\n    }\n}\n"
+  }
+}

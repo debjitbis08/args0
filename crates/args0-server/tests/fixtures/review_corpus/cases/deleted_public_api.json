@@ -1,0 +1,10 @@
+{
+  "task": "Review the cleanup of the parser module.",
+  "before": {
+    "src/parser.rs": "pub fn parse(input: &str) -> Vec<String> {\n    input.split(',').map(str::to_owned).collect()\n}\n\npub fn legacy_parse(input: &str) -> Vec<String> {\n    input.split(';').map(str::to_owned).collect()\n}\n",
+    "src/cli.rs": "use crate::parser::legacy_parse;\n\npub fn run(arg: &str) -> usize {\n    legacy_parse(arg).len()\n}\n"
+  },
+  "after": {
+    "src/parser.rs": "pub fn parse(input: &str) -> Vec<String> {\n    input.split(',').map(str::to_owned).collect()\n}\n"
+  }
+}

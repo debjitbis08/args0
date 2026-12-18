@@ -1233,6 +1233,7 @@ mod tests {
             tool_isolation: None,
             models: bindings,
             routing,
+            review_strategy: None,
         }
     }
 

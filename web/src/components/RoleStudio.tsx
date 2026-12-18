@@ -14,6 +14,7 @@ import {
   type ProviderCatalog,
   type ProviderQuota,
   type QuotaRoutingMode,
+  type ReviewStrategy,
   type Role,
   type RoleModelBinding,
   type RoleRoutingPolicy,
@@ -1528,6 +1529,28 @@ export default function RoleStudio(props: {
                         </span>
                       </div>
                     </label>
+
+                    <Show when={role().role_class === "reviewer"}>
+                      <label class="field">
+                        <span>Review Strategy</span>
+                        <select
+                          value={role().review_strategy ?? ""}
+                          title="Changes only the optional hint card; the live diff and checks stay identical"
+                          onChange={(e) => {
+                            const v = e.currentTarget.value;
+                            updateRole(idx, {
+                              review_strategy: v === "" ? null : (v as ReviewStrategy),
+                            });
+                          }}
+                        >
+                          <option value="">Automatic (group allocation when enabled)</option>
+                          <option value="current">Current — diff-ranked entry points</option>
+                          <option value="correctness">Correctness — contracts, errors, removals</option>
+                          <option value="impact">Impact — consumers of changed identifiers</option>
+                          <option value="independent">Independent — no suggested locations</option>
+                        </select>
+                      </label>
+                    </Show>
 
                     <Show when={role().want_verdict}>
                       <label class="field">

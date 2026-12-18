@@ -1,0 +1,9 @@
+{
+  "task": "Review the documentation update.",
+  "before": {
+    "src/lib.rs": "pub fn add(a: u32, b: u32) -> u32 {\n    a + b\n}\n"
+  },
+  "after": {
+    "src/lib.rs": "/// Adds two numbers without overflow checks.\npub fn add(a: u32, b: u32) -> u32 {\n    a + b\n}\n"
+  }
+}

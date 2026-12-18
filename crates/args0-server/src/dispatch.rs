@@ -1,3 +1,6 @@
+pub(crate) mod relations_live;
+use relations_live::{changed_paths_since, dirty_paths, live_relations, RelationObservation, RelationStatus};
+use args0_core::entry_points::{append_relation_rows, bare_symbol_name, ChangeSide, ChangedSymbol, RelationIndex};
 use crate::repo_index::AnalysisPathPolicy;
 use crate::mcp::McpTurnContext;
 use crate::runner::protocol::{RunnerDispatchRequest, RunnerStreamEvent};
@@ -13,9 +16,10 @@ use args0_acp::client::{
 use args0_acp::worktree::{scratch_worktree_slug, thread_worktree_slug, TurnDiff};
 use args0_core::config::{expand_worktree_env, ProjectConfig};
 use args0_core::entry_points::{
-    build_review_card, build_thread_working_set, evaluate_entry_points, extract_prompt_query, extract_symbols,
-    EntryPointMode, EntryPointPlan,
-    IndexedFile, RepoAnalysisSnapshot, ReviewEntryFile,
+    assign_entry_point_experiment, build_thread_working_set,
+    evaluate_entry_points, extract_prompt_query, extract_symbols, score_turn_outcome, TargetBasis,
+    TurnOutcomeMetrics, EntryPointExperimentArm, build_strategy_review_card,
+    EntryPointMode, EntryPointPlan, IndexedFile, RepoAnalysisSnapshot, ReviewEntryFile,
 };
 use args0_core::git_diff::split_unified_diff_sections;
 use args0_core::interaction::{
@@ -23,6 +27,7 @@ use args0_core::interaction::{
     QuestionPrompt, QuestionResponse,
 };
 use args0_core::models::{
+    ReviewSlot, ReviewStrategy,
     GitPolicy, Message, MessageKind, Role, RoleClass, SessionMode, TokenUsage, Turn, VerdictSchema,
     WorktreeScope,
 };
@@ -687,6 +692,22 @@ fn persist_invocation(
     Some((inv_msg, incarnation))
 }
 
+/// Reviewers without an explicit strategy, in declared order (never completion
+/// order). Their positions become `ReviewSlot`s for strategy allocation.
+fn review_group(roles: &[Role], target_roles: &[String]) -> Vec<String> {
+    let mut group: Vec<String> = Vec::new();
+    for role in target_roles
+        .iter()
+        .filter_map(|name| roles.iter().find(|r| r.name.eq_ignore_ascii_case(name)))
+        .filter(|r| r.role_class == RoleClass::Reviewer && r.review_strategy.is_none())
+    {
+        if !group.contains(&role.name) {
+            group.push(role.name.clone());
+        }
+    }
+    group
+}
+
 /// `reserved` is the busy count a queued message was admitted with. It is released when
 /// this returns, after each role's turn has taken its own count.
 #[allow(clippy::too_many_arguments)]
@@ -790,6 +811,7 @@ fn spawn_dispatch_inner(
         return;
     };
 
+    let review_group = review_group(&cfg.roles, &target_roles);
     for role_name in target_roles {
         if let Some(role) = cfg
             .roles
@@ -814,6 +836,10 @@ fn spawn_dispatch_inner(
                 explicit_binding_id: explicit_binding_id
                     .clone()
                     .or_else(|| parsed_target.and_then(|t| t.binding_id.clone())),
+                review_slot: review_group
+                    .iter()
+                    .position(|name| *name == role.name)
+                    .map(|index| ReviewSlot { index, size: review_group.len() }),
                 ..Default::default()
             };
             let busy = ThreadBusyGuard::enter(&state, &conversation_id);
@@ -1562,7 +1588,7 @@ fn dispatch_single_role(
         mcp_token,
         opt_packet,
         opt_report,
-        entry_point_plan,
+        entry_point_observation,
         packet_blob,
         prompt_result,
         stale_hint,
@@ -1692,7 +1718,7 @@ fn dispatch_single_role(
         };
 
         // Assemble & optimize minimal #ID packet (including bounded referenced diffs & stepped window).
-        let (opt_packet, opt_report, entry_point_plan) = match assemble_and_optimize_packet(
+        let (opt_packet, opt_report, entry_point_observation) = match assemble_and_optimize_packet(
             &state,
             &cfg,
             &conversation_id,
@@ -1702,6 +1728,7 @@ fn dispatch_single_role(
             &effective_mode,
             include_system,
             isolated_review,
+            effective_provenance.review_slot,
             raw_prior_turns,
             rotation_reason.map(|reason| (reason, estimated_prefill_avoided)),
             already_sent_refs.clone(),
@@ -1978,7 +2005,7 @@ fn dispatch_single_role(
                     mcp_token,
                     opt_packet,
                     opt_report,
-                    entry_point_plan,
+                    entry_point_observation,
                     packet_blob,
                     prompt_result,
                     Some(format!(
@@ -2210,7 +2237,7 @@ fn dispatch_single_role(
                     mcp_token,
                     opt_packet,
                     opt_report,
-                    entry_point_plan,
+                    entry_point_observation,
                     packet_blob,
                     prompt_result,
                     None,
@@ -2463,7 +2490,7 @@ fn dispatch_single_role(
         &refs,
         packet_blob,
         &opt_report,
-        entry_point_plan,
+        entry_point_observation,
         Some(&wt.path),
         final_text,
         stop_reason,
@@ -2579,7 +2606,7 @@ async fn run_remote_dispatch(
         snapshot_from_worktree: None,
     };
 
-    let (opt_packet, opt_report, entry_point_plan) = match assemble_and_optimize_packet(
+    let (opt_packet, opt_report, entry_point_observation) = match assemble_and_optimize_packet(
         state,
         cfg,
         conversation_id,
@@ -2589,6 +2616,7 @@ async fn run_remote_dispatch(
         effective_mode,
         true,
         isolated_review,
+        provenance.review_slot,
         raw_prior_turns,
         None,
         HashMap::new(),
@@ -2942,7 +2970,7 @@ async fn run_remote_dispatch(
         refs,
         packet_blob,
         &opt_report,
-        entry_point_plan,
+        entry_point_observation,
         None,
         final_text,
         stop_reason,
@@ -3058,6 +3086,10 @@ fn reviewer_entry_points(
     live: &TurnDiff,
     content: &str,
     cited_texts: &[&str],
+    strategy: ReviewStrategy,
+    impact_summary: bool,
+    index: Option<&RelationIndex>,
+    relations: &mut RelationObservation,
 ) -> EntryPointPlan {
     let sections: HashMap<_, _> = split_unified_diff_sections(&live.unified_diff)
         .into_iter()
@@ -3087,12 +3119,14 @@ fn reviewer_entry_points(
         if files.len() >= policy.cfg.max_files {
             break;
         }
+        let mut live_names = HashSet::new();
         let symbols = if let Some(source) = policy.read(root, &file.path) {
             let changed = sections
                 .get(&file.path)
                 .map_or_else(Vec::new, |section| diff_changed_lines(section));
-            extract_symbols(&file.path, &source)
-                .into_iter()
+            let all = extract_symbols(&file.path, &source);
+            live_names.extend(all.iter().map(|symbol| symbol.name.clone()));
+            all.into_iter()
                 .filter(|symbol| {
                     let start = changed.partition_point(|&line| line < symbol.start_line);
                     changed
@@ -3111,14 +3145,85 @@ fn reviewer_entry_points(
         } else {
             continue;
         };
+        let removed_symbols = sections
+            .get(&file.path)
+            .map(|section| removed_declarations(&file.path, section, &live_names))
+            .unwrap_or_default();
         files.push(ReviewEntryFile {
             path: file.path.clone(),
             additions: file.additions,
             deletions: file.deletions,
             symbols,
+            removed_symbols,
         });
     }
-    build_review_card(files, &query, policy.cfg)
+    let impact = index.map(|index| {
+        let mut changed = Vec::new();
+        for file in &files {
+            let new = file
+                .symbols
+                .iter()
+                .filter(|s| !s.is_test)
+                .map(|s| (&s.name, ChangeSide::New));
+            let old = file
+                .removed_symbols
+                .iter()
+                .map(|name| (name, ChangeSide::Old));
+            for (name, side) in new.chain(old) {
+                if let Some(name) = bare_symbol_name(name) {
+                    changed.push(ChangedSymbol {
+                        name: name.to_owned(),
+                        side,
+                    });
+                }
+            }
+        }
+        let exclude = live
+            .files
+            .iter()
+            .filter(|f| policy.allows(&f.path))
+            .map(|f| f.path.clone())
+            .collect();
+        let result = index.impact(&changed, &exclude, policy.cfg.max_files);
+        *relations = RelationObservation::used(&result);
+        result
+    });
+    let mut plan = build_strategy_review_card(
+        files,
+        &query,
+        policy.cfg,
+        strategy,
+        impact_summary,
+        impact.as_ref(),
+    );
+    if strategy == ReviewStrategy::Impact && impact.is_none() && !plan.markdown.is_empty() {
+        let status = match relations.status {
+            RelationStatus::Missing => "missing",
+            RelationStatus::Stale => "stale",
+            _ => "unavailable",
+        };
+        let line = format!("\nConsumer locations unavailable ({status})");
+        if plan.markdown.chars().count() + line.len() <= policy.cfg.max_chars {
+            plan.markdown.push_str(&line);
+        }
+    }
+    plan
+}
+
+/// Declarations that appear on removed diff lines but no longer exist live.
+fn removed_declarations(path: &str, section: &str, live_names: &HashSet<String>) -> Vec<String> {
+    let removed: String = section
+        .lines()
+        .filter(|line| line.starts_with('-') && !line.starts_with("---"))
+        .map(|line| format!("{}\n", &line[1..]))
+        .collect();
+    let mut names = Vec::new();
+    for symbol in extract_symbols(path, &removed) {
+        if !symbol.is_test && !live_names.contains(&symbol.name) && !names.contains(&symbol.name) {
+            names.push(symbol.name);
+        }
+    }
+    names
 }
 
 async fn worker_entry_points(
@@ -3129,39 +3234,13 @@ async fn worker_entry_points(
     content: &str,
     cited_texts: &[&str],
     worktree_root: Option<&Path>,
-) -> (EntryPointPlan, Vec<String>) {
+) -> (EntryPointPlan, Vec<String>, RelationObservation) {
     let mut overlay = BTreeMap::new();
     if let Some(root) = worktree_root {
-        let dirty = state
-            .worktrees
-            .porcelain_status_in(root)
-            .await
-            .unwrap_or_default();
-        let mut changed: BTreeSet<_> = dirty.into_iter().map(|(_, path)| path).collect();
-        if !snapshot.head_sha.is_empty() && snapshot.head_sha != "non-git" {
-            // Include committed changes and both sides of renames since the indexed base.
-            if let Ok(diff) = tokio::process::Command::from(crate::repo_index::git(root))
-                .args([
-                    "diff",
-                    "--name-only",
-                    "--no-renames",
-                    "--no-ext-diff",
-                    "-z",
-                    &snapshot.head_sha,
-                    "--",
-                ])
-                .output()
-                .await
-            {
-                if diff.status.success() {
-                    changed.extend(
-                        diff.stdout
-                            .split(|&b| b == 0)
-                            .filter_map(|raw| Some(std::str::from_utf8(raw).ok()?.to_owned())),
-                    );
-                }
-            }
-        }
+        let changed = match changed_paths_since(state, root, &snapshot.head_sha).await {
+            Some(paths) => paths,
+            None => dirty_paths(state, root).await,
+        };
         let mut indexed = 0;
         for path in changed.into_iter().filter(|path| policy.allows(path)) {
             let replacement = if indexed < policy.cfg.max_indexed_files {
@@ -3203,10 +3282,31 @@ async fn worker_entry_points(
                 .collect()
         })
         .collect();
-    (
-        view.build_working_set_card(&query, &working_set, policy.cfg),
-        touched,
-    )
+    let cfg = policy.cfg;
+    let mut plan = view.build_working_set_card(&query, &working_set, cfg);
+    let mut relations = RelationObservation::default();
+    if cfg.include_relation_rows
+        && matches!(plan.mode, EntryPointMode::Turn0Index | EntryPointMode::ThreadWorkingSet)
+    {
+        let changed = view.worker_relation_symbols(&plan, &query, &working_set, cfg);
+        if !changed.is_empty() {
+            let index = match worktree_root {
+                Some(root) => live_relations(state, policy, snapshot, root).await,
+                None => Err(RelationStatus::Unavailable),
+            };
+            match index {
+                Ok(index) => {
+                    let exclude = plan.predicted_files.iter().cloned().collect();
+                    let limit = cfg.max_files.saturating_sub(plan.predicted_files.len()).max(1);
+                    let result = index.impact(&changed, &exclude, limit);
+                    relations = RelationObservation::used(&result);
+                    plan = append_relation_rows(plan, &result, cfg);
+                }
+                Err(status) => relations.status = status,
+            }
+        }
+    }
+    (plan, touched, relations)
 }
 
 /// Returns the rendered prepack and the bytes of live patch that can replace cited sections.
@@ -3254,6 +3354,161 @@ fn render_live_prepack(
     (rendered, 0)
 }
 
+const ENTRY_POINT_OBSERVATION_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EntryPointExposure {
+    Warm,
+    Disabled,
+    Control,
+    Shadow,
+    Unavailable,
+    Abstained,
+    Delivered,
+    Partial,
+    Dropped,
+}
+
+#[derive(Debug, Clone)]
+struct EntryPointObservation {
+    relations: RelationObservation,
+    arm: EntryPointExperimentArm,
+    experiment_id: String,
+    experiment_enabled: bool,
+    isolated_review: bool,
+    snapshot_revision: Option<String>,
+    ranking_weights: Option<args0_core::entry_points::SignalWeights>,
+    review_strategy: Option<ReviewStrategy>,
+    cold: bool,
+    candidate: Option<EntryPointPlan>,
+    acquisition_ms: u64,
+    exposure: EntryPointExposure,
+    delivered_chars: usize,
+}
+
+impl EntryPointObservation {
+    fn metadata(&self, role: &Role, outcome: &TurnOutcomeMetrics) -> Value {
+        let candidate_chars = self
+            .candidate
+            .as_ref()
+            .map(|plan| plan.markdown.chars().count())
+            .unwrap_or(0);
+        serde_json::json!({
+            "version": ENTRY_POINT_OBSERVATION_VERSION,
+            "arm": self.arm,
+            "experiment_id": self.experiment_id,
+            "experiment_enabled": self.experiment_enabled,
+            "isolated_review": self.isolated_review,
+            "snapshot_revision": self.snapshot_revision,
+            "ranking_weights": self.ranking_weights,
+            "strategy": self.review_strategy,
+            "relations": self.relations,
+            "cold": self.cold,
+            "role_class": &role.role_class,
+            "acquisition_ms": self.acquisition_ms,
+            "candidate_mode": self.candidate.as_ref().map(|plan| plan.mode),
+            "candidate_chars": candidate_chars,
+            "delivered_chars": self.delivered_chars,
+            "exposure": self.exposure,
+            "outcome": outcome,
+        })
+    }
+
+    /// Score every arm against the same evidence so arms stay comparable.
+    fn outcome(
+        &self,
+        role: &Role,
+        policy: &AnalysisPathPolicy<'_>,
+        calls: &[Value],
+        turn_diff: Option<&TurnDiff>,
+    ) -> TurnOutcomeMetrics {
+        let basis = if role.role_class == RoleClass::Reviewer || self.isolated_review {
+            TargetBasis::NotApplicable
+        } else {
+            TargetBasis::TurnDiff
+        };
+        let targets: Option<BTreeSet<String>> = turn_diff.map(|diff| {
+            diff.files
+                .iter()
+                .map(|file| file.path.as_str())
+                .filter(|path| policy.allows(path))
+                .map(str::to_owned)
+                .collect()
+        });
+        let predicted = self.candidate.as_ref().map(|plan| plan.predicted_files.as_slice());
+        score_turn_outcome(predicted, calls, targets.as_ref(), basis)
+    }
+
+    fn legacy_plan(&self) -> Option<EntryPointPlan> {
+        // Impact predicts unchanged consumers outside the legacy target set.
+        let excluded_strategy = matches!(
+            self.review_strategy,
+            Some(ReviewStrategy::Impact | ReviewStrategy::Independent)
+        );
+        if !excluded_strategy
+            && self.arm == EntryPointExperimentArm::Active
+            && matches!(
+                self.exposure,
+                EntryPointExposure::Delivered | EntryPointExposure::Abstained
+            )
+        {
+            self.candidate.clone()
+        } else {
+            None
+        }
+    }
+}
+
+fn entry_point_exposure(
+    cold: bool,
+    cfg_enabled: bool,
+    arm: EntryPointExperimentArm,
+    candidate: Option<&EntryPointPlan>,
+    injected: bool,
+    final_user_prompt: &str,
+) -> (EntryPointExposure, usize) {
+    if !cold {
+        return (EntryPointExposure::Warm, 0);
+    }
+    if !cfg_enabled || arm == EntryPointExperimentArm::Disabled {
+        return (EntryPointExposure::Disabled, 0);
+    }
+    match arm {
+        EntryPointExperimentArm::Control => return (EntryPointExposure::Control, 0),
+        EntryPointExperimentArm::Shadow => return (EntryPointExposure::Shadow, 0),
+        EntryPointExperimentArm::Active => {}
+        EntryPointExperimentArm::Disabled => return (EntryPointExposure::Disabled, 0),
+    }
+    let Some(card) = candidate else {
+        return (EntryPointExposure::Unavailable, 0);
+    };
+    if card.mode == EntryPointMode::Abstained || card.markdown.is_empty() {
+        return (EntryPointExposure::Abstained, 0);
+    }
+    if !injected {
+        return (EntryPointExposure::Dropped, 0);
+    }
+    // The card is the leading prefix of the prepack attachment, which the optimizer
+    // places at the start of user_prompt only when the complete attachment is retained.
+    if final_user_prompt.starts_with(&card.markdown) {
+        return (
+            EntryPointExposure::Delivered,
+            card.markdown.chars().count(),
+        );
+    }
+    if !final_user_prompt.is_empty()
+        && final_user_prompt.len() < card.markdown.len()
+        && card.markdown.starts_with(final_user_prompt)
+    {
+        return (
+            EntryPointExposure::Partial,
+            final_user_prompt.chars().count(),
+        );
+    }
+    (EntryPointExposure::Dropped, 0)
+}
+
 fn remove_duplicate_ref_sections(
     ref_diffs: &mut HashMap<i64, String>,
     live: &str,
@@ -3292,13 +3547,14 @@ async fn assemble_and_optimize_packet(
     effective_mode: &SessionMode,
     include_system: bool,
     isolated_review: bool,
+    review_slot: Option<ReviewSlot>,
     raw_prior_turns: Vec<Turn>,
     handoff: Option<(SessionRotationReason, u64)>,
     already_sent_refs: HashMap<i64, String>,
     prev_cache_prefix_hash: Option<String>,
     worktree_ctx: Option<&WorktreeContext>,
     worktree_root: Option<&Path>,
-) -> anyhow::Result<(ContextPacket, OptimizationReport, Option<EntryPointPlan>)> {
+) -> anyhow::Result<(ContextPacket, OptimizationReport, EntryPointObservation)> {
     let ref_msgs = state.store.get_messages_by_ids(refs).unwrap_or_default();
     let mut ref_diffs = HashMap::new();
     for m in ref_msgs.iter().filter(|m| should_inline_ref_diff(m)) {
@@ -3309,7 +3565,22 @@ async fn assemble_and_optimize_packet(
         }
     }
     let policy = AnalysisPathPolicy::new(&cfg.ignore_paths, &cfg.optimizer.entry_points);
-    let snapshot = include_system
+    let acquisition_started = std::time::Instant::now();
+    let experiment_arm = assign_entry_point_experiment(
+        policy.cfg,
+        &args0_core::config::project_id(&state.project_root),
+        conversation_id,
+    );
+    let cold = include_system;
+    let review_strategy = isolated_review.then(|| {
+        ReviewStrategy::resolve(
+            role.review_strategy,
+            policy.cfg.review_strategy_allocation,
+            review_slot,
+        )
+    });
+    let impact_summary = review_strategy.is_some_and(|s| s.wants_impact_summary(review_slot));
+    let snapshot = cold
         .then(|| state.repo_analysis.snapshot(cfg))
         .flatten();
     let workspace_repo = worktree_ctx.is_some_and(|ctx| ctx.git_policy == GitPolicy::WorkspaceRepo);
@@ -3326,7 +3597,13 @@ async fn assemble_and_optimize_packet(
     } else {
         None
     };
-    let needs_review_card = isolated_review && include_system && policy.cfg.enabled;
+    let needs_review_card = isolated_review
+        && cold
+        && policy.cfg.enabled
+        && matches!(
+            experiment_arm,
+            EntryPointExperimentArm::Active | EntryPointExperimentArm::Shadow
+        );
     let (live, checks) = match (worktree_ctx, worktree_root) {
         (Some(ctx), Some(root)) if prepack_mode.is_some() || needs_review_card => {
             build_worktree_prepack(state, cfg, ctx, root, prepack_mode.is_some()).await
@@ -3343,8 +3620,17 @@ async fn assemble_and_optimize_packet(
     } else {
         usize::MAX
     };
-    let mut entry_point_plan = None;
-    if include_system && policy.cfg.enabled {
+    let mut relations = RelationObservation::default();
+    let mut entry_point_candidate = None;
+    let mut active_card_injected = false;
+    let mut pending_review_card = false;
+    if cold
+        && policy.cfg.enabled
+        && matches!(
+            experiment_arm,
+            EntryPointExperimentArm::Active | EntryPointExperimentArm::Shadow
+        )
+    {
         let mut cited_texts: Vec<_> = ref_msgs.iter().map(|m| m.content.as_str()).collect();
         for verdict in ref_msgs.iter().filter_map(|m| m.verdict.as_ref()) {
             cited_texts.push(&verdict.summary);
@@ -3356,8 +3642,38 @@ async fn assemble_and_optimize_packet(
             );
         }
         let card = if isolated_review {
+            let strategy = review_strategy.unwrap_or_default();
+            let mut index = None;
+            if strategy == ReviewStrategy::Impact
+                || (strategy == ReviewStrategy::Correctness && impact_summary)
+            {
+                let lookup = match (worktree_root, snapshot.as_deref()) {
+                    (None, _) => Err(RelationStatus::Unavailable),
+                    _ if workspace_repo => Err(RelationStatus::Missing),
+                    (Some(root), Some(base)) if live.is_some() => {
+                        live_relations(state, &policy, base, root).await
+                    }
+                    (_, None) if state.repo_analysis.has_snapshot() => Err(RelationStatus::Stale),
+                    (_, None) => Err(RelationStatus::Missing),
+                    _ => Err(RelationStatus::NotRequested),
+                };
+                match lookup {
+                    Ok(found) => index = Some(found),
+                    Err(status) => relations.status = status,
+                }
+            }
             worktree_root.zip(live.as_ref()).map(|(root, live)| {
-                reviewer_entry_points(&policy, root, live, content, &cited_texts)
+                reviewer_entry_points(
+                    &policy,
+                    root,
+                    live,
+                    content,
+                    &cited_texts,
+                    strategy,
+                    impact_summary,
+                    index.as_ref(),
+                    &mut relations,
+                )
             })
         } else {
             let empty = RepoAnalysisSnapshot::default();
@@ -3366,7 +3682,7 @@ async fn assemble_and_optimize_packet(
             } else {
                 snapshot.as_deref().unwrap_or(&empty)
             };
-            let (card, touched) = worker_entry_points(
+            let (card, touched, observation) = worker_entry_points(
                 state,
                 &policy,
                 base,
@@ -3376,22 +3692,33 @@ async fn assemble_and_optimize_packet(
                 worktree_root,
             )
             .await;
-            touched_files = touched;
+            relations = observation;
+            if experiment_arm == EntryPointExperimentArm::Active {
+                touched_files = touched;
+            }
             Some(card)
         };
-        if let Some(mut card) = card {
-            if card.markdown.len().saturating_add(2) > attachment_budget {
-                card.mode = EntryPointMode::Abstained;
-                card.markdown.clear();
-                card.predicted_files.clear();
-            }
-            if !card.markdown.is_empty() {
+        if let Some(card) = card {
+            if experiment_arm == EntryPointExperimentArm::Active
+                && card.mode != EntryPointMode::Abstained
+                && !card.markdown.is_empty()
+                && isolated_review
+            {
+                // Review evidence takes the budget first; the card uses spare room.
+                pending_review_card = true;
+            } else if experiment_arm == EntryPointExperimentArm::Active
+                && card.mode != EntryPointMode::Abstained
+                && !card.markdown.is_empty()
+                && card.markdown.len().saturating_add(2) <= attachment_budget
+            {
                 attachment.push_str(&card.markdown);
                 attachment.push_str("\n\n");
+                active_card_injected = true;
             }
-            entry_point_plan = Some(card);
+            entry_point_candidate = Some(card);
         }
     }
+    let acquisition_ms = acquisition_started.elapsed().as_millis() as u64;
 
     if let Some((include_diff, heading)) = prepack_mode {
         let diff_stat = live
@@ -3443,6 +3770,14 @@ async fn assemble_and_optimize_packet(
         }
         attachment.push_str(&markdown);
     }
+    if pending_review_card {
+        if let Some(card) = entry_point_candidate.as_ref() {
+            if attachment.len() + card.markdown.len() + 2 <= attachment_budget {
+                attachment.insert_str(0, &format!("{}\n\n", card.markdown));
+                active_card_injected = true;
+            }
+        }
+    }
 
     let project_memory =
         load_project_memory(worktree_root, &state.project_root, &cfg.context_files);
@@ -3488,7 +3823,31 @@ async fn assemble_and_optimize_packet(
             "External optimizer plugin failed; falling back to built-in optimized packet"
         );
     }
-    Ok((opt_packet, opt_report, entry_point_plan))
+    let (exposure, delivered_chars) = entry_point_exposure(
+        cold,
+        policy.cfg.enabled,
+        experiment_arm,
+        entry_point_candidate.as_ref(),
+        active_card_injected,
+        &opt_packet.user_prompt,
+    );
+    let worker_snapshot = snapshot.as_ref().filter(|_| !workspace_repo && !isolated_review);
+    let observation = EntryPointObservation {
+        relations,
+        arm: experiment_arm,
+        experiment_id: policy.cfg.experiment.id.clone(),
+        experiment_enabled: policy.cfg.enabled && policy.cfg.experiment.is_enabled(),
+        isolated_review,
+        snapshot_revision: worker_snapshot.map(|s| s.head_sha.clone()),
+        ranking_weights: worker_snapshot.map(|s| s.calibrated_weights.clone()),
+        review_strategy,
+        cold,
+        candidate: entry_point_candidate,
+        acquisition_ms,
+        exposure,
+        delivered_chars,
+    };
+    Ok((opt_packet, opt_report, observation))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3509,7 +3868,7 @@ fn finalize_turn_output(
     refs: &[i64],
     packet_blob: Option<String>,
     opt_report: &OptimizationReport,
-    entry_point_plan: Option<EntryPointPlan>,
+    entry_point_observation: EntryPointObservation,
     worktree_root: Option<&Path>,
     final_text: String,
     stop_reason: String,
@@ -3704,11 +4063,23 @@ fn finalize_turn_output(
         child_message_ids = fs.child_message_ids;
     }
 
-    if let Some(plan) = entry_point_plan {
-        let calls = meta
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice);
+    let calls = meta
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let outcome = entry_point_observation.outcome(
+        role,
+        &AnalysisPathPolicy::new(&cfg.ignore_paths, &cfg.optimizer.entry_points),
+        &calls,
+        turn_diff.as_ref(),
+    );
+    meta.insert(
+        "entry_point_observation".into(),
+        entry_point_observation.metadata(role, &outcome),
+    );
+    if let Some(plan) = entry_point_observation.legacy_plan() {
+        let calls = calls.as_slice();
         let changed_paths = turn_diff
             .iter()
             .flat_map(|diff| diff.files.iter().map(|file| file.path.as_str()));
@@ -6270,11 +6641,37 @@ for line in sys.stdin:
 
 #[cfg(test)]
 mod entry_point_tests {
+    mod context_lookup;
     use super::*;
     use args0_acp::worktree::WorktreeManager;
     use args0_core::entry_points::EntryPointMode;
     use args0_store::{blobs::BlobStore, db::Store};
     use serde_json::json;
+
+    fn observation_meta(observation: &EntryPointObservation, role: &Role) -> Value {
+        let cfg = args0_core::config::EntryPointsConfig::default();
+        let policy = AnalysisPathPolicy::new(&[], &cfg);
+        observation.metadata(role, &observation.outcome(role, &policy, &[], None))
+    }
+
+    fn test_turn_diff(paths: &[&str]) -> TurnDiff {
+        TurnDiff {
+            unified_diff: String::new(),
+            files: paths
+                .iter()
+                .map(|path| args0_acp::worktree::DiffFileStat {
+                    path: (*path).to_owned(),
+                    additions: 1,
+                    deletions: 0,
+                    binary: false,
+                })
+                .collect(),
+            total_additions: paths.len() as u64,
+            total_deletions: 0,
+            worktree_path: PathBuf::from("/repo"),
+            base_commit: None,
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -6343,7 +6740,7 @@ mod entry_point_tests {
         base.rebuild_statistics(&cfg.optimizer.entry_points);
         let policy = AnalysisPathPolicy::new(&cfg.ignore_paths, &cfg.optimizer.entry_points);
         let query = "Inspect `active.rs` `live_edition` and `extra.rs` `untracked_symbol`; ignore `gone.rs`, `link.rs`, and `.env.local`";
-        let (local, _) =
+        let (local, _, _) =
             worker_entry_points(&state, &policy, &base, "main", query, &[], Some(&wt)).await;
         assert_eq!(local.mode, EntryPointMode::Turn0Index);
         for expected in ["active.rs", "live_edition", "extra.rs", "untracked_symbol"] {
@@ -6352,7 +6749,7 @@ mod entry_point_tests {
         for absent in ["gone.rs", "link.rs", ".env.local", "escaped", "original"] {
             assert!(!local.markdown.contains(absent), "{local:?}");
         }
-        let (remote, _) = worker_entry_points(
+        let (remote, _, _) = worker_entry_points(
             &state,
             &policy,
             &base,
@@ -6371,7 +6768,7 @@ mod entry_point_tests {
                 {"kind":"read","input":{"path": wt.join("read.rs"), "start_line":4, "end_line":13}}
             ]))]),
         ).unwrap();
-        let (mid_thread, touched) = worker_entry_points(
+        let (mid_thread, touched, _) = worker_entry_points(
             &state,
             &policy,
             &base,
@@ -6408,5 +6805,1001 @@ mod entry_point_tests {
             HashMap::from([(1, live.clone()), (2, stale.clone()), (3, first.to_owned())]);
         remove_duplicate_ref_sections(&mut refs, &live, first.len() + 1);
         assert_eq!(refs, HashMap::from([(1, second.to_owned()), (2, stale)]));
+    }
+
+    struct DispatchFixture {
+        temp: PathBuf,
+        state: AppState,
+        cfg: ProjectConfig,
+        wt: PathBuf,
+        wt_ctx: WorktreeContext,
+        review_slot: Option<ReviewSlot>,
+    }
+
+    impl Drop for DispatchFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.temp);
+        }
+    }
+
+    impl DispatchFixture {
+        async fn new() -> Self {
+            Self::with_tree(
+                &[
+                    ("active.rs", "pub fn live_edition() {\n    let target = 1;\n}\n"),
+                    ("read.rs", "pub fn helper() {}\n"),
+                ],
+                &[("active.rs", Some("pub fn live_edition() {\n    let target = 2;\n}\n"))],
+            )
+            .await
+        }
+
+        /// Commit `before`, then apply `after` (None deletes) in the thread worktree.
+        async fn with_tree(before: &[(&str, &str)], after: &[(&str, Option<&str>)]) -> Self {
+            use std::process::Command;
+
+            let temp =
+                std::env::temp_dir().join(format!("args0-entry-dispatch-{}", Uuid::new_v4()));
+            let repo = temp.join("repo");
+            let data = temp.join("data");
+            std::fs::create_dir_all(&repo).unwrap();
+            std::fs::create_dir_all(&data).unwrap();
+            for (path, text) in before {
+                let file = repo.join(path);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, text).unwrap();
+            }
+            let git = |args: &[&str]| {
+                let out = Command::new("git")
+                    .current_dir(&repo)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8(out.stdout).unwrap()
+            };
+            git(&["init", "-q", "-b", "main"]);
+            git(&["add", "."]);
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-qm",
+                "initial",
+            ]);
+            let cfg = ProjectConfig::default_for_project(&repo);
+            let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+            let wt = worktrees.ensure_worktree("thread-main").await.unwrap();
+            let store = Store::open(data.join("state.db")).unwrap();
+            let state = AppState::new(
+                repo.clone(),
+                cfg.clone(),
+                store,
+                BlobStore::open(data.join("blobs")).unwrap(),
+                worktrees,
+            );
+            state
+                .repo_analysis
+                .refresh(cfg.clone(), state.store.clone(), true)
+                .await
+                .unwrap();
+            for (path, text) in after {
+                let file = wt.join(path);
+                match text {
+                    Some(text) => {
+                        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                        std::fs::write(file, text).unwrap();
+                    }
+                    None => std::fs::remove_file(file).unwrap(),
+                }
+            }
+            let wt_ctx = WorktreeContext {
+                slug: "thread-main".into(),
+                scope: WorktreeScope::Thread,
+                git_policy: GitPolicy::ReviewGated,
+                repo_branch: None,
+                snapshot_from_worktree: None,
+            };
+            Self {
+                temp,
+                state,
+                cfg,
+                wt,
+                wt_ctx,
+                review_slot: None,
+            }
+        }
+
+        fn with_experiment(
+            &self,
+            id: &str,
+            control_pct: u8,
+            shadow_pct: u8,
+        ) -> ProjectConfig {
+            let mut cfg = self.cfg.clone();
+            cfg.optimizer.entry_points.experiment =
+                args0_core::config::EntryPointsExperimentConfig {
+                    id: id.into(),
+                    control_pct,
+                    shadow_pct,
+                };
+            cfg
+        }
+
+        async fn assemble(
+            &self,
+            cfg: &ProjectConfig,
+            role: &Role,
+            conversation_id: &str,
+            content: &str,
+            include_system: bool,
+            isolated_review: bool,
+            raw_prior_turns: Vec<Turn>,
+            handoff: Option<(SessionRotationReason, u64)>,
+        ) -> (ContextPacket, OptimizationReport, EntryPointObservation) {
+            assemble_and_optimize_packet(
+                &self.state,
+                cfg,
+                conversation_id,
+                role,
+                content,
+                &[],
+                &SessionMode::Fresh,
+                include_system,
+                isolated_review,
+                self.review_slot,
+                raw_prior_turns,
+                handoff,
+                HashMap::new(),
+                None,
+                Some(&self.wt_ctx),
+                Some(&self.wt),
+            )
+            .await
+            .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn entry_point_dispatch_control_and_shadow_match_with_handoff() {
+        let fx = DispatchFixture::new().await;
+        let meta = HashMap::from([
+            ("diff_files".into(), json!([{"path": "active.rs"}])),
+            (
+                "tool_calls".into(),
+                json!([{"kind": "read", "title": "Read", "input": {"path": "active.rs"}}]),
+            ),
+        ]);
+        fx.state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Coder"),
+                "Updated active.rs",
+                &[],
+                None,
+                None,
+                None,
+                &meta,
+            )
+            .unwrap();
+        let role = fx.cfg.roles[0].clone();
+        let content = "Update `active.rs` `live_edition` to handle the edge case.";
+        let prior = vec![Turn {
+            role: "user".into(),
+            content: "Continue the active.rs fix.".into(),
+        }];
+        let handoff = Some((SessionRotationReason::ContextCeiling, 42_000));
+        let control_cfg = fx.with_experiment("dispatch-v1", 100, 0);
+        let shadow_cfg = fx.with_experiment("dispatch-v1", 0, 100);
+        let active_cfg = fx.with_experiment("dispatch-v1", 0, 0);
+
+        let (control_packet, _, control_obs) = fx
+            .assemble(
+                &control_cfg,
+                &role,
+                "main",
+                content,
+                true,
+                false,
+                prior.clone(),
+                handoff,
+            )
+            .await;
+        let (shadow_packet, _, shadow_obs) = fx
+            .assemble(
+                &shadow_cfg,
+                &role,
+                "main",
+                content,
+                true,
+                false,
+                prior.clone(),
+                handoff,
+            )
+            .await;
+        let (active_packet, _, active_obs) = fx
+            .assemble(
+                &active_cfg,
+                &role,
+                "main",
+                content,
+                true,
+                false,
+                prior,
+                handoff,
+            )
+            .await;
+
+        assert_eq!(control_packet.user_prompt, shadow_packet.user_prompt);
+        assert_eq!(control_packet.system_prompt, shadow_packet.system_prompt);
+        assert_eq!(
+            control_packet.render_effective_prompt(),
+            shadow_packet.render_effective_prompt()
+        );
+        let rendered_control = control_packet.render_effective_prompt();
+        let rendered_shadow = shadow_packet.render_effective_prompt();
+        let rendered_active = active_packet.render_effective_prompt();
+        assert!(rendered_control.contains("Session rotated (context-ceiling"));
+        assert!(rendered_shadow.contains("Session rotated (context-ceiling"));
+        assert!(!rendered_control.contains("Working-set files:"));
+        assert!(!rendered_shadow.contains("Working-set files:"));
+        assert!(rendered_active.contains("Working-set files: active.rs"));
+
+        let orientation = fx
+            .state
+            .repo_analysis
+            .snapshot(&fx.cfg)
+            .unwrap()
+            .repo_orientation
+            .clone();
+        assert!(!orientation.is_empty());
+        assert!(rendered_control.contains(&orientation));
+        assert!(rendered_shadow.contains(&orientation));
+        assert!(rendered_active.contains(&orientation));
+
+        assert_eq!(control_obs.arm, EntryPointExperimentArm::Control);
+        assert!(control_obs.cold);
+        assert!(control_obs.candidate.is_none());
+        assert_eq!(control_obs.exposure, EntryPointExposure::Control);
+        assert_eq!(control_obs.delivered_chars, 0);
+        assert!(control_obs.legacy_plan().is_none());
+
+        assert_eq!(shadow_obs.arm, EntryPointExperimentArm::Shadow);
+        assert!(shadow_obs.cold);
+        assert_eq!(shadow_obs.exposure, EntryPointExposure::Shadow);
+        assert_eq!(shadow_obs.delivered_chars, 0);
+        let shadow_card = shadow_obs.candidate.as_ref().expect("shadow candidate");
+        assert!(!shadow_card.markdown.is_empty());
+        let shadow_meta = observation_meta(&shadow_obs, &role);
+        assert_eq!(shadow_meta["arm"], "shadow");
+        assert_eq!(shadow_meta["exposure"], "shadow");
+        assert_eq!(shadow_meta["candidate_chars"], shadow_card.markdown.chars().count());
+        assert_eq!(shadow_meta["delivered_chars"], 0);
+        assert!(shadow_obs.legacy_plan().is_none());
+
+        // Every arm is scored against the same per-turn diff.
+        let changed = shadow_card.predicted_files[0].clone();
+        let diff = test_turn_diff(&[&changed, &changed, "new_file.rs", ".env.local"]);
+        let calls = [json!({"kind":"search"}), json!({"kind":"edit"})];
+        let ep_cfg = args0_core::config::EntryPointsConfig::default();
+        let policy = AnalysisPathPolicy::new(&[], &ep_cfg);
+        let shadow_outcome = shadow_obs.outcome(&role, &policy, &calls, Some(&diff));
+        assert_eq!(shadow_outcome.target_basis, TargetBasis::TurnDiff);
+        assert_eq!(shadow_outcome.eligible_target_count, Some(2));
+        assert_eq!(shadow_outcome.top_five_hits, Some(1));
+        assert_eq!(shadow_outcome.recall_at_5, Some(0.5));
+        assert_eq!(shadow_outcome.calls_before_edit, Some(1));
+        let control_outcome = control_obs.outcome(&role, &policy, &calls, Some(&diff));
+        assert_eq!(control_outcome.eligible_target_count, Some(2));
+        assert_eq!(control_outcome.recall_at_5, None);
+        assert_eq!(control_outcome.navigation_calls, 1);
+        let unknown = control_obs.outcome(&role, &policy, &calls, None);
+        assert_eq!(unknown.target_basis, TargetBasis::Unknown);
+        let mut reviewer = role.clone();
+        reviewer.role_class = RoleClass::Reviewer;
+        let not_applicable = shadow_obs.outcome(&reviewer, &policy, &calls, Some(&diff));
+        assert_eq!(not_applicable.target_basis, TargetBasis::NotApplicable);
+        assert_eq!(not_applicable.eligible_target_count, None);
+        let stored = shadow_obs.metadata(&role, &shadow_outcome);
+        assert_eq!(stored["outcome"]["eligible_target_count"], 2);
+        assert_eq!(stored["outcome"]["target_basis"], "turn_diff");
+
+        assert_eq!(active_obs.arm, EntryPointExperimentArm::Active);
+        assert!(active_obs.cold);
+        assert_eq!(active_obs.exposure, EntryPointExposure::Delivered);
+        let active_card = active_obs.candidate.as_ref().expect("active candidate");
+        assert_eq!(shadow_card.mode, active_card.mode);
+        assert_eq!(shadow_card.markdown, active_card.markdown);
+        assert_eq!(shadow_card.predicted_files, active_card.predicted_files);
+        assert_eq!(
+            active_obs.delivered_chars,
+            active_card.markdown.chars().count()
+        );
+        assert!(active_packet.user_prompt.starts_with(&active_card.markdown));
+        assert!(!control_packet.user_prompt.starts_with(&active_card.markdown));
+        assert!(!shadow_packet.user_prompt.starts_with(&active_card.markdown));
+        assert!(active_obs.legacy_plan().is_some());
+    }
+
+    #[tokio::test]
+    async fn entry_point_dispatch_active_injection_and_dropped_card() {
+        let fx = DispatchFixture::new().await;
+        let role = fx.cfg.roles[0].clone();
+        let content = "Update `active.rs` `live_edition` to handle the edge case.";
+        let cfg = fx.with_experiment("dispatch-v1", 0, 0);
+        let (packet, _, observation) = fx
+            .assemble(&cfg, &role, "main", content, true, false, Vec::new(), None)
+            .await;
+        assert_eq!(observation.arm, EntryPointExperimentArm::Active);
+        assert!(observation.cold);
+        assert_eq!(observation.exposure, EntryPointExposure::Delivered);
+        let card = observation.candidate.as_ref().expect("candidate");
+        assert!(!card.markdown.is_empty());
+        assert!(packet.user_prompt.starts_with(&card.markdown));
+        assert_eq!(
+            observation.delivered_chars,
+            card.markdown.chars().count()
+        );
+        let meta = observation_meta(&observation, &role);
+        assert_eq!(meta["version"], 1);
+        assert_eq!(meta["arm"], "active");
+        assert_eq!(meta["experiment_id"], "dispatch-v1");
+        assert_eq!(meta["cold"], true);
+        assert_eq!(meta["role_class"], "worker");
+        assert_eq!(meta["exposure"], "delivered");
+        assert_eq!(meta["candidate_mode"], "turn0_index");
+        assert_eq!(meta["candidate_chars"], card.markdown.chars().count());
+        assert_eq!(meta["delivered_chars"], card.markdown.chars().count());
+        assert!(meta.get("markdown").is_none());
+        assert!(!meta.to_string().contains(&card.markdown));
+        assert!(observation.acquisition_ms >= card.build_ms);
+        assert_eq!(
+            observation
+                .legacy_plan()
+                .expect("delivered active feeds legacy telemetry")
+                .mode,
+            EntryPointMode::Turn0Index
+        );
+
+        let mut dropped_cfg = cfg.clone();
+        dropped_cfg.optimizer.max_packet_chars = 10;
+        let (dropped_packet, _, dropped) = fx
+            .assemble(
+                &dropped_cfg,
+                &role,
+                "main",
+                content,
+                true,
+                false,
+                Vec::new(),
+                None,
+            )
+            .await;
+        assert_eq!(dropped.arm, EntryPointExperimentArm::Active);
+        assert_eq!(dropped.exposure, EntryPointExposure::Dropped);
+        assert_eq!(dropped.delivered_chars, 0);
+        let dropped_card = dropped.candidate.as_ref().expect("raw candidate retained");
+        assert!(!dropped_card.markdown.is_empty());
+        assert!(!dropped_packet.user_prompt.starts_with(&dropped_card.markdown));
+        let dropped_meta = observation_meta(&dropped, &role);
+        assert_eq!(dropped_meta["exposure"], "dropped");
+        assert_eq!(
+            dropped_meta["candidate_chars"],
+            dropped_card.markdown.chars().count()
+        );
+        assert_eq!(dropped_meta["delivered_chars"], 0);
+        assert!(dropped.legacy_plan().is_none());
+
+        let card = observation.candidate.as_ref().unwrap();
+        assert_eq!(
+            entry_point_exposure(
+                true,
+                true,
+                EntryPointExperimentArm::Active,
+                Some(card),
+                true,
+                "unrelated final prompt",
+            ),
+            (EntryPointExposure::Dropped, 0)
+        );
+        let partial = &card.markdown[..card.markdown.find('\n').unwrap_or(8)];
+        assert_eq!(
+            entry_point_exposure(
+                true,
+                true,
+                EntryPointExperimentArm::Active,
+                Some(card),
+                true,
+                partial,
+            ),
+            (EntryPointExposure::Partial, partial.chars().count())
+        );
+    }
+
+    #[tokio::test]
+    async fn entry_point_dispatch_warm_turn_bypasses_card_acquisition() {
+        let fx = DispatchFixture::new().await;
+        let role = fx.cfg.roles[0].clone();
+        let cfg = fx.with_experiment("dispatch-v1", 0, 0);
+        let content = "Update `active.rs` `live_edition` to handle the edge case.";
+        let (packet, _, observation) = fx
+            .assemble(&cfg, &role, "main", content, false, false, Vec::new(), None)
+            .await;
+        assert_eq!(observation.arm, EntryPointExperimentArm::Active);
+        assert!(!observation.cold);
+        assert!(observation.candidate.is_none());
+        assert_eq!(observation.exposure, EntryPointExposure::Warm);
+        assert_eq!(observation.delivered_chars, 0);
+        assert!(observation.legacy_plan().is_none());
+        let meta = observation_meta(&observation, &role);
+        assert_eq!(meta["cold"], false);
+        assert_eq!(meta["exposure"], "warm");
+        assert_eq!(meta["candidate_mode"], Value::Null);
+        assert_eq!(meta["candidate_chars"], 0);
+        assert_eq!(meta["delivered_chars"], 0);
+        assert!(!packet.user_prompt.contains("Pointer Card"));
+        assert!(!packet.user_prompt.contains("Thread Working Set"));
+
+        let control_cfg = fx.with_experiment("dispatch-v1", 100, 0);
+        let (_, _, warm_control) = fx
+            .assemble(
+                &control_cfg,
+                &role,
+                "main",
+                content,
+                false,
+                false,
+                Vec::new(),
+                None,
+            )
+            .await;
+        assert_eq!(warm_control.arm, EntryPointExperimentArm::Control);
+        assert_eq!(warm_control.exposure, EntryPointExposure::Warm);
+    }
+
+    #[tokio::test]
+    async fn reviewer_relations_are_isolated_and_reject_stale_settings() {
+        let fx = DispatchFixture::with_tree(
+            &[
+                ("api.rs", "pub fn update() {}\n"),
+                ("cli.rs", "use crate::api::update;\n"),
+            ],
+            &[("api.rs", Some("pub fn update(count: usize) {}\n"))],
+        )
+        .await;
+        let mut role = fx
+            .cfg
+            .roles
+            .iter()
+            .find(|r| r.role_class == RoleClass::Reviewer)
+            .unwrap()
+            .clone();
+        role.review_strategy = Some(ReviewStrategy::Impact);
+        let mut cfg = fx.with_experiment("", 0, 0);
+        let (_, _, first) = fx
+            .assemble(
+                &cfg,
+                &role,
+                "main",
+                "Review update",
+                true,
+                true,
+                vec![],
+                None,
+            )
+            .await;
+        let card = first.candidate.unwrap();
+        assert!(card.markdown.contains("`cli.rs` L1"));
+        let meta = HashMap::from([
+            ("diff_files".into(), json!([{"path":"cli.rs"}])),
+            (
+                "tool_calls".into(),
+                json!([{"kind":"read","input":{"path":"api.rs"}}]),
+            ),
+            (
+                "usage".into(),
+                json!({"input_tokens":1234,"output_tokens":222}),
+            ),
+        ]);
+        fx.state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Coder"),
+                "Investigate cli.rs",
+                &[],
+                None,
+                None,
+                None,
+                &meta,
+            )
+            .unwrap();
+        fx.state
+            .repo_analysis
+            .refresh(cfg.clone(), fx.state.store.clone(), false)
+            .await
+            .unwrap();
+        let (_, _, again) = fx
+            .assemble(
+                &cfg,
+                &role,
+                "main",
+                "Review update",
+                true,
+                true,
+                vec![],
+                None,
+            )
+            .await;
+        assert_eq!(again.candidate.unwrap().markdown, card.markdown);
+        cfg.ignore_paths.push("cli.rs".into());
+        let (_, _, stale) = fx
+            .assemble(
+                &cfg,
+                &role,
+                "main",
+                "Review update",
+                true,
+                true,
+                vec![],
+                None,
+            )
+            .await;
+        assert_eq!(
+            observation_meta(&stale, &role)["relations"]["status"],
+            "stale"
+        );
+        let card = stale.candidate.unwrap();
+        assert!(card
+            .markdown
+            .contains("Consumer locations unavailable (stale)"));
+        assert!(!card.markdown.contains("- `"));
+        assert!(card.predicted_files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn worker_relations_follow_dirty_tree_only_when_enabled() {
+        // Use a distinctive symbol so query stopword filtering preserves the anchor.
+        let fx = DispatchFixture::with_tree(
+            &[
+                ("api.rs", "pub fn reconcile_ledger() {}\n"),
+                ("gone.rs", "reconcile_ledger();\n"),
+                ("other.rs", "pub fn unrelated() {}\n"),
+            ],
+            &[("extra.rs", Some("reconcile_ledger();\n")), ("gone.rs", None)],
+        )
+        .await;
+        let mut cfg = fx.with_experiment("", 0, 0);
+        cfg.optimizer.entry_points.max_files = 1;
+        cfg.optimizer.entry_points.max_commits = 0;
+        let role = &cfg.roles[0].clone();
+        let query = "Inspect `api.rs` `reconcile_ledger`";
+        let (_, _, off) = fx
+            .assemble(&cfg, role, "main", query, true, false, vec![], None)
+            .await;
+        assert_eq!(
+            observation_meta(&off, role)["relations"]["status"],
+            "not_requested"
+        );
+        let off = off.candidate.unwrap();
+        let base = fx.state.repo_analysis.snapshot(&cfg).unwrap();
+        assert_eq!(
+            off.markdown,
+            format!(
+                "## Suggested Entry Points (base `{}`)\n- `api.rs` — `fn reconcile_ledger` (L1)",
+                &base.head_sha[..7]
+            )
+        );
+        cfg.optimizer.entry_points.include_relation_rows = true;
+        let (_, _, on) = fx
+            .assemble(&cfg, role, "main", query, true, false, vec![], None)
+            .await;
+        assert_eq!(
+            observation_meta(&on, role)["relations"],
+            json!({"status":"used","rows":1,"omitted":0,"ambiguous":0,"overflowed":0,"complete":true})
+        );
+        let on = on.candidate.unwrap();
+        assert_eq!(
+            on.markdown,
+            format!(
+                "{}\nRelated (one hop, unverified):\n- `extra.rs` L1 — mention of `reconcile_ledger` (lexical)",
+                off.markdown
+            )
+        );
+        assert_eq!(on.predicted_files, ["api.rs", "extra.rs"]);
+        assert!(on.markdown.chars().count() <= cfg.optimizer.entry_points.max_chars);
+        let policy = AnalysisPathPolicy::new(&cfg.ignore_paths, &cfg.optimizer.entry_points);
+        let mut stale = (*base).clone();
+        stale.head_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into();
+        assert!(matches!(
+            live_relations(&fx.state, &policy, &stale, &fx.wt).await,
+            Err(RelationStatus::Stale)
+        ));
+    }
+
+    #[tokio::test]
+    async fn review_corpus_strategies_share_evidence_and_never_leak_answers() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let answers: Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("review_corpus_answers.json")).unwrap(),
+        )
+        .unwrap();
+        let mut forbidden: Vec<String> = Vec::new();
+        for defects in answers["cases"].as_object().unwrap().values() {
+            for defect in defects.as_array().unwrap() {
+                forbidden.push(defect["id"].as_str().unwrap().to_owned());
+                forbidden.push(defect["note"].as_str().unwrap().to_owned());
+            }
+        }
+        let history_markers = ["Working-set files", "Recent related commits", "thread history", "co-change"];
+        let mut cases: Vec<_> = std::fs::read_dir(root.join("review_corpus/cases"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        cases.sort();
+        assert_eq!(cases.len(), answers["cases"].as_object().unwrap().len());
+        for case_path in cases {
+            let id = case_path.file_stem().unwrap().to_str().unwrap().to_owned();
+            let case: Value = serde_json::from_str(&std::fs::read_to_string(&case_path).unwrap()).unwrap();
+            assert!(answers["cases"].get(&id).is_some(), "{id} has no answer key");
+            let pairs = |key: &str| -> Vec<(String, Option<String>)> {
+                case[key]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(path, text)| (path.clone(), text.as_str().map(str::to_owned)))
+                    .collect()
+            };
+            let before = pairs("before");
+            let after = pairs("after");
+            let before: Vec<(&str, &str)> = before
+                .iter()
+                .map(|(p, t)| (p.as_str(), t.as_deref().unwrap()))
+                .collect();
+            let after_refs: Vec<(&str, Option<&str>)> =
+                after.iter().map(|(p, t)| (p.as_str(), t.as_deref())).collect();
+            let mut fx = DispatchFixture::with_tree(&before, &after_refs).await;
+            let role = fx
+                .cfg
+                .roles
+                .iter()
+                .find(|role| role.role_class == RoleClass::Reviewer)
+                .unwrap()
+                .clone();
+            let task = case["task"].as_str().unwrap();
+            for max_chars in [1_400, 60] {
+                let mut cfg = fx.with_experiment("", 0, 0);
+                cfg.optimizer.entry_points.review_strategy_allocation = true;
+                cfg.optimizer.entry_points.max_chars = max_chars;
+                let mut tails = Vec::new();
+                let mut strategies = Vec::new();
+                for slot in [Some(0), Some(1), Some(2), None] {
+                    fx.review_slot = slot.map(|index| ReviewSlot { index, size: 3 });
+                    let mut pinned = role.clone();
+                    if slot.is_none() {
+                        pinned.review_strategy = Some(ReviewStrategy::Current);
+                    }
+                    let (packet, _, obs) =
+                        fx.assemble(&cfg, &pinned, "main", task, true, true, Vec::new(), None).await;
+                    let rendered = packet.render_effective_prompt();
+                    for secret in forbidden.iter().map(String::as_str).chain(history_markers) {
+                        assert!(!rendered.contains(secret), "{id}: leaked {secret:?}");
+                    }
+                    let card = obs.candidate.as_ref().expect("local reviewer candidate");
+                    assert!(card.markdown.chars().count() <= max_chars, "{id}");
+                    if slot == Some(1) && max_chars == 1_400 {
+                        assert_eq!(observation_meta(&obs, &pinned)["relations"]["status"], "used");
+                        let expected = match id.as_str() {
+                            "deleted_public_api" => Some("src/cli.rs"),
+                            "cross_crate_caller" => Some("app/src/main.rs"),
+                            "unchanged_deserializer" => Some("src/loader.rs"),
+                            _ => None,
+                        };
+                        if let Some(path) = expected {
+                            assert!(card.markdown.contains(&format!("- `{path}` L")), "{id}: {card:?}");
+                            assert!(card.predicted_files.iter().any(|p| p == path));
+                        }
+                        for (path, _) in &after {
+                            assert!(!card.predicted_files.contains(path));
+                            assert!(!card.markdown.contains(&format!("- `{path}` L")));
+                        }
+                        assert!(obs.legacy_plan().is_none());
+                    }
+                    let shown = if obs.exposure == EntryPointExposure::Delivered {
+                        card.markdown.len()
+                    } else {
+                        0
+                    };
+                    let tail = packet.user_prompt[shown..].trim_start().to_owned();
+                    assert!(tail.contains("## Pre-Packed Review Context"), "{id}");
+                    for (path, _) in &after {
+                        assert!(tail.contains(path.as_str()), "{id}: diff lost {path}");
+                    }
+                    tails.push(tail);
+                    strategies.push(obs.review_strategy.unwrap());
+                }
+                assert_eq!(
+                    strategies,
+                    [ReviewStrategy::Correctness, ReviewStrategy::Impact, ReviewStrategy::Independent, ReviewStrategy::Current],
+                    "{id}"
+                );
+                assert!(tails.windows(2).all(|w| w[0] == w[1]), "{id}: evidence differs ({max_chars})");
+            }
+        }
+    }
+
+    #[test]
+    fn review_group_keeps_declared_reviewer_order_and_skips_pinned_roles() {
+        let cfg = ProjectConfig::default_for_project(Path::new("/tmp/args0-review-group"));
+        let base = cfg
+            .roles
+            .iter()
+            .find(|role| role.role_class == RoleClass::Reviewer)
+            .unwrap()
+            .clone();
+        let named = |name: &str, pinned: Option<ReviewStrategy>| Role {
+            name: name.into(),
+            review_strategy: pinned,
+            ..base.clone()
+        };
+        let mut worker = named("Coder", None);
+        worker.role_class = RoleClass::Worker;
+        let roles = vec![
+            worker,
+            named("Alpha", None),
+            named("Pinned", Some(ReviewStrategy::Impact)),
+            named("Gamma", None),
+        ];
+        let targets: Vec<String> =
+            ["gamma", "Coder", "Pinned", "alpha", "Gamma"].map(String::from).into();
+        assert_eq!(review_group(&roles, &targets), ["Gamma", "Alpha"]);
+    }
+
+    #[tokio::test]
+    async fn review_strategies_diversify_hints_over_identical_review_evidence() {
+        let mut fx = DispatchFixture::new().await;
+        // Delete a declaration so correctness can surface removed behaviour.
+        std::fs::write(fx.wt.join("read.rs"), "pub fn replacement() {}\n").unwrap();
+        let role = fx
+            .cfg
+            .roles
+            .iter()
+            .find(|role| role.role_class == RoleClass::Reviewer)
+            .unwrap()
+            .clone();
+        let content = "Review the active.rs change.";
+        let mut cfg = fx.with_experiment("", 0, 0);
+        cfg.optimizer.entry_points.review_strategy_allocation = true;
+
+        let mut runs = Vec::new();
+        for index in 0..3 {
+            fx.review_slot = Some(ReviewSlot { index, size: 3 });
+            runs.push(fx.assemble(&cfg, &role, "main", content, true, true, Vec::new(), None).await);
+        }
+        let strategies: Vec<_> = runs.iter().map(|(_, _, obs)| obs.review_strategy).collect();
+        assert_eq!(
+            strategies,
+            [Some(ReviewStrategy::Correctness), Some(ReviewStrategy::Impact), Some(ReviewStrategy::Independent)]
+        );
+        let cards: Vec<_> = runs
+            .iter()
+            .map(|(_, _, obs)| obs.candidate.as_ref().unwrap().markdown.clone())
+            .collect();
+        assert!(cards[0].contains("removed `fn helper`"), "{}", cards[0]);
+        assert!(!cards[0].contains("Also check"), "group members get no impact summary");
+        assert!(cards[1].contains("## Review Focus (impact)"));
+        assert!(cards[1].contains("`fn live_edition`"));
+        assert!(cards[2].starts_with("## Independent Review"));
+        assert!(!cards[2].contains("active.rs"));
+
+        // Everything after the card is byte-identical: same diff, checks, task.
+        let tails: Vec<_> = runs
+            .iter()
+            .zip(&cards)
+            .map(|((packet, _, obs), card)| {
+                assert_eq!(obs.exposure, EntryPointExposure::Delivered);
+                assert!(packet.user_prompt.starts_with(card.as_str()));
+                packet.user_prompt[card.len()..].to_owned()
+            })
+            .collect();
+        assert!(tails[0].contains("## Pre-Packed Review Context"));
+        assert!(tails[0].contains("-pub fn helper"));
+        assert_eq!(tails[0], tails[1]);
+        assert_eq!(tails[1], tails[2]);
+        let meta = observation_meta(&runs[2].2, &role);
+        assert_eq!(meta["strategy"], "independent");
+        assert!(runs[1].2.legacy_plan().is_none(), "location-free cards stay out of legacy hits");
+        assert!(runs[0].2.legacy_plan().is_some());
+
+        // Lone reviewer under allocation: correctness plus bounded impact summary.
+        fx.review_slot = None;
+        let (_, _, lone) = fx.assemble(&cfg, &role, "main", content, true, true, Vec::new(), None).await;
+        assert_eq!(lone.review_strategy, Some(ReviewStrategy::Correctness));
+        assert!(lone.candidate.unwrap().markdown.contains("Also check unchanged consumers of:"));
+
+        // Explicit override wins; allocation off means current.
+        let mut pinned = role.clone();
+        pinned.review_strategy = Some(ReviewStrategy::Impact);
+        let (_, _, obs) = fx.assemble(&cfg, &pinned, "main", content, true, true, Vec::new(), None).await;
+        assert_eq!(obs.review_strategy, Some(ReviewStrategy::Impact));
+        let off = fx.with_experiment("", 0, 0);
+        let (current_packet, _, obs) =
+            fx.assemble(&off, &role, "main", content, true, true, Vec::new(), None).await;
+        assert_eq!(obs.review_strategy, Some(ReviewStrategy::Current));
+        // Workers never get a strategy.
+        let mut worker = role.clone();
+        worker.role_class = RoleClass::Worker;
+        let (_, _, obs) = fx.assemble(&off, &worker, "main", content, true, false, Vec::new(), None).await;
+        assert_eq!(obs.review_strategy, None);
+
+        // Review evidence takes the budget first: the card only uses spare room.
+        let full = current_packet.user_prompt.len();
+        let mut dropped_with_diff = false;
+        for max_packet in (full..full * 3).step_by(16) {
+            let mut tight = off.clone();
+            tight.optimizer.max_packet_chars = max_packet;
+            let (packet, _, obs) =
+                fx.assemble(&tight, &role, "main", content, true, true, Vec::new(), None).await;
+            let has_diff = packet.user_prompt.contains("-pub fn helper");
+            if obs.exposure == EntryPointExposure::Delivered {
+                assert!(has_diff, "card delivered at the expense of the diff ({max_packet})");
+            }
+            dropped_with_diff |= obs.exposure == EntryPointExposure::Dropped && has_diff;
+        }
+        assert!(dropped_with_diff, "some budget should keep the diff and drop the card");
+    }
+
+
+    #[tokio::test]
+    async fn entry_point_dispatch_isolated_reviewer_parity_and_unavailable() {
+        let fx = DispatchFixture::new().await;
+        let role = fx
+            .cfg
+            .roles
+            .iter()
+            .find(|role| role.role_class == RoleClass::Reviewer)
+            .unwrap()
+            .clone();
+        let content = "Review the active.rs change.";
+        let control_cfg = fx.with_experiment("review-v1", 100, 0);
+        let shadow_cfg = fx.with_experiment("review-v1", 0, 100);
+        let active_cfg = fx.with_experiment("review-v1", 0, 0);
+
+        let (control_packet, _, control_obs) = fx
+            .assemble(&control_cfg, &role, "main", content, true, true, Vec::new(), None)
+            .await;
+        let (shadow_packet, _, shadow_obs) = fx
+            .assemble(&shadow_cfg, &role, "main", content, true, true, Vec::new(), None)
+            .await;
+        let (active_packet, _, active_obs) = fx
+            .assemble(&active_cfg, &role, "main", content, true, true, Vec::new(), None)
+            .await;
+
+        assert_eq!(control_packet.user_prompt, shadow_packet.user_prompt);
+        assert_eq!(
+            control_packet.render_effective_prompt(),
+            shadow_packet.render_effective_prompt()
+        );
+        let rendered_control = control_packet.render_effective_prompt();
+        let rendered_shadow = shadow_packet.render_effective_prompt();
+        let rendered_active = active_packet.render_effective_prompt();
+        let orientation = fx
+            .state
+            .repo_analysis
+            .snapshot(&fx.cfg)
+            .unwrap()
+            .repo_orientation
+            .clone();
+        for rendered in [&rendered_control, &rendered_shadow, &rendered_active] {
+            assert!(rendered.contains("## Pre-Packed Review Context"));
+            assert!(rendered.contains(&orientation));
+        }
+
+        assert_eq!(control_obs.arm, EntryPointExperimentArm::Control);
+        assert_eq!(control_obs.exposure, EntryPointExposure::Control);
+        assert!(control_obs.candidate.is_none());
+        assert!(control_obs.legacy_plan().is_none());
+        assert_eq!(shadow_obs.arm, EntryPointExperimentArm::Shadow);
+        assert_eq!(shadow_obs.exposure, EntryPointExposure::Shadow);
+        let shadow_card = shadow_obs.candidate.as_ref().expect("shadow review card");
+        assert_eq!(shadow_card.mode, EntryPointMode::ReviewerDiff);
+        assert!(!shadow_card.markdown.is_empty());
+        assert_eq!(shadow_obs.delivered_chars, 0);
+        assert!(shadow_obs.legacy_plan().is_none());
+        let shadow_meta = observation_meta(&shadow_obs, &role);
+        assert_eq!(shadow_meta["role_class"], "reviewer");
+        assert_eq!(shadow_meta["candidate_mode"], "reviewer_diff");
+        assert_eq!(shadow_meta["exposure"], "shadow");
+
+        assert_eq!(active_obs.arm, EntryPointExperimentArm::Active);
+        assert_eq!(active_obs.exposure, EntryPointExposure::Delivered);
+        let active_card = active_obs.candidate.as_ref().expect("active review card");
+        assert_eq!(shadow_card.mode, active_card.mode);
+        assert_eq!(shadow_card.markdown, active_card.markdown);
+        assert_eq!(shadow_card.predicted_files, active_card.predicted_files);
+        assert!(active_packet.user_prompt.starts_with(&active_card.markdown));
+        assert_eq!(
+            active_obs.delivered_chars,
+            active_card.markdown.chars().count()
+        );
+        assert_eq!(
+            active_obs
+                .legacy_plan()
+                .expect("delivered active reviewer feeds legacy telemetry")
+                .mode,
+            EntryPointMode::ReviewerDiff
+        );
+        assert!(!control_packet.user_prompt.starts_with(&active_card.markdown));
+        assert!(!shadow_packet.user_prompt.starts_with(&active_card.markdown));
+
+        // Without a verifiable local worktree root the reviewer candidate is unavailable.
+        let mut role = role.clone();
+        role.review_strategy = Some(ReviewStrategy::Impact);
+        let (_, _, unavailable) = assemble_and_optimize_packet(
+            &fx.state,
+            &active_cfg,
+            "main",
+            &role,
+            content,
+            &[],
+            &SessionMode::Fresh,
+            true,
+            true,
+            None,
+            Vec::new(),
+            None,
+            HashMap::new(),
+            None,
+            Some(&fx.wt_ctx),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(observation_meta(&unavailable, &role)["relations"]["status"], "unavailable");
+        assert_eq!(unavailable.arm, EntryPointExperimentArm::Active);
+        assert!(unavailable.candidate.is_none());
+        assert_eq!(unavailable.exposure, EntryPointExposure::Unavailable);
+        assert_eq!(unavailable.delivered_chars, 0);
+        assert!(unavailable.legacy_plan().is_none());
+    }
+
+    #[tokio::test]
+    async fn entry_point_dispatch_active_abstention_is_preserved() {
+        let fx = DispatchFixture::new().await;
+        let role = fx.cfg.roles[0].clone();
+        let content = "Update `active.rs` `live_edition` to handle the edge case.";
+        let mut cfg = fx.with_experiment("dispatch-v1", 0, 0);
+        cfg.optimizer.entry_points.max_chars = 0;
+        let (packet, _, observation) = fx
+            .assemble(&cfg, &role, "main", content, true, false, Vec::new(), None)
+            .await;
+        assert_eq!(observation.arm, EntryPointExperimentArm::Active);
+        assert_eq!(observation.exposure, EntryPointExposure::Abstained);
+        assert_eq!(observation.delivered_chars, 0);
+        let card = observation.candidate.as_ref().expect("abstained candidate");
+        assert_eq!(card.mode, EntryPointMode::Abstained);
+        assert!(card.markdown.is_empty());
+        let meta = observation_meta(&observation, &role);
+        assert_eq!(meta["exposure"], "abstained");
+        assert_eq!(meta["candidate_mode"], "abstained");
+        assert_eq!(meta["candidate_chars"], 0);
+        assert_eq!(meta["delivered_chars"], 0);
+        assert_eq!(
+            observation
+                .legacy_plan()
+                .expect("genuine active abstention keeps legacy mode")
+                .mode,
+            EntryPointMode::Abstained
+        );
+        assert!(!packet.user_prompt.contains("Pointer Card"));
     }
 }

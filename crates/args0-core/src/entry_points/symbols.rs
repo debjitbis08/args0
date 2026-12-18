@@ -26,7 +26,7 @@ impl Language {
     }
 }
 
-fn is_test_file(path: &str) -> bool {
+pub fn is_test_file(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     path.split('/')
         .any(|part| matches!(part, "tests" | "__tests__" | "test"))

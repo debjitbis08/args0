@@ -1,0 +1,10 @@
+{
+  "task": "Review the change to rounding in price display.",
+  "before": {
+    "src/price.rs": "pub fn display(cents: u64) -> String {\n    format!(\"{}.{:02}\", cents / 100, cents % 100)\n}\n",
+    "tests/price.rs": "#[test]\nfn shows_cents() {\n    assert_eq!(app::price::display(1999), \"19.99\");\n}\n"
+  },
+  "after": {
+    "src/price.rs": "pub fn display(cents: u64) -> String {\n    format!(\"{}\", (cents + 50) / 100)\n}\n"
+  }
+}

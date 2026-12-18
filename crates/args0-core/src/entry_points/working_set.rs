@@ -328,14 +328,125 @@ pub fn evaluate_entry_points<'a>(
     }
 }
 
+/// How the per-turn target set for outcome scoring was established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetBasis {
+    /// Policy-allowed paths changed by this turn, from a pre/post-turn tree diff.
+    TurnDiff,
+    /// The diff basis was missing or ambiguous; edit metrics are unknown.
+    Unknown,
+    /// Reviewers are never scored against edits.
+    NotApplicable,
+}
+
+/// Outcome measurements for one turn, independent of whether a hint was shown.
+///
+/// Recorded for every arm so control, shadow and active turns are comparable.
+/// Edit metrics are `None` when the target set is unknown, not applicable,
+/// or empty; `calls_before_edit` is `None` when the turn made no edit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnOutcomeMetrics {
+    pub target_basis: TargetBasis,
+    pub eligible_target_count: Option<usize>,
+    pub top_five_count: Option<usize>,
+    pub top_five_hits: Option<usize>,
+    pub recall_at_5: Option<f32>,
+    pub precision_at_5: Option<f32>,
+    pub navigation_calls: usize,
+    #[serde(default)]
+    pub context_lookup_calls: usize,
+    pub total_calls: usize,
+    pub calls_before_edit: Option<usize>,
+}
+
+/// Score a turn's outcome. `targets` must already be deduplicated and
+/// policy-filtered changed paths (`None` = unknown); `predicted` is the
+/// candidate's ranked file list when one was computed (active or shadow).
+pub fn score_turn_outcome(
+    predicted: Option<&[String]>,
+    calls: &[Value],
+    targets: Option<&BTreeSet<String>>,
+    basis: TargetBasis,
+) -> TurnOutcomeMetrics {
+    let targets = match basis {
+        TargetBasis::TurnDiff => targets,
+        TargetBasis::Unknown | TargetBasis::NotApplicable => None,
+    };
+    let basis = if basis == TargetBasis::TurnDiff && targets.is_none() {
+        TargetBasis::Unknown
+    } else {
+        basis
+    };
+    let mut top_five: Vec<&str> = Vec::new();
+    for path in predicted.unwrap_or_default() {
+        if top_five.len() == 5 {
+            break;
+        }
+        if !top_five.contains(&path.as_str()) {
+            top_five.push(path);
+        }
+    }
+    let scored = targets.filter(|t| !t.is_empty()).zip(predicted);
+    let hits = scored.map(|(t, _)| top_five.iter().filter(|p| t.contains(**p)).count());
+    TurnOutcomeMetrics {
+        target_basis: basis,
+        eligible_target_count: targets.map(BTreeSet::len),
+        top_five_count: predicted.map(|_| top_five.len()),
+        top_five_hits: hits,
+        recall_at_5: scored
+            .zip(hits)
+            .map(|((t, _), h)| h as f32 / t.len() as f32),
+        precision_at_5: hits
+            .filter(|_| !top_five.is_empty())
+            .map(|h| h as f32 / top_five.len() as f32),
+        context_lookup_calls: calls.iter().filter(|c| is_context_lookup(c)).count(),
+        navigation_calls: calls.iter().filter(|c| is_navigation_call(c)).count(),
+        total_calls: calls.len(),
+        calls_before_edit: first_edit_index(calls),
+    }
+}
+
+fn is_context_lookup(call: &Value) -> bool {
+    ["name", "title", "tool_name", "tool"].iter().any(|key| {
+        call[*key].as_str().is_some_and(|s| s.contains("context_lookup"))
+    })
+}
+
+fn is_navigation_call(call: &Value) -> bool {
+    if is_context_lookup(call) {
+        return true;
+    }
+    match tool_command(call) {
+        "rg" | "grep" | "cat" | "ls" | "sed" | "head" | "tail" | "nl" | "find" | "read_file"
+        | "view_file" | "read" | "search" => true,
+        "git" => {
+            let input = &call["input"];
+            let command = input["cmd"]
+                .as_str()
+                .or_else(|| input["command"].as_str())
+                .or_else(|| call["title"].as_str())
+                .unwrap_or("");
+            command.split_whitespace().skip(1).find(|w| !w.starts_with('-')).is_some_and(|sub| {
+                matches!(
+                    sub,
+                    "status" | "diff" | "log" | "show" | "grep" | "ls-files" | "blame" | "rev-parse"
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
+fn first_edit_index(calls: &[Value]) -> Option<usize> {
+    calls.iter().position(|call| {
+        matches!(call["kind"].as_str(), Some("edit" | "write" | "delete" | "move"))
+            || matches!(tool_command(call), "apply_patch" | "write_file" | "edit_file" | "replace")
+    })
+}
+
 fn pre_edit_tool_calls(calls: &[Value]) -> usize {
-    calls
-        .iter()
-        .position(|call| {
-            matches!(call["kind"].as_str(), Some("edit" | "write" | "delete" | "move"))
-                || matches!(tool_command(call), "apply_patch" | "write_file" | "edit_file" | "replace")
-        })
-        .unwrap_or(calls.len())
+    first_edit_index(calls).unwrap_or(calls.len())
 }
 
 /// Aggregate verified reads and opening tool activity from stored results.

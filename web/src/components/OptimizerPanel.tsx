@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createResource, createSignal, For, onMount, Show } from "solid-js";
 import type {
+  EntryPointCohortRow,
   ExternalPluginProbeResponse,
   OptimizerConfig,
   OptimizerConfigView,
@@ -76,6 +77,83 @@ function analysisDate(seconds: number | null) {
 
 function analysisNumber(value: number | null, suffix = "") {
   return value == null ? "—" : `${value.toFixed(1)}${suffix}`;
+}
+
+function pct(value: number | null) {
+  return value == null ? "—" : `${(value * 100).toFixed(1)}%`;
+}
+
+/** Arm-level outcomes. Every assigned turn counts; denominators stay visible. */
+function EntryPointCohortTable(props: { cohorts: EntryPointCohortRow[]; legacyTurns: number }) {
+  return (
+    <Show
+      when={props.cohorts.length > 0}
+      fallback={<p class="muted">No versioned entry-point observations yet.</p>}
+    >
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Experiment</th>
+              <th>Arm</th>
+              <th>Exposure</th>
+              <th>Role</th>
+              <th>Start</th>
+              <th>Turns</th>
+              <th title="Turns with changed targets scored / with known targets · unknown diff basis">Scored</th>
+              <th title="Top-five changed matches / all eligible changed paths">Recall@5</th>
+              <th>Precision@5</th>
+              <th>Nav calls</th>
+              <th>Context lookups</th>
+              <th>Total calls</th>
+              <th title="Average over turns that edited (edit turns)">Calls before edit</th>
+              <th>Acquire ms</th>
+              <th title="Over turns with token ledger rows">Input tokens</th>
+            </tr>
+          </thead>
+          <tbody>
+            <For each={props.cohorts}>
+              {(row) => (
+                <tr>
+                  <td class="mono-small">{row.experiment_id || "—"}</td>
+                  <td>{row.arm}</td>
+                  <td>{row.exposure}</td>
+                  <td>{row.role_class}</td>
+                  <td>{row.cold == null ? "—" : row.cold ? "cold" : "warm"}</td>
+                  <td>{row.turns}</td>
+                  <td>
+                    {row.scored_turns}/{row.target_known_turns}
+                    <Show when={row.target_unknown_turns > 0}>
+                      <span class="muted"> · {row.target_unknown_turns} unknown</span>
+                    </Show>
+                  </td>
+                  <td>{pct(row.mean_recall_at_5)}</td>
+                  <td>{pct(row.mean_precision_at_5)}</td>
+                  <td>{analysisNumber(row.avg_navigation_calls)}</td>
+                  <td>{analysisNumber(row.avg_context_lookup_calls)}</td>
+                  <td>{analysisNumber(row.avg_total_calls)}</td>
+                  <td>
+                    {analysisNumber(row.avg_calls_before_edit)}
+                    <span class="muted"> · {row.edit_turns}</span>
+                  </td>
+                  <td>{analysisNumber(row.avg_acquisition_ms)}</td>
+                  <td>
+                    {row.avg_input_tokens == null ? "—" : Math.round(row.avg_input_tokens).toLocaleString()}
+                    <span class="muted"> · {row.cost_known_turns}</span>
+                  </td>
+                </tr>
+              )}
+            </For>
+          </tbody>
+        </table>
+      </div>
+      <Show when={props.legacyTurns > 0}>
+        <p class="muted">
+          {props.legacyTurns} older turns have legacy hint metrics only and are excluded from cohorts.
+        </p>
+      </Show>
+    </Show>
+  );
 }
 
 function RepoAnalysisCard(props: { optimizerTick?: number }) {
@@ -157,7 +235,7 @@ function RepoAnalysisCard(props: { optimizerTick?: number }) {
               </Show>
               <div class="kpi-grid">
                 <div class="card kpi-card">
-                  <span class="kpi-label">Live Hit@5</span>
+                  <span class="kpi-label" title="Legacy metric: delivered hints only, scored against edits and response mentions">Live Hit@5 (legacy)</span>
                   <strong class="kpi-value">{analysisNumber(accuracy().live_hit_at_5_pct, "%")}</strong>
                   <span class="kpi-sub muted">{accuracy().turns_with_hints} hinted · {accuracy().abstained_turns} abstained</span>
                 </div>
@@ -173,6 +251,10 @@ function RepoAnalysisCard(props: { optimizerTick?: number }) {
                   <span class="kpi-sub muted">With hints · Historical cold baseline {analysisNumber(analysis().avg_pre_edit_calls_baseline)}</span>
                 </div>
               </div>
+              <EntryPointCohortTable
+                cohorts={accuracy().cohorts ?? []}
+                legacyTurns={accuracy().legacy_unobserved_turns ?? 0}
+              />
               <Show when={analysis().usage_profile}>
                 {(profile) => (
                   <div class="card kpi-card">

@@ -1,0 +1,10 @@
+{
+  "task": "Review the change making fetch take a timeout.",
+  "before": {
+    "core/src/net.rs": "pub fn fetch(url: &str) -> String {\n    format!(\"GET {url}\")\n}\n",
+    "app/src/main.rs": "fn main() {\n    println!(\"{}\", core::net::fetch(\"https://example.test\"));\n}\n"
+  },
+  "after": {
+    "core/src/net.rs": "pub fn fetch(url: &str, timeout_ms: u64) -> String {\n    format!(\"GET {url} ({timeout_ms}ms)\")\n}\n"
+  }
+}

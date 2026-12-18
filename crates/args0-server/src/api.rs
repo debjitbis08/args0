@@ -35,8 +35,8 @@ use args0_acp::worktree::{
 };
 use args0_core::config::{
     detect_repo_dev_defaults, external_data_dir, validate_runner_id, AcpCommandSpec, AcpConfig,
-    DelegationConfig, McpBridgeConfig, OptimizerConfig, RunnerNodeConfig, RunnerTransport,
-    UserSpecWrite, WorktreeHydrationConfig,
+    DelegationConfig, EntryPointsConfig, EntryPointsExperimentConfig, McpBridgeConfig,
+    OptimizerConfig, RunnerNodeConfig, RunnerTransport, UserSpecWrite, WorktreeHydrationConfig,
 };
 use args0_core::interaction::{
     extract_question_blocks, format_question_response_summary, QaInteractionRecord, QuestionPrompt,
@@ -5412,11 +5412,38 @@ async fn get_optimizer_config_api(State(state): State<AppState>) -> impl IntoRes
 }
 
 #[derive(Deserialize)]
+struct EntryPointsConfigUpdate {
+    #[serde(flatten)]
+    config: EntryPointsConfig,
+    // Older clients omit this nested table; keep the existing experiment allocation then.
+    #[serde(default)]
+    experiment: Option<EntryPointsExperimentConfig>,
+    context_lookup_roles: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
 struct OptimizerConfigUpdate {
     #[serde(flatten)]
     optimizer: OptimizerConfig,
     // Older clients omit this table when saving settings the optimizer panel edits.
-    entry_points: Option<args0_core::config::EntryPointsConfig>,
+    #[serde(default)]
+    entry_points: Option<EntryPointsConfigUpdate>,
+}
+
+fn merge_entry_points_update(
+    current: &EntryPointsConfig,
+    update: Option<EntryPointsConfigUpdate>,
+) -> EntryPointsConfig {
+    match update {
+        None => current.clone(),
+        Some(patch) => {
+            let mut next = patch.config;
+            next.context_lookup_roles = patch.context_lookup_roles
+                .unwrap_or_else(|| current.context_lookup_roles.clone());
+            next.experiment = patch.experiment.unwrap_or_else(|| current.experiment.clone());
+            next
+        }
+    }
 }
 
 async fn update_optimizer_config_api(
@@ -5446,9 +5473,12 @@ async fn update_optimizer_config_api(
 
     let cfg_to_save = {
         let mut cfg = state.config.write().unwrap();
-        next_opt.entry_points = update
-            .entry_points
-            .unwrap_or_else(|| cfg.optimizer.entry_points.clone());
+        // Merge omissions against the same version we are about to replace.
+        next_opt.entry_points =
+            merge_entry_points_update(&cfg.optimizer.entry_points, update.entry_points);
+        if let Err(err) = next_opt.entry_points.validate() {
+            return (StatusCode::BAD_REQUEST, format!("{err:#}")).into_response();
+        }
         cfg.optimizer = next_opt;
         cfg.clone()
     };
@@ -6753,15 +6783,291 @@ mod tests {
         assert!(legacy.entry_points.is_none());
         assert_eq!(legacy.optimizer.thread_step, 7);
 
-        let explicit: OptimizerConfigUpdate = serde_json::from_value(serde_json::json!({
-            "thread_step": 9,
+        let older_client: OptimizerConfigUpdate = serde_json::from_value(serde_json::json!({
+            "thread_step": 8,
             "entry_points": { "enabled": false, "max_chars": 990 },
         }))
         .unwrap();
+        let entry_points = older_client.entry_points.unwrap();
+        assert!(!entry_points.config.enabled);
+        assert_eq!(entry_points.config.max_chars, 990);
+        assert!(entry_points.experiment.is_none());
+        assert_eq!(older_client.optimizer.thread_step, 8);
+        let mut current = EntryPointsConfig::default();
+        current.context_lookup_roles = vec!["Coder".into()];
+        let merged = merge_entry_points_update(&current, Some(entry_points));
+        assert_eq!(merged.context_lookup_roles, current.context_lookup_roles);
+        current.context_lookup_roles = vec![" ".into()];
+        assert!(current.validate().is_err());
+
+        let explicit: OptimizerConfigUpdate = serde_json::from_value(serde_json::json!({
+            "thread_step": 9,
+            "entry_points": {
+                "enabled": true,
+                "experiment": { "id": "card-v1", "control_pct": 5, "shadow_pct": 15 }
+            },
+        }))
+        .unwrap();
         let entry_points = explicit.entry_points.unwrap();
-        assert!(!entry_points.enabled);
-        assert_eq!(entry_points.max_chars, 990);
+        assert!(entry_points.config.enabled);
+        assert_eq!(
+            entry_points.experiment,
+            Some(EntryPointsExperimentConfig {
+                id: "card-v1".into(),
+                control_pct: 5,
+                shadow_pct: 15,
+            })
+        );
         assert_eq!(explicit.optimizer.thread_step, 9);
+    }
+
+    struct ApiTestDir(PathBuf);
+    impl ApiTestDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("args0-api-{tag}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for ApiTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn optimizer_test_state(root: &std::path::Path, entry_points: EntryPointsConfig) -> AppState {
+        use args0_acp::worktree::WorktreeManager;
+        use args0_core::config::ProjectConfig;
+        use args0_store::blobs::BlobStore;
+        use args0_store::db::Store;
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.optimizer.entry_points = entry_points;
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        AppState::new(repo, cfg, store, blobs, worktrees)
+    }
+
+    async fn optimizer_get_json(state: &AppState) -> Value {
+        let resp = get_optimizer_config_api(State(state.clone()))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn optimizer_put(state: &AppState, body: Value) -> (StatusCode, String) {
+        let update: OptimizerConfigUpdate = serde_json::from_value(body).unwrap();
+        let resp = update_optimizer_config_api(State(state.clone()), Json(update))
+            .await
+            .into_response();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn optimizer_update_preserves_nested_experiment_and_validates_before_mutation() {
+        let dir = ApiTestDir::new("opt-experiment");
+        let existing_experiment = EntryPointsExperimentConfig {
+            id: "live-exp".into(),
+            control_pct: 10,
+            shadow_pct: 20,
+        };
+        let mut initial_entry_points = EntryPointsConfig::default();
+        initial_entry_points.max_chars = 1_200;
+        initial_entry_points.experiment = existing_experiment.clone();
+        let state = optimizer_test_state(&dir.0, initial_entry_points.clone());
+        let initial_thread_step = state.config_snapshot().optimizer.thread_step;
+        let config_path = state.project_root.join(".args0").join("config.toml");
+
+        let initial_view = optimizer_get_json(&state).await;
+        assert_eq!(
+            initial_view["config"]["entry_points"]["experiment"],
+            serde_json::json!({
+                "id": "live-exp",
+                "control_pct": 10,
+                "shadow_pct": 20
+            })
+        );
+
+        // Invalid updates return 400 with a useful message and mutate nothing.
+        let mut rx = state.tx.subscribe();
+        let (status, body) = optimizer_put(
+            &state,
+            serde_json::json!({
+                "thread_step": 11,
+                "entry_points": {
+                    "experiment": { "id": "bad-exp", "control_pct": 60, "shadow_pct": 50 }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("at most 100"), "{body}");
+        assert_eq!(
+            state.config_snapshot().optimizer.thread_step,
+            initial_thread_step
+        );
+        assert_eq!(
+            state.config_snapshot().optimizer.entry_points,
+            initial_entry_points
+        );
+        assert!(!config_path.exists());
+        assert!(rx.try_recv().is_err());
+
+        let (status, body) = optimizer_put(
+            &state,
+            serde_json::json!({
+                "entry_points": {
+                    "experiment": { "id": "   ", "control_pct": 5, "shadow_pct": 0 }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("id must be non-empty"), "{body}");
+        assert_eq!(
+            state.config_snapshot().optimizer.entry_points,
+            initial_entry_points
+        );
+        assert!(!config_path.exists());
+        assert!(rx.try_recv().is_err());
+
+        // Omitting entry_points preserves the whole existing table.
+        let (status, body) = optimizer_put(&state, serde_json::json!({ "thread_step": 7 })).await;
+        assert_eq!(status, StatusCode::OK);
+        let view: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            view["config"]["entry_points"]["experiment"],
+            serde_json::json!({
+                "id": "live-exp",
+                "control_pct": 10,
+                "shadow_pct": 20
+            })
+        );
+        assert_eq!(view["config"]["entry_points"]["max_chars"], 1_200);
+        let snapshot = state.config_snapshot();
+        assert_eq!(snapshot.optimizer.thread_step, 7);
+        assert_eq!(snapshot.optimizer.entry_points, initial_entry_points);
+
+        // Older clients that send entry_points without experiment keep the experiment
+        // while replacing the rest of the entry-point table.
+        let (status, body) = optimizer_put(
+            &state,
+            serde_json::json!({
+                "thread_step": 9,
+                "entry_points": { "enabled": false, "max_chars": 990 }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let view: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(view["config"]["entry_points"]["enabled"], false);
+        assert_eq!(view["config"]["entry_points"]["max_chars"], 990);
+        assert_eq!(
+            view["config"]["entry_points"]["experiment"],
+            serde_json::json!({
+                "id": "live-exp",
+                "control_pct": 10,
+                "shadow_pct": 20
+            })
+        );
+        let snapshot = state.config_snapshot();
+        assert!(!snapshot.optimizer.entry_points.enabled);
+        assert_eq!(snapshot.optimizer.entry_points.max_chars, 990);
+        assert_eq!(
+            snapshot.optimizer.entry_points.experiment,
+            existing_experiment
+        );
+
+        // A supplied experiment object replaces the allocation; {} resets defaults.
+        let (status, body) = optimizer_put(
+            &state,
+            serde_json::json!({ "entry_points": { "experiment": {} } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let view: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            view["config"]["entry_points"]["experiment"],
+            serde_json::json!({ "id": "", "control_pct": 0, "shadow_pct": 0 })
+        );
+        assert_eq!(
+            state.config_snapshot().optimizer.entry_points.experiment,
+            EntryPointsExperimentConfig::default()
+        );
+        assert_eq!(
+            optimizer_get_json(&state).await["config"]["entry_points"]["experiment"],
+            serde_json::json!({ "id": "", "control_pct": 0, "shadow_pct": 0 })
+        );
+
+        // A valid experiment change is persisted and returned by both update and GET views.
+        let changed_experiment = EntryPointsExperimentConfig {
+            id: "new-exp".into(),
+            control_pct: 5,
+            shadow_pct: 15,
+        };
+        let (status, body) = optimizer_put(
+            &state,
+            serde_json::json!({
+                "entry_points": {
+                    "max_chars": 1111,
+                    "experiment": {
+                        "id": "new-exp",
+                        "control_pct": 5,
+                        "shadow_pct": 15
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let view: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            view["config"]["entry_points"]["experiment"],
+            serde_json::json!({ "id": "new-exp", "control_pct": 5, "shadow_pct": 15 })
+        );
+        assert_eq!(view["config"]["entry_points"]["max_chars"], 1111);
+        assert_eq!(
+            optimizer_get_json(&state).await["config"]["entry_points"]["experiment"],
+            serde_json::json!({ "id": "new-exp", "control_pct": 5, "shadow_pct": 15 })
+        );
+        let saved = args0_core::config::ProjectConfig::load_or_default(&state.project_root).unwrap();
+        assert_eq!(
+            saved.optimizer.entry_points.experiment,
+            changed_experiment
+        );
+        assert_eq!(saved.optimizer.entry_points.max_chars, 1111);
+
+        // Invalid input after a persisted update leaves memory and disk untouched.
+        let before = std::fs::read_to_string(&config_path).unwrap();
+        let (status, body) = optimizer_put(
+            &state,
+            serde_json::json!({
+                "entry_points": {
+                    "experiment": { "id": "broken", "control_pct": 100, "shadow_pct": 1 }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("at most 100"), "{body}");
+        assert_eq!(
+            state.config_snapshot().optimizer.entry_points.experiment,
+            changed_experiment
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), before);
     }
 
     #[test]

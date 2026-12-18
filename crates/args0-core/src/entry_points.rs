@@ -1,24 +1,96 @@
 //! Deterministic, in-memory repository indexing and navigation hints.
 
 mod query;
+mod relations;
+mod review;
 mod symbols;
 mod working_set;
 
 pub use query::{
     extract_prompt_query, split_ident_tokens, stem_simple, FileAnchor, LineRange, PromptQuery,
 };
-pub use symbols::extract_symbols;
+pub use relations::{
+    bare_symbol_name, extract_relations, policy_fingerprint, ChangeSide, ChangedSymbol, ImpactResult, ImpactRow,
+    Posting, RelationIndex, RelationKind, MAX_POSTINGS_PER_IDENT, MAX_POSTINGS_TOTAL,
+    RELATION_EXTRACTOR_VERSION,
+};
+pub use review::{append_relation_rows, build_strategy_review_card};
+pub use symbols::{extract_symbols, is_test_file};
 pub use working_set::{
-    build_thread_working_set, evaluate_entry_points, profile_repo_usage, ThreadWorkingFile, ThreadWorkingSet,
-    WorkingSetSource,
+    build_thread_working_set, evaluate_entry_points, profile_repo_usage, score_turn_outcome,
+    TargetBasis, ThreadWorkingFile, ThreadWorkingSet, TurnOutcomeMetrics, WorkingSetSource,
 };
 
 use crate::config::EntryPointsConfig;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
-pub const REPO_ANALYSIS_SCHEMA_VERSION: u32 = 1;
+pub const REPO_ANALYSIS_SCHEMA_VERSION: u32 = 2;
+pub const ENTRY_POINT_EXPERIMENT_HASH_VERSION: &str = "entry-points-v1";
+
+/// Deterministic arm for a cold turn's entry-point experiment assignment.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryPointExperimentArm {
+    Control,
+    Shadow,
+    Active,
+    Disabled,
+}
+
+/// Hash the versioned length-delimited assignment inputs into `0..100`.
+///
+/// Each UTF-8 string is prefixed with its byte length as a big-endian `u64`.
+pub fn entry_point_experiment_bucket(
+    experiment_id: &str,
+    project_id: &str,
+    conversation_id: &str,
+) -> u8 {
+    let mut hasher = Sha256::new();
+    for part in [
+        ENTRY_POINT_EXPERIMENT_HASH_VERSION,
+        experiment_id,
+        project_id,
+        conversation_id,
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let first_eight: [u8; 8] = digest[..8].try_into().expect("sha256 is 32 bytes");
+    (u64::from_be_bytes(first_eight) % 100) as u8
+}
+
+/// Assign a conversation to control, shadow, active or disabled.
+///
+/// `entry_points.enabled = false` always wins. Invalid experiment settings
+/// fail closed to `Disabled`. Control is allocated first, then shadow, with
+/// the remaining bucket range on the active arm.
+pub fn assign_entry_point_experiment(
+    cfg: &EntryPointsConfig,
+    project_id: &str,
+    conversation_id: &str,
+) -> EntryPointExperimentArm {
+    if !cfg.enabled || cfg.experiment.validate().is_err() {
+        return EntryPointExperimentArm::Disabled;
+    }
+    let bucket = u16::from(entry_point_experiment_bucket(
+        &cfg.experiment.id,
+        project_id,
+        conversation_id,
+    ));
+    let control = u16::from(cfg.experiment.control_pct);
+    let shadow = u16::from(cfg.experiment.shadow_pct);
+    if bucket < control {
+        EntryPointExperimentArm::Control
+    } else if bucket < control + shadow {
+        EntryPointExperimentArm::Shadow
+    } else {
+        EntryPointExperimentArm::Active
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SignalWeights {
@@ -122,6 +194,10 @@ pub struct RepoAnalysisSnapshot {
     pub calibrated_weights: SignalWeights,
     pub backtest_summary: BacktestSummary,
     pub build_ms: u64,
+    #[serde(default)]
+    pub relations: Option<RelationIndex>,
+    #[serde(default)]
+    pub relations_build_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -201,6 +277,8 @@ impl Default for RepoAnalysisSnapshot {
             calibrated_weights: SignalWeights::default(),
             backtest_summary: BacktestSummary::default(),
             build_ms: 0,
+            relations: None,
+            relations_build_ms: 0,
         }
     }
 }
@@ -607,6 +685,43 @@ impl RepoAnalysisView<'_> {
             .collect()
     }
 
+    /// Select symbols for the first worker anchor using the same ranking as the card.
+    pub fn worker_relation_symbols(
+        &self,
+        plan: &EntryPointPlan,
+        query: &PromptQuery,
+        working_set: &ThreadWorkingSet,
+        cfg: &EntryPointsConfig,
+    ) -> Vec<ChangedSymbol> {
+        let Some(path) = plan.predicted_files.first() else {
+            return Vec::new();
+        };
+        let Some(file) = self.files.iter().find(|f| &f.path == path) else {
+            return Vec::new();
+        };
+        let mut selection = query.clone();
+        if plan.mode == EntryPointMode::ThreadWorkingSet {
+            if let Some(top) = working_set.files.first() {
+                selection.anchors.extend(top.ranges.iter().take(cfg.max_symbols_per_file).map(
+                    |range| FileAnchor {
+                        path: path.clone(),
+                        lines: Some(*range),
+                    },
+                ));
+            }
+        }
+        self.rank_symbols(file, &selection, cfg.max_symbols_per_file)
+            .into_iter()
+            .filter(|s| !s.is_test)
+            .filter_map(|s| {
+                Some(ChangedSymbol {
+                    name: bare_symbol_name(&s.name)?.to_owned(),
+                    side: ChangeSide::New,
+                })
+            })
+            .collect()
+    }
+
     fn rank_symbols(
         &self,
         file: &IndexedFile,
@@ -753,6 +868,8 @@ pub struct ReviewEntryFile {
     pub additions: u64,
     pub deletions: u64,
     pub symbols: Vec<SymbolSpan>,
+    /// Declarations present only on the old side of the diff.
+    pub removed_symbols: Vec<String>,
 }
 
 /// Render changed files in the order selected by the review planner.
@@ -762,7 +879,22 @@ pub fn build_review_card(
     cfg: &EntryPointsConfig,
 ) -> EntryPointPlan {
     let started = Instant::now();
-    let rows = files
+    render_card(
+        EntryPointMode::ReviewerDiff,
+        "## Review Entry Points (active diff symbols)",
+        review_rows(files, query, cfg),
+        Vec::new(),
+        cfg.max_chars,
+        started,
+    )
+}
+
+fn review_rows(
+    files: Vec<ReviewEntryFile>,
+    query: &PromptQuery,
+    cfg: &EntryPointsConfig,
+) -> Vec<CardRow> {
+    files
         .into_iter()
         .take(cfg.max_files)
         .map(|mut file| {
@@ -797,15 +929,7 @@ pub fn build_review_card(
             row.label = label;
             row
         })
-        .collect();
-    render_card(
-        EntryPointMode::ReviewerDiff,
-        "## Review Entry Points (active diff symbols)",
-        rows,
-        Vec::new(),
-        cfg.max_chars,
-        started,
-    )
+        .collect()
 }
 
 fn fuse(

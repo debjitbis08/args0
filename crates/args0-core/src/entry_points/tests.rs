@@ -1,6 +1,7 @@
 use super::*;
 use crate::models::Message;
 use serde_json::json;
+use std::collections::BTreeSet;
 
 fn snapshot(files: &[(&str, &str)], commits: Vec<IndexedCommit>) -> RepoAnalysisSnapshot {
     let mut snapshot = RepoAnalysisSnapshot {
@@ -515,4 +516,397 @@ fn entry_point_accuracy_distinguishes_reads_targets_and_top_five() {
     assert_eq!(with_citation.precision_at_k, 2.0 / 6.0);
     assert_eq!(with_citation.precision_at_5, Some(0.2));
     assert_eq!(with_citation.pre_edit_tool_calls, 4);
+}
+
+fn owned(paths: &[&str]) -> Vec<String> {
+    paths.iter().map(|p| (*p).to_owned()).collect()
+}
+
+#[test]
+fn turn_outcome_scores_recall_against_all_changed_targets() {
+    // Duplicate prediction must not inflate the top five.
+    let predicted = owned(&["a.rs", "a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs"]);
+    let targets: BTreeSet<String> =
+        ["a.rs", "f.rs", "t1.rs", "t2.rs", "t3.rs", "t4.rs", "t5.rs"].map(str::to_owned).into();
+    let calls = [
+        json!({"kind":"execute","input":{"cmd":"rg EntryPoint"}}),
+        json!({"kind":"read","input":{"path":"a.rs"}}),
+        json!({"kind":"execute","input":{"cmd":"git status --short"}}),
+        json!({"kind":"execute","input":{"cmd":"git commit -m x"}}),
+        json!({"kind":"edit","input":{"path":"a.rs"}}),
+        json!({"kind":"execute","input":{"cmd":"cargo test"}}),
+    ];
+    let m = score_turn_outcome(Some(&predicted), &calls, Some(&targets), TargetBasis::TurnDiff);
+    assert_eq!(m.target_basis, TargetBasis::TurnDiff);
+    assert_eq!(m.eligible_target_count, Some(7));
+    assert_eq!(m.top_five_count, Some(5));
+    // f.rs is sixth distinct prediction, so only a.rs counts.
+    assert_eq!(m.top_five_hits, Some(1));
+    assert_eq!(m.recall_at_5, Some(1.0 / 7.0));
+    assert_eq!(m.precision_at_5, Some(0.2));
+    assert_eq!(m.navigation_calls, 3);
+    assert_eq!(m.total_calls, 6);
+    assert_eq!(m.calls_before_edit, Some(4));
+
+    let two: BTreeSet<String> = ["b.rs", "c.rs", "x.rs", "y.rs", "z.rs", "w.rs", "v.rs"]
+        .map(str::to_owned)
+        .into();
+    let m = score_turn_outcome(Some(&predicted), &[], Some(&two), TargetBasis::TurnDiff);
+    assert_eq!(m.top_five_hits, Some(2));
+    assert_eq!(m.recall_at_5, Some(2.0 / 7.0));
+    assert_eq!(m.precision_at_5, Some(0.4));
+    assert_eq!(m.calls_before_edit, None);
+}
+
+#[test]
+fn turn_outcome_keeps_unknown_empty_control_and_reviewer_cases_out_of_edit_metrics() {
+    let predicted = owned(&["a.rs", "b.rs"]);
+    let empty = BTreeSet::new();
+    let no_edit = score_turn_outcome(Some(&predicted), &[], Some(&empty), TargetBasis::TurnDiff);
+    assert_eq!(no_edit.eligible_target_count, Some(0));
+    assert_eq!((no_edit.recall_at_5, no_edit.precision_at_5, no_edit.top_five_hits), (None, None, None));
+    assert_eq!(no_edit.top_five_count, Some(2));
+
+    let missing = score_turn_outcome(Some(&predicted), &[], None, TargetBasis::TurnDiff);
+    assert_eq!(missing.target_basis, TargetBasis::Unknown);
+    assert_eq!(missing.eligible_target_count, None);
+    assert_eq!(missing.recall_at_5, None);
+
+    let targets: BTreeSet<String> = ["a.rs".to_owned()].into();
+    let reviewer =
+        score_turn_outcome(Some(&predicted), &[], Some(&targets), TargetBasis::NotApplicable);
+    assert_eq!(reviewer.target_basis, TargetBasis::NotApplicable);
+    assert_eq!((reviewer.eligible_target_count, reviewer.recall_at_5), (None, None));
+
+    // Control has no candidate but still records targets and calls.
+    let control = score_turn_outcome(None, &[json!({"kind":"search"})], Some(&targets), TargetBasis::TurnDiff);
+    assert_eq!(control.eligible_target_count, Some(1));
+    assert_eq!((control.top_five_count, control.top_five_hits, control.recall_at_5), (None, None, None));
+    assert_eq!(control.navigation_calls, 1);
+}
+
+fn experiment_cfg(id: &str, control_pct: u8, shadow_pct: u8) -> EntryPointsConfig {
+    EntryPointsConfig {
+        experiment: crate::config::EntryPointsExperimentConfig {
+            id: id.into(),
+            control_pct,
+            shadow_pct,
+        },
+        ..EntryPointsConfig::default()
+    }
+}
+
+#[test]
+fn entry_point_experiment_buckets_have_fixed_vectors() {
+    // Vectors computed independently from SHA-256 over big-endian u64
+    // byte-length-prefixed UTF-8 strings:
+    // "entry-points-v1", experiment ID, project ID, conversation ID.
+    let cases = [
+        ("card-v1", "demo-0123456789ab", "conv-1", 13),
+        ("card-v1", "demo-0123456789ab", "conv-2", 13),
+        ("card-v1", "demo-0123456789ab", "conv-3", 14),
+        ("card-v1", "demo-0123456789ab", "conv-4", 38),
+        ("card-v1", "demo-0123456789ab", "conv-5", 96),
+        ("card-v1", "other-0123456789ab", "conv-1", 21),
+        ("exp-β", "proj-日本語", "conv-🚀", 56),
+        ("", "demo-0123456789ab", "conv-1", 53),
+    ];
+    for (experiment_id, project_id, conversation_id, expected) in cases {
+        assert_eq!(
+            entry_point_experiment_bucket(experiment_id, project_id, conversation_id),
+            expected,
+            "{experiment_id}/{project_id}/{conversation_id}"
+        );
+    }
+}
+
+#[test]
+fn entry_point_experiment_assignment_uses_fixed_vectors_and_boundaries() {
+    let project = "demo-0123456789ab";
+    let cfg = experiment_cfg("card-v1", 20, 30);
+    assert_eq!(
+        assign_entry_point_experiment(&cfg, project, "conv-1"),
+        EntryPointExperimentArm::Control
+    );
+    assert_eq!(
+        assign_entry_point_experiment(&cfg, project, "conv-3"),
+        EntryPointExperimentArm::Control
+    );
+    assert_eq!(
+        assign_entry_point_experiment(&cfg, project, "conv-4"),
+        EntryPointExperimentArm::Shadow
+    );
+    assert_eq!(
+        assign_entry_point_experiment(&cfg, project, "conv-5"),
+        EntryPointExperimentArm::Active
+    );
+    assert_eq!(
+        assign_entry_point_experiment(&cfg, "other-0123456789ab", "conv-1"),
+        EntryPointExperimentArm::Shadow
+    );
+    assert_eq!(
+        assign_entry_point_experiment(&experiment_cfg("exp-β", 20, 30), "proj-日本語", "conv-🚀"),
+        EntryPointExperimentArm::Active
+    );
+
+    // Boundary: bucket 13 is control when control_pct = 14, shadow when
+    // control_pct = 13 and shadow_pct >= 1, and active when control+shadow <= 13.
+    let control = assign_entry_point_experiment(&experiment_cfg("card-v1", 14, 0), project, "conv-1");
+    assert_eq!(control, EntryPointExperimentArm::Control);
+    let shadow = assign_entry_point_experiment(&experiment_cfg("card-v1", 13, 1), project, "conv-1");
+    assert_eq!(shadow, EntryPointExperimentArm::Shadow);
+    let active = assign_entry_point_experiment(&experiment_cfg("card-v1", 13, 0), project, "conv-1");
+    assert_eq!(active, EntryPointExperimentArm::Active);
+
+    // Full allocation boundaries.
+    assert_eq!(
+        assign_entry_point_experiment(&experiment_cfg("card-v1", 100, 0), project, "conv-5"),
+        EntryPointExperimentArm::Control
+    );
+    assert_eq!(
+        assign_entry_point_experiment(&experiment_cfg("card-v1", 0, 100), project, "conv-1"),
+        EntryPointExperimentArm::Shadow
+    );
+    assert_eq!(
+        assign_entry_point_experiment(&experiment_cfg("card-v1", 0, 0), project, "conv-1"),
+        EntryPointExperimentArm::Active
+    );
+}
+
+#[test]
+fn entry_point_experiment_assignment_disabled_wins_over_experiment() {
+    let proc = "demo-0123456789ab";
+    let mut cfg = experiment_cfg("card-v1", 100, 0);
+    cfg.enabled = false;
+    assert_eq!(
+        assign_entry_point_experiment(&cfg, proc, "conv-1"),
+        EntryPointExperimentArm::Disabled
+    );
+
+    // Invalid experiment settings fail closed instead of assigning an arm.
+    for invalid in [experiment_cfg("card-v1", 60, 50), experiment_cfg("", 10, 0)] {
+        assert_eq!(
+            assign_entry_point_experiment(&invalid, proc, "conv-1"),
+            EntryPointExperimentArm::Disabled
+        );
+    }
+
+    // Default configuration stays on the active arm.
+    assert_eq!(
+        assign_entry_point_experiment(&EntryPointsConfig::default(), proc, "conv-377"),
+        EntryPointExperimentArm::Active
+    );
+}
+
+#[test]
+fn review_strategy_resolution_prefers_override_then_declared_order() {
+    use crate::models::{ReviewSlot, ReviewStrategy as S};
+    let slot = |index, size| Some(ReviewSlot { index, size });
+    assert_eq!(S::resolve(Some(S::Impact), false, None), S::Impact);
+    assert_eq!(S::resolve(Some(S::Current), true, slot(0, 3)), S::Current);
+    assert_eq!(S::resolve(None, false, slot(1, 3)), S::Current);
+    let group: Vec<_> = (0..4).map(|i| S::resolve(None, true, slot(i, 4))).collect();
+    assert_eq!(group, [S::Correctness, S::Impact, S::Independent, S::Correctness]);
+    assert_eq!(S::resolve(None, true, slot(0, 1)), S::Correctness);
+    assert_eq!(S::resolve(None, true, None), S::Correctness);
+    assert!(S::Correctness.wants_impact_summary(None));
+    assert!(S::Correctness.wants_impact_summary(slot(0, 1)));
+    assert!(!S::Correctness.wants_impact_summary(slot(0, 2)));
+    assert!(!S::Impact.wants_impact_summary(None));
+    // Unknown values are rejected rather than silently defaulted.
+    assert!(serde_json::from_value::<S>(json!("bogus")).is_err());
+    assert_eq!(serde_json::to_value(S::Independent).unwrap(), json!("independent"));
+}
+
+fn review_files() -> Vec<ReviewEntryFile> {
+    vec![
+        ReviewEntryFile {
+            path: "src/config.rs".into(),
+            additions: 10,
+            deletions: 4,
+            symbols: vec![SymbolSpan { name: "load_config".into(), start_line: 3, end_line: 9, is_test: false }],
+            removed_symbols: vec!["legacy_default".into()],
+        },
+        ReviewEntryFile {
+            path: "src/api.rs".into(),
+            additions: 2,
+            deletions: 0,
+            symbols: vec![
+                SymbolSpan { name: "update".into(), start_line: 1, end_line: 4, is_test: false },
+                SymbolSpan { name: "update_test".into(), start_line: 5, end_line: 8, is_test: true },
+            ],
+            removed_symbols: vec![],
+        },
+    ]
+}
+
+#[test]
+fn review_strategy_cards_differ_only_in_hints_and_respect_budget() {
+    use crate::models::ReviewStrategy as S;
+    let cfg = EntryPointsConfig::default();
+    let query = PromptQuery::default();
+    let current = build_strategy_review_card(review_files(), &query, &cfg, S::Current, false, None);
+    let legacy = build_review_card(review_files(), &query, &cfg);
+    assert_eq!(current.markdown, legacy.markdown);
+    assert_eq!(current.predicted_files, ["src/config.rs", "src/api.rs"]);
+
+    let correctness = build_strategy_review_card(review_files(), &query, &cfg, S::Correctness, false, None);
+    assert!(correctness.markdown.contains("correctness"));
+    assert!(correctness.markdown.contains("removed `legacy_default`"));
+    assert!(!correctness.markdown.contains("Also check"));
+    assert_eq!(correctness.predicted_files, current.predicted_files);
+    let lone = build_strategy_review_card(review_files(), &query, &cfg, S::Correctness, true, None);
+    assert!(lone.markdown.ends_with(
+        "Also check unchanged consumers of: `load_config`, `legacy_default`, `update`"
+    ));
+
+    let impact = build_strategy_review_card(review_files(), &query, &cfg, S::Impact, false, None);
+    assert_eq!(impact.mode, EntryPointMode::ReviewerDiff);
+    assert!(impact.predicted_files.is_empty(), "impact must not claim locations");
+    assert!(impact.markdown.contains("Changed identifiers: `load_config`, `legacy_default`, `update`"));
+    assert!(!impact.markdown.contains("update_test"));
+    assert!(!impact.markdown.contains("src/"));
+
+    let independent = build_strategy_review_card(review_files(), &query, &cfg, S::Independent, true, None);
+    assert!(independent.predicted_files.is_empty());
+    assert!(!independent.markdown.contains("src/"));
+    assert!(!independent.markdown.contains("load_config"));
+
+    for max_chars in [40, 120, 260] {
+        let tiny = EntryPointsConfig { max_chars, ..EntryPointsConfig::default() };
+        for strategy in [S::Current, S::Correctness, S::Impact, S::Independent] {
+            let plan = build_strategy_review_card(review_files(), &query, &tiny, strategy, true, None);
+            assert!(plan.markdown.chars().count() <= max_chars, "{strategy:?} {max_chars}");
+            assert_eq!(plan.mode == EntryPointMode::Abstained, plan.markdown.is_empty());
+        }
+    }
+}
+
+fn consumer_result() -> ImpactResult {
+    ImpactResult {
+        rows: [
+            ("cli.rs", RelationKind::Import),
+            ("tests/a.rs", RelationKind::TestReference),
+            ("app.rs", RelationKind::Lexical),
+        ]
+        .into_iter()
+        .map(|(path, kind)| ImpactRow {
+            path: path.into(),
+            line: 1,
+            symbol: "update".into(),
+            kind,
+        })
+        .collect(),
+        ambiguous: vec!["update".into()],
+        overflowed: vec!["load_config".into()],
+        omitted: 2,
+        complete: false,
+    }
+}
+
+#[test]
+fn consumer_card_budget_and_correctness_trailer() {
+    use crate::models::ReviewStrategy as S;
+    let result = consumer_result();
+    let render = |strategy, max_chars, impact| {
+        build_strategy_review_card(
+            review_files(),
+            &PromptQuery::default(),
+            &EntryPointsConfig {
+                max_chars,
+                ..Default::default()
+            },
+            strategy,
+            true,
+            impact,
+        )
+    };
+    for budget in [80, 160, 400, 1400] {
+        let plan = render(S::Impact, budget, Some(&result));
+        assert!(plan.markdown.chars().count() <= budget);
+        assert!(plan.markdown.contains("- `cli.rs` L1 — import of `update`"));
+        assert_eq!(plan.predicted_files[0], "cli.rs");
+        if budget <= 160 {
+            assert!(!plan.markdown.contains("Which unchanged"));
+            assert!(!plan.markdown.contains("Changed identifiers"));
+        } else {
+            assert_eq!(plan.predicted_files, ["cli.rs", "tests/a.rs", "app.rs"]);
+            assert!(plan.markdown.contains("(+2 more)"));
+            assert!(plan.markdown.contains("Limits: `update` defined in several files; `load_config` too common to list fully; index incomplete"));
+        }
+    }
+    let lone = render(S::Correctness, 1400, Some(&result));
+    assert!(lone.markdown.ends_with(
+        "Also check unchanged consumers: `cli.rs` L1 (`update`), `tests/a.rs` L1 (`update`)"
+    ));
+    let empty = ImpactResult::default();
+    assert!(render(S::Impact, 1400, Some(&empty))
+        .markdown
+        .contains("Consumer locations: none found in index"));
+    assert_eq!(
+        render(S::Correctness, 1400, Some(&empty)).markdown,
+        render(S::Correctness, 1400, None).markdown
+    );
+    assert_eq!(
+        render(S::Current, 1400, Some(&result)).markdown,
+        build_review_card(
+            review_files(),
+            &PromptQuery::default(),
+            &EntryPointsConfig::default()
+        )
+        .markdown
+    );
+    assert_eq!(render(S::Independent,1400,Some(&result)).markdown,"## Independent Review\nNo suggested entry points or investigation order by design. Derive your own plan from the task, explicit references and the live diff.");
+}
+
+#[test]
+fn worker_relations_preserve_anchors_and_trim_commits_first() {
+    let anchors = "## Suggested Entry Points\n- `api.rs` — `fn update` (L1)";
+    let commits = "\nRecent related commits:\n- `1234567` `update api`";
+    let mut cfg = EntryPointsConfig::default();
+    let result = consumer_result();
+    for mode in [EntryPointMode::ThreadWorkingSet, EntryPointMode::Turn0Index] {
+        let plan = EntryPointPlan {
+            mode,
+            markdown: format!("{anchors}{commits}"),
+            predicted_files: vec!["api.rs".into()],
+            build_ms: 0,
+        };
+        cfg.include_relation_rows = false;
+        cfg.max_chars = 1400;
+        assert_eq!(
+            append_relation_rows(plan.clone(), &result, &cfg).markdown,
+            plan.markdown
+        );
+        cfg.include_relation_rows = true;
+        let full = append_relation_rows(plan.clone(), &result, &cfg);
+        assert!(full
+            .markdown
+            .starts_with(&format!("{anchors}\nRelated (one hop, unverified):")));
+        assert!(full.markdown.ends_with(commits));
+        assert_eq!(
+            full.predicted_files,
+            ["api.rs", "cli.rs", "tests/a.rs", "app.rs"]
+        );
+        cfg.max_chars = full.markdown.chars().count() - 1;
+        let trimmed = append_relation_rows(plan, &result, &cfg);
+        assert_eq!(
+            trimmed.markdown,
+            full.markdown.strip_suffix(commits).unwrap()
+        );
+        assert!(trimmed.markdown.chars().count() <= cfg.max_chars);
+        assert_eq!(trimmed.predicted_files, full.predicted_files);
+    }
+}
+
+#[test]
+fn context_lookup_counts_as_navigation_by_name_or_title() {
+    let calls = [
+        json!({"name":"mcp__args0__context_lookup"}),
+        json!({"title":"args0.context_lookup (MCP)"}),
+        json!({"input":{"cmd":"echo context_lookup"}}),
+    ];
+    let metrics = score_turn_outcome(None, &calls, None, TargetBasis::Unknown);
+    assert_eq!(metrics.context_lookup_calls, 2);
+    assert_eq!(metrics.navigation_calls, 2);
 }

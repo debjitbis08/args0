@@ -4207,6 +4207,7 @@ for raw in sys.stdin:
             standing_discipline: String::new(),
             tool_isolation: None,
             models: Vec::new(),
+            review_strategy: None,
             routing: args0_core::models::RoleRoutingPolicy::default(),
         };
         let applied = session.apply_role_config(&role).await.unwrap();

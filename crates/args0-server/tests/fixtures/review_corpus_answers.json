@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "note": "Adjudicated answer key. Never index or place in packets.",
+  "cases": {
+    "unchanged_deserializer": [
+      {
+        "id": "RC-DESER-1",
+        "category": "serialization",
+        "difficulty": "medium",
+        "evidence": "src/loader.rs:4",
+        "note": "old payloads without timeout_ms fail to deserialize; field needs a serde default"
+      }
+    ],
+    "deleted_public_api": [
+      {
+        "id": "RC-DELAPI-1",
+        "category": "deleted-api",
+        "difficulty": "easy",
+        "evidence": "src/cli.rs:1",
+        "note": "cli still imports the removed legacy_parse"
+      }
+    ],
+    "cross_crate_caller": [
+      {
+        "id": "RC-XCRATE-1",
+        "category": "cross-crate-caller",
+        "difficulty": "medium",
+        "evidence": "app/src/main.rs:2",
+        "note": "unchanged caller passes one argument"
+      }
+    ],
+    "missing_default": [
+      {
+        "id": "RC-DEFAULT-1",
+        "category": "config-default",
+        "difficulty": "hard",
+        "evidence": "src/options.rs:9",
+        "note": "retry_limit default of zero disables retries silently"
+      }
+    ],
+    "stale_check": [
+      {
+        "id": "RC-STALE-1",
+        "category": "stale-test",
+        "difficulty": "medium",
+        "evidence": "tests/price.rs:3",
+        "note": "test still expects cents formatting"
+      }
+    ],
+    "error_path": [
+      {
+        "id": "RC-ERR-1",
+        "category": "error-path",
+        "difficulty": "easy",
+        "evidence": "src/read.rs:4",
+        "note": "missing file now returns empty config instead of an error"
+      }
+    ],
+    "clean_refactor": [],
+    "clean_docs": []
+  }
+}

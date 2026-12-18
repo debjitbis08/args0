@@ -110,7 +110,11 @@ export interface Role {
   standing_discipline: string;
   models?: RoleModelBinding[];
   routing?: RoleRoutingPolicy;
+  /** Explicit reviewer hint strategy; overrides group allocation. */
+  review_strategy?: ReviewStrategy | null;
 }
+
+export type ReviewStrategy = "current" | "correctness" | "impact" | "independent";
 
 export interface AgentConfigChoice {
   value: string;
@@ -1151,8 +1155,35 @@ export interface RepoAnalysisStatus {
     live_hit_at_5_pct: number | null;
     mean_precision_at_5: number | null;
     avg_pre_edit_calls_with_hints: number | null;
+    legacy_unobserved_turns?: number;
+    cohorts?: EntryPointCohortRow[];
   };
   avg_pre_edit_calls_baseline: number | null;
+}
+
+/** One experiment cohort of entry-point observations (all assigned turns). */
+export interface EntryPointCohortRow {
+  experiment_id: string;
+  arm: string;
+  exposure: string;
+  role_class: string;
+  cold: boolean | null;
+  candidate_mode: string | null;
+  turns: number;
+  target_known_turns: number;
+  target_unknown_turns: number;
+  scored_turns: number;
+  mean_recall_at_5: number | null;
+  mean_precision_at_5: number | null;
+  avg_context_lookup_calls: number | null;
+  avg_navigation_calls: number | null;
+  avg_total_calls: number | null;
+  edit_turns: number;
+  avg_calls_before_edit: number | null;
+  avg_acquisition_ms: number | null;
+  cost_known_turns: number;
+  avg_input_tokens: number | null;
+  avg_cost_usd: number | null;
 }
 
 // M4: Multi-Machine RunnerNode

@@ -1,6 +1,7 @@
 # args0 — Per-Repo Periodic Analysis, Deterministic Entry Points & Prepack Hygiene
 
-**Status:** Draft Specification (Design Only — Not Yet Implemented)  
+**Status:** Original design, substantially implemented. See [Repository intelligence](repository-intelligence.md) for the proposed next phases.
+
 **Scope:** `args0-core`, `args0-store`, `args0-acp`, `args0-server`, `web`
 
 ---

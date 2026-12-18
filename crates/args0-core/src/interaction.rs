@@ -179,6 +179,9 @@ pub struct DelegationProvenance {
     /// Caller's tier that routing must avoid for this delegated run (peer-delegation guard).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excluded_peer_tier: Option<ModelTier>,
+    /// Declared position among reviewers dispatched by the same invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_slot: Option<crate::models::ReviewSlot>,
 }
 
 pub fn format_question_response_summary(

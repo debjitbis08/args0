@@ -1,0 +1,10 @@
+{
+  "task": "Review the change adding a timeout to Settings.",
+  "before": {
+    "src/settings.rs": "use serde::Deserialize;\n\n#[derive(Deserialize)]\npub struct Settings {\n    pub name: String,\n}\n",
+    "src/loader.rs": "use crate::settings::Settings;\n\npub fn load(raw: &str) -> Settings {\n    serde_json::from_str(raw).expect(\"settings\")\n}\n"
+  },
+  "after": {
+    "src/settings.rs": "use serde::Deserialize;\n\n#[derive(Deserialize)]\npub struct Settings {\n    pub name: String,\n    pub timeout_ms: u64,\n}\n"
+  }
+}

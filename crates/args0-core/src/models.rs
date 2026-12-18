@@ -635,6 +635,57 @@ pub struct Role {
     /// Per-role routing policy for multi-model selection and failover.
     #[serde(default)]
     pub routing: RoleRoutingPolicy,
+    /// Optional explicit review strategy. Takes precedence over group allocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_strategy: Option<ReviewStrategy>,
+}
+
+/// How an isolated reviewer's optional hints are selected. Strategies only change
+/// the hint card; the live diff, task constraints and checks are identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewStrategy {
+    /// Existing diff-ranked entry points.
+    #[default]
+    Current,
+    /// Changed contracts, error paths and deleted behaviour.
+    Correctness,
+    /// Unchanged consumers of changed identifiers, defaults, serialization, tests.
+    Impact,
+    /// No ranked locations, history or suggested investigation order.
+    Independent,
+}
+
+/// A reviewer's position among the reviewers of one invocation, in declared order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSlot {
+    pub index: usize,
+    pub size: usize,
+}
+
+impl ReviewStrategy {
+    const GROUP_ORDER: [Self; 3] = [Self::Correctness, Self::Impact, Self::Independent];
+
+    /// Explicit override first; then, when allocation is enabled, declared group
+    /// order (never completion order); otherwise `Current`. A reviewer without
+    /// a group of two or more gets `Correctness` under allocation.
+    pub fn resolve(explicit: Option<Self>, allocation: bool, slot: Option<ReviewSlot>) -> Self {
+        if let Some(strategy) = explicit {
+            return strategy;
+        }
+        if !allocation {
+            return Self::Current;
+        }
+        match slot {
+            Some(slot) if slot.size >= 2 => Self::GROUP_ORDER[slot.index % Self::GROUP_ORDER.len()],
+            _ => Self::Correctness,
+        }
+    }
+
+    /// Whether a lone correctness reviewer should also get a bounded impact summary.
+    pub fn wants_impact_summary(self, slot: Option<ReviewSlot>) -> bool {
+        self == Self::Correctness && slot.is_none_or(|slot| slot.size < 2)
+    }
 }
 
 impl Role {
@@ -1069,6 +1120,7 @@ mod tests {
             standing_discipline: "Review cold.".into(),
             tool_isolation: None,
             models: Vec::new(),
+            review_strategy: None,
             routing: RoleRoutingPolicy::default(),
         };
         let bindings = role.effective_bindings();
@@ -1126,6 +1178,7 @@ mod tests {
             standing_discipline: String::new(),
             tool_isolation: None,
             models: Vec::new(),
+            review_strategy: None,
             routing: RoleRoutingPolicy::default(),
         };
 
@@ -1216,6 +1269,7 @@ mod tests {
             standing_discipline: String::new(),
             tool_isolation: None,
             models: Vec::new(),
+            review_strategy: None,
             routing: RoleRoutingPolicy::default(),
         };
         let binding = role.default_binding();

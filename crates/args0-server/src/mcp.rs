@@ -1,3 +1,5 @@
+pub(crate) mod context_lookup;
+use context_lookup::{context_lookup_allowed, context_lookup_tool_spec};
 use crate::api::{broadcast_remote_kernel_status, remote_kernel_op, resolve_remote_node};
 use crate::kernel::{record_cell_to_store, record_promote_to_store, KernelExecRequest};
 use crate::runner::protocol::{RunnerKernelOp, RunnerKernelReply};
@@ -294,12 +296,7 @@ async fn handle_mcp_http(
             );
             if let Some(st) = hub.upgrade_hub_state() {
                 let cfg = st.config_snapshot();
-                if !cfg.checks.is_empty() {
-                    tools.extend(check_tool_specs());
-                }
-                if !cfg.services.is_empty() {
-                    tools.extend(service_tool_specs());
-                }
+                append_hub_tools(&mut tools, &cfg, &session.role);
             }
             jsonrpc_ok(req_id, json!({ "tools": tools }))
         }
@@ -408,9 +405,9 @@ async fn handle_mcp_http(
                     });
                 }
 
-                let reply = jsonrpc_ok(req_id.clone(), tool_call_payload(call_result, mid_turn_notice));
+                let reply = jsonrpc_ok(req_id.clone(), tool_call_payload(tool_name, call_result, mid_turn_notice));
                 if let (Some(d), Some(plain)) = (delivery, plain_result) {
-                    let fallback = jsonrpc_ok(req_id, tool_call_payload(plain, None));
+                    let fallback = jsonrpc_ok(req_id, tool_call_payload(tool_name, plain, None));
                     return delivery_ack_response(&reply, &fallback, d);
                 }
                 reply
@@ -423,12 +420,16 @@ async fn handle_mcp_http(
 }
 
 /// MCP `tools/call` result: the tool's text, plus an optional mid-turn user message block.
-fn tool_call_payload(result: std::result::Result<Value, String>, notice: Option<String>) -> Value {
+fn tool_call_payload(tool_name: &str, result: std::result::Result<Value, String>, notice: Option<String>) -> Value {
     let mut payload = match result {
         Ok(val) => json!({
             "content": [{
                 "type": "text",
-                "text": serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                "text": if tool_name == "context_lookup" {
+                    val.to_string()
+                } else {
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                }
             }],
             "isError": false
         }),
@@ -538,6 +539,22 @@ fn jsonrpc_error(id: Option<Value>, code: i64, message: &str) -> Value {
     })
 }
 
+pub(crate) fn append_hub_tools(
+    tools: &mut Vec<Value>,
+    cfg: &args0_core::config::ProjectConfig,
+    role: &Role,
+) {
+    if context_lookup_allowed(cfg, role) {
+        tools.push(context_lookup_tool_spec());
+    }
+    if !cfg.checks.is_empty() {
+        tools.extend(check_tool_specs());
+    }
+    if !cfg.services.is_empty() {
+        tools.extend(service_tool_specs());
+    }
+}
+
 pub fn is_tool_allowed_for_role(
     role: &Role,
     kernel_enabled: bool,
@@ -558,7 +575,7 @@ pub fn is_tool_allowed_for_role(
         "ask_user" => true,
         "check_user_messages" => true,
         // Availability additionally depends on hub `[[checks]]` config (see `hub_has_checks`).
-        "check_list" | "check_run" => true,
+        "context_lookup" | "check_list" | "check_run" => true,
         // Availability additionally depends on hub `[[services]]` config.
         "service_status" | "service_logs" => true,
         // Hub-executed ad-hoc commands; every `job_run` call is permission-gated.
@@ -858,6 +875,7 @@ const SELF_GATED_ARGS0_TOOLS: &[&str] = &[
     "ask_user",
     "delegate_to_role",
     "request_escalation",
+    "context_lookup",
     "check_list",
     "check_run",
     "service_status",
@@ -1310,6 +1328,13 @@ pub fn execute_hub_tool<'a>(
 
     let remote_node = resolve_remote_node(Some(&turn.target_node));
     match tool_name {
+        "context_lookup" => {
+            let cfg = state.config_snapshot();
+            if !context_lookup_allowed(&cfg, session_role) {
+                return Err(format!("Tool `context_lookup` is not enabled for role @{}", session_role.name));
+            }
+            context_lookup::execute(state, &cfg, turn, &args).await
+        }
         "kernel_status" => {
             if let Some(node_id) = remote_node {
                 match remote_kernel_op(state, &node_id, RunnerKernelOp::Status).await {
@@ -2816,6 +2841,7 @@ mod tests {
         role.can_delegate = true;
         let mut tools = list_tools_for_role(&role, true, true);
         tools.extend(check_tool_specs());
+        tools.push(context_lookup_tool_spec());
         tools.extend(service_tool_specs());
         tools.push(git_commit_tool_spec());
         for t in tools {

@@ -1,0 +1,9 @@
+{
+  "task": "Review the simplification of config reading.",
+  "before": {
+    "src/read.rs": "use std::io;\n\npub fn read(path: &str) -> io::Result<String> {\n    let text = std::fs::read_to_string(path)?;\n    Ok(text.trim().to_owned())\n}\n"
+  },
+  "after": {
+    "src/read.rs": "use std::io;\n\npub fn read(path: &str) -> io::Result<String> {\n    let text = std::fs::read_to_string(path).unwrap_or_default();\n    Ok(text.trim().to_owned())\n}\n"
+  }
+}

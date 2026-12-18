@@ -1133,6 +1133,41 @@ pub fn default_token_pricing(provider: &str, model: Option<&str>) -> TokenPricin
     }
 }
 
+/// Optional deterministic cold-turn experiment assignment for entry points.
+///
+/// Zero percentages leave the experiment inactive (all cold turns stay on the
+/// active arm). Non-zero percentages opt in and require a non-empty `id`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct EntryPointsExperimentConfig {
+    /// Stable experiment identifier hashed into the assignment vector.
+    pub id: String,
+    /// Percentage of cold conversations assigned to the control arm.
+    pub control_pct: u8,
+    /// Percentage of cold conversations assigned to the shadow arm.
+    pub shadow_pct: u8,
+}
+
+impl EntryPointsExperimentConfig {
+    /// True when either experiment arm has a non-zero allocation.
+    pub fn is_enabled(&self) -> bool {
+        self.control_pct > 0 || self.shadow_pct > 0
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let total = u16::from(self.control_pct) + u16::from(self.shadow_pct);
+        if total > 100 {
+            bail!(
+                "entry point experiment control_pct + shadow_pct must be at most 100 (got {total})"
+            );
+        }
+        if self.is_enabled() && self.id.trim().is_empty() {
+            bail!("entry point experiment id must be non-empty when control_pct or shadow_pct is non-zero");
+        }
+        Ok(())
+    }
+}
+
 /// Controls repository analysis and cold-turn navigation hints.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -1154,6 +1189,26 @@ pub struct EntryPointsConfig {
     pub git_log_depth: usize,
     pub max_indexed_files: usize,
     pub max_file_bytes: usize,
+    /// Opt-in deterministic control/shadow/active experiment allocation.
+    pub experiment: EntryPointsExperimentConfig,
+    /// Opt-in: assign distinct review strategies to reviewers without an explicit
+    /// `review_strategy`, in declared order (correctness, impact, independent).
+    pub review_strategy_allocation: bool,
+    /// Include one-hop consumer hints on worker cards.
+    pub include_relation_rows: bool,
+    /// Roles allowed to query live repository context. "*" enables all roles.
+    pub context_lookup_roles: Vec<String>,
+}
+
+impl EntryPointsConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.context_lookup_roles.iter().any(|r| r.trim().is_empty()) {
+            bail!("context_lookup_roles must contain non-empty names");
+        }
+        self.experiment
+            .validate()
+            .context("invalid [optimizer.entry_points.experiment]")
+    }
 }
 
 impl Default for EntryPointsConfig {
@@ -1174,6 +1229,10 @@ impl Default for EntryPointsConfig {
             git_log_depth: 150,
             max_indexed_files: 5_000,
             max_file_bytes: 256 * 1024,
+            experiment: EntryPointsExperimentConfig::default(),
+            review_strategy_allocation: false,
+            include_relation_rows: false,
+            context_lookup_roles: Vec::new(),
         }
     }
 }
@@ -2139,6 +2198,7 @@ pub fn default_roles() -> Vec<Role> {
             standing_discipline: "Design principled, domain-general mechanisms. Propose minimal falsifiable experiments and respect the repository's AGENTS.md workflow.".into(),
             tool_isolation: None,
             models: Vec::new(),
+            review_strategy: None,
             routing: RoleRoutingPolicy::default(),
         },
         Role {
@@ -2163,6 +2223,7 @@ pub fn default_roles() -> Vec<Role> {
             standing_discipline: "Implement changes cleanly, run unit tests and startup gates first, record compute costs, and never relax tests or gates.".into(),
             tool_isolation: None,
             models: Vec::new(),
+            review_strategy: None,
             routing: RoleRoutingPolicy::default(),
         },
         Role {
@@ -2187,6 +2248,7 @@ pub fn default_roles() -> Vec<Role> {
             standing_discipline: "Act as a cold, independent reviewer. Check for shortcuts, seed leakage, or artifacts; recompute discriminating nulls on a kernel fork and end with a structured verdict.".into(),
             tool_isolation: None,
             models: Vec::new(),
+            review_strategy: None,
             routing: RoleRoutingPolicy::default(),
         },
     ]
@@ -2216,6 +2278,7 @@ pub fn default_dev_roles() -> Vec<Role> {
             standing_discipline: "Implement clean, idiomatic changes in the shared thread worktree. Write or update tests, run build/test checks before finishing (use the `check_run` tool when [[checks]] are configured), never relax tests or assertions, and never commit or push directly to main. Never run commands likely to take more than a few minutes in your own shell: use `check_run` for configured [[checks]] and `job_run` for anything else, then end your turn and wait for the follow-up result message.".into(),
             tool_isolation: None,
             models: Vec::new(),
+            review_strategy: None,
             routing: RoleRoutingPolicy::default(),
         },
         Role {
@@ -2240,6 +2303,7 @@ pub fn default_dev_roles() -> Vec<Role> {
             standing_discipline: "Inspect the codebase carefully, clarify ambiguous tradeoffs with ask_user, produce concrete implementation specs and architecture decisions (#IDs). When you already hold the context, implement the change yourself; delegate to @Coder only for a cheaper tier (tier=\"light\" for well-specified mechanical slices backed by checks) or a stronger one (tier=\"heavy\" for tricky or high-risk changes), never to a peer at your own tier.".into(),
             tool_isolation: None,
             models: Vec::new(),
+            review_strategy: None,
             routing: RoleRoutingPolicy::default(),
         },
         Role {
@@ -2264,6 +2328,7 @@ pub fn default_dev_roles() -> Vec<Role> {
             standing_discipline: "Act as a cold, independent senior code reviewer in the isolated scratch snapshot. Inspect referenced specs and diffs, run tests and configured checks (`check_list` / `check_run`) when possible, check correctness, security, edge cases, and test coverage, and end with a structured code-review verdict.".into(),
             tool_isolation: None,
             models: Vec::new(),
+            review_strategy: None,
             routing: RoleRoutingPolicy::default(),
         },
     ]
@@ -2359,6 +2424,12 @@ impl ProjectConfig {
             .with_context(|| format!("invalid [[checks]] in {}", cfg_path.display()))?;
         validate_services(&parsed.services)
             .with_context(|| format!("invalid [[services]] in {}", cfg_path.display()))?;
+        parsed.optimizer.entry_points.validate().with_context(|| {
+            format!(
+                "invalid [optimizer.entry_points] in {}",
+                cfg_path.display()
+            )
+        })?;
         Ok(parsed)
     }
 
@@ -2598,6 +2669,10 @@ mod tests {
     fn optimizer_entry_points_default_and_partial_config_round_trip() {
         let legacy: OptimizerConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.entry_points, EntryPointsConfig::default());
+        assert!(!legacy.entry_points.include_relation_rows);
+        assert_eq!(legacy.entry_points.experiment.id, "");
+        assert_eq!(legacy.entry_points.experiment.control_pct, 0);
+        assert_eq!(legacy.entry_points.experiment.shadow_pct, 0);
 
         let configured: OptimizerConfig = toml::from_str(
             "[entry_points]\nenabled = false\nanalyze_interval_mins = 0\nmax_files = 2",
@@ -2620,11 +2695,124 @@ mod tests {
         assert_eq!(cfg.git_log_depth, 150);
         assert_eq!(cfg.max_indexed_files, 5000);
         assert_eq!(cfg.max_file_bytes, 256 * 1024);
+        assert_eq!(cfg.experiment, EntryPointsExperimentConfig::default());
         let serialized = toml::to_string(&configured).unwrap();
         assert_eq!(
             toml::from_str::<OptimizerConfig>(&serialized).unwrap(),
             configured
         );
+
+        let experiment: OptimizerConfig = toml::from_str(
+            "[entry_points]\nenabled = true\nmax_files = 4\n\
+             [entry_points.experiment]\nid = \"card-v1\"\ncontrol_pct = 10\nshadow_pct = 20",
+        )
+        .unwrap();
+        assert_eq!(experiment.entry_points.max_files, 4);
+        assert_eq!(
+            experiment.entry_points.experiment,
+            EntryPointsExperimentConfig {
+                id: "card-v1".into(),
+                control_pct: 10,
+                shadow_pct: 20,
+            }
+        );
+        let serialized = toml::to_string(&experiment).unwrap();
+        assert_eq!(
+            toml::from_str::<OptimizerConfig>(&serialized).unwrap(),
+            experiment
+        );
+
+        let json = serde_json::to_string(&experiment).unwrap();
+        assert_eq!(serde_json::from_str::<OptimizerConfig>(&json).unwrap(), experiment);
+    }
+
+    #[test]
+    fn entry_points_experiment_validation_checks_bounds_and_id() {
+        EntryPointsConfig::default().validate().unwrap();
+        EntryPointsExperimentConfig {
+            id: String::new(),
+            control_pct: 0,
+            shadow_pct: 0,
+        }
+        .validate()
+        .unwrap();
+        for (control_pct, shadow_pct) in [(0, 100), (100, 0), (60, 40), (1, 1)] {
+            EntryPointsExperimentConfig {
+                id: "exp".into(),
+                control_pct,
+                shadow_pct,
+            }
+            .validate()
+            .unwrap();
+        }
+        for (control_pct, shadow_pct) in [(60, 50), (100, 1), (101, 0), (255, 255)] {
+            assert!(
+                EntryPointsExperimentConfig {
+                    id: "exp".into(),
+                    control_pct,
+                    shadow_pct,
+                }
+                .validate()
+                .is_err(),
+                "{control_pct}/{shadow_pct} should be rejected"
+            );
+        }
+        for id in ["", "   ", "\t\n"] {
+            let err = EntryPointsExperimentConfig {
+                id: id.into(),
+                control_pct: 1,
+                shadow_pct: 0,
+            }
+            .validate()
+            .unwrap_err();
+            assert!(err.to_string().contains("id must be non-empty"));
+            assert!(EntryPointsExperimentConfig {
+                id: id.into(),
+                control_pct: 0,
+                shadow_pct: 1,
+            }
+            .validate()
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn load_or_default_rejects_invalid_entry_point_experiment() {
+        let root = std::env::temp_dir().join(format!("args0-cfg-exp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".args0")).unwrap();
+        std::fs::write(
+            root.join(".args0").join("config.toml"),
+            "project_name = \"demo\"\n\
+             [optimizer.entry_points.experiment]\n\
+             id = \"exp\"\ncontrol_pct = 70\nshadow_pct = 40\n",
+        )
+        .unwrap();
+        let err = ProjectConfig::load_or_default(&root).unwrap_err();
+        assert!(format!("{err:#}").contains("at most 100"));
+
+        std::fs::write(
+            root.join(".args0").join("config.toml"),
+            "project_name = \"demo\"\n\
+             [optimizer.entry_points.experiment]\n\
+             id = \"\"\ncontrol_pct = 10\nshadow_pct = 0\n",
+        )
+        .unwrap();
+        let err = ProjectConfig::load_or_default(&root).unwrap_err();
+        assert!(format!("{err:#}").contains("id must be non-empty"));
+
+        std::fs::write(
+            root.join(".args0").join("config.toml"),
+            "project_name = \"demo\"\n\
+             [optimizer.entry_points.experiment]\n\
+             id = \"exp\"\ncontrol_pct = 10\nshadow_pct = 20\n",
+        )
+        .unwrap();
+        let loaded = ProjectConfig::load_or_default(&root).unwrap();
+        assert_eq!(
+            loaded.optimizer.entry_points.experiment.control_pct,
+            10
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

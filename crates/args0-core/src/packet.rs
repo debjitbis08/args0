@@ -707,6 +707,7 @@ mod tests {
             standing_discipline: "Verify independently.".into(),
             tool_isolation: None,
             models: Vec::new(),
+            review_strategy: None,
             routing: RoleRoutingPolicy::default(),
         }
     }

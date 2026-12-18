@@ -1,0 +1,9 @@
+{
+  "task": "Review the readability refactor in totals.",
+  "before": {
+    "src/totals.rs": "pub fn total(xs: &[u64]) -> u64 {\n    let mut t = 0;\n    for x in xs {\n        t += x;\n    }\n    t\n}\n"
+  },
+  "after": {
+    "src/totals.rs": "pub fn total(values: &[u64]) -> u64 {\n    values.iter().sum()\n}\n"
+  }
+}

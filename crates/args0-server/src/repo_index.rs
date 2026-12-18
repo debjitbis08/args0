@@ -4,9 +4,10 @@ use anyhow::{bail, Context, Result};
 use args0_acp::files::{is_noisy_generated_path, resolve_safe_path};
 use args0_core::config::{project_id, EntryPointsConfig, ProjectConfig};
 use args0_core::entry_points::{
-    extract_prompt_query, profile_repo_usage, BacktestSummary, IndexedCommit, IndexedFile,
-    InstructionFileInventory, RepoAnalysisSnapshot, RepoUsageProfile, SignalWeights,
-    ThreadHistoryExample, REPO_ANALYSIS_SCHEMA_VERSION,
+    extract_prompt_query, extract_relations, policy_fingerprint, profile_repo_usage,
+    BacktestSummary, IndexedCommit, IndexedFile, InstructionFileInventory, RelationIndex,
+    RelationKind, RepoAnalysisSnapshot, RepoUsageProfile, SignalWeights, ThreadHistoryExample,
+    RELATION_EXTRACTOR_VERSION, REPO_ANALYSIS_SCHEMA_VERSION,
 };
 use args0_core::models::MessageKind;
 use args0_core::policy::{classify_path, PathPolicyStatus};
@@ -183,6 +184,10 @@ impl RepoAnalysisManager {
         self.saved_snapshot(config)
     }
 
+    pub(crate) fn has_snapshot(&self) -> bool {
+        self.state.read().unwrap().snapshot.is_some()
+    }
+
     pub(crate) fn saved_snapshot(&self, config: &ProjectConfig) -> Option<Arc<RepoAnalysisSnapshot>> {
         let (ignore_hash, settings_hash) = config_hashes(config);
         let state = self.state.read().unwrap();
@@ -333,6 +338,7 @@ impl RepoAnalysisManager {
         let (head_sha, repo_branch) = repo_revision(&self.root)?;
         let max_msg_id = store.max_message_id()?;
         let (ignore_paths_hash, settings_hash) = config_hashes(config);
+        let rel_fingerprint = policy_fingerprint(&ignore_paths_hash, cfg);
         let previous = {
             let state = self.state.read().unwrap();
             state
@@ -344,6 +350,10 @@ impl RepoAnalysisManager {
                         && snapshot.repo_branch == repo_branch
                         && snapshot.ignore_paths_hash == ignore_paths_hash
                         && state.settings_hash == settings_hash
+                        && snapshot.relations.as_ref().is_some_and(|rel| {
+                            rel.extractor_version == RELATION_EXTRACTOR_VERSION
+                                && rel.policy_fingerprint == rel_fingerprint
+                        })
                 })
                 .cloned()
         };
@@ -358,11 +368,21 @@ impl RepoAnalysisManager {
             ((*previous).clone(), Refresh::StoreOnly)
         } else {
             let policy = AnalysisPathPolicy::new(&config.ignore_paths, cfg);
-            let (indexed_files, layout_paths) = if head_sha == NON_GIT {
+            let (mut files_with_rels, layout_paths) = if head_sha == NON_GIT {
                 walk_files(&self.root, &self.data_dir, &policy)?
             } else {
                 index_git_tree(&self.root, &head_sha, &policy)?
             };
+            let rel_started = Instant::now();
+            let relations = RelationIndex::build_extracted(
+                files_with_rels
+                    .iter_mut()
+                    .map(|(f, rels)| (f.path.as_str(), std::mem::take(rels))),
+                rel_fingerprint,
+            );
+            let relations_build_ms = rel_started.elapsed().as_millis() as u64;
+            let indexed_files: Vec<IndexedFile> =
+                files_with_rels.into_iter().map(|(f, _)| f).collect();
             let (repo_orientation, instruction_files) = orientation(&layout_paths);
             let git_commits =
                 if head_sha != NON_GIT && cfg.include_git_history && cfg.git_log_depth > 0 {
@@ -380,6 +400,8 @@ impl RepoAnalysisManager {
                 instruction_files,
                 indexed_files,
                 git_commits,
+                relations: Some(relations),
+                relations_build_ms,
                 ..RepoAnalysisSnapshot::default()
             };
             snapshot.rebuild_statistics(cfg);
@@ -538,6 +560,7 @@ impl<'a> AnalysisPathPolicy<'a> {
                     || part == "."
                     || part == ".."
                     || part.eq_ignore_ascii_case(".git")
+                    || part.eq_ignore_ascii_case("state.db")
                     || part.to_ascii_lowercase().starts_with(".env")
                     || part.to_ascii_lowercase().contains(".min.")
             })
@@ -589,7 +612,7 @@ fn index_git_tree(
     root: &Path,
     head: &str,
     policy: &AnalysisPathPolicy<'_>,
-) -> Result<(Vec<IndexedFile>, Vec<String>)> {
+) -> Result<(Vec<(IndexedFile, Vec<(String, u32, RelationKind)>)>, Vec<String>)> {
     let listing = git_output(root, &["ls-tree", "-rlz", head])?;
     let mut blobs = Vec::new();
     let mut layout = Vec::new();
@@ -640,7 +663,10 @@ fn index_git_tree(
             output.read_exact(&mut delimiter)?;
             anyhow::ensure!(delimiter == [b'\n'], "Invalid Git blob delimiter");
             if let Some(text) = text_file(bytes) {
-                files.push(IndexedFile::from_text(path, &text));
+                let indexed = IndexedFile::from_text(path, &text);
+                let rels = extract_relations(path, &text, &indexed.symbols);
+                drop(text);
+                files.push((indexed, rels));
                 if files.len() == policy.cfg.max_indexed_files {
                     break;
                 }
@@ -660,7 +686,7 @@ fn walk_files(
     root: &Path,
     data_dir: &Path,
     policy: &AnalysisPathPolicy<'_>,
-) -> Result<(Vec<IndexedFile>, Vec<String>)> {
+) -> Result<(Vec<(IndexedFile, Vec<(String, u32, RelationKind)>)>, Vec<String>)> {
     let root = root.canonicalize()?;
     let data_dir = data_dir.canonicalize()?;
     let mut pending = vec![root.clone()];
@@ -688,13 +714,16 @@ fn walk_files(
                 layout.push(path.to_owned());
                 if files.len() < policy.cfg.max_indexed_files {
                     if let Some(text) = policy.read(&root, path) {
-                        files.push(IndexedFile::from_text(path, &text));
+                        let indexed = IndexedFile::from_text(path, &text);
+                        let rels = extract_relations(path, &text, &indexed.symbols);
+                        drop(text);
+                        files.push((indexed, rels));
                     }
                 }
             }
         }
     }
-    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    files.sort_unstable_by(|(a, _), (b, _)| a.path.cmp(&b.path));
     Ok((files, layout))
 }
 
@@ -810,7 +839,20 @@ fn mine_store(
     data_dir: &Path,
     max_msg_id: i64,
 ) -> Result<()> {
-    let results = store.recent_results(None, max_msg_id, MAX_HISTORY_RESULTS)?;
+    let mut results = store.recent_results(None, max_msg_id, MAX_HISTORY_RESULTS)?;
+    // Keep all trial arms and isolated investigations out of future worker signals.
+    results.retain(|result| {
+        let observation = result.meta.get("entry_point_observation");
+        let flagged = |key: &str| {
+            observation.and_then(|v| v.get(key)).and_then(serde_json::Value::as_bool) == Some(true)
+        };
+        !flagged("experiment_enabled")
+            && !flagged("isolated_review")
+            && observation.and_then(|v| v.get("role_class")).and_then(serde_json::Value::as_str)
+                != Some("reviewer")
+            && result.meta.get("cold_reviewer_enforced").and_then(serde_json::Value::as_bool) != Some(true)
+            && result.verdict.is_none()
+    });
     let known: Vec<_> = snapshot
         .indexed_files
         .iter()
@@ -834,12 +876,6 @@ fn mine_store(
         for result in results.iter().rev() {
             if result.meta.contains_key("error")
                 || result.meta.get("stop_reason").and_then(|v| v.as_str()) == Some("cancelled")
-                || result
-                    .meta
-                    .get("cold_reviewer_enforced")
-                    .and_then(|v| v.as_bool())
-                    == Some(true)
-                || result.verdict.is_some()
             {
                 continue;
             }
@@ -1025,6 +1061,26 @@ mod tests {
                 &HashMap::new(),
             )
             .unwrap();
+        for observation in [
+            json!({"experiment_enabled":true, "arm":"active"}),
+            json!({"isolated_review":true}),
+            json!({"role_class":"reviewer"}),
+        ] {
+            fixture.store.insert_message(
+                "main", MessageKind::Result, Some("Coder"), "Excluded",
+                &[], None, None, None,
+                &HashMap::from([
+                    ("invocation_id".into(), json!(invocation.id)),
+                    ("diff_files".into(), json!(["src/app.rs"])),
+                    ("entry_point_observation".into(), observation),
+                ]),
+            ).unwrap();
+        }
+        assert_eq!(fixture.refresh().await, Refresh::StoreOnly);
+        let excluded = fixture.manager.snapshot(&fixture.cfg).unwrap();
+        assert!(excluded.thread_history.is_empty());
+        assert_eq!(excluded.usage_profile.turns_analyzed, 0);
+
         let result = fixture
             .store
             .insert_message(
@@ -1071,7 +1127,11 @@ mod tests {
             [("src/app.rs".into(), 3)]
         );
 
-        let reloaded = RepoAnalysisManager::new(&fixture.root, &fixture.data, &fixture.cfg);
+        let reloaded = Arc::new(RepoAnalysisManager::new(
+            &fixture.root,
+            &fixture.data,
+            &fixture.cfg,
+        ));
         assert_eq!(
             reloaded
                 .snapshot(&fixture.cfg)
@@ -1205,6 +1265,9 @@ mod tests {
         let snapshot = fixture.manager.snapshot(&fixture.cfg).unwrap();
         assert_eq!(snapshot.view().paths(), ["allowed.rs"]);
         assert_eq!(snapshot.git_commits[0].changed_files, ["allowed.rs"]);
+        let rel = snapshot.relations.as_ref().unwrap();
+        assert_eq!(rel.files, ["allowed.rs"]);
+        assert!(!rel.postings.contains_key("outside_secret"));
 
         let policy = AnalysisPathPolicy::new(
             &fixture.cfg.ignore_paths,
@@ -1229,5 +1292,90 @@ mod tests {
             assert!(policy.read(&fixture.root, path).is_none(), "{path}");
         }
         assert!(policy.read(&fixture.root, "allowed.rs").is_some());
+    }
+
+    #[tokio::test]
+    async fn v1_snapshot_is_discarded_and_rebuilt_with_relations() {
+        let fixture = Fixture::new();
+        fs::write(fixture.root.join("lib.rs"), "pub fn hello_world() {}\n").unwrap();
+        assert_eq!(fixture.refresh().await, Refresh::Rebuilt);
+
+        let path = fixture.data.join(SNAPSHOT_FILE);
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        raw["schema_version"] = json!(1);
+        raw["relations"] = serde_json::Value::Null;
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let reloaded = Arc::new(RepoAnalysisManager::new(
+            &fixture.root,
+            &fixture.data,
+            &fixture.cfg,
+        ));
+        assert!(reloaded.snapshot(&fixture.cfg).is_none());
+
+        assert_eq!(
+            reloaded
+                .refresh(fixture.cfg.clone(), fixture.store.clone(), false)
+                .await
+                .unwrap(),
+            Refresh::Rebuilt
+        );
+        let rebuilt = reloaded.snapshot(&fixture.cfg).unwrap();
+        assert_eq!(rebuilt.schema_version, REPO_ANALYSIS_SCHEMA_VERSION);
+        let rel = rebuilt.relations.as_ref().unwrap();
+        assert_eq!(rel.files, ["lib.rs"]);
+        assert!(rel.postings.contains_key("hello_world"));
+    }
+
+    #[tokio::test]
+    async fn store_only_refresh_preserves_relations_and_ignore_paths_forces_rebuild() {
+        let mut fixture = Fixture::new();
+        fs::write(fixture.root.join("keep.rs"), "pub fn keep_fn() {}\n").unwrap();
+        fs::write(fixture.root.join("extra.rs"), "pub fn extra_fn() {}\n").unwrap();
+        assert_eq!(fixture.refresh().await, Refresh::Rebuilt);
+
+        let initial_rel = fixture
+            .manager
+            .snapshot(&fixture.cfg)
+            .unwrap()
+            .relations
+            .clone()
+            .unwrap();
+
+        fixture
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Result,
+                Some("Planner"),
+                "note",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        assert_eq!(fixture.refresh().await, Refresh::StoreOnly);
+        let after_store = fixture
+            .manager
+            .snapshot(&fixture.cfg)
+            .unwrap()
+            .relations
+            .clone()
+            .unwrap();
+        assert_eq!(after_store, initial_rel);
+
+        fixture.cfg.ignore_paths.push("extra.rs".into());
+        assert_eq!(fixture.refresh().await, Refresh::Rebuilt);
+        let after_ignore = fixture
+            .manager
+            .snapshot(&fixture.cfg)
+            .unwrap()
+            .relations
+            .clone()
+            .unwrap();
+        assert_ne!(after_ignore.policy_fingerprint, initial_rel.policy_fingerprint);
+        assert_eq!(after_ignore.files, ["keep.rs"]);
     }
 }

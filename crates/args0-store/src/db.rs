@@ -225,6 +225,41 @@ pub struct EntryPointAccuracy {
     pub live_hit_at_5_pct: Option<f64>,
     pub mean_precision_at_5: Option<f64>,
     pub avg_pre_edit_calls_with_hints: Option<f64>,
+    /// Results with legacy hint metrics but no versioned observation. Their
+    /// metrics mix exposure states and cannot be assigned to an arm.
+    #[serde(default)]
+    pub legacy_unobserved_turns: u64,
+    /// Versioned observations grouped by experiment cohort. Every assigned
+    /// turn is counted, including abstentions and dropped cards.
+    #[serde(default)]
+    pub cohorts: Vec<EntryPointCohortRow>,
+}
+
+/// One cohort of `entry_point_observation` records. Denominators are explicit
+/// so unknown targets never masquerade as misses.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EntryPointCohortRow {
+    pub experiment_id: String,
+    pub arm: String,
+    pub exposure: String,
+    pub role_class: String,
+    pub cold: Option<bool>,
+    pub candidate_mode: Option<String>,
+    pub turns: u64,
+    pub target_known_turns: u64,
+    pub target_unknown_turns: u64,
+    pub scored_turns: u64,
+    pub mean_recall_at_5: Option<f64>,
+    pub mean_precision_at_5: Option<f64>,
+    pub avg_context_lookup_calls: Option<f64>,
+    pub avg_navigation_calls: Option<f64>,
+    pub avg_total_calls: Option<f64>,
+    pub edit_turns: u64,
+    pub avg_calls_before_edit: Option<f64>,
+    pub avg_acquisition_ms: Option<f64>,
+    pub cost_known_turns: u64,
+    pub avg_input_tokens: Option<f64>,
+    pub avg_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2991,10 +3026,113 @@ fn entry_point_accuracy(
                 live_hit_at_5_pct: row.get(2)?,
                 mean_precision_at_5: row.get(3)?,
                 avg_pre_edit_calls_with_hints: row.get(4)?,
+                legacy_unobserved_turns: 0,
+                cohorts: Vec::new(),
             })
         },
     )?;
+    let mut accuracy = accuracy;
+    accuracy.legacy_unobserved_turns = conn.query_row(
+        "SELECT COUNT(*) FROM (
+            SELECT meta_json, created_at, conversation_id FROM messages WHERE kind = 'result'
+            UNION ALL
+            SELECT meta_json, created_at, conversation_id FROM deleted_result_telemetry
+         )
+         WHERE json_valid(meta_json)
+           AND json_type(meta_json, '$.entry_points') = 'object'
+           AND json_type(meta_json, '$.entry_point_observation') IS NOT 'object'
+           AND (?1 IS NULL OR created_at >= ?1)
+           AND (?2 IS NULL OR conversation_id = ?2)",
+        params![cutoff, conversation_id],
+        |row| row.get(0),
+    )?;
+    accuracy.cohorts = entry_point_cohorts(conn, cutoff, conversation_id)?;
     Ok(accuracy)
+}
+
+fn entry_point_cohorts(
+    conn: &Connection,
+    cutoff: Option<i64>,
+    conversation_id: Option<&str>,
+) -> Result<Vec<EntryPointCohortRow>> {
+    let mut stmt = conn.prepare(
+        "WITH src AS (
+            SELECT id AS message_id, meta_json, created_at, conversation_id
+            FROM messages WHERE kind = 'result'
+            UNION ALL
+            SELECT message_id, meta_json, created_at, conversation_id FROM deleted_result_telemetry
+         ), obs AS (
+            SELECT message_id, json_extract(meta_json, '$.entry_point_observation') AS o
+            FROM src
+            WHERE json_valid(meta_json)
+              AND json_type(meta_json, '$.entry_point_observation') = 'object'
+              AND (?1 IS NULL OR created_at >= ?1)
+              AND (?2 IS NULL OR conversation_id = ?2)
+         ), cost AS (
+            SELECT message_id, SUM(input_tokens) AS input_tokens,
+                   SUM(cost_equivalent_usd) AS cost_usd
+            FROM token_ledger WHERE message_id IS NOT NULL GROUP BY message_id
+         ), flat AS (
+            SELECT COALESCE(json_extract(o, '$.experiment_id'), '') AS experiment_id,
+                   COALESCE(json_extract(o, '$.arm'), 'unknown') AS arm,
+                   COALESCE(json_extract(o, '$.exposure'), 'unknown') AS exposure,
+                   COALESCE(json_extract(o, '$.role_class'), 'unknown') AS role_class,
+                   json_extract(o, '$.cold') AS cold,
+                   json_extract(o, '$.candidate_mode') AS candidate_mode,
+                   json_extract(o, '$.outcome.target_basis') AS basis,
+                   json_extract(o, '$.outcome.eligible_target_count') AS targets,
+                   json_extract(o, '$.outcome.recall_at_5') AS recall,
+                   json_extract(o, '$.outcome.precision_at_5') AS precision,
+                   json_extract(o, '$.outcome.navigation_calls') AS nav,
+                   json_extract(o, '$.outcome.context_lookup_calls') AS lookups,
+                   json_extract(o, '$.outcome.total_calls') AS total,
+                   json_extract(o, '$.outcome.calls_before_edit') AS before_edit,
+                   json_extract(o, '$.acquisition_ms') AS acquisition_ms,
+                   cost.input_tokens, cost.cost_usd
+            FROM obs LEFT JOIN cost USING (message_id)
+         )
+         SELECT experiment_id, arm, exposure, role_class, cold, candidate_mode,
+                COUNT(*),
+                COUNT(targets),
+                COUNT(*) FILTER (WHERE basis IS NULL OR basis = 'unknown'),
+                COUNT(recall),
+                AVG(recall), AVG(precision),
+                AVG(nav), AVG(total),
+                COUNT(before_edit), AVG(before_edit),
+                AVG(acquisition_ms),
+                COUNT(input_tokens), AVG(input_tokens), AVG(cost_usd), AVG(lookups)
+         FROM flat
+         GROUP BY experiment_id, arm, exposure, role_class, cold, candidate_mode
+         ORDER BY experiment_id, arm, exposure, role_class, cold, candidate_mode",
+    )?;
+    let rows = stmt
+        .query_map(params![cutoff, conversation_id], |row| {
+            Ok(EntryPointCohortRow {
+                experiment_id: row.get(0)?,
+                arm: row.get(1)?,
+                exposure: row.get(2)?,
+                role_class: row.get(3)?,
+                cold: row.get::<_, Option<i64>>(4)?.map(|v| v != 0),
+                candidate_mode: row.get(5)?,
+                turns: row.get(6)?,
+                target_known_turns: row.get(7)?,
+                target_unknown_turns: row.get(8)?,
+                scored_turns: row.get(9)?,
+                mean_recall_at_5: row.get(10)?,
+                mean_precision_at_5: row.get(11)?,
+                avg_navigation_calls: row.get(12)?,
+                avg_context_lookup_calls: row.get(20)?,
+                avg_total_calls: row.get(13)?,
+                edit_turns: row.get(14)?,
+                avg_calls_before_edit: row.get(15)?,
+                avg_acquisition_ms: row.get(16)?,
+                cost_known_turns: row.get(17)?,
+                avg_input_tokens: row.get(18)?,
+                avg_cost_usd: row.get(19)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
@@ -4196,6 +4334,81 @@ mod tests {
         let all = store.list_conversations().unwrap();
         assert_eq!(all[0].id, "main");
         assert_eq!(all[1].id, ids[0]);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn entry_point_cohorts_group_arms_with_explicit_denominators() {
+        let dir = std::env::temp_dir().join(format!("args0-ep-cohorts-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.join("state.db")).unwrap();
+        let conv = store.create_conversation(None, "Trial").unwrap();
+        let doomed = store.create_conversation(None, "Doomed").unwrap();
+        let obs = |arm: &str, exposure: &str, outcome: serde_json::Value| {
+            serde_json::json!({
+                "version": 1, "arm": arm, "experiment_id": "exp-1", "exposure": exposure,
+                "role_class": "worker", "cold": true, "candidate_mode": null,
+                "acquisition_ms": 10, "outcome": outcome,
+            })
+        };
+        let scored = |recall: f64, nav: u64, before: Option<u64>| serde_json::json!({
+            "target_basis": "turn_diff", "eligible_target_count": 4, "recall_at_5": recall,
+            "precision_at_5": 0.2, "navigation_calls": nav, "total_calls": nav + 2,
+            "calls_before_edit": before,
+        });
+        let rows = [
+            (&conv.id, obs("control", "control", serde_json::json!({
+                "target_basis": "turn_diff", "eligible_target_count": 2, "recall_at_5": null,
+                "context_lookup_calls": 2, "navigation_calls": 8, "total_calls": 10, "calls_before_edit": 9}))),
+            (&conv.id, obs("shadow", "shadow", scored(0.5, 6, Some(5)))),
+            (&conv.id, obs("shadow", "shadow", scored(0.25, 4, None))),
+            (&conv.id, obs("shadow", "shadow", serde_json::json!({
+                "target_basis": "unknown", "eligible_target_count": null,
+                "navigation_calls": 1, "total_calls": 1, "calls_before_edit": null}))),
+            (&doomed.id, obs("active", "abstained", scored(0.0, 3, Some(2)))),
+        ];
+        for (conv_id, observation) in rows {
+            let meta = HashMap::from([("entry_point_observation".into(), observation)]);
+            store
+                .insert_message(conv_id, MessageKind::Result, Some("Coder"), "x", &[], None, None, None, &meta)
+                .unwrap();
+        }
+        // Legacy hint metrics without an observation, and malformed observation.
+        let legacy = HashMap::from([(
+            "entry_points".into(),
+            serde_json::json!({"mode": "turn0_index", "hit_at_5": true, "pre_edit_tool_calls": 3}),
+        )]);
+        store.insert_message(&conv.id, MessageKind::Result, Some("Coder"), "x", &[], None, None, None, &legacy).unwrap();
+        let malformed = HashMap::from([("entry_point_observation".into(), serde_json::json!("oops"))]);
+        store.insert_message(&conv.id, MessageKind::Result, Some("Coder"), "x", &[], None, None, None, &malformed).unwrap();
+        store.delete_conversation(&doomed.id).unwrap();
+
+        let accuracy = store.query_entry_point_accuracy().unwrap();
+        assert_eq!(accuracy.legacy_unobserved_turns, 1);
+        let cohorts = &accuracy.cohorts;
+        assert_eq!(cohorts.len(), 3, "{cohorts:#?}");
+        let find = |arm: &str| cohorts.iter().find(|c| c.arm == arm).unwrap();
+        let active = find("active");
+        assert_eq!((active.exposure.as_str(), active.turns), ("abstained", 1));
+        let control = find("control");
+        assert_eq!((control.turns, control.target_known_turns, control.scored_turns), (1, 1, 0));
+        assert_eq!(control.mean_recall_at_5, None);
+        assert_eq!(control.avg_context_lookup_calls, Some(2.0));
+        assert_eq!(control.avg_navigation_calls, Some(8.0));
+        let shadow = find("shadow");
+        assert_eq!(shadow.turns, 3);
+        assert_eq!(shadow.cold, Some(true));
+        assert_eq!((shadow.target_known_turns, shadow.target_unknown_turns), (2, 1));
+        assert_eq!(shadow.scored_turns, 2);
+        assert_eq!(shadow.mean_recall_at_5, Some(0.375));
+        assert_eq!(shadow.edit_turns, 1);
+        assert_eq!(shadow.avg_calls_before_edit, Some(5.0));
+        assert_eq!(shadow.avg_navigation_calls, Some(11.0 / 3.0));
+        assert_eq!(shadow.cost_known_turns, 0);
+        assert_eq!(shadow.avg_cost_usd, None);
+
+        let scoped = store.query_token_metrics(0, Some(&conv.id), None, 80).unwrap();
+        assert_eq!(scoped.entry_point_hints_shown, 1);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
