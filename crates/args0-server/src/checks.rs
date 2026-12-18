@@ -332,6 +332,9 @@ pub struct PendingJobApproval {
     pub worktree: String,
     pub name: String,
     pub cmd: String,
+    pub triggered_by: String,
+    pub source_run_id: Option<String>,
+    pub conversation_id: String,
     pub requested_at: i64,
     /// `job_cancel` withdraws the approval prompt through this.
     pub withdraw_tx: watch::Sender<bool>,
@@ -345,6 +348,9 @@ impl PendingJobApproval {
             "cmd": self.cmd,
             "status": "awaiting_approval",
             "created_at": self.requested_at,
+            "triggered_by": self.triggered_by,
+            "source_run_id": self.source_run_id,
+            "conversation_id": self.conversation_id,
         })
     }
 }
@@ -680,6 +686,17 @@ pub fn enqueue_checks(
     specs: Vec<CheckSpec>,
     triggered_by: &str,
 ) -> Result<Vec<EnqueuedCheck>> {
+    enqueue_checks_with_source(state, worktree, worktree_path, specs, triggered_by, None)
+}
+
+pub fn enqueue_checks_with_source(
+    state: &AppState,
+    worktree: &str,
+    worktree_path: PathBuf,
+    specs: Vec<CheckSpec>,
+    triggered_by: &str,
+    source_run_id: Option<String>,
+) -> Result<Vec<EnqueuedCheck>> {
     let worktree = worktree.trim();
     if worktree.is_empty() {
         bail!("worktree cannot be empty");
@@ -741,6 +758,7 @@ pub fn enqueue_checks(
                 triggered_by: triggered_by.to_string(),
                 spec_fingerprint: Some(fingerprint),
                 error: None,
+                source_run_id: source_run_id.clone(),
             };
             let (cancel_tx, _) = watch::channel(false);
             let (done_tx, done_rx) = watch::channel(None);
@@ -802,6 +820,7 @@ pub fn enqueue_job(
     spec: CheckSpec,
     triggered_by: &str,
     job_id: Option<String>,
+    source_run_id: Option<String>,
 ) -> Result<CheckRun> {
     debug_assert!(spec.job, "enqueue_job requires a job spec");
     let worktree = worktree.trim();
@@ -837,6 +856,7 @@ pub fn enqueue_job(
             triggered_by: triggered_by.to_string(),
             spec_fingerprint: Some(check_fingerprint(&spec, &worktree_env)),
             error: None,
+            source_run_id,
         };
         let (cancel_tx, _) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(None);
@@ -1143,6 +1163,7 @@ async fn execute_check(
                 triggered_by: String::new(),
                 spec_fingerprint: None,
                 error: Some("check run vanished before execution".into()),
+                source_run_id: None,
             };
         };
         (a.run.clone(), Arc::clone(&a.log), a.cancel_tx.subscribe())
@@ -1928,6 +1949,7 @@ mod tests {
             triggered_by: "user".into(),
             spec_fingerprint: None,
             error: None,
+            source_run_id: None,
         }
     }
 

@@ -990,6 +990,7 @@ pub fn job_tool_specs() -> Vec<Value> {
 /// Everything needed to start an approved `job_run` job and report its result.
 struct JobLaunch {
     job_id: String,
+    source_run_id: String,
     conversation_id: String,
     conversation_incarnation: Option<String>,
     scratch: Option<(String, u64)>,
@@ -1016,6 +1017,7 @@ fn launch_job(
         l.spec,
         &format!("@{}", l.role),
         Some(l.job_id),
+        Some(l.source_run_id),
     )
     .map_err(|e| e.to_string())?;
     crate::checks::cancel_owned_on_turn_cancel(state, vec![run.id.clone()], l.cancel_rx.clone());
@@ -2049,12 +2051,13 @@ pub fn execute_hub_tool<'a>(
             };
             let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(true);
             let specs = crate::checks::resolve_specs(state, &names).map_err(|e| e.to_string())?;
-            let enqueued = crate::checks::enqueue_checks(
+            let enqueued = crate::checks::enqueue_checks_with_source(
                 state,
                 &turn.worktree_slug,
                 turn.worktree_path.clone(),
                 specs,
                 &format!("@{}", session_role.name),
+                Some(turn.run_id.clone()),
             )
             .map_err(|e| e.to_string())?;
             // Turn cancellation cancels only runs this call created (never runs reused from
@@ -2293,6 +2296,7 @@ pub fn execute_hub_tool<'a>(
                     let scratch = crate::checks::scratch_generation_of(state, &turn.worktree_path);
                     let launch = JobLaunch {
                         job_id: job_id.clone(),
+                        source_run_id: turn.run_id.clone(),
                         conversation_id: conversation_id.to_string(),
                         conversation_incarnation: conversation_incarnation.clone(),
                         scratch: scratch.clone(),
@@ -2343,6 +2347,9 @@ pub fn execute_hub_tool<'a>(
                             worktree: turn.worktree_slug.clone(),
                             name: name.clone(),
                             cmd: launch.spec.cmd.clone(),
+                            triggered_by: format!("@{}", launch.role),
+                            source_run_id: Some(turn.run_id.clone()),
+                            conversation_id: launch.conversation_id.clone(),
                             requested_at: chrono::Utc::now().timestamp_millis(),
                             withdraw_tx,
                         },

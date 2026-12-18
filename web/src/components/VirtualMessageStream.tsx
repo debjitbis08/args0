@@ -23,6 +23,7 @@ import {
 
 export interface StreamScrollHandle {
   scrollToBottom: (force?: boolean) => void;
+  scrollToItem: (id: number) => boolean;
 }
 
 export interface VirtualMessageStreamProps<T extends { id: number }> {
@@ -419,6 +420,22 @@ export default function VirtualMessageStream<T extends { id: number }>(
     }
   };
 
+  const scrollToItem = (id: number): boolean => {
+    const el = scrollEl;
+    if (!el || !el.isConnected) return false;
+    const curLayout = layout();
+    const idx = curLayout.indexById.get(id);
+    if (idx === undefined) return false;
+    cancelPendingScroll();
+    if (props.pinnedToBottom) {
+      props.onPinnedToBottomChange(false);
+    }
+    const baseTop = listEl ? listEl.offsetTop : listOffsetTop();
+    const targetTop = Math.max(0, baseTop + curLayout.offsets[idx] - 24);
+    applyProgrammaticScroll(el, targetTop);
+    return true;
+  };
+
   onMount(() => {
     if (typeof ResizeObserver !== "undefined") {
       itemResizeObserver = new ResizeObserver(handleItemResize);
@@ -431,7 +448,7 @@ export default function VirtualMessageStream<T extends { id: number }>(
       }
     }
 
-    props.onHandle?.({ scrollToBottom: scheduleScrollToBottom });
+    props.onHandle?.({ scrollToBottom: scheduleScrollToBottom, scrollToItem });
 
     const el = scrollEl;
     if (!el) return;

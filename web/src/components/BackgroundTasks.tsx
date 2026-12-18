@@ -14,24 +14,77 @@ import type {
 } from "../types";
 import { onServerEvent } from "../utils/serverEvents";
 import { authorizedFetch } from "../utils/apiAuth";
-import { formatElapsed, mergeLogSnapshot, taskLabel } from "../utils/backgroundTasks";
+import {
+  backgroundHeaderSummary,
+  filterVisibleRecentJobs,
+  formatElapsed,
+  mergeLogSnapshot,
+  RECENT_JOB_WINDOW_MS,
+  shortJobId,
+  taskLabel,
+} from "../utils/backgroundTasks";
 
 /** Max live log lines kept client-side for the expanded task. */
 const MAX_LIVE_LINES = 1000;
-/** Finished jobs stay listed this long after finishing. */
-const RECENT_WINDOW_MS = 30 * 60_000;
+const DISMISSED_STORAGE_KEY = "args0.dismissedBackgroundJobs";
+const MAX_DISMISSED_IDS = 200;
+
+export type BackgroundSourceRef =
+  | { kind: "message"; messageId: number }
+  | { kind: "active_run"; runId: string }
+  | null;
+
+export interface BackgroundTasksProps {
+  slug: string | null;
+  lastInteractionAt?: number;
+  resolveSourceRef?: (sourceRunId?: string | null) => BackgroundSourceRef;
+  resolveResultRef?: (jobId: string) => { messageId: number } | null;
+  onJumpToMessage?: (messageId: number) => void;
+  onJumpToTail?: () => void;
+}
+
+function loadDismissedIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(DISMISSED_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((x): x is string => typeof x === "string"));
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+  return new Set();
+}
+
+function saveDismissedIds(ids: ReadonlySet<string>): void {
+  try {
+    const arr = Array.from(ids);
+    const trimmed =
+      arr.length > MAX_DISMISSED_IDS
+        ? arr.slice(arr.length - MAX_DISMISSED_IDS)
+        : arr;
+    localStorage.setItem(DISMISSED_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
 /**
  * Running background work for the active thread's worktree: `job_run` jobs (including
  * ones awaiting approval) and queued/running checks, including detached `check_run`s
  * whose results arrive later as follow-up messages. Recently finished jobs stay listed
- * briefly so their outcome is visible without opening the Review Console.
+ * briefly until dismissed, the user interacts, or the short window elapses.
  */
-export default function BackgroundTasks(props: { slug: string | null }) {
+export default function BackgroundTasks(props: BackgroundTasksProps) {
   const [view, setView] = createSignal<BackgroundView | null>(null);
   const [collapsed, setCollapsed] = createSignal(false);
   const [now, setNow] = createSignal(Date.now());
   const [openRunId, setOpenRunId] = createSignal<string | null>(null);
   const [logText, setLogText] = createSignal("");
+  const [dismissedIds, setDismissedIds] = createSignal<Set<string>>(
+    loadDismissedIds()
+  );
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
   let loadGen = 0;
   /** Bumped whenever the open log changes or is reloaded; stale fetches check it. */
@@ -40,6 +93,23 @@ export default function BackgroundTasks(props: { slug: string | null }) {
   let logLoading = false;
   let bufferedLines: string[] = [];
   let logEl: HTMLPreElement | undefined;
+
+  const dismissJobs = (ids: readonly string[]) => {
+    if (ids.length === 0) return;
+    setDismissedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) next.add(id);
+      saveDismissedIds(next);
+      return next;
+    });
+    const curOpen = openRunId();
+    if (curOpen && ids.includes(curOpen)) {
+      logLoadGen++;
+      resetLogStream();
+      setOpenRunId(null);
+      setLogText("");
+    }
+  };
 
   const load = async () => {
     const slug = props.slug;
@@ -187,12 +257,19 @@ export default function BackgroundTasks(props: { slug: string | null }) {
   });
 
   const recentJobs = () =>
-    (view()?.recent_jobs ?? []).filter(
-      (r) => r.finished_at && now() - r.finished_at < RECENT_WINDOW_MS
-    );
-  const runningCount = () =>
-    (view()?.active.length ?? 0) + (view()?.pending.length ?? 0);
-  const hasAnything = () => runningCount() > 0 || recentJobs().length > 0;
+    filterVisibleRecentJobs(view()?.recent_jobs ?? [], {
+      now: now(),
+      dismissedIds: dismissedIds(),
+      openRunId: openRunId(),
+      lastInteractionAt: props.lastInteractionAt,
+      windowMs: RECENT_JOB_WINDOW_MS,
+    });
+  const awaitingCount = () => view()?.pending.length ?? 0;
+  const activeCount = () => view()?.active.length ?? 0;
+  const headerSummary = () =>
+    backgroundHeaderSummary(awaitingCount(), activeCount());
+  const hasAnything = () =>
+    awaitingCount() > 0 || activeCount() > 0 || recentJobs().length > 0;
 
   // Tick elapsed timers only while something is listed.
   const ticker = setInterval(() => {
@@ -215,6 +292,66 @@ export default function BackgroundTasks(props: { slug: string | null }) {
     return r.status;
   };
 
+  const BackRef = (p: {
+    jobId: string;
+    triggeredBy?: string;
+    sourceRunId?: string | null;
+    finished?: boolean;
+  }) => {
+    const sourceRef = () => props.resolveSourceRef?.(p.sourceRunId) ?? null;
+    const resultRef = () =>
+      p.finished ? (props.resolveResultRef?.(p.jobId) ?? null) : null;
+    return (
+      <span class="bg-task-refs">
+        <code class="bg-task-id mono-small" title={`Job ID: ${p.jobId}`}>
+          {shortJobId(p.jobId)}
+        </code>
+        <Show when={p.triggeredBy && p.triggeredBy !== "user"}>
+          <span class="muted">{p.triggeredBy}</span>
+        </Show>
+        <Show when={sourceRef()}>
+          {(ref) => {
+            const r = ref();
+            if (r.kind === "message") {
+              return (
+                <button
+                  type="button"
+                  class="link-btn bg-task-ref-btn"
+                  title={`Jump to originating message #${r.messageId}`}
+                  onClick={() => props.onJumpToMessage?.(r.messageId)}
+                >
+                  #{r.messageId}
+                </button>
+              );
+            }
+            return (
+              <button
+                type="button"
+                class="link-btn bg-task-ref-btn"
+                title="Jump to active turn"
+                onClick={() => props.onJumpToTail?.()}
+              >
+                active turn
+              </button>
+            );
+          }}
+        </Show>
+        <Show when={resultRef()}>
+          {(res) => (
+            <button
+              type="button"
+              class="link-btn bg-task-ref-btn"
+              title={`Jump to result message #${res().messageId}`}
+              onClick={() => props.onJumpToMessage?.(res().messageId)}
+            >
+              → #{res().messageId}
+            </button>
+          )}
+        </Show>
+      </span>
+    );
+  };
+
   const RunRow = (p: { run: CheckRun }) => {
     const label = () => taskLabel(p.run.name);
     const active = () => p.run.status === "running" || p.run.status === "queued";
@@ -227,7 +364,10 @@ export default function BackgroundTasks(props: { slug: string | null }) {
     return (
       <div class={`bg-task bg-task-${p.run.status}`}>
         <div class="bg-task-main">
-          <span class={`check-dot check-dot-${active() ? p.run.status : p.run.status === "passed" ? "passed" : "failed"}`} aria-hidden="true" />
+          <span
+            class={`check-dot check-dot-${active() ? p.run.status : p.run.status === "passed" ? "passed" : "failed"}`}
+            aria-hidden="true"
+          />
           <span class="pill muted bg-task-kind">{label().kind}</span>
           <span class="bg-task-name">{label().name}</span>
           <span class="bg-task-status">{statusText(p.run)}</span>
@@ -236,11 +376,13 @@ export default function BackgroundTasks(props: { slug: string | null }) {
           </code>
           <span class="muted bg-task-meta">
             <Show when={!active()}>{finishedText()}</Show>
-            <Show when={p.run.triggered_by && p.run.triggered_by !== "user"}>
-              {!active() ? " · " : ""}
-              {p.run.triggered_by}
-            </Show>
           </span>
+          <BackRef
+            jobId={p.run.id}
+            triggeredBy={p.run.triggered_by}
+            sourceRunId={p.run.source_run_id}
+            finished={!active()}
+          />
           <div class="bg-task-actions">
             <Show when={active()}>
               <button type="button" class="link-btn" onClick={() => void cancel(p.run.id)}>
@@ -255,6 +397,17 @@ export default function BackgroundTasks(props: { slug: string | null }) {
             >
               {openRunId() === p.run.id ? "Hide log" : "Log"}
             </button>
+            <Show when={!active()}>
+              <button
+                type="button"
+                class="link-btn bg-task-dismiss"
+                title="Dismiss finished job"
+                aria-label={`Dismiss ${label().name}`}
+                onClick={() => dismissJobs([p.run.id])}
+              >
+                ×
+              </button>
+            </Show>
           </div>
         </div>
         <Show when={p.run.error && !active()}>
@@ -280,26 +433,51 @@ export default function BackgroundTasks(props: { slug: string | null }) {
             onClick={() => setCollapsed(!collapsed())}
           >
             {collapsed() ? "▸" : "▾"} Background
-            {runningCount() > 0 ? ` (${runningCount()} running)` : ""}
+            {headerSummary() ? ` (${headerSummary()})` : ""}
           </button>
           <span class="muted">
             Results are sent back to the requesting agent when they finish.
           </span>
+          <Show when={recentJobs().length > 0}>
+            <button
+              type="button"
+              class="link-btn bg-tasks-clear"
+              onClick={() => dismissJobs(recentJobs().map((r) => r.id))}
+            >
+              Clear finished
+            </button>
+          </Show>
         </div>
         <Show when={!collapsed()}>
           <For each={view()?.pending ?? []}>
             {(p) => (
               <div class="bg-task bg-task-awaiting">
                 <div class="bg-task-main">
-                  <span class="check-dot check-dot-queued" aria-hidden="true" />
+                  <span class="check-dot check-dot-awaiting" aria-hidden="true" />
                   <span class="pill muted bg-task-kind">job</span>
                   <span class="bg-task-name">{taskLabel(p.name).name}</span>
                   <span class="bg-task-status">
-                    awaiting approval · {formatElapsed(now() - p.created_at)}
+                    awaiting permission · {formatElapsed(now() - p.created_at)}
                   </span>
                   <code class="bg-task-cmd mono-small" title={p.cmd}>
                     $ {p.cmd}
                   </code>
+                  <BackRef
+                    jobId={p.run_id}
+                    triggeredBy={p.triggered_by}
+                    sourceRunId={p.source_run_id}
+                  />
+                  <div class="bg-task-actions">
+                    <Show when={props.onJumpToTail}>
+                      <button
+                        type="button"
+                        class="link-btn"
+                        onClick={() => props.onJumpToTail?.()}
+                      >
+                        Review permission
+                      </button>
+                    </Show>
+                  </div>
                 </div>
               </div>
             )}

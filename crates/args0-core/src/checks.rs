@@ -293,6 +293,9 @@ pub struct CheckRun {
     pub spec_fingerprint: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    /// Agent turn `run_id` that initiated this check/job, when started from an agent turn.
+    #[serde(default)]
+    pub source_run_id: Option<String>,
 }
 
 impl CheckRun {
@@ -752,6 +755,7 @@ mod tests {
             triggered_by: "user".into(),
             spec_fingerprint: Some(check_fingerprint(&CheckSpec::new(name, "x"), &HashMap::new())),
             error: None,
+            source_run_id: None,
         }
     }
 

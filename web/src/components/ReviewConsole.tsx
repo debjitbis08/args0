@@ -32,6 +32,7 @@ import type {
   FileContentResponse,
   FileEntry,
   FileListResponse,
+  GeneratedCommitMessageResponse,
   MessageDiffResponse,
   PromoteResult,
   SyncResult,
@@ -104,6 +105,7 @@ export default function ReviewConsole(props: {
   const [wtFileFilter, setWtFileFilter] = createSignal("");
   const [wtFilesLimit, setWtFilesLimit] = createSignal(WT_FILES_PAGE_SIZE);
   const [commitMsg, setCommitMsg] = createSignal("");
+  const [generatingMsg, setGeneratingMsg] = createSignal(false);
   const [branchInput, setBranchInput] = createSignal("");
   const [allowOutside, setAllowOutside] = createSignal(false);
   const [squashMerge, setSquashMerge] = createSignal(false);
@@ -595,6 +597,43 @@ export default function ReviewConsole(props: {
     const checked = new Set(checkedFiles());
     return st.files.some((f) => f.policy !== "ignored" && !checked.has(f.path));
   });
+
+  const handleGenerateCommitMsg = async () => {
+    const st = wtStatus();
+    if (!st) return;
+    setGeneratingMsg(true);
+    setActionError(null);
+    try {
+      const res = await fetch(
+        `/api/worktrees/${encodeURIComponent(st.slug)}/commit-message`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            files: checkedFiles(),
+            conversation_id: props.activeConversationId,
+            scope:
+              st.dirty_files === 0 && st.ahead_of_repo_head > 0
+                ? "committed"
+                : "uncommitted",
+          }),
+        }
+      );
+      if (!res.ok) {
+        setActionError((await res.text()) || `HTTP ${res.status}`);
+        return;
+      }
+      const data: GeneratedCommitMessageResponse = await res.json();
+      setCommitMsg(data.message);
+      if (data.source === "fallback") {
+        props.onNotice?.("Generated commit message from worktree summary");
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGeneratingMsg(false);
+    }
+  };
 
   const handleCommit = async () => {
     const st = wtStatus();
@@ -1459,12 +1498,28 @@ export default function ReviewConsole(props: {
                   <div class="field-grid">
                     <label class="field">
                       <span>Merge / Commit Message</span>
-                      <input
-                        type="text"
-                        value={commitMsg()}
-                        onInput={(e) => setCommitMsg(e.currentTarget.value)}
-                        placeholder={`Merge changes from ${st().slug}`}
-                      />
+                      <div class="wt-msg-input-row">
+                        <input
+                          type="text"
+                          value={commitMsg()}
+                          onInput={(e) => setCommitMsg(e.currentTarget.value)}
+                          placeholder={`Merge changes from ${st().slug}`}
+                        />
+                        <button
+                          type="button"
+                          class="compact-btn"
+                          disabled={
+                            generatingMsg() ||
+                            actionBusy() ||
+                            (st().dirty_files === 0 &&
+                              st().ahead_of_repo_head === 0)
+                          }
+                          title="Generate a commit message from the current worktree diff"
+                          onClick={() => void handleGenerateCommitMsg()}
+                        >
+                          {generatingMsg() ? "Generating…" : "✨ Generate"}
+                        </button>
+                      </div>
                     </label>
                     <label class="field">
                       <span>Checkpoint Branch (Branch mode)</span>

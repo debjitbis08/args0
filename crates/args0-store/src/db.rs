@@ -474,7 +474,8 @@ impl Store {
                 output_truncated INTEGER NOT NULL DEFAULT 0,
                 triggered_by TEXT NOT NULL DEFAULT '',
                 error TEXT,
-                spec_fingerprint TEXT
+                spec_fingerprint TEXT,
+                source_run_id TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_check_runs_wt_name ON check_runs(worktree, name, created_at DESC);
 
@@ -3585,7 +3586,7 @@ fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> 
     })
 }
 
-const CHECK_RUN_COLUMNS: &str = "id, worktree, name, cmd, required, tree_sha, status, exit_code, created_at, started_at, finished_at, duration_ms, output, output_truncated, triggered_by, error, spec_fingerprint";
+const CHECK_RUN_COLUMNS: &str = "id, worktree, name, cmd, required, tree_sha, status, exit_code, created_at, started_at, finished_at, duration_ms, output, output_truncated, triggered_by, error, spec_fingerprint, source_run_id";
 
 fn row_to_check_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<CheckRun> {
     let status_raw: String = r.get(6)?;
@@ -3607,6 +3608,7 @@ fn row_to_check_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<CheckRun> {
         triggered_by: r.get(14)?,
         error: r.get(15)?,
         spec_fingerprint: r.get(16)?,
+        source_run_id: r.get(17)?,
     })
 }
 
@@ -3622,6 +3624,9 @@ impl Store {
         }
         if !cols.iter().any(|c| c == "spec_fingerprint") {
             conn.execute("ALTER TABLE check_runs ADD COLUMN spec_fingerprint TEXT", [])?;
+        }
+        if !cols.iter().any(|c| c == "source_run_id") {
+            conn.execute("ALTER TABLE check_runs ADD COLUMN source_run_id TEXT", [])?;
         }
         Ok(())
     }
@@ -3647,8 +3652,8 @@ impl Store {
     pub fn upsert_check_run(&self, run: &CheckRun) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO check_runs (id, worktree, name, cmd, required, tree_sha, status, exit_code, created_at, started_at, finished_at, duration_ms, output, output_truncated, triggered_by, error, spec_fingerprint)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            "INSERT INTO check_runs (id, worktree, name, cmd, required, tree_sha, status, exit_code, created_at, started_at, finished_at, duration_ms, output, output_truncated, triggered_by, error, spec_fingerprint, source_run_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                 worktree = excluded.worktree,
                 name = excluded.name,
@@ -3665,7 +3670,8 @@ impl Store {
                 output_truncated = excluded.output_truncated,
                 triggered_by = excluded.triggered_by,
                 error = excluded.error,
-                spec_fingerprint = excluded.spec_fingerprint",
+                spec_fingerprint = excluded.spec_fingerprint,
+                source_run_id = excluded.source_run_id",
             params![
                 run.id,
                 run.worktree,
@@ -3684,6 +3690,7 @@ impl Store {
                 run.triggered_by,
                 run.error,
                 run.spec_fingerprint,
+                run.source_run_id,
             ],
         )?;
         Ok(())
@@ -5626,6 +5633,7 @@ mod tests {
             triggered_by: "user".into(),
             spec_fingerprint: Some("fp1".into()),
             error: None,
+            source_run_id: None,
         };
         {
             let store = Store::open(&db_path).unwrap();

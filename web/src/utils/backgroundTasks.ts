@@ -1,10 +1,51 @@
 /** Run-name prefix of `job_run` jobs (mirrors `JOB_NAME_PREFIX` on the server). */
 const JOB_PREFIX = "job:";
 
+/** Finished jobs auto-hide this long after finishing (unless their log is open). */
+export const RECENT_JOB_WINDOW_MS = 2 * 60_000;
+
 export function taskLabel(name: string): { kind: "job" | "check"; name: string } {
   return name.startsWith(JOB_PREFIX)
     ? { kind: "job", name: name.slice(JOB_PREFIX.length) }
     : { kind: "check", name };
+}
+
+export function shortJobId(id: string): string {
+  return id.slice(0, 8);
+}
+
+export function backgroundHeaderSummary(
+  awaitingCount: number,
+  activeCount: number
+): string {
+  const parts: string[] = [];
+  if (awaitingCount > 0) parts.push(`${awaitingCount} awaiting permission`);
+  if (activeCount > 0) parts.push(`${activeCount} running`);
+  return parts.join(", ");
+}
+
+export function filterVisibleRecentJobs<
+  T extends { id: string; finished_at?: number | null },
+>(
+  jobs: readonly T[],
+  opts: {
+    now: number;
+    dismissedIds: ReadonlySet<string>;
+    openRunId: string | null;
+    lastInteractionAt?: number;
+    windowMs?: number;
+  }
+): T[] {
+  const windowMs = opts.windowMs ?? RECENT_JOB_WINDOW_MS;
+  const lastInteractionAt = opts.lastInteractionAt ?? 0;
+  return jobs.filter((r) => {
+    if (opts.dismissedIds.has(r.id)) return false;
+    if (opts.openRunId === r.id) return true;
+    if (!r.finished_at) return false;
+    if (opts.now - r.finished_at >= windowMs) return false;
+    if (lastInteractionAt > 0 && r.finished_at <= lastInteractionAt) return false;
+    return true;
+  });
 }
 
 export function formatElapsed(ms: number): string {

@@ -482,6 +482,16 @@ struct CommitWorktreeRequest {
     source_message_ids: Vec<i64>,
 }
 
+#[derive(Deserialize, Default)]
+struct GenerateCommitMessageRequest {
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct PromoteWorktreeRequest {
     mode: PromoteMode,
@@ -1042,6 +1052,10 @@ pub fn project_router(state: AppState) -> Router {
         .route("/api/worktrees/{slug}/status", get(get_worktree_status))
         .route("/api/worktrees/{slug}/diff", get(get_worktree_file_diff))
         .route("/api/worktrees/{slug}/commit", post(commit_worktree_api))
+        .route(
+            "/api/worktrees/{slug}/commit-message",
+            post(generate_commit_message_api),
+        )
         .route("/api/worktrees/{slug}/promote", post(promote_worktree_api))
         .route("/api/worktrees/{slug}/sync", post(sync_worktree_api))
         .route("/api/worktrees/{slug}/discard", post(discard_worktree_api))
@@ -3337,6 +3351,34 @@ async fn commit_worktree_api(
     record_worktree_commit(&state, &slug, &committed, req.source_message_ids);
 
     Json::<CommitResult>(committed).into_response()
+}
+
+async fn generate_commit_message_api(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    body: Option<Json<GenerateCommitMessageRequest>>,
+) -> impl IntoResponse {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    match crate::commit_message::generate_commit_message(
+        &state,
+        &slug,
+        &req.files,
+        req.conversation_id.as_deref(),
+        req.scope.as_deref(),
+    )
+    .await
+    {
+        Ok(generated) => Json(generated).into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, msg).into_response()
+        }
+    }
 }
 
 async fn promote_worktree_api(

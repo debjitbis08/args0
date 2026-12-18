@@ -2439,6 +2439,101 @@ button.danger-btn {
   border-top: 1px solid var(--border);
 }
 
+.wt-msg-input-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.wt-msg-input-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.thread-wt-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.thread-wt-trigger.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.thread-wt-panel {
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex-shrink: 0;
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
+.thread-wt-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.thread-wt-hdr-left,
+.thread-wt-hdr-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.thread-wt-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.thread-wt-msg-row,
+.thread-wt-branch-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.thread-wt-msg-row input,
+.thread-wt-branch-row input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font: inherit;
+  font-size: 12px;
+}
+
+.thread-wt-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.thread-wt-delete {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.thread-wt-warn-check {
+  font-size: 12px;
+  color: var(--warn);
+}
+
 .wt-hint {
   font-size: 12px;
   color: var(--muted);
@@ -5378,6 +5473,12 @@ button.danger-btn {
   animation: pulse 1.2s ease-in-out infinite;
 }
 
+.check-dot-awaiting {
+  background: var(--warn-text);
+  opacity: 1;
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
 .check-dot-stale-pass {
   background: transparent;
   border: 2px solid var(--ok);
@@ -7011,6 +7112,11 @@ button.danger-btn {
   font-size: 11px;
 }
 
+.bg-tasks-clear {
+  margin-left: auto;
+  font-size: 11px;
+}
+
 .bg-task {
   display: flex;
   flex-direction: column;
@@ -7039,6 +7145,11 @@ button.danger-btn {
   font-variant-numeric: tabular-nums;
 }
 
+.bg-task-awaiting .bg-task-status {
+  color: var(--warn-text);
+  font-weight: 600;
+}
+
 .bg-task-failed .bg-task-status,
 .bg-task-timed-out .bg-task-status,
 .bg-task-error .bg-task-status {
@@ -7059,10 +7170,41 @@ button.danger-btn {
   font-size: 11px;
 }
 
+.bg-task-refs {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.bg-task-id {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.bg-task-ref-btn {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
 .bg-task-actions {
   display: flex;
+  align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+.bg-task-dismiss {
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.card.card-jump-highlight {
+  box-shadow: 0 0 0 2px var(--accent);
+  transition: box-shadow 0.25s ease;
 }
 
 /* Turn body: text and collapsible tool-call groups in arrival order. */

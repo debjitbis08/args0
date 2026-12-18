@@ -1,6 +1,7 @@
 mod api;
 mod backup;
 mod checks;
+mod commit_message;
 mod daemon;
 mod delegation;
 mod dispatch;
@@ -6538,7 +6539,9 @@ for raw in sys.stdin:
                 .unwrap();
         }
 
-        let cfg = ProjectConfig::default_for_project(&repo);
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        // Avoid invoking a real local ACP CLI during the HTTP worktree lifecycle test.
+        cfg.roles.clear();
         let store = Store::open(data.join("state.db")).unwrap();
         let blobs = BlobStore::open(data.join("blobs")).unwrap();
         let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
@@ -6595,6 +6598,33 @@ for raw in sys.stdin:
         assert_eq!(status_json["ahead_of_repo_head"], 1);
         assert_eq!(status_json["behind_repo_head"], 1);
         assert_eq!(status_json["ahead_commits"].as_array().unwrap().len(), 1);
+
+        // Generate commit message for uncommitted dirty file (fallback when no local ACP CLI configured).
+        let (code, msg_body) = http_request(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/commit-message",
+            Some(r#"{"files":["src/extra.txt"]}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{msg_body}");
+        let msg_json: Value = serde_json::from_str(&msg_body).unwrap();
+        assert!(
+            msg_json["message"].as_str().unwrap_or("").contains("src/extra.txt"),
+            "{msg_json}"
+        );
+
+        // Generate commit message for committed scope (uses ahead commit subject).
+        let (code, committed_msg_body) = http_request(
+            addr,
+            "POST",
+            "/api/worktrees/thread-main/commit-message",
+            Some(r#"{"scope":"committed"}"#),
+        )
+        .await;
+        assert_eq!(code, 200, "{committed_msg_body}");
+        let committed_msg_json: Value = serde_json::from_str(&committed_msg_body).unwrap();
+        assert_eq!(committed_msg_json["message"], "commit app v2", "{committed_msg_json}");
 
         // Sync with main over HTTP.
         let (code, sync_body) = http_request(
@@ -7794,9 +7824,11 @@ for raw in sys.stdin:
         // Small outputs keep no file.
         let small = checks::get_run(&state, &job_id).unwrap();
         assert!(checks::full_log_path(&state, &small).is_none());
-        // The UI's background view lists recent jobs.
+        // The UI's background view lists recent jobs with their originating turn reference.
         let bg = checks::background_view(&state, "thread-main");
-        assert!(bg.recent_jobs.iter().any(|r| r.id == big_id) && bg.active.is_empty() && bg.pending.is_empty());
+        let big_recent = bg.recent_jobs.iter().find(|r| r.id == big_id).expect("big job in recent_jobs");
+        assert!(big_recent.source_run_id.is_some(), "job records originating turn run_id");
+        assert!(bg.active.is_empty() && bg.pending.is_empty());
 
         // Jobs never show up as configured checks or affect readiness.
         let view = checks::worktree_checks_view(&state, "thread-main", &wt.path).await;
@@ -7848,6 +7880,14 @@ for raw in sys.stdin:
         let pending_id = res["job_id"].as_str().unwrap().to_string();
         let st = call(&asker, "job_status", serde_json::json!({"id": pending_id})).await.unwrap();
         assert_eq!(st["status"], "awaiting_approval", "{st}");
+        let pending_bg = checks::background_view(&state, "thread-main");
+        let pending_entry = pending_bg
+            .pending
+            .iter()
+            .find(|p| p["run_id"] == pending_id)
+            .expect("pending job in background_view");
+        assert_eq!(pending_entry["triggered_by"], format!("@{}", asker.name));
+        assert!(pending_entry["source_run_id"].as_str().is_some());
         let entry = take_prompt(state.clone()).await;
         assert_eq!(entry.view.tool_call["kind"], "execute");
         assert!(entry.view.tool_call["title"].as_str().unwrap().contains("sleep 30"));

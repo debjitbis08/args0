@@ -580,6 +580,12 @@ export interface CommitResult {
   files: string[];
 }
 
+export interface GeneratedCommitMessageResponse {
+  message: string;
+  source: "ai" | "fallback";
+  model?: string | null;
+}
+
 export interface PromoteResult {
   mode: "branch" | "head";
   worktree: string;
@@ -1512,6 +1518,7 @@ export interface CheckRun {
   triggered_by: string;
   spec_fingerprint?: string | null;
   error?: string | null;
+  source_run_id?: string | null;
 }
 
 export type CheckStaleReason = "tree-changed" | "tree-unknown" | "definition-changed";
@@ -1565,6 +1572,9 @@ export interface PendingJobView {
   cmd: string;
   status: "awaiting_approval";
   created_at: number;
+  triggered_by?: string;
+  source_run_id?: string | null;
+  conversation_id?: string;
 }
 
 /** `GET /api/worktrees/{slug}/background`: a worktree's background work. */

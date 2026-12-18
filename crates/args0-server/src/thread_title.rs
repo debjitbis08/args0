@@ -32,7 +32,7 @@ pub fn name_new_thread(state: &AppState, conversation_id: &str, prompt: &str) {
 }
 
 fn spawn_ai_title(state: AppState, conversation_id: String, prompt: String) {
-    let Some(binding) = pick_title_binding(&state) else {
+    let Some(binding) = pick_lightweight_binding(&state) else {
         tracing::info!("No local model available for AI thread titles; keeping provisional title");
         return;
     };
@@ -54,7 +54,7 @@ fn spawn_ai_title(state: AppState, conversation_id: String, prompt: String) {
 }
 
 /// Cheapest enabled binding across all roles that runs locally with an installed CLI.
-fn pick_title_binding(state: &AppState) -> Option<RoleModelBinding> {
+pub(crate) fn pick_lightweight_binding(state: &AppState) -> Option<RoleModelBinding> {
     let cfg = state.config_snapshot();
     let tier_rank = |t: ModelTier| match t {
         ModelTier::Light => 0,

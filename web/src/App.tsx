@@ -30,6 +30,7 @@ import VaultPanel from "./components/VaultPanel";
 import VerdictCard from "./components/VerdictCard";
 import QueuedMessages from "./components/QueuedMessages";
 import BackgroundTasks from "./components/BackgroundTasks";
+import ThreadWorktreePanel from "./components/ThreadWorktreePanel";
 import { cleanMessageSlice, resolveMessageDisplay } from "./utils/markdown";
 import { emitServerEvent } from "./utils/serverEvents";
 import { conversationOwningWorktree } from "./utils/worktreeOwner";
@@ -237,6 +238,7 @@ export default function App() {
   const [editingConvTitle, setEditingConvTitle] = createSignal("");
   const [editingConvGroup, setEditingConvGroup] = createSignal("");
   const [mobileEditConvOpen, setMobileEditConvOpen] = createSignal(false);
+  const [threadWorktreeOpen, setThreadWorktreeOpen] = createSignal(false);
   const [collapsedGroups, setCollapsedGroups] = createSignal<
     Record<string, boolean>
   >(loadCollapsedGroups());
@@ -431,6 +433,13 @@ export default function App() {
   let workspaceEl: HTMLDivElement | undefined;
   let stopInspectorResize: (() => void) | null = null;
   let initialSnapshotLoaded = false;
+  let highlightTimer: ReturnType<typeof setTimeout> | undefined;
+  const [highlightedMessageId, setHighlightedMessageId] = createSignal<
+    number | null
+  >(null);
+  const [lastUserInteractionAt, setLastUserInteractionAt] = createSignal<
+    number
+  >(0);
 
   const scheduleScrollToBottom = (force = false) => {
     if (force) {
@@ -441,6 +450,22 @@ export default function App() {
       return;
     }
     streamScrollHandle?.scrollToBottom(force);
+  };
+
+  const jumpToMessage = (messageId: number) => {
+    if (tab() !== "stream") {
+      selectWorkspaceTab("stream");
+    }
+    const jumped = streamScrollHandle?.scrollToItem(messageId) ?? false;
+    if (jumped) {
+      if (highlightTimer) clearTimeout(highlightTimer);
+      setHighlightedMessageId(messageId);
+      highlightTimer = setTimeout(() => {
+        if (highlightedMessageId() === messageId) {
+          setHighlightedMessageId(null);
+        }
+      }, 1800);
+    }
   };
 
   const selectWorkspaceTab = (next: WorkspaceTab) => {
@@ -1530,9 +1555,10 @@ export default function App() {
           setActiveRuns((prev) =>
             prev.filter((r) => r.run_id !== data.run_id)
           );
-          setPendingPermissions((prev) =>
-            prev.filter((p) => p.run_id !== data.run_id)
-          );
+          // Do not clear pendingPermissions here: background approvals (such as
+          // `job_run`) intentionally outlive their originating turn and render via
+          // `detachedPermissions`. Turn-bound permissions are removed by the
+          // server's `permission_resolved` event when dropped or answered.
           setPendingQuestions((prev) =>
             prev.filter((q) => q.run_id !== data.run_id)
           );
@@ -1796,6 +1822,7 @@ export default function App() {
   const sendEvent = (type: "dispatch" | "post_note") => {
     const content = draft().trim();
     if (!content) return;
+    setLastUserInteractionAt(Date.now());
     const payload: Record<string, unknown> = {
       type,
       conversation_id: activeConversationId(),
@@ -3108,14 +3135,41 @@ export default function App() {
               <div class="thread-bar-right">
                 <Show when={activeThreadWorktree()}>
                   {(wt) => (
-                    <button
-                      type="button"
-                      class="compact-btn"
-                      title={wt().path}
-                      onClick={() => void copyPath(wt().path)}
-                    >
-                      Copy WT Path
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        class={`compact-btn thread-wt-trigger ${
+                          threadWorktreeOpen() ? "active" : ""
+                        }`}
+                        aria-expanded={threadWorktreeOpen()}
+                        title={`Commit, run checks, merge, or delete ${wt().slug}`}
+                        onClick={() => setThreadWorktreeOpen((v) => !v)}
+                      >
+                        <span>
+                          {wt().slug === "workspace-repo"
+                            ? "Commit"
+                            : "Commit & Merge"}
+                        </span>
+                        <Show when={wt().dirty_files > 0}>
+                          <span class="pill warning">
+                            {wt().dirty_files} dirty
+                          </span>
+                        </Show>
+                        <Show when={(wt().ahead_of_repo_head ?? 0) > 0}>
+                          <span class="pill ok-pill">
+                            {wt().ahead_of_repo_head} ahead
+                          </span>
+                        </Show>
+                      </button>
+                      <button
+                        type="button"
+                        class="compact-btn"
+                        title={wt().path}
+                        onClick={() => void copyPath(wt().path)}
+                      >
+                        Copy WT Path
+                      </button>
+                    </>
                   )}
                 </Show>
                 <button
@@ -3180,6 +3234,27 @@ export default function App() {
                     </button>
                   </Show>
                 </form>
+              )}
+            </Show>
+            <Show when={threadWorktreeOpen() && activeThreadWorktree()}>
+              {(wt) => (
+                <ThreadWorktreePanel
+                  slug={wt().slug}
+                  conversationId={activeConversationId()}
+                  coderRole={defaultRole()}
+                  refreshKey={worktreesTick()}
+                  onRefresh={() => void refreshReviewData(false)}
+                  onOpenReview={(slug) => {
+                    setThreadWorktreeOpen(false);
+                    openWorktreeInReview(slug);
+                  }}
+                  onFixFailure={(prompt) => {
+                    setDraft(prompt);
+                    setModeOverride("auto");
+                  }}
+                  onNotice={showNotice}
+                  onClose={() => setThreadWorktreeOpen(false)}
+                />
               )}
             </Show>
 
@@ -3341,7 +3416,7 @@ export default function App() {
 
                     return (
                       <article
-                        class={`card kind-${m.kind} ${hasError ? "has-error" : ""}`}
+                        class={`card kind-${m.kind} ${hasError ? "has-error" : ""} ${highlightedMessageId() === m.id ? "card-jump-highlight" : ""}`}
                         data-stream-message-id={m.id}
                       >
                         <div class="card-meta">
@@ -3733,7 +3808,39 @@ export default function App() {
               </Show>
             </div>
 
-            <BackgroundTasks slug={activeThreadWorktree()?.slug ?? null} />
+            <BackgroundTasks
+              slug={activeThreadWorktree()?.slug ?? null}
+              lastInteractionAt={lastUserInteractionAt()}
+              resolveSourceRef={(sourceRunId) => {
+                if (!sourceRunId) return null;
+                const msg = messages().find(
+                  (m) => m.meta?.run_id === sourceRunId
+                );
+                if (msg) return { kind: "message", messageId: msg.id };
+                const active = activeRuns().some(
+                  (r) =>
+                    r.run_id === sourceRunId &&
+                    r.conversation_id === activeConversationId()
+                );
+                if (active) return { kind: "active_run", runId: sourceRunId };
+                return null;
+              }}
+              resolveResultRef={(jobId) => {
+                if (!jobId) return null;
+                const msg = messages().find(
+                  (m) =>
+                    (m.content.startsWith("[args0 job result]") ||
+                      m.content.startsWith("[args0 check result]")) &&
+                    m.content.includes(jobId)
+                );
+                return msg ? { messageId: msg.id } : null;
+              }}
+              onJumpToMessage={jumpToMessage}
+              onJumpToTail={() => {
+                if (tab() !== "stream") selectWorkspaceTab("stream");
+                scheduleScrollToBottom(true);
+              }}
+            />
             <QueuedMessages
               items={activeThreadQueue()}
               onUpdate={(id, content) =>

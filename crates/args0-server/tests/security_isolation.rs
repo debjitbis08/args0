@@ -437,6 +437,7 @@ default_mode = "fresh"
                 triggered_by: "test".into(),
                 spec_fingerprint: None,
                 error: None,
+                source_run_id: None,
             })
             .unwrap();
     }
