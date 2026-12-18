@@ -17,7 +17,7 @@ pub use relations::{
 pub use review::{append_relation_rows, build_strategy_review_card};
 pub use symbols::{extract_symbols, is_test_file};
 pub use working_set::{
-    build_thread_working_set, evaluate_entry_points, profile_repo_usage, score_turn_outcome,
+    evidence_reads, build_thread_working_set, evaluate_entry_points, profile_repo_usage, score_turn_outcome,
     TargetBasis, ThreadWorkingFile, ThreadWorkingSet, TurnOutcomeMetrics, WorkingSetSource,
 };
 

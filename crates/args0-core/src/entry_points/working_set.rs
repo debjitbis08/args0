@@ -157,6 +157,22 @@ pub fn build_thread_working_set(
 }
 
 fn read_tool_paths(call: &Value, known: &KnownPaths<'_>, root: Option<&Path>) -> Vec<FileAnchor> {
+    parse_reads(call, Some(known), root)
+}
+
+/// Use explicit paths from completed reads. The caller must verify them against live files.
+pub fn evidence_reads(call: &Value, root: &Path) -> Vec<FileAnchor> {
+    let output = &call["output"];
+    if !matches!(call["status"].as_str(), Some("completed" | "success" | "succeeded"))
+        || output["isError"] == true
+        || output["exit_code"].as_i64().is_some_and(|code| code != 0)
+    {
+        return Vec::new();
+    }
+    parse_reads(call, None, Some(root))
+}
+
+fn parse_reads(call: &Value, known: Option<&KnownPaths<'_>>, root: Option<&Path>) -> Vec<FileAnchor> {
     if matches!(
         call["status"].as_str(),
         Some("failed" | "error" | "cancelled" | "canceled" | "pending" | "in_progress")
@@ -179,7 +195,13 @@ fn read_tool_paths(call: &Value, known: &KnownPaths<'_>, root: Option<&Path>) ->
         } else {
             raw
         };
-        let mut anchor = known.resolve(relative, false)?;
+        let mut anchor = match known {
+            Some(paths) => paths.resolve(relative, false)?,
+            None => FileAnchor {
+                path: relative.trim_start_matches("./").to_owned(),
+                lines: None,
+            },
+        };
         if range.is_some() {
             anchor.lines = range;
         }
@@ -279,6 +301,7 @@ fn read_tool_paths(call: &Value, known: &KnownPaths<'_>, root: Option<&Path>) ->
             .filter_map(|(p, range)| resolve(p, range))
             .collect();
     }
+    let Some(known) = known else { return Vec::new() };
     known
         .mentions(title, false)
         .into_iter()

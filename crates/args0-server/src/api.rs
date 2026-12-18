@@ -5418,6 +5418,8 @@ struct EntryPointsConfigUpdate {
     // Older clients omit this nested table; keep the existing experiment allocation then.
     #[serde(default)]
     experiment: Option<EntryPointsExperimentConfig>,
+    evidence_reuse: Option<bool>,
+    evidence_cache_max_bytes: Option<u64>,
     context_lookup_roles: Option<Vec<String>>,
 }
 
@@ -5438,6 +5440,9 @@ fn merge_entry_points_update(
         None => current.clone(),
         Some(patch) => {
             let mut next = patch.config;
+            next.evidence_reuse = patch.evidence_reuse.unwrap_or(current.evidence_reuse);
+            next.evidence_cache_max_bytes = patch.evidence_cache_max_bytes
+                .unwrap_or(current.evidence_cache_max_bytes);
             next.context_lookup_roles = patch.context_lookup_roles
                 .unwrap_or_else(|| current.context_lookup_roles.clone());
             next.experiment = patch.experiment.unwrap_or_else(|| current.experiment.clone());
@@ -6794,9 +6799,16 @@ mod tests {
         assert!(entry_points.experiment.is_none());
         assert_eq!(older_client.optimizer.thread_step, 8);
         let mut current = EntryPointsConfig::default();
+        current.evidence_reuse = true;
+        current.evidence_cache_max_bytes = 65535;
+        assert!(current.validate().is_err());
+        current.evidence_cache_max_bytes = 65536;
+        assert!(current.validate().is_ok());
         current.context_lookup_roles = vec!["Coder".into()];
         let merged = merge_entry_points_update(&current, Some(entry_points));
         assert_eq!(merged.context_lookup_roles, current.context_lookup_roles);
+        assert!(merged.evidence_reuse);
+        assert_eq!(merged.evidence_cache_max_bytes, 65536);
         current.context_lookup_roles = vec![" ".into()];
         assert!(current.validate().is_err());
 

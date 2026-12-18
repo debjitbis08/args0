@@ -1196,12 +1196,18 @@ pub struct EntryPointsConfig {
     pub review_strategy_allocation: bool,
     /// Include one-hop consumer hints on worker cards.
     pub include_relation_rows: bool,
+    /// Revalidate worker evidence on compact handoff.
+    pub evidence_reuse: bool,
+    pub evidence_cache_max_bytes: u64,
     /// Roles allowed to query live repository context. "*" enables all roles.
     pub context_lookup_roles: Vec<String>,
 }
 
 impl EntryPointsConfig {
     pub fn validate(&self) -> Result<()> {
+        if self.evidence_reuse && self.evidence_cache_max_bytes < 64 * 1024 {
+            bail!("evidence_cache_max_bytes must be at least 65536 when evidence reuse is enabled");
+        }
         if self.context_lookup_roles.iter().any(|r| r.trim().is_empty()) {
             bail!("context_lookup_roles must contain non-empty names");
         }
@@ -1232,6 +1238,8 @@ impl Default for EntryPointsConfig {
             experiment: EntryPointsExperimentConfig::default(),
             review_strategy_allocation: false,
             include_relation_rows: false,
+            evidence_reuse: false,
+            evidence_cache_max_bytes: 8 * 1024 * 1024,
             context_lookup_roles: Vec::new(),
         }
     }

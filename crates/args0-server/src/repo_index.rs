@@ -458,7 +458,7 @@ fn interval_secs(cfg: &ProjectConfig) -> u64 {
     }
 }
 
-fn config_hashes(config: &ProjectConfig) -> (String, String) {
+pub(crate) fn config_hashes(config: &ProjectConfig) -> (String, String) {
     let cfg = &config.optimizer.entry_points;
     let hash = |bytes: Vec<u8>| hex::encode(Sha256::digest(bytes));
     let ignore = hash(serde_json::to_vec(&config.ignore_paths).expect("ignore paths serialize"));

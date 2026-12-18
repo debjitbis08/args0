@@ -1,3 +1,4 @@
+mod evidence;
 use anyhow::{bail, Context, Result};
 use args0_core::checks::{CheckRun, CheckStatus};
 use args0_core::config::OptimizerConfig;
@@ -310,6 +311,27 @@ impl Store {
                 group_name TEXT,
                 created_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS evidence_pointers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                role_scope TEXT NOT NULL DEFAULT 'worker' CHECK(role_scope='worker'),
+                path TEXT NOT NULL,
+                start_line INTEGER NOT NULL CHECK(start_line>0),
+                end_line INTEGER NOT NULL CHECK(end_line>=start_line),
+                content_sha256 TEXT NOT NULL,
+                file_sha256 TEXT NOT NULL,
+                policy_fingerprint TEXT NOT NULL,
+                extractor_version INTEGER NOT NULL,
+                tree_sha TEXT,
+                origin_result_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                last_used_at INTEGER NOT NULL,
+                bytes INTEGER NOT NULL,
+                UNIQUE(conversation_id,role_scope,path,start_line,end_line,project_id)
+            );
+            CREATE INDEX IF NOT EXISTS evidence_lru ON evidence_pointers(project_id,last_used_at,id);
 
             CREATE TABLE IF NOT EXISTS scratch_generations (
                 slug TEXT PRIMARY KEY,

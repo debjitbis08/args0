@@ -1,6 +1,7 @@
 pub mod checks;
 pub mod config;
 pub mod entry_points;
+pub mod evidence;
 pub mod git_diff;
 pub mod interaction;
 pub mod models;

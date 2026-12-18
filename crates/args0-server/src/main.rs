@@ -4,6 +4,7 @@ mod checks;
 mod daemon;
 mod delegation;
 mod dispatch;
+mod evidence_cache;
 mod git_readonly;
 mod kernel;
 mod mcp;

@@ -2,6 +2,7 @@ pub(crate) mod relations_live;
 use relations_live::{changed_paths_since, dirty_paths, live_relations, RelationObservation, RelationStatus};
 use args0_core::entry_points::{append_relation_rows, bare_symbol_name, ChangeSide, ChangedSymbol, RelationIndex};
 use crate::repo_index::AnalysisPathPolicy;
+use crate::evidence_cache;
 use crate::mcp::McpTurnContext;
 use crate::runner::protocol::{RunnerDispatchRequest, RunnerStreamEvent};
 use crate::runner::{McpToolCallback, McpToolReply, PermissionCallback, QuestionCallback, RunnerNode};
@@ -2425,20 +2426,23 @@ fn dispatch_single_role(
         .or(before_tree);
 
     // Capture per-turn git diff.
+    let mut evidence_tree = None;
     let turn_diff = if wt.is_git {
         if let Some(ref from_tree) = effective_before_tree {
             match state.worktrees.snapshot_tree(&wt.path).await {
-                Ok(to_tree) => state
-                    .worktrees
-                    .diff_trees_filtered(
-                        &wt.path,
-                        from_tree,
-                        &to_tree,
-                        wt.base_commit.clone(),
-                        &cfg.ignore_paths,
-                    )
-                    .await
-                    .ok(),
+                Ok(to_tree) => {
+                    evidence_tree = Some(to_tree.clone());
+                    state.worktrees
+                        .diff_trees_filtered(
+                            &wt.path,
+                            from_tree,
+                            &to_tree,
+                            wt.base_commit.clone(),
+                            &cfg.ignore_paths,
+                        )
+                        .await
+                        .ok()
+                }
                 Err(err) => {
                     tracing::warn!(worktree = %wt.slug, error = %err, "Failed snapshotting post-turn worktree");
                     None
@@ -2491,6 +2495,7 @@ fn dispatch_single_role(
         packet_blob,
         &opt_report,
         entry_point_observation,
+        evidence_tree.as_deref(),
         Some(&wt.path),
         final_text,
         stop_reason,
@@ -2972,6 +2977,7 @@ async fn run_remote_dispatch(
         &opt_report,
         entry_point_observation,
         None,
+        None,
         final_text,
         stop_reason,
         usage,
@@ -3015,15 +3021,27 @@ async fn build_worktree_prepack(
             .ok();
     }
     let checks = if include_checks {
-        worktree_check_summary(state, wt_ctx, tree.as_deref())
+        worktree_check_summary(state, cfg, wt_ctx, tree.as_deref())
     } else {
         None
     };
     (diff, checks)
 }
 
+fn reusable_check(cfg: &ProjectConfig, run: &args0_core::checks::CheckRun, tree: Option<&str>) -> bool {
+    use args0_core::checks::{check_fingerprint, CheckStatus};
+    cfg.optimizer.entry_points.enabled && cfg.optimizer.entry_points.evidence_reuse
+        && tree.is_some_and(|sha| !sha.is_empty() && run.tree_sha.as_deref() == Some(sha))
+        && matches!(run.status, CheckStatus::Passed | CheckStatus::Failed)
+        && cfg.checks.iter().any(|spec| {
+            spec.name == run.name && spec.deterministic && !spec.job
+                && run.spec_fingerprint.as_deref() == Some(check_fingerprint(spec, &cfg.worktree.env).as_str())
+        })
+}
+
 fn worktree_check_summary(
     state: &AppState,
+    cfg: &ProjectConfig,
     worktree: &WorktreeContext,
     tree: Option<&str>,
 ) -> Option<String> {
@@ -3040,7 +3058,9 @@ fn worktree_check_summary(
     let rows: Vec<_> = runs
         .iter()
         .map(|run| {
-            if tree.is_some() && run.tree_sha.as_deref() == tree {
+            if reusable_check(cfg, run, tree) {
+                format!("{}: {:?} (reused)", run.name, run.status)
+            } else if tree.is_some() && run.tree_sha.as_deref() == tree {
                 format!("{}: {:?}", run.name, run.status)
             } else if tree.is_some() && run.tree_sha.is_some() {
                 format!("{}: stale", run.name)
@@ -3372,6 +3392,7 @@ enum EntryPointExposure {
 
 #[derive(Debug, Clone)]
 struct EntryPointObservation {
+    evidence_reuse: Option<evidence_cache::Counts>,
     relations: RelationObservation,
     arm: EntryPointExperimentArm,
     experiment_id: String,
@@ -3394,7 +3415,7 @@ impl EntryPointObservation {
             .as_ref()
             .map(|plan| plan.markdown.chars().count())
             .unwrap_or(0);
-        serde_json::json!({
+        let mut meta = serde_json::json!({
             "version": ENTRY_POINT_OBSERVATION_VERSION,
             "arm": self.arm,
             "experiment_id": self.experiment_id,
@@ -3412,7 +3433,11 @@ impl EntryPointObservation {
             "delivered_chars": self.delivered_chars,
             "exposure": self.exposure,
             "outcome": outcome,
-        })
+        });
+        if let Some(counts) = &self.evidence_reuse {
+            meta["evidence_reuse"] = serde_json::json!(counts);
+        }
+        meta
     }
 
     /// Score every arm against the same evidence so arms stay comparable.
@@ -3813,6 +3838,27 @@ async fn assemble_and_optimize_packet(
     packet.context.session_mode = Some(effective_mode.clone());
     packet.context.already_sent_refs = already_sent_refs;
     packet.context.prev_cache_prefix_hash = prev_cache_prefix_hash;
+    let mut evidence_reuse = None;
+    if handoff.is_some() && evidence_cache::allowed(cfg, role, isolated_review) {
+        if let Some(root) = worktree_root {
+            let mut budget = attachment_budget.saturating_sub(attachment.len() + 2);
+            if max_packet > 0 {
+                budget = budget.min(max_packet.saturating_sub(packet.user_prompt.len() + attachment.len() + 3));
+            }
+            match evidence_cache::validate(state, cfg, conversation_id, root, budget) {
+                Ok((block, counts)) => {
+                    if !block.is_empty() {
+                        if !attachment.is_empty() {
+                            attachment.push_str("\n\n");
+                        }
+                        attachment.push_str(&block);
+                    }
+                    evidence_reuse = Some(counts);
+                }
+                Err(err) => tracing::warn!(error = %err, "Evidence validation failed"),
+            }
+        }
+    }
     let (opt_packet, opt_report) = OptimizationPipeline::from_config(&cfg.optimizer)
         .with_worktree_prepack(attachment.trim_end().to_owned(), max_packet)
         .run(packet)
@@ -3833,6 +3879,7 @@ async fn assemble_and_optimize_packet(
     );
     let worker_snapshot = snapshot.as_ref().filter(|_| !workspace_repo && !isolated_review);
     let observation = EntryPointObservation {
+        evidence_reuse,
         relations,
         arm: experiment_arm,
         experiment_id: policy.cfg.experiment.id.clone(),
@@ -3869,6 +3916,7 @@ fn finalize_turn_output(
     packet_blob: Option<String>,
     opt_report: &OptimizationReport,
     entry_point_observation: EntryPointObservation,
+    evidence_tree: Option<&str>,
     worktree_root: Option<&Path>,
     final_text: String,
     stop_reason: String,
@@ -4168,6 +4216,15 @@ fn finalize_turn_output(
         .flatten();
 
     if let Some(ref msg) = stored {
+        if is_clean_completion && !worktree_rolled_back
+            && evidence_cache::allowed(cfg, role, cold_reviewer_enforced || entry_point_observation.isolated_review)
+        {
+            if let Some(root) = worktree_root {
+                if let Err(err) = evidence_cache::capture(state, cfg, msg, root, evidence_tree) {
+                    tracing::warn!(error = %err, "Evidence capture failed");
+                }
+            }
+        }
         state.broadcast_json(&serde_json::json!({
             "type": "message",
             "message": msg,
@@ -6642,6 +6699,7 @@ for line in sys.stdin:
 #[cfg(test)]
 mod entry_point_tests {
     mod context_lookup;
+    mod evidence;
     use super::*;
     use args0_acp::worktree::WorktreeManager;
     use args0_core::entry_points::EntryPointMode;

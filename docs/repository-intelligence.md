@@ -10,7 +10,8 @@ Implementation design following [the original entry-point specification](repo-en
 | P1 | Implemented (strategy and fixtures) | `Role.review_strategy`, `optimizer.entry_points.review_strategy_allocation` (default off), `ReviewSlot` assigned from the invocation's declared reviewer order. Strategy changes only the card. Reviewer prepack takes budget priority and the card uses spare room. Corpus in `crates/args0-server/tests/fixtures/review_corpus`, answer key outside the root. `args0_core::review_eval` computes paired metrics from adjudicated dispositions. Not yet: persistence/UI for human dispositions; Scratch-worktree corpus variant. |
 | P2 | Implemented | Persisted one-hop references with live overlays, Impact cards, lone Correctness summaries, and opt-in worker rows (`include_relation_rows`, default off). |
 | P3 | Implemented, opt-in | Live batched `context_lookup` and navigation telemetry |
-| P4–P6 | Not started | |
+| P4 | Implemented, opt-in | Worker evidence on compact handoff and deterministic check summary labels |
+| P5–P6 | Not started | |
 
 ## Decisions
 
@@ -79,6 +80,10 @@ Support definitions, references, impact, tests and read in the first slice. A re
 Test mixed success, stale spans, malicious paths, role denial even on direct calls, remote worktrees, budget boundaries and equivalence to fixture source. Compare batched versus ordinary navigation for tool calls, input tokens and elapsed time including tool schema overhead.
 
 ## P4 — Evidence reuse across worker sessions
+
+Enable `[optimizer.entry_points] evidence_reuse = true` to capture up to 200 pointers per successful local worker turn. The project LRU limit `evidence_cache_max_bytes` defaults to 8 MiB (minimum 64 KiB). Hashes describe finalization-time bytes. Rotation prioritizes changed, moved and gone ranges over unchanged ranges within 1,200 characters. Unknown ranges contribute only to counts. Deleting a conversation deletes its pointers.
+
+The `reused` label requires a passed or failed run on the same tree with the same check fingerprint. This covers command, working directory, timeout and configured environment, without probing toolchain versions or external state. Set `deterministic = false` on checks that depend on such inputs. Requested checks still run.
 
 Use a bounded per-project cache of derived spans and relationships keyed by policy version, extractor version, relative path and content SHA-256. Store only evidence pointers with tree and originating turn in the conversation scope. On rotation validate against live bytes. Return changed, unchanged, relocated or unknown and fetch requested source from the current worktree. Never infer model knowledge from a hash match. Invalidate on policy change, deletion, scope change or mismatched content. Evict oldest unused entries under a configurable byte ceiling. No worker evidence pointers in reviewer scope.
 

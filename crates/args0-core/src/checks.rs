@@ -59,6 +59,8 @@ pub struct CheckSpec {
     /// Required checks gate pre-merge readiness; optional checks are informational.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub required: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub deterministic: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     /// Worktree-relative working directory (defaults to the worktree root).
@@ -80,6 +82,7 @@ impl CheckSpec {
             cmd: cmd.into(),
             description: None,
             required: true,
+            deterministic: true,
             timeout_secs: None,
             cwd: None,
             env: HashMap::new(),
@@ -192,7 +195,7 @@ pub fn validate_checks(checks: &[CheckSpec]) -> Result<()> {
 pub fn check_fingerprint(spec: &CheckSpec, worktree_env: &HashMap<String, String>) -> String {
     let env: BTreeMap<&String, &String> = spec.env.iter().collect();
     let wt_env: BTreeMap<&String, &String> = worktree_env.iter().collect();
-    let identity = serde_json::json!({
+    let mut identity = serde_json::json!({
         "v": 1,
         "cmd": spec.cmd,
         "cwd": spec.safe_cwd().ok().flatten(),
@@ -200,6 +203,9 @@ pub fn check_fingerprint(spec: &CheckSpec, worktree_env: &HashMap<String, String
         "timeout_secs": spec.effective_timeout_secs(),
         "worktree_env": wt_env,
     });
+    if !spec.deterministic {
+        identity["deterministic"] = false.into();
+    }
     let digest = Sha256::digest(identity.to_string().as_bytes());
     hex::encode(digest)[..16].to_string()
 }
