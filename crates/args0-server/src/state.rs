@@ -112,6 +112,9 @@ pub struct ActiveRunView {
     /// Tool calls that ran longer than the provider cache lifetime (ADR: long tool calls).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cold_resumes: Vec<ColdResume>,
+    /// Mid-turn Q&A interactions answered or cancelled while this run is in flight.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qa_interactions: Vec<QaInteractionRecord>,
     /// Unix epoch ms of the most recent `Usage` event in this turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_usage_at_ms: Option<i64>,
@@ -127,7 +130,6 @@ pub struct ActiveRunView {
 pub struct ActiveRunState {
     pub view: ActiveRunView,
     pub cancel_tx: watch::Sender<bool>,
-    pub qa_interactions: Vec<QaInteractionRecord>,
     pub delegations: Vec<Value>,
     pub child_message_ids: Vec<i64>,
     pub before_tree: Option<String>,
@@ -1257,6 +1259,21 @@ impl AppState {
         let mut out: Vec<ActiveRunView> = runs.values().map(|r| r.view.clone()).collect();
         out.sort_by(|a, b| a.started_at.cmp(&b.started_at));
         out
+    }
+
+    /// Appends a resolved mid-turn Q&A record to the owning active run (idempotent by
+    /// `request_id`), keeping live snapshots and the persisted turn message in sync.
+    pub fn record_run_qa_interaction(&self, run_id: &str, record: QaInteractionRecord) {
+        if let Some(run) = self.active_runs.lock().unwrap().get_mut(run_id) {
+            if !run
+                .view
+                .qa_interactions
+                .iter()
+                .any(|existing| existing.request_id == record.request_id)
+            {
+                run.view.qa_interactions.push(record);
+            }
+        }
     }
 
     pub fn snapshot_pending_permissions(&self) -> Vec<PendingPermissionView> {

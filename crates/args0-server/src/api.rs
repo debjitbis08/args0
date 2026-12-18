@@ -6300,7 +6300,7 @@ struct DelegationConfigPayload {
     mcp: Option<McpBridgeConfig>,
 }
 
-fn resolve_pending_question(
+pub(crate) fn resolve_pending_question(
     state: &AppState,
     request_id: &str,
     selected_ids: Vec<String>,
@@ -6321,6 +6321,7 @@ fn resolve_pending_question(
         })?;
 
     let run_id = entry.view.run_id.clone();
+    let source = entry.view.source.clone();
     let prompt = entry.view.prompt.clone();
     let response = if cancel {
         QuestionResponse::Cancelled
@@ -6344,11 +6345,20 @@ fn resolve_pending_question(
     };
 
     let summary = format_question_response_summary(&prompt, &response);
+    let record = QaInteractionRecord {
+        request_id: request_id.to_string(),
+        source,
+        prompt,
+        response: response.clone(),
+        answered_at: Utc::now().timestamp(),
+    };
+    state.record_run_qa_interaction(&run_id, record.clone());
     let _ = entry.tx.send(response.clone());
     state.broadcast_json(&serde_json::json!({
         "type": "question_resolved",
         "request_id": request_id,
         "run_id": run_id,
+        "qa": record,
     }));
 
     Ok(serde_json::json!({

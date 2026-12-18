@@ -1548,6 +1548,7 @@ fn dispatch_single_role(
         selection_reason: Some(resolved.selection_reason.as_str().to_string()),
         routing_warnings: resolved.warnings.clone(),
         cold_resumes: Vec::new(),
+        qa_interactions: Vec::new(),
         last_usage_at_ms: None,
         cache_ttl_ms: cfg.optimizer.session.cache_ttl_ms(role.provider.as_str()),
         prior_input_tokens: 0,
@@ -1560,7 +1561,6 @@ fn dispatch_single_role(
         ActiveRunState {
             view: initial_view.clone(),
             cancel_tx,
-            qa_interactions: Vec::new(),
             delegations: Vec::new(),
             child_message_ids: Vec::new(),
             before_tree: before_tree.clone(),
@@ -2711,6 +2711,7 @@ async fn run_remote_dispatch(
         selection_reason: Some(resolved.selection_reason.as_str().to_string()),
         routing_warnings: resolved.warnings.clone(),
         cold_resumes: Vec::new(),
+        qa_interactions: Vec::new(),
         last_usage_at_ms: None,
         cache_ttl_ms: cfg.optimizer.session.cache_ttl_ms(role.provider.as_str()),
         prior_input_tokens: 0,
@@ -2722,7 +2723,6 @@ async fn run_remote_dispatch(
         ActiveRunState {
             view: initial_view.clone(),
             cancel_tx,
-            qa_interactions: Vec::new(),
             delegations: Vec::new(),
             child_message_ids: Vec::new(),
             before_tree: None,
@@ -4122,8 +4122,8 @@ fn finalize_turn_output(
             }
         }
         insert_git_commit_meta(&mut meta, &fs.git_commits);
-        if !fs.qa_interactions.is_empty() {
-            if let Ok(qas) = serde_json::to_value(&fs.qa_interactions) {
+        if !fs.view.qa_interactions.is_empty() {
+            if let Ok(qas) = serde_json::to_value(&fs.view.qa_interactions) {
                 meta.insert("qa_interactions".into(), qas);
             }
         }
@@ -5641,8 +5641,20 @@ pub async fn resolve_question(
         response: resp.clone(),
         answered_at: Utc::now().timestamp(),
     };
-    if let Some(run) = state.active_runs.lock().unwrap().get_mut(run_id) {
-        run.qa_interactions.push(record);
+    state.record_run_qa_interaction(run_id, record.clone());
+    if state
+        .pending_questions
+        .lock()
+        .unwrap()
+        .remove(&request_id)
+        .is_some()
+    {
+        state.broadcast_json(&serde_json::json!({
+            "type": "question_resolved",
+            "request_id": request_id,
+            "run_id": run_id,
+            "qa": record,
+        }));
     }
 
     resp

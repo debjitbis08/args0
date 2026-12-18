@@ -10579,7 +10579,6 @@ for raw in sys.stdin:
             state::ActiveRunState {
                 view,
                 cancel_tx: tx,
-                qa_interactions: Vec::new(),
                 delegations: Vec::new(),
                 child_message_ids: Vec::new(),
                 before_tree: None,
@@ -10821,6 +10820,182 @@ for raw in sys.stdin:
         assert_eq!(child.delegated_by_message_id, Some(parent.id));
         let unrelated = state.store.get_message(unrelated.id).unwrap().unwrap();
         assert_eq!(unrelated.delegated_by_message_id, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn mid_turn_question_stays_visible_on_active_run_before_turn_ends() {
+        use args0_core::interaction::{QuestionOption, QuestionPrompt, QuestionResponse};
+
+        let root = std::env::temp_dir().join(format!("args0-live-qa-{}", Uuid::new_v4()));
+        let state = test_state(&root);
+        let cancel_tx = fake_run(&state, "run-qa", "Coder", false);
+        let mut rx = state.tx.subscribe();
+
+        let prompt1 = QuestionPrompt {
+            id: "q1".into(),
+            question: "Which mode should we use?".into(),
+            context: None,
+            options: vec![
+                QuestionOption {
+                    id: "opt_a".into(),
+                    label: "Option A".into(),
+                    description: None,
+                    recommended: true,
+                },
+                QuestionOption {
+                    id: "opt_b".into(),
+                    label: "Option B".into(),
+                    description: None,
+                    recommended: false,
+                },
+            ],
+            multi_select: false,
+            allow_other: true,
+            other_placeholder: None,
+        };
+
+        let state_q1 = state.clone();
+        let prompt1_c = prompt1.clone();
+        let cancel_rx1 = cancel_tx.subscribe();
+        let q1_task = tokio::spawn(async move {
+            dispatch::resolve_question(
+                &state_q1,
+                "run-qa",
+                "main",
+                "Coder",
+                "mcp_ask_user",
+                prompt1_c,
+                cancel_rx1,
+            )
+            .await
+        });
+
+        let req_id1 = loop {
+            let raw = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let ev: Value = serde_json::from_str(&raw).unwrap();
+            if ev["type"] == "question_request" {
+                break ev["question"]["request_id"].as_str().unwrap().to_string();
+            }
+        };
+
+        let api_res = api::resolve_pending_question(
+            &state,
+            &req_id1,
+            vec!["opt_a".into()],
+            vec![],
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(api_res["status"], "answered");
+
+        let resolved_ev = loop {
+            let raw = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let ev: Value = serde_json::from_str(&raw).unwrap();
+            if ev["type"] == "question_resolved" && ev["request_id"] == req_id1 {
+                break ev;
+            }
+        };
+        assert_eq!(resolved_ev["run_id"], "run-qa");
+        assert_eq!(resolved_ev["qa"]["request_id"], req_id1);
+        assert_eq!(resolved_ev["qa"]["source"], "mcp_ask_user");
+        assert_eq!(resolved_ev["qa"]["response"]["status"], "answered");
+        assert_eq!(
+            resolved_ev["qa"]["response"]["selected_labels"],
+            serde_json::json!(["Option A"])
+        );
+
+        let snap = state.snapshot_active_runs();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].qa_interactions.len(), 1);
+        assert_eq!(snap[0].qa_interactions[0].request_id, req_id1);
+
+        let sync = api::build_sync_pending_event(&state, false);
+        assert_eq!(
+            sync["active_runs"][0]["qa_interactions"][0]["request_id"],
+            req_id1
+        );
+
+        let resp1 = q1_task.await.unwrap();
+        assert_eq!(
+            resp1,
+            QuestionResponse::Answered {
+                selected_ids: vec!["opt_a".into()],
+                selected_labels: vec!["Option A".into()],
+                other_text: None,
+            }
+        );
+        assert_eq!(state.snapshot_active_runs()[0].qa_interactions.len(), 1);
+
+        // A cancelled question during the active run also broadcasts `qa` and stays visible.
+        let prompt2 = QuestionPrompt {
+            id: "q2".into(),
+            question: "Second question?".into(),
+            context: None,
+            options: vec![],
+            multi_select: false,
+            allow_other: true,
+            other_placeholder: None,
+        };
+        let state_q2 = state.clone();
+        let cancel_rx2 = cancel_tx.subscribe();
+        let q2_task = tokio::spawn(async move {
+            dispatch::resolve_question(
+                &state_q2,
+                "run-qa",
+                "main",
+                "Coder",
+                "mcp_ask_user",
+                prompt2,
+                cancel_rx2,
+            )
+            .await
+        });
+
+        let req_id2 = loop {
+            let raw = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let ev: Value = serde_json::from_str(&raw).unwrap();
+            if ev["type"] == "question_request" && ev["question"]["prompt"]["id"] == "q2" {
+                break ev["question"]["request_id"].as_str().unwrap().to_string();
+            }
+        };
+
+        cancel_tx.send(true).unwrap();
+        let resp2 = q2_task.await.unwrap();
+        assert_eq!(resp2, QuestionResponse::Cancelled);
+
+        let cancel_ev = loop {
+            let raw = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let ev: Value = serde_json::from_str(&raw).unwrap();
+            if ev["type"] == "question_resolved" && ev["request_id"] == req_id2 {
+                break ev;
+            }
+        };
+        assert_eq!(cancel_ev["qa"]["request_id"], req_id2);
+        assert_eq!(cancel_ev["qa"]["response"]["status"], "cancelled");
+
+        let final_snap = state.snapshot_active_runs();
+        assert_eq!(final_snap[0].qa_interactions.len(), 2);
+        assert_eq!(final_snap[0].qa_interactions[0].request_id, req_id1);
+        assert_eq!(final_snap[0].qa_interactions[1].request_id, req_id2);
+        assert_eq!(
+            final_snap[0].qa_interactions[1].response,
+            QuestionResponse::Cancelled
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

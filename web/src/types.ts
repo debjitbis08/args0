@@ -394,6 +394,7 @@ export interface ActiveRunView {
   selection_reason?: string | null;
   routing_warnings?: string[];
   cold_resumes?: ColdResume[];
+  qa_interactions?: QaInteractionRecord[];
   /** Unix epoch ms of the most recent usage event in this turn. */
   last_usage_at_ms?: number | null;
   /** Provider prompt-cache lifetime in ms (0/absent = unknown). */

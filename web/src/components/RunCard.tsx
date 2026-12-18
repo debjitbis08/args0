@@ -16,7 +16,7 @@ import {
 import { formatToolCachePill } from "../utils/sessionWarmth";
 import DelegationCard from "./DelegationCard";
 import TurnTimeline from "./TurnTimeline";
-import QuestionCard from "./QuestionCard";
+import QuestionCard, { QaProvenance } from "./QuestionCard";
 import {
   formatBindingBadge,
   formatRoutingTooltip,
@@ -187,6 +187,8 @@ export default function RunCard(props: {
       />
 
       <StepsTracker state={steps()} />
+
+      <QaProvenance interactions={props.run.qa_interactions} />
 
       <For each={props.permissions}>
         {(perm) => (

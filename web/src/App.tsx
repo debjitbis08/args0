@@ -19,7 +19,7 @@ import MarkdownView from "./components/MarkdownView";
 import ProfileGate from "./components/ProfileGate";
 import AuthGate from "./components/AuthGate";
 import ProjectSwitcher from "./components/ProjectSwitcher";
-import QuestionCard, { formatQaSummary } from "./components/QuestionCard";
+import QuestionCard, { QaProvenance } from "./components/QuestionCard";
 import ReviewConsole, { type ReviewSubTab } from "./components/ReviewConsole";
 import RunCard from "./components/RunCard";
 import TurnTimeline from "./components/TurnTimeline";
@@ -113,7 +113,10 @@ import {
 import { formatColdResumeBadge, formatWarmthPill } from "./utils/sessionWarmth";
 import {
   applyTurnEndQuestionEvent,
+  buildLocalQaRecord,
+  messageQaInteractions,
   unansweredTurnEndQuestions,
+  upsertRunQaInteraction,
 } from "./utils/questionState";
 import {
   COMPOSER_MIN_HEIGHT_PX,
@@ -1539,9 +1542,17 @@ export default function App() {
           break;
         }
         case "question_resolved":
-          setPendingQuestions((prev) =>
-            prev.filter((q) => q.request_id !== data.request_id)
-          );
+          batch(() => {
+            setPendingQuestions((prev) =>
+              prev.filter((q) => q.request_id !== data.request_id)
+            );
+            if (typeof data.run_id === "string" && data.qa) {
+              const qa = data.qa as QaInteractionRecord;
+              setActiveRuns((prev) =>
+                upsertRunQaInteraction(prev, data.run_id, qa)
+              );
+            }
+          });
           break;
         case "delegation_request": {
           const item = (data.delegation ?? data) as PendingDelegationView;
@@ -1946,6 +1957,7 @@ export default function App() {
     otherText: string | null,
     cancel: boolean
   ) => {
+    const pending = pendingQuestions().find((q) => q.request_id === requestId);
     if (
       sendWs({
         type: "respond_question",
@@ -1956,9 +1968,23 @@ export default function App() {
         cancel,
       })
     ) {
-      setPendingQuestions((prev) =>
-        prev.filter((q) => q.request_id !== requestId)
-      );
+      batch(() => {
+        setPendingQuestions((prev) =>
+          prev.filter((q) => q.request_id !== requestId)
+        );
+        if (pending) {
+          const localRecord = buildLocalQaRecord(
+            pending,
+            selectedIds,
+            selectedLabels,
+            otherText,
+            cancel
+          );
+          setActiveRuns((prev) =>
+            upsertRunQaInteraction(prev, pending.run_id, localRecord)
+          );
+        }
+      });
     }
   };
 
@@ -3614,33 +3640,13 @@ export default function App() {
 
                         <StepsTracker state={deriveMessageSteps(m)} />
 
-                        <Show
-                          when={
-                            Array.isArray(m.meta?.qa_interactions) &&
-                            (m.meta?.qa_interactions as QaInteractionRecord[])
-                              .length > 0
-                          }
-                        >
-                          <div class="qa-provenance">
-                            <div class="qa-provenance-head">Answered Q&amp;A</div>
-                            <For
-                              each={
-                                m.meta?.qa_interactions as QaInteractionRecord[]
-                              }
-                            >
-                              {(qa) => (
-                                <div class="qa-provenance-item">
-                                  <span class="qa-provenance-q">
-                                    {qa.prompt.question}
-                                  </span>
-                                  <span class="qa-provenance-a">
-                                    → {formatQaSummary(qa)}
-                                  </span>
-                                </div>
-                              )}
-                            </For>
-                          </div>
-                        </Show>
+                        <QaProvenance
+                          interactions={messageQaInteractions(
+                            m.id,
+                            m.meta?.qa_interactions,
+                            turnEndAnswers()
+                          )}
+                        />
 
                         <Show when={pendingTurnEndQuestions().length > 0}>
                           <div class="turn-end-questions">

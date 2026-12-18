@@ -18,6 +18,28 @@ export function formatQaSummary(qa: QaInteractionRecord): string {
   return parts.length > 0 ? parts.join(", ") : "Answered";
 }
 
+export function QaProvenance(props: {
+  interactions?: readonly QaInteractionRecord[] | null;
+}) {
+  const items = () =>
+    Array.isArray(props.interactions) ? props.interactions : [];
+  return (
+    <Show when={items().length > 0}>
+      <div class="qa-provenance">
+        <div class="qa-provenance-head">Answered Q&amp;A</div>
+        <For each={items()}>
+          {(qa) => (
+            <div class="qa-provenance-item">
+              <span class="qa-provenance-q">{qa.prompt.question}</span>
+              <span class="qa-provenance-a">→ {formatQaSummary(qa)}</span>
+            </div>
+          )}
+        </For>
+      </div>
+    </Show>
+  );
+}
+
 export default function QuestionCard(props: {
   mode: "live" | "turn-end";
   prompt: QuestionPrompt;

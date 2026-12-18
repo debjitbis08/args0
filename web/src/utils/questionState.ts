@@ -1,5 +1,7 @@
 import type {
+  ActiveRunView,
   Message,
+  PendingQuestionView,
   QaInteractionRecord,
   QuestionPrompt,
   TurnEndQuestionView,
@@ -50,6 +52,96 @@ export function unansweredTurnEndQuestions(
   return prompts.filter(
     (q) => findTurnEndAnswer(messageId, q, qaInteractions, localAnswers) === null
   );
+}
+
+/**
+ * Builds an optimistic `QaInteractionRecord` for a mid-turn `PendingQuestionView`
+ * submission or cancellation, matching server `resolve_pending_question` semantics.
+ */
+export function buildLocalQaRecord(
+  pending: PendingQuestionView,
+  selectedIds: string[],
+  selectedLabels: string[],
+  otherText: string | null,
+  cancel: boolean,
+  answeredAt = Math.floor(Date.now() / 1000)
+): QaInteractionRecord {
+  if (cancel) {
+    return {
+      request_id: pending.request_id,
+      source: pending.source,
+      prompt: pending.prompt,
+      response: { status: "cancelled" },
+      answered_at: answeredAt,
+    };
+  }
+  const resolvedLabels =
+    selectedLabels.length === 0 && selectedIds.length > 0
+      ? selectedIds.map(
+          (id) =>
+            pending.prompt.options.find((o) => o.id === id)?.label ?? id
+        )
+      : selectedLabels;
+  const trimmedOther = otherText?.trim() ?? "";
+  return {
+    request_id: pending.request_id,
+    source: pending.source,
+    prompt: pending.prompt,
+    response: {
+      status: "answered",
+      selected_ids: selectedIds,
+      selected_labels: resolvedLabels,
+      other_text: trimmedOther.length > 0 ? trimmedOther : null,
+    },
+    answered_at: answeredAt,
+  };
+}
+
+/**
+ * Upserts a Q&A interaction record onto the matching active run by `request_id`.
+ * Replaces an optimistic local entry in-place when the canonical server event arrives,
+ * or returns `runs` unchanged when `runId` is not present.
+ */
+export function upsertRunQaInteraction(
+  runs: readonly ActiveRunView[],
+  runId: string,
+  record: QaInteractionRecord
+): ActiveRunView[] {
+  const idx = runs.findIndex((r) => r.run_id === runId);
+  if (idx < 0) return runs as ActiveRunView[];
+  const run = runs[idx];
+  const existing = run.qa_interactions ?? [];
+  const recIdx = existing.findIndex((q) => q.request_id === record.request_id);
+  const nextQa =
+    recIdx >= 0
+      ? existing.map((q, i) => (i === recIdx ? record : q))
+      : [...existing, record];
+  return runs.map((r, i) =>
+    i === idx ? { ...r, qa_interactions: nextQa } : r
+  );
+}
+
+/**
+ * Combines persisted `meta.qa_interactions` on a message with any still-unpersisted
+ * optimistic `localAnswers` entries for that message.
+ */
+export function messageQaInteractions(
+  messageId: number,
+  qaInteractions: unknown,
+  localAnswers: Record<string, QaInteractionRecord>
+): QaInteractionRecord[] {
+  const persisted = Array.isArray(qaInteractions)
+    ? (qaInteractions as QaInteractionRecord[])
+    : [];
+  const prefix = `${messageId}:`;
+  const extras: QaInteractionRecord[] = [];
+  for (const [key, rec] of Object.entries(localAnswers)) {
+    if (!key.startsWith(prefix)) continue;
+    if (findTurnEndAnswer(messageId, rec.prompt, persisted, {}) === null) {
+      extras.push(rec);
+    }
+  }
+  return extras.length > 0 ? [...persisted, ...extras] : persisted;
 }
 
 /**

@@ -1,16 +1,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type {
+  ActiveRunView,
   Message,
+  PendingQuestionView,
   QaInteractionRecord,
   QuestionPrompt,
 } from "../src/types.ts";
 import {
   applyTurnEndQuestionEvent,
+  buildLocalQaRecord,
   findTurnEndAnswer,
   isHumanInvocation,
+  messageQaInteractions,
   turnEndQuestionFromMessage,
   unansweredTurnEndQuestions,
+  upsertRunQaInteraction,
 } from "../src/utils/questionState.ts";
 
 function makePrompt(id: string, question: string): QuestionPrompt {
@@ -249,4 +254,127 @@ test("applyTurnEndQuestionEvent tracks turn-end questions across message events"
     makeMessage(14, "t3", "result", "pick", { questions })
   );
   assert.deepEqual(applyTurnEndQuestionEvent(state, "deleted", { id: 14 }), []);
+});
+
+function makePending(overrides: Partial<PendingQuestionView> = {}): PendingQuestionView {
+  return {
+    request_id: "req-1",
+    run_id: "run-1",
+    conversation_id: "main",
+    role: "Coder",
+    source: "mcp_ask_user",
+    prompt: makePrompt("q1", "Choose target?"),
+    created_at: 1700000000,
+    ...overrides,
+  };
+}
+
+function makeRun(overrides: Partial<ActiveRunView> = {}): ActiveRunView {
+  return {
+    run_id: "run-1",
+    conversation_id: "main",
+    invocation_id: 1,
+    role: "Coder",
+    provider: "agy",
+    session_mode: "continue",
+    worktree: "thread-main",
+    status: "running",
+    text: "",
+    thinking: "",
+    tool_calls: [],
+    usage: null,
+    started_at: 1700000000,
+    ...overrides,
+  };
+}
+
+test("buildLocalQaRecord mirrors server answer/cancel normalization", () => {
+  const pending = makePending();
+  const explicit = buildLocalQaRecord(pending, ["a"], ["Option A"], "  extra note  ", false, 123);
+  assert.deepEqual(explicit, {
+    request_id: "req-1",
+    source: "mcp_ask_user",
+    prompt: pending.prompt,
+    response: {
+      status: "answered",
+      selected_ids: ["a"],
+      selected_labels: ["Option A"],
+      other_text: "extra note",
+    },
+    answered_at: 123,
+  });
+
+  // Resolves missing labels from prompt options or falls back to id, and normalizes blank otherText.
+  const fallback = buildLocalQaRecord(pending, ["b", "custom"], [], "   ", false, 124);
+  assert.deepEqual(fallback.response, {
+    status: "answered",
+    selected_ids: ["b", "custom"],
+    selected_labels: ["Option B", "custom"],
+    other_text: null,
+  });
+
+  const cancelled = buildLocalQaRecord(pending, ["a"], ["Option A"], "ignored", true, 125);
+  assert.deepEqual(cancelled.response, { status: "cancelled" });
+  assert.equal(cancelled.answered_at, 125);
+});
+
+test("upsertRunQaInteraction appends, reconciles by request_id, and preserves unknown runs", () => {
+  const run1 = makeRun({ run_id: "run-1" });
+  const run2 = makeRun({ run_id: "run-2" });
+  const runs = [run1, run2];
+
+  // Unknown run returns exact reference.
+  const q1 = makeRecord(makePrompt("q1", "First?"), "mcp_ask_user", "req-1");
+  assert.equal(upsertRunQaInteraction(runs, "missing", q1), runs);
+
+  // Optimistic append onto run-1.
+  const afterFirst = upsertRunQaInteraction(runs, "run-1", q1);
+  assert.deepEqual(afterFirst[0].qa_interactions, [q1]);
+  assert.equal(afterFirst[1], run2);
+
+  // Append second Q&A on same run.
+  const q2 = makeRecord(makePrompt("q2", "Second?"), "acp_elicit", "req-2");
+  const afterSecond = upsertRunQaInteraction(afterFirst, "run-1", q2);
+  assert.deepEqual(afterSecond[0].qa_interactions, [q1, q2]);
+
+  // Canonical server record replaces optimistic entry in place without duplicating or reordering.
+  const canonicalQ1: QaInteractionRecord = { ...q1, answered_at: 1700000999 };
+  const afterCanonical = upsertRunQaInteraction(afterSecond, "run-1", canonicalQ1);
+  assert.deepEqual(afterCanonical[0].qa_interactions, [canonicalQ1, q2]);
+});
+
+test("messageQaInteractions merges persisted and unpersisted optimistic turn-end answers", () => {
+  const p1 = makePrompt("q1", "Turn-end Q1?");
+  const p2 = makePrompt("q2", "Turn-end Q2?");
+  const persistedQ1 = makeRecord(p1, "turn_end_block", "req-te-1");
+  const midTurnColliding = makeRecord(
+    makePrompt("q1", "Mid-turn Q1?"),
+    "mcp_ask_user",
+    "req-mid-1"
+  );
+
+  // Persisted only -> returns exact persisted array when no matching local entries.
+  const persistedList = [persistedQ1];
+  assert.equal(messageQaInteractions(42, persistedList, {}), persistedList);
+
+  // Appends unpersisted local turn-end answer for message 42, ignores other messages.
+  const localQ2 = makeRecord(p2, "turn_end_block", "42:q2");
+  const otherMsg = makeRecord(p1, "turn_end_block", "99:q1");
+  assert.deepEqual(
+    messageQaInteractions(42, [persistedQ1], { "42:q2": localQ2, "99:q1": otherMsg }),
+    [persistedQ1, localQ2]
+  );
+
+  // Does not duplicate once persisted.
+  assert.deepEqual(
+    messageQaInteractions(42, [persistedQ1, localQ2], { "42:q2": localQ2 }),
+    [persistedQ1, localQ2]
+  );
+
+  // Colliding mid-turn mcp_ask_user q1 does not suppress local turn-end q1.
+  const localTurnEndQ1 = makeRecord(p1, "turn_end_block", "42:q1");
+  assert.deepEqual(
+    messageQaInteractions(42, [midTurnColliding], { "42:q1": localTurnEndQ1 }),
+    [midTurnColliding, localTurnEndQ1]
+  );
 });
