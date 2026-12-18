@@ -6,6 +6,8 @@ import type {
   OptimizerConfig,
   OptimizerConfigView,
   OptimizerTestResult,
+  PromotionReport,
+  ConfidenceInterval,
   RepoAnalysisStatus,
   Role,
   TokenMetricsDashboard,
@@ -72,6 +74,7 @@ function linesToEnv(raw: string): Record<string, string> {
 
 const repoAnalysisUrl = "/api/optimizer/repo-analysis";
 const offloadOpportunitiesUrl = "/api/optimizer/offload-opportunities";
+const promotionReportUrl = "/api/optimizer/promotion-report";
 
 function analysisDate(seconds: number | null) {
   return seconds == null ? "—" : new Date(seconds * 1000).toLocaleString();
@@ -110,6 +113,7 @@ function EntryPointCohortTable(props: { cohorts: EntryPointCohortRow[]; legacyTu
               <th>Total calls</th>
               <th title="Average over turns that edited (edit turns)">Calls before edit</th>
               <th>Acquire ms</th>
+              <th>Acquire p50 / p95</th>
               <th title="Over turns with token ledger rows">Input tokens</th>
             </tr>
           </thead>
@@ -140,6 +144,9 @@ function EntryPointCohortTable(props: { cohorts: EntryPointCohortRow[]; legacyTu
                   </td>
                   <td>{analysisNumber(row.avg_acquisition_ms)}</td>
                   <td>
+                    {analysisNumber(row.p50_acquisition_ms ?? null)} / {analysisNumber(row.p95_acquisition_ms ?? null)}
+                  </td>
+                  <td>
                     {row.avg_input_tokens == null ? "—" : Math.round(row.avg_input_tokens).toLocaleString()}
                     <span class="muted"> · {row.cost_known_turns}</span>
                   </td>
@@ -154,6 +161,88 @@ function EntryPointCohortTable(props: { cohorts: EntryPointCohortRow[]; legacyTu
           {props.legacyTurns} older turns have legacy hint metrics only and are excluded from cohorts.
         </p>
       </Show>
+    </Show>
+  );
+}
+
+function formatCi(ci: ConfidenceInterval | null, digits = 1): string {
+  if (!ci) return "—";
+  const mean = ci.mean.toFixed(digits);
+  if (ci.lower == null || ci.upper == null) return `${mean} (n=${ci.n_clusters})`;
+  return `${mean} [${ci.lower.toFixed(digits)}, ${ci.upper.toFixed(digits)}]`;
+}
+
+function PromotionReadinessCard(props: { optimizerTick?: number }) {
+  const [report] = createResource(
+    () => props.optimizerTick ?? 0,
+    async (): Promise<PromotionReport | null> => {
+      const res = await fetch(promotionReportUrl);
+      if (!res.ok) return null;
+      return res.json();
+    },
+  );
+
+  return (
+    <Show when={report()?.comparisons.length ? report() : null}>
+      {(r) => (
+        <div class="card">
+          <div class="section-header-row">
+            <div>
+              <h4>Promotion Readiness</h4>
+              <p class="muted">
+                Overall verdict: <strong>{r().overall_verdict.toUpperCase()}</strong> · Min clusters/arm:{" "}
+                {r().thresholds.min_conversations_per_arm}
+              </p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Experiment</th>
+                  <th>Role / Start</th>
+                  <th>Verdict</th>
+                  <th>Samples (act / ctrl)</th>
+                  <th>Nav calls (95% CI)</th>
+                  <th>Tokens (95% CI)</th>
+                  <th>Acquire p50 / p95 ms</th>
+                  <th>Gate reasons</th>
+                </tr>
+              </thead>
+              <tbody>
+                <For each={r().comparisons}>
+                  {(c) => (
+                    <tr>
+                      <td class="mono-small">{c.experiment_id || "—"}</td>
+                      <td>
+                        {c.role_class} · {c.cold == null ? "—" : c.cold ? "cold" : "warm"}
+                      </td>
+                      <td>
+                        <strong>{c.verdict}</strong>
+                      </td>
+                      <td>
+                        {c.active.conversations} conv ({c.active.turns}t) / {c.control.conversations} conv ({c.control.turns}t)
+                      </td>
+                      <td>
+                        {formatCi(c.active.navigation_calls_ci)} vs {formatCi(c.control.navigation_calls_ci)}
+                      </td>
+                      <td>
+                        {formatCi(c.active.input_tokens_ci, 0)} vs {formatCi(c.control.input_tokens_ci, 0)}
+                      </td>
+                      <td>
+                        {analysisNumber(c.active.p50_acquisition_ms)} / {analysisNumber(c.active.p95_acquisition_ms)}
+                      </td>
+                      <td class="muted">
+                        {c.reasons.length > 0 ? c.reasons.join("; ") : "All promotion gates satisfied"}
+                      </td>
+                    </tr>
+                  )}
+                </For>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </Show>
   );
 }
@@ -725,6 +814,7 @@ export default function OptimizerPanel(props: {
         </Show>
 
         <RepoAnalysisCard optimizerTick={props.optimizerTick} />
+        <PromotionReadinessCard optimizerTick={props.optimizerTick} />
         <OffloadOpportunitiesCard optimizerTick={props.optimizerTick} />
 
         <Show when={dashboard()}>

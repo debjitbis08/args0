@@ -961,6 +961,14 @@ pub fn project_router(state: AppState) -> Router {
             "/api/optimizer/offload-opportunities",
             get(offload_opportunities_api),
         )
+        .route(
+            "/api/optimizer/promotion-report",
+            get(promotion_report_api),
+        )
+        .route(
+            "/api/optimizer/review-dispositions",
+            get(list_review_dispositions_api).post(record_review_disposition_api),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_api_auth,
@@ -5411,6 +5419,81 @@ async fn offload_opportunities_api(State(state): State<AppState>) -> Response {
     }
 }
 
+async fn promotion_report_api(
+    State(state): State<AppState>,
+    Query(query): Query<OptimizerMetricsQuery>,
+) -> Response {
+    let cutoff = query
+        .days
+        .filter(|d| *d > 0)
+        .map(|d| chrono::Utc::now().timestamp() - (d as i64) * 86_400);
+    let conv_id = normalize_opt_str(query.conversation_id);
+    match state
+        .store
+        .entry_point_promotion_report(cutoff, conv_id.as_deref())
+    {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ReviewDispositionsQuery {
+    #[serde(default)]
+    conversation_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RecordReviewDispositionBody {
+    conversation_id: String,
+    #[serde(default)]
+    message_id: Option<i64>,
+    reviewer: String,
+    strategy: String,
+    #[serde(default)]
+    confirmed: Vec<String>,
+    #[serde(default)]
+    false_positives: u64,
+}
+
+async fn list_review_dispositions_api(
+    State(state): State<AppState>,
+    Query(query): Query<ReviewDispositionsQuery>,
+) -> Response {
+    let conv_id = normalize_opt_str(query.conversation_id);
+    match state.store.list_review_dispositions(conv_id.as_deref()) {
+        Ok(rows) => Json(rows).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn record_review_disposition_api(
+    State(state): State<AppState>,
+    Json(body): Json<RecordReviewDispositionBody>,
+) -> Response {
+    let conv_id = body.conversation_id.trim();
+    let reviewer = body.reviewer.trim();
+    let strategy = body.strategy.trim();
+    if conv_id.is_empty() || reviewer.is_empty() || strategy.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "conversation_id, reviewer, and strategy are required",
+        )
+            .into_response();
+    }
+    match state.store.record_review_disposition(
+        conv_id,
+        body.message_id,
+        reviewer,
+        strategy,
+        &body.confirmed,
+        body.false_positives,
+    ) {
+        Ok(row) => (StatusCode::CREATED, Json(row)).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
 async fn optimizer_metrics_api(
     State(state): State<AppState>,
     Query(query): Query<OptimizerMetricsQuery>,
@@ -6960,6 +7043,98 @@ mod tests {
             opps[0]["candidate_replacement"],
             "context_lookup read/references (P3)"
         );
+    }
+
+    #[tokio::test]
+    async fn promotion_report_and_review_dispositions_apis_work() {
+        let dir = ApiTestDir::new("p6-promo-api");
+        let state = optimizer_test_state(&dir.0, EntryPointsConfig::default());
+        let c1 = state.store.create_conversation(None, "C1").unwrap();
+        let c2 = state.store.create_conversation(None, "C2").unwrap();
+
+        for (conv_id, arm, nav) in [(&c1.id, "control", 8), (&c2.id, "active", 4)] {
+            let mut meta = std::collections::HashMap::new();
+            meta.insert(
+                "entry_point_observation".into(),
+                serde_json::json!({
+                    "version": 1,
+                    "arm": arm,
+                    "experiment_id": "exp-api",
+                    "exposure": arm,
+                    "role_class": "worker",
+                    "cold": true,
+                    "acquisition_ms": 12.0,
+                    "outcome": {
+                        "target_basis": "turn_diff",
+                        "eligible_target_count": 1,
+                        "recall_at_5": 0.5,
+                        "navigation_calls": nav,
+                        "total_calls": nav + 1
+                    }
+                }),
+            );
+            state
+                .store
+                .insert_message(
+                    conv_id,
+                    args0_core::models::MessageKind::Result,
+                    Some("Coder"),
+                    "done",
+                    &[],
+                    None,
+                    None,
+                    None,
+                    &meta,
+                )
+                .unwrap();
+        }
+
+        let resp = promotion_report_api(
+            State(state.clone()),
+            Query(OptimizerMetricsQuery {
+                days: Some(14),
+                conversation_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["overall_verdict"], "hold");
+        assert_eq!(json["comparisons"].as_array().unwrap().len(), 1);
+        assert_eq!(json["comparisons"][0]["experiment_id"], "exp-api");
+
+        let post_resp = record_review_disposition_api(
+            State(state.clone()),
+            Json(RecordReviewDispositionBody {
+                conversation_id: c1.id.clone(),
+                message_id: Some(7),
+                reviewer: "Reviewer".into(),
+                strategy: "correctness".into(),
+                confirmed: vec!["D-1".into()],
+                false_positives: 0,
+            }),
+        )
+        .await;
+        assert_eq!(post_resp.status(), StatusCode::CREATED);
+
+        let list_resp = list_review_dispositions_api(
+            State(state.clone()),
+            Query(ReviewDispositionsQuery {
+                conversation_id: Some(c1.id.clone()),
+            }),
+        )
+        .await;
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let rows: Vec<args0_store::db::ReviewDispositionRow> =
+            serde_json::from_slice(&list_body).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].confirmed, vec!["D-1".to_string()]);
     }
 
     struct ApiTestDir(PathBuf);

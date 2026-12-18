@@ -7,12 +7,12 @@ Implementation design following [the original entry-point specification](repo-en
 | Phase | Status | Notes |
 |---|---|---|
 | P0 | Implemented | `optimizer.entry_points.experiment`; `entry_point_observation` v1 with `outcome` (target basis, Recall@5/Precision@5, navigation/total calls, calls before edit); grouped `cohorts` plus `legacy_unobserved_turns` in the accuracy query; cohort table in OptimizerPanel. Latency is mean only; p50/p95 is deferred to P6. Renames count the new path only. |
-| P1 | Implemented (strategy and fixtures) | `Role.review_strategy`, `optimizer.entry_points.review_strategy_allocation` (default off), `ReviewSlot` assigned from the invocation's declared reviewer order. Strategy changes only the card. Reviewer prepack takes budget priority and the card uses spare room. Corpus in `crates/args0-server/tests/fixtures/review_corpus`, answer key outside the root. `args0_core::review_eval` computes paired metrics from adjudicated dispositions. Not yet: persistence/UI for human dispositions; Scratch-worktree corpus variant. |
+| P1 | Implemented | `Role.review_strategy`, `optimizer.entry_points.review_strategy_allocation` (default off), `ReviewSlot` assigned from the invocation's declared reviewer order. Strategy changes only the card. Reviewer prepack takes budget priority and the card uses spare room. Corpus in `crates/args0-server/tests/fixtures/review_corpus`, answer key outside the root. `args0_core::review_eval` computes paired metrics from adjudicated dispositions; human dispositions persist in `review_dispositions` via `GET/POST /api/optimizer/review-dispositions`. Not yet: Scratch-worktree corpus variant. |
 | P2 | Implemented | Persisted one-hop references with live overlays, Impact cards, lone Correctness summaries, and opt-in worker rows (`include_relation_rows`, default off). |
 | P3 | Implemented, opt-in | Live batched `context_lookup` and navigation telemetry |
 | P4 | Implemented, opt-in | Worker evidence on compact handoff and deterministic check summary labels |
 | P5 | Implemented, opt-in | Background watermarked category-only sequence mining (`offload_discovery`), ranked top-20 API, and OptimizerPanel proposals table (no execution or packet changes) |
-| P6 | Not started | |
+| P6 | Implemented | `args0_core::eval_promotion` with p50/p95 acquisition latency, conversation-clustered 95% CIs, comparable-cohort promotion-gate evaluation (`Promote` / `Hold` / `Block`), and time-bounded historical replay harness; `GET /api/optimizer/promotion-report` and OptimizerPanel Promotion Readiness & cohort p50/p95 UI. |
 
 ### Symbol and relation extraction
 

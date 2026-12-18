@@ -261,6 +261,25 @@ pub struct EntryPointCohortRow {
     pub cost_known_turns: u64,
     pub avg_input_tokens: Option<f64>,
     pub avg_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub conversations: u64,
+    #[serde(default)]
+    pub p50_acquisition_ms: Option<f64>,
+    #[serde(default)]
+    pub p95_acquisition_ms: Option<f64>,
+}
+
+/// Human-adjudicated review disposition persisted for P1/P6 quality tracking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewDispositionRow {
+    pub id: String,
+    pub conversation_id: String,
+    pub message_id: Option<i64>,
+    pub reviewer: String,
+    pub strategy: String,
+    pub confirmed: Vec<String>,
+    pub false_positives: u64,
+    pub created_at: i64,
 }
 
 /// Ranked deterministic offload opportunity aggregated from completed results.
@@ -492,6 +511,19 @@ impl Store {
                 scratch_generation INTEGER,
                 created_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS review_dispositions (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                message_id INTEGER,
+                reviewer TEXT NOT NULL,
+                strategy TEXT NOT NULL,
+                confirmed_json TEXT NOT NULL,
+                false_positives INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_review_dispositions_conv
+                ON review_dispositions(conversation_id, created_at DESC);
             ",
         )?;
 
@@ -2615,6 +2647,149 @@ impl Store {
         entry_point_accuracy(&conn, 0, None)
     }
 
+    pub fn entry_point_promotion_report(
+        &self,
+        cutoff: Option<i64>,
+        conversation_id: Option<&str>,
+    ) -> Result<args0_core::eval_promotion::PromotionReport> {
+        use args0_core::eval_promotion::{
+            evaluate_promotion, CohortObservation, PromotionThresholds, ReviewSafetySummary,
+        };
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "WITH src AS (
+                SELECT id AS message_id, meta_json, created_at, conversation_id
+                FROM messages WHERE kind = 'result'
+                UNION ALL
+                SELECT message_id, meta_json, created_at, conversation_id FROM deleted_result_telemetry
+             ), obs AS (
+                SELECT message_id, conversation_id, json_extract(meta_json, '$.entry_point_observation') AS o
+                FROM src
+                WHERE json_valid(meta_json)
+                  AND json_type(meta_json, '$.entry_point_observation') = 'object'
+                  AND (?1 IS NULL OR created_at >= ?1)
+                  AND (?2 IS NULL OR conversation_id = ?2)
+             ), cost AS (
+                SELECT message_id,
+                       CAST(SUM(input_tokens) AS REAL) AS input_tokens,
+                       SUM(cost_equivalent_usd) AS cost_usd
+                FROM token_ledger WHERE message_id IS NOT NULL GROUP BY message_id
+             )
+             SELECT obs.conversation_id,
+                    COALESCE(json_extract(o, '$.experiment_id'), ''),
+                    COALESCE(json_extract(o, '$.arm'), 'unknown'),
+                    COALESCE(json_extract(o, '$.role_class'), 'unknown'),
+                    json_extract(o, '$.cold'),
+                    json_extract(o, '$.candidate_mode'),
+                    json_extract(o, '$.outcome.navigation_calls'),
+                    cost.input_tokens,
+                    cost.cost_usd,
+                    json_extract(o, '$.acquisition_ms'),
+                    json_extract(o, '$.outcome.recall_at_5'),
+                    json_extract(o, '$.outcome.verified_outcome'),
+                    json_extract(o, '$.outcome.first_check_passed'),
+                    json_extract(o, '$.outcome.rework_turns')
+             FROM obs LEFT JOIN cost USING (message_id)",
+        )?;
+        let observations = stmt
+            .query_map(params![cutoff, conversation_id], |row| {
+                Ok(CohortObservation {
+                    conversation_id: row.get(0)?,
+                    experiment_id: row.get(1)?,
+                    arm: row.get(2)?,
+                    role_class: row.get(3)?,
+                    cold: row.get::<_, Option<i64>>(4)?.map(|v| v != 0),
+                    candidate_mode: row.get(5)?,
+                    navigation_calls: row.get(6)?,
+                    input_tokens: row.get(7)?,
+                    cost_usd: row.get(8)?,
+                    acquisition_ms: row.get(9)?,
+                    recall_at_5: row.get(10)?,
+                    verified_outcome: row.get::<_, Option<i64>>(11)?.map(|v| v != 0),
+                    first_check_passed: row.get::<_, Option<i64>>(12)?.map(|v| v != 0),
+                    rework_turns: row.get(13)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(evaluate_promotion(
+            &observations,
+            ReviewSafetySummary::default(),
+            PromotionThresholds::default(),
+        ))
+    }
+
+    pub fn record_review_disposition(
+        &self,
+        conversation_id: &str,
+        message_id: Option<i64>,
+        reviewer: &str,
+        strategy: &str,
+        confirmed: &[String],
+        false_positives: u64,
+    ) -> Result<ReviewDispositionRow> {
+        let conn = self.conn.lock().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let created_at = Utc::now().timestamp();
+        let confirmed_json = serde_json::to_string(confirmed)?;
+        conn.execute(
+            "INSERT INTO review_dispositions
+                (id, conversation_id, message_id, reviewer, strategy, confirmed_json, false_positives, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                conversation_id,
+                message_id,
+                reviewer,
+                strategy,
+                confirmed_json,
+                false_positives as i64,
+                created_at
+            ],
+        )?;
+        Ok(ReviewDispositionRow {
+            id,
+            conversation_id: conversation_id.to_string(),
+            message_id,
+            reviewer: reviewer.to_string(),
+            strategy: strategy.to_string(),
+            confirmed: confirmed.to_vec(),
+            false_positives,
+            created_at,
+        })
+    }
+
+    pub fn list_review_dispositions(
+        &self,
+        conversation_id: Option<&str>,
+    ) -> Result<Vec<ReviewDispositionRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, conversation_id, message_id, reviewer, strategy, confirmed_json, false_positives, created_at
+             FROM review_dispositions
+             WHERE (?1 IS NULL OR conversation_id = ?1)
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![conversation_id], |row| {
+                let confirmed_json: String = row.get(5)?;
+                let confirmed: Vec<String> =
+                    serde_json::from_str(&confirmed_json).unwrap_or_default();
+                let fp: i64 = row.get(6)?;
+                Ok(ReviewDispositionRow {
+                    id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    message_id: row.get(2)?,
+                    reviewer: row.get(3)?,
+                    strategy: row.get(4)?,
+                    confirmed,
+                    false_positives: fp.max(0) as u64,
+                    created_at: row.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn query_token_metrics(
         &self,
         days: u32,
@@ -3127,7 +3302,7 @@ fn entry_point_cohorts(
             UNION ALL
             SELECT message_id, meta_json, created_at, conversation_id FROM deleted_result_telemetry
          ), obs AS (
-            SELECT message_id, json_extract(meta_json, '$.entry_point_observation') AS o
+            SELECT message_id, conversation_id, json_extract(meta_json, '$.entry_point_observation') AS o
             FROM src
             WHERE json_valid(meta_json)
               AND json_type(meta_json, '$.entry_point_observation') = 'object'
@@ -3138,7 +3313,8 @@ fn entry_point_cohorts(
                    SUM(cost_equivalent_usd) AS cost_usd
             FROM token_ledger WHERE message_id IS NOT NULL GROUP BY message_id
          ), flat AS (
-            SELECT COALESCE(json_extract(o, '$.experiment_id'), '') AS experiment_id,
+            SELECT conversation_id,
+                   COALESCE(json_extract(o, '$.experiment_id'), '') AS experiment_id,
                    COALESCE(json_extract(o, '$.arm'), 'unknown') AS arm,
                    COALESCE(json_extract(o, '$.exposure'), 'unknown') AS exposure,
                    COALESCE(json_extract(o, '$.role_class'), 'unknown') AS role_class,
@@ -3165,12 +3341,13 @@ fn entry_point_cohorts(
                 AVG(nav), AVG(total),
                 COUNT(before_edit), AVG(before_edit),
                 AVG(acquisition_ms),
-                COUNT(input_tokens), AVG(input_tokens), AVG(cost_usd), AVG(lookups)
+                COUNT(input_tokens), AVG(input_tokens), AVG(cost_usd), AVG(lookups),
+                COUNT(DISTINCT conversation_id)
          FROM flat
          GROUP BY experiment_id, arm, exposure, role_class, cold, candidate_mode
          ORDER BY experiment_id, arm, exposure, role_class, cold, candidate_mode",
     )?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map(params![cutoff, conversation_id], |row| {
             Ok(EntryPointCohortRow {
                 experiment_id: row.get(0)?,
@@ -3194,9 +3371,72 @@ fn entry_point_cohorts(
                 cost_known_turns: row.get(17)?,
                 avg_input_tokens: row.get(18)?,
                 avg_cost_usd: row.get(19)?,
+                conversations: row.get(21)?,
+                p50_acquisition_ms: None,
+                p95_acquisition_ms: None,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    type CohortKey = (String, String, String, String, Option<bool>, Option<String>);
+    let mut acq_stmt = conn.prepare(
+        "WITH src AS (
+            SELECT meta_json, created_at, conversation_id
+            FROM messages WHERE kind = 'result'
+            UNION ALL
+            SELECT meta_json, created_at, conversation_id FROM deleted_result_telemetry
+         ), obs AS (
+            SELECT json_extract(meta_json, '$.entry_point_observation') AS o
+            FROM src
+            WHERE json_valid(meta_json)
+              AND json_type(meta_json, '$.entry_point_observation') = 'object'
+              AND (?1 IS NULL OR created_at >= ?1)
+              AND (?2 IS NULL OR conversation_id = ?2)
+         )
+         SELECT COALESCE(json_extract(o, '$.experiment_id'), ''),
+                COALESCE(json_extract(o, '$.arm'), 'unknown'),
+                COALESCE(json_extract(o, '$.exposure'), 'unknown'),
+                COALESCE(json_extract(o, '$.role_class'), 'unknown'),
+                json_extract(o, '$.cold'),
+                json_extract(o, '$.candidate_mode'),
+                json_extract(o, '$.acquisition_ms')
+         FROM obs
+         WHERE json_extract(o, '$.acquisition_ms') IS NOT NULL",
+    )?;
+    let mut acq_by_cohort: HashMap<CohortKey, Vec<f64>> = HashMap::new();
+    let acq_rows = acq_stmt.query_map(params![cutoff, conversation_id], |row| {
+        Ok((
+            (
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<i64>>(4)?.map(|v| v != 0),
+                row.get::<_, Option<String>>(5)?,
+            ),
+            row.get::<_, Option<f64>>(6)?,
+        ))
+    })?;
+    for acq_row in acq_rows {
+        let (key, val) = acq_row?;
+        if let Some(ms) = val.filter(|v| v.is_finite()) {
+            acq_by_cohort.entry(key).or_default().push(ms);
+        }
+    }
+    for row in &mut rows {
+        let key = (
+            row.experiment_id.clone(),
+            row.arm.clone(),
+            row.exposure.clone(),
+            row.role_class.clone(),
+            row.cold,
+            row.candidate_mode.clone(),
+        );
+        if let Some(vals) = acq_by_cohort.get(&key) {
+            row.p50_acquisition_ms = args0_core::eval_promotion::percentile(vals, 50.0);
+            row.p95_acquisition_ms = args0_core::eval_promotion::percentile(vals, 95.0);
+        }
+    }
     Ok(rows)
 }
 
@@ -5969,6 +6209,152 @@ mod check_run_migration_tests {
             .recent_thread_author_families("main", &["Reviewer".into()], 10)
             .unwrap();
         assert_eq!(fams, vec!["gemini".to_string(), "claude".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry_point_cohorts_compute_conversations_and_p50_p95() {
+        let dir = std::env::temp_dir().join(format!("args0-p6-cohorts-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.join("state.db")).unwrap();
+        let c1 = store.create_conversation(None, "Conv 1").unwrap();
+        let c2 = store.create_conversation(None, "Conv 2").unwrap();
+
+        for (conv_id, acq_ms) in [
+            (&c1.id, 10.0),
+            (&c1.id, 20.0),
+            (&c2.id, 30.0),
+            (&c2.id, 100.0),
+        ] {
+            let obs = serde_json::json!({
+                "version": 1,
+                "arm": "active",
+                "experiment_id": "exp-lat",
+                "exposure": "shown",
+                "role_class": "worker",
+                "cold": true,
+                "candidate_mode": "turn0_index",
+                "acquisition_ms": acq_ms,
+                "outcome": {
+                    "target_basis": "turn_diff",
+                    "eligible_target_count": 1,
+                    "recall_at_5": 1.0,
+                    "precision_at_5": 0.2,
+                    "navigation_calls": 2,
+                    "total_calls": 3,
+                    "calls_before_edit": 1
+                }
+            });
+            let meta = HashMap::from([("entry_point_observation".into(), obs)]);
+            store
+                .insert_message(conv_id, MessageKind::Result, Some("Coder"), "ok", &[], None, None, None, &meta)
+                .unwrap();
+        }
+
+        let accuracy = store.query_entry_point_accuracy().unwrap();
+        assert_eq!(accuracy.cohorts.len(), 1);
+        let row = &accuracy.cohorts[0];
+        assert_eq!(row.turns, 4);
+        assert_eq!(row.conversations, 2);
+        // sorted values: [10, 20, 30, 100] -> p50 = 25.0, p95 = 30 + 0.85 * 70 = 89.5
+        assert_eq!(row.p50_acquisition_ms, Some(25.0));
+        assert!((row.p95_acquisition_ms.unwrap() - 89.5).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry_point_promotion_report_and_review_dispositions_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("args0-p6-promo-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.join("state.db")).unwrap();
+        let c1 = store.create_conversation(None, "C1").unwrap();
+        let c2 = store.create_conversation(None, "C2").unwrap();
+
+        for (conv_id, arm, nav, tok) in [
+            (&c1.id, "control", 10, 1000),
+            (&c2.id, "control", 10, 1000),
+            (&c1.id, "active", 5, 500),
+            (&c2.id, "active", 5, 500),
+        ] {
+            let obs = serde_json::json!({
+                "version": 1,
+                "arm": arm,
+                "experiment_id": "exp-promo",
+                "exposure": arm,
+                "role_class": "worker",
+                "cold": true,
+                "candidate_mode": "turn0_index",
+                "acquisition_ms": 15.0,
+                "outcome": {
+                    "target_basis": "turn_diff",
+                    "eligible_target_count": 1,
+                    "recall_at_5": 0.8,
+                    "navigation_calls": nav,
+                    "total_calls": nav + 1,
+                    "verified_outcome": true,
+                    "first_check_passed": true,
+                    "rework_turns": 0
+                }
+            });
+            let meta = HashMap::from([("entry_point_observation".into(), obs)]);
+            let msg = store
+                .insert_message(conv_id, MessageKind::Result, Some("Coder"), "done", &[], None, None, None, &meta)
+                .unwrap();
+            store
+                .insert_token_ledger(&TokenLedgerEntry {
+                    message_id: Some(msg.id),
+                    conversation_id: conv_id.into(),
+                    role: "Coder".into(),
+                    provider: "anthropic".into(),
+                    model: Some("claude-sonnet".into()),
+                    runner_node: "local".into(),
+                    session_mode: "cold".into(),
+                    input_tokens: tok,
+                    cost_equivalent_usd: 0.01,
+                    created_at: msg.created_at,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let report = store.entry_point_promotion_report(None, None).unwrap();
+        assert_eq!(
+            report.overall_verdict,
+            args0_core::eval_promotion::PromotionVerdict::Hold
+        );
+        assert_eq!(report.comparisons.len(), 1);
+        let cmp = &report.comparisons[0];
+        assert_eq!(cmp.experiment_id, "exp-promo");
+        assert_eq!(cmp.active.conversations, 2);
+        assert_eq!(cmp.control.conversations, 2);
+        assert!((cmp.nav_call_reduction_pct.unwrap() - 50.0).abs() < 1e-6);
+        assert!((cmp.token_reduction_pct.unwrap() - 50.0).abs() < 1e-6);
+        assert_eq!(cmp.goals.nav_calls_goal_met, Some(true));
+        assert_eq!(cmp.goals.tokens_goal_met, Some(true));
+
+        let scoped = store.entry_point_promotion_report(None, Some(&c1.id)).unwrap();
+        assert_eq!(scoped.comparisons[0].active.conversations, 1);
+
+        // Review dispositions persistence
+        let d1 = store
+            .record_review_disposition(
+                &c1.id,
+                Some(42),
+                "Reviewer",
+                "correctness",
+                &["DEF-1".into(), "DEF-2".into()],
+                1,
+            )
+            .unwrap();
+        let _d2 = store
+            .record_review_disposition(&c2.id, None, "Critic", "impact", &[], 0)
+            .unwrap();
+
+        let all = store.list_review_dispositions(None).unwrap();
+        assert_eq!(all.len(), 2);
+        let c1_only = store.list_review_dispositions(Some(&c1.id)).unwrap();
+        assert_eq!(c1_only.len(), 1);
+        assert_eq!(c1_only[0], d1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

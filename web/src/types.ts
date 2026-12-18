@@ -1184,6 +1184,81 @@ export interface EntryPointCohortRow {
   cost_known_turns: number;
   avg_input_tokens: number | null;
   avg_cost_usd: number | null;
+  conversations?: number;
+  p50_acquisition_ms?: number | null;
+  p95_acquisition_ms?: number | null;
+}
+
+export type PromotionVerdict = "promote" | "hold" | "block";
+
+export interface ConfidenceInterval {
+  mean: number;
+  lower: number | null;
+  upper: number | null;
+  n_clusters: number;
+}
+
+export interface ArmMetricsSummary {
+  arm: string;
+  turns: number;
+  conversations: number;
+  p50_acquisition_ms: number | null;
+  p95_acquisition_ms: number | null;
+  navigation_calls_ci: ConfidenceInterval | null;
+  input_tokens_ci: ConfidenceInterval | null;
+  cost_usd_ci: ConfidenceInterval | null;
+  recall_at_5_ci: ConfidenceInterval | null;
+  verified_outcomes: number;
+  unknown_outcomes: number;
+  cost_per_verified_outcome_usd: number | null;
+  first_check_pass_rate: number | null;
+  avg_rework_turns: number | null;
+}
+
+export interface PromotionGoalsStatus {
+  nav_calls_goal_met: boolean | null;
+  tokens_goal_met: boolean | null;
+  cost_goal_met: boolean | null;
+}
+
+export interface CohortPromotionComparison {
+  experiment_id: string;
+  role_class: string;
+  cold: boolean | null;
+  candidate_mode: string | null;
+  verdict: PromotionVerdict;
+  reasons: string[];
+  active: ArmMetricsSummary;
+  control: ArmMetricsSummary;
+  nav_call_reduction_pct: number | null;
+  token_reduction_pct: number | null;
+  cost_per_verified_reduction_pct: number | null;
+  goals: PromotionGoalsStatus;
+}
+
+export interface ReviewSafetySummary {
+  isolation_failures: number;
+  lost_critical_defects: number;
+  confirmed_defect_recall: number | null;
+  control_defect_recall: number | null;
+  clean_control_false_positives: number;
+  control_false_positives: number;
+  joint_misses: number;
+  control_joint_misses: number;
+}
+
+export interface PromotionThresholds {
+  min_conversations_per_arm: number;
+  target_nav_call_reduction_pct: number;
+  target_token_reduction_pct: number;
+  target_cost_reduction_pct: number;
+}
+
+export interface PromotionReport {
+  overall_verdict: PromotionVerdict;
+  comparisons: CohortPromotionComparison[];
+  safety: ReviewSafetySummary;
+  thresholds: PromotionThresholds;
 }
 
 /** Ranked deterministic offload opportunity aggregated from completed results. */
