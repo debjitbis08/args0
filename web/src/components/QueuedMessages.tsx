@@ -2,10 +2,11 @@ import { For, Show, createSignal } from "solid-js";
 import type { QueuedMessageView } from "../types";
 
 /**
- * Messages sent while the thread was busy. A message addressed to the running role is
+ * Messages sent while their dispatch path was busy. A message addressed to the running role is
  * handed to the agent at its next args0 tool call ("steer"); anything not picked up runs
- * one at a time, in order, once every turn in the thread has finished. Until then each can
- * be edited, switched between steer / next turn, cancelled, or sent now.
+ * one at a time, in order, once no foreground turn or earlier message blocks it. A delegated
+ * child only holds messages for its own role. Until then each can be edited, switched between
+ * steer / next turn, cancelled, or sent now.
  */
 export default function QueuedMessages(props: {
   items: QueuedMessageView[];

@@ -50,6 +50,7 @@ import {
   type LiveDiffKind,
 } from "./utils/inspectorSelection";
 import { formatDocumentTitle } from "./utils/documentTitle";
+import { leadingRoleTargets, runBlocksDraft } from "./utils/threadQueue";
 import {
   formatBindingBadge,
   formatRoutingTooltip,
@@ -788,13 +789,16 @@ export default function App() {
   const activeThreadQueue = createMemo(() =>
     queuedMessages().filter((q) => q.conversation_id === activeConversationId())
   );
-  // Mirrors the server's queueing rule closely enough for the button label: a run in this
-  // thread, or messages already waiting ahead.
-  const activeThreadBusy = createMemo(
-    () =>
-      activeThreadQueue().length > 0 ||
-      activeRuns().some((r) => r.conversation_id === activeConversationId())
-  );
+  // Mirrors the server's queueing rule closely enough for the button label: foreground runs
+  // block the thread, while delegated children block only drafts addressed to their own role.
+  const activeThreadBusy = createMemo(() => {
+    if (activeThreadQueue().length > 0) return true;
+    const targets = leadingRoleTargets(draft(), defaultRole());
+    return activeRuns().some(
+      (r) =>
+        r.conversation_id === activeConversationId() && runBlocksDraft(r, targets)
+    );
+  });
 
   const pendingOptionSuffix = (cid: string) => {
     const n = pendingByThread().get(cid)?.total ?? 0;

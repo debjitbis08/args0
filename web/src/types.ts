@@ -1456,7 +1456,7 @@ export interface PendingDelegationView {
   created_at: number;
 }
 
-/** A user message waiting in a thread's FIFO queue until the thread's current turns finish. */
+/** A user message waiting in a thread's FIFO queue until no active turn blocks its path. */
 export interface QueuedMessageView {
   id: string;
   conversation_id: string;

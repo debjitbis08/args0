@@ -1,11 +1,13 @@
 //! Per-thread FIFO queue for user messages sent while the thread is busy.
 //!
-//! A thread is "busy" while any turn in it is in flight: user turns, delegated child turns,
-//! and the gap between a parent finishing and its auto-delegated children starting (callers
-//! take a [`ThreadQueue::enter`] count synchronously before spawning). User messages that
-//! arrive while busy wait here, unpersisted, and are dispatched one at a time in order when
-//! the thread goes idle. Taking the next message and marking the thread busy again happen
-//! under one lock, so a newly arriving message can never overtake a queued one.
+//! A thread is "busy" for new foreground work while a non-delegated turn is in flight,
+//! including the gap between a parent finishing and its auto-delegated children starting
+//! (callers take a [`ThreadQueue::enter`] count synchronously before spawning). Background
+//! delegated children only block messages addressed to their own role, leaving the requester
+//! free to start another turn. User messages that arrive while blocked wait here, unpersisted,
+//! and are dispatched one at a time in order when their path is free. Taking the next message
+//! and marking the thread busy again happen under one lock, so a newly arriving message can
+//! never overtake a queued one.
 //!
 //! Messages flagged `deliver_mid_turn` can instead be *claimed* by a running turn of the
 //! role they address ([`ThreadQueue::claim_for_injection`]) and handed to the agent inside
@@ -103,8 +105,14 @@ pub struct Released {
 #[derive(Default)]
 struct Inner {
     scratch_min_gen: HashMap<String, u64>,
-    /// In-flight turn count per conversation; absent means idle.
+    /// In-flight turn count per conversation, including background delegated turns.
     busy: HashMap<String, usize>,
+    /// In-flight background delegated turns by conversation and lowercase role. These keep
+    /// the thread active, but only hold queued messages addressed to the same role.
+    background: HashMap<String, HashMap<String, usize>>,
+    /// Default role at admission time, used to classify unadorned messages against background
+    /// turns. Dispatch still resolves its own current config when the message actually runs.
+    default_roles: HashMap<String, String>,
     queues: HashMap<String, VecDeque<QueuedMessage>>,
     claims: HashMap<u64, Claim>,
     next_claim: u64,
@@ -124,22 +132,35 @@ pub struct ThreadQueue {
 }
 
 impl ThreadQueue {
-    /// Marks one more turn in flight for `conversation_id`.
+    /// Marks one more foreground turn in flight for `conversation_id`.
     pub fn enter(&self, conversation_id: &str) {
         let mut inner = self.inner.lock().unwrap();
         *inner.busy.entry(conversation_id.to_string()).or_default() += 1;
     }
 
-    /// Marks one turn finished. When that leaves the thread free (idle and not held by a
-    /// transmitting claim) and messages are queued, pops the oldest and returns it with the
-    /// thread already marked busy for it (the caller must dispatch it and release that count
-    /// when its turn ends). While held, settling the claim resumes draining instead.
+    /// Marks a background delegated turn in flight. It blocks only messages addressed to
+    /// `role`; other roles may dispatch while the child continues running.
+    pub fn enter_background(&self, conversation_id: &str, role: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        *inner.busy.entry(conversation_id.to_string()).or_default() += 1;
+        *inner
+            .background
+            .entry(conversation_id.to_string())
+            .or_default()
+            .entry(role.trim().trim_start_matches('@').to_ascii_lowercase())
+            .or_default() += 1;
+    }
+
+    /// Marks one foreground turn finished. When that leaves the next message unblocked (no
+    /// foreground turn, matching background turn, or transmitting claim), pops it and returns
+    /// it with the thread already marked busy for it (the caller must dispatch it and release
+    /// that count when its turn ends). While held, settling the claim resumes draining instead.
     #[allow(dead_code)]
     pub fn exit(&self, conversation_id: &str) -> Option<QueuedMessage> {
         self.exit_with_coalesce(conversation_id, false)
     }
 
-    /// Marks one turn finished and pops the next queued message if free.
+    /// Marks one foreground turn finished and pops the next queued message if unblocked.
     /// When `coalesce` is true, merges consecutive front-of-queue messages targeting
     /// the same `target_role` (case-insensitive) and `mode` into a single combined turn.
     pub fn exit_with_coalesce(
@@ -147,16 +168,45 @@ impl ThreadQueue {
         conversation_id: &str,
         coalesce: bool,
     ) -> Option<QueuedMessage> {
+        self.exit_turn_with_coalesce(conversation_id, None, coalesce)
+    }
+
+    /// Background counterpart of [`ThreadQueue::exit_with_coalesce`].
+    pub fn exit_background_with_coalesce(
+        &self,
+        conversation_id: &str,
+        role: &str,
+        coalesce: bool,
+    ) -> Option<QueuedMessage> {
+        self.exit_turn_with_coalesce(conversation_id, Some(role), coalesce)
+    }
+
+    fn exit_turn_with_coalesce(
+        &self,
+        conversation_id: &str,
+        background_role: Option<&str>,
+        coalesce: bool,
+    ) -> Option<QueuedMessage> {
         let mut inner = self.inner.lock().unwrap();
-        match inner.busy.get_mut(conversation_id) {
-            Some(n) if *n > 1 => {
-                *n -= 1;
-                return None;
-            }
-            Some(_) => {
+        if let Some(n) = inner.busy.get_mut(conversation_id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
                 inner.busy.remove(conversation_id);
             }
-            None => {}
+        }
+        if let Some(role) = background_role {
+            let role = role.trim().trim_start_matches('@').to_ascii_lowercase();
+            if let Some(by_role) = inner.background.get_mut(conversation_id) {
+                if let Some(n) = by_role.get_mut(&role) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        by_role.remove(&role);
+                    }
+                }
+                if by_role.is_empty() {
+                    inner.background.remove(conversation_id);
+                }
+            }
         }
         let mut next = Self::take_next_if_free_locked(&mut inner, conversation_id)?;
         if coalesce {
@@ -210,13 +260,39 @@ impl ThreadQueue {
         None
     }
 
-    /// Admits a user message. If the thread is free and nothing is queued ahead of it, it
-    /// runs now: returns it with the thread marked busy. Otherwise it is queued (`None`).
-    pub fn admit(&self, mut msg: QueuedMessage) -> Option<QueuedMessage> {
+    /// Admits a message with no default-role annotation. Explicit or parsed role targets still
+    /// participate in background-role blocking; tests and internal callers with an explicit
+    /// recipient can use this directly.
+    pub fn admit(&self, msg: QueuedMessage) -> Option<QueuedMessage> {
+        self.admit_inner(msg, None)
+    }
+
+    /// Admits a user message, classifying an unadorned message as targeting `default_role`.
+    /// If its path is free and nothing is queued ahead of it, it runs now: returns it with a
+    /// foreground busy reservation. Otherwise it is queued (`None`).
+    pub fn admit_with_default_role(
+        &self,
+        msg: QueuedMessage,
+        default_role: &str,
+    ) -> Option<QueuedMessage> {
+        self.admit_inner(msg, Some(default_role))
+    }
+
+    fn admit_inner(
+        &self,
+        mut msg: QueuedMessage,
+        default_role: Option<&str>,
+    ) -> Option<QueuedMessage> {
         let mut inner = self.inner.lock().unwrap();
         inner.next_seq += 1;
         msg.seq = inner.next_seq;
         let conv = msg.conversation_id.clone();
+        if let Some(role) = default_role {
+            inner.default_roles.insert(
+                conv.clone(),
+                role.trim().trim_start_matches('@').to_ascii_lowercase(),
+            );
+        }
         inner.queues.entry(conv.clone()).or_default().push_back(msg);
         inner.revision += 1;
         Self::take_next_if_free_locked(&mut inner, &conv)
@@ -231,10 +307,56 @@ impl ThreadQueue {
             .any(|c| c.transmitting && c.conversation_id == conversation_id)
     }
 
-    /// Takes the next message to run if no turn is in flight and no transmission holds the
-    /// thread; the check and the busy mark happen under the caller's lock.
+    fn background_turn_count(inner: &Inner, conversation_id: &str) -> usize {
+        inner
+            .background
+            .get(conversation_id)
+            .map(|by_role| by_role.values().sum())
+            .unwrap_or(0)
+    }
+
+    fn has_foreground_turn(inner: &Inner, conversation_id: &str) -> bool {
+        inner.busy.get(conversation_id).copied().unwrap_or(0)
+            > Self::background_turn_count(inner, conversation_id)
+    }
+
+    /// Whether the oldest queued message addresses a background role and must remain available
+    /// for mid-turn steering (or run after that child). Later messages cannot overtake it.
+    fn blocked_by_background(inner: &Inner, conversation_id: &str) -> bool {
+        let Some(by_role) = inner.background.get(conversation_id) else {
+            return false;
+        };
+        let Some(msg) = inner
+            .queues
+            .get(conversation_id)
+            .and_then(|queue| queue.front())
+        else {
+            return false;
+        };
+        let roles = if let Some(roles) = msg.explicit_roles.as_ref().filter(|roles| !roles.is_empty()) {
+            roles.clone()
+        } else {
+            let parsed = args0_core::parser::parse_tokens(&msg.content).roles;
+            if parsed.is_empty() {
+                return inner.default_roles.get(conversation_id).is_some_and(|role| {
+                    by_role.get(role).copied().unwrap_or(0) > 0
+                });
+            }
+            parsed
+        };
+        roles.iter().any(|role| {
+            let role = role.trim().trim_start_matches('@').to_ascii_lowercase();
+            by_role.get(&role).copied().unwrap_or(0) > 0
+        })
+    }
+
+    /// Takes the next message to run if no foreground turn or matching background turn blocks
+    /// it and no transmission holds the thread; the check and busy mark share the caller's lock.
     fn take_next_if_free_locked(inner: &mut Inner, conversation_id: &str) -> Option<QueuedMessage> {
-        if inner.busy.contains_key(conversation_id) || Self::held_by_transmission(inner, conversation_id) {
+        if Self::has_foreground_turn(inner, conversation_id)
+            || Self::held_by_transmission(inner, conversation_id)
+            || Self::blocked_by_background(inner, conversation_id)
+        {
             return None;
         }
         Self::take_next_locked(inner, conversation_id)
@@ -247,7 +369,7 @@ impl ThreadQueue {
             inner.queues.remove(conversation_id);
         }
         if next.is_some() {
-            inner.busy.insert(conversation_id.to_string(), 1);
+            *inner.busy.entry(conversation_id.to_string()).or_default() += 1;
             inner.revision += 1;
         }
         next
@@ -496,6 +618,7 @@ impl ThreadQueue {
     pub fn clear(&self, conversation_id: &str) -> bool {
         let mut inner = self.inner.lock().unwrap();
         let mut removed = inner.queues.remove(conversation_id).is_some();
+        inner.default_roles.remove(conversation_id);
         let before = inner.claims.len();
         inner.claims.retain(|_, c| c.conversation_id != conversation_id);
         removed |= inner.claims.len() != before;
@@ -606,6 +729,55 @@ mod tests {
         assert!(q.admit(msg("b", "t")).is_none());
         assert_eq!(q.exit("t"), None, "child still running");
         assert_eq!(q.exit("t").map(|m| m.id), Some("b".into()));
+    }
+
+    #[test]
+    fn background_child_does_not_block_requester_after_parent_finishes() {
+        let q = ThreadQueue::default();
+        q.admit(msg("parent", "t")).unwrap();
+        q.enter_background("t", "Reviewer");
+
+        assert!(q.admit_with_default_role(msg("requester-1", "t"), "Coder").is_none());
+        assert_eq!(q.exit("t").map(|m| m.id), Some("requester-1".into()));
+        assert!(q.is_busy("t"), "the requester and delegated child are still active");
+
+        assert_eq!(q.exit("t"), None, "only the background child remains");
+        assert!(q.is_busy("t"), "background work still counts as thread activity");
+        assert_eq!(
+            q.admit_with_default_role(msg("requester-2", "t"), "Coder")
+                .map(|m| m.id),
+            Some("requester-2".into()),
+            "an unrelated requester role dispatches while the child runs"
+        );
+        assert_eq!(q.exit("t"), None);
+        assert_eq!(q.exit_background_with_coalesce("t", "Reviewer", false), None);
+        assert!(!q.is_busy("t"));
+    }
+
+    #[test]
+    fn background_child_preserves_same_role_queue_and_global_fifo() {
+        let q = ThreadQueue::default();
+        q.enter_background("t", "Reviewer");
+
+        let mut for_child = msg("reviewer", "t");
+        for_child.explicit_roles = Some(vec!["Reviewer".into()]);
+        assert!(q.admit(for_child).is_none(), "the child can claim this for steering");
+
+        let mut for_requester = msg("coder", "t");
+        for_requester.explicit_roles = Some(vec!["Coder".into()]);
+        assert!(
+            q.admit(for_requester).is_none(),
+            "a later message cannot overtake the queued child-role message"
+        );
+
+        assert_eq!(
+            q.exit_background_with_coalesce("t", "Reviewer", false)
+                .map(|m| m.id),
+            Some("reviewer".into())
+        );
+        assert_eq!(q.exit("t").map(|m| m.id), Some("coder".into()));
+        assert_eq!(q.exit("t"), None);
+        assert!(!q.is_busy("t"));
     }
 
     #[test]

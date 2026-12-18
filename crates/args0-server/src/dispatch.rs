@@ -119,12 +119,13 @@ impl Drop for PendingCancelCleanup {
 }
 
 /// Holds one "turn in flight" count on a thread's [`crate::thread_queue::ThreadQueue`].
-/// When the last count for a thread drops, the next queued user message is dispatched.
-/// Take it synchronously *before* spawning a turn so the thread never looks idle between
-/// one turn ending and a turn it spawned starting.
+/// Foreground turns block every queued message; background delegated turns block only their
+/// own role. Take the count synchronously *before* spawning a turn so the thread never looks
+/// idle between one turn ending and a turn it spawned starting.
 pub struct ThreadBusyGuard {
     state: AppState,
     conversation_id: String,
+    background_role: Option<String>,
 }
 
 impl ThreadBusyGuard {
@@ -133,14 +134,27 @@ impl ThreadBusyGuard {
         Self {
             state: state.clone(),
             conversation_id: conversation_id.to_string(),
+            background_role: None,
         }
     }
 
-    /// Wraps a busy count the queue already took (from `admit` / `exit`).
+    /// Marks a delegated child as background work. It keeps the thread active without
+    /// preventing messages for other roles from dispatching after the requester finishes.
+    pub fn enter_background(state: &AppState, conversation_id: &str, role: &str) -> Self {
+        state.thread_queue.enter_background(conversation_id, role);
+        Self {
+            state: state.clone(),
+            conversation_id: conversation_id.to_string(),
+            background_role: Some(role.to_string()),
+        }
+    }
+
+    /// Wraps a foreground busy count the queue already took (from `admit` / `exit`).
     fn adopt(state: &AppState, conversation_id: &str) -> Self {
         Self {
             state: state.clone(),
             conversation_id: conversation_id.to_string(),
+            background_role: None,
         }
     }
 }
@@ -153,11 +167,18 @@ impl Drop for ThreadBusyGuard {
             .optimizer
             .session
             .coalesce_queued_messages;
-        let Some(next) = self
-            .state
-            .thread_queue
-            .exit_with_coalesce(&self.conversation_id, coalesce)
-        else {
+        let next = if let Some(role) = self.background_role.as_deref() {
+            self.state.thread_queue.exit_background_with_coalesce(
+                &self.conversation_id,
+                role,
+                coalesce,
+            )
+        } else {
+            self.state
+                .thread_queue
+                .exit_with_coalesce(&self.conversation_id, coalesce)
+        };
+        let Some(next) = next else {
             return;
         };
         let guard = ThreadBusyGuard::adopt(&self.state, &self.conversation_id);
@@ -283,7 +304,8 @@ pub fn submit_user_dispatch_with_route(
         scratch: None,
         conversation_incarnation,
     };
-    let run_now = state.thread_queue.admit(msg);
+    let default_role = state.config_snapshot().default_role;
+    let run_now = state.thread_queue.admit_with_default_role(msg, &default_role);
     finish_admit(state, &conversation_id, run_now);
 }
 
@@ -991,8 +1013,13 @@ fn dispatch_single_role(
     scratch_guard: Option<crate::state::WorktreeLockGuard>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Message>> + Send>> {
     // Taken at call time (not first poll) so a caller that spawns this future keeps the
-    // thread busy without a gap and binds ownership to the admitted incarnation.
-    let busy = ThreadBusyGuard::enter(&state, &conversation_id);
+    // thread active without a gap and binds ownership to the admitted incarnation. Delegated
+    // children are background work: once their requester is done, unrelated roles can run.
+    let busy = if provenance.delegation_depth > 0 {
+        ThreadBusyGuard::enter_background(&state, &conversation_id, &role.name)
+    } else {
+        ThreadBusyGuard::enter(&state, &conversation_id)
+    };
     let captured_incarnation = expected_incarnation.or_else(|| {
         state
             .store
