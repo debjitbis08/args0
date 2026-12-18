@@ -3153,31 +3153,6 @@ export default function App() {
                     <>
                       <button
                         type="button"
-                        class={`compact-btn thread-wt-trigger ${
-                          threadWorktreeOpen() ? "active" : ""
-                        }`}
-                        aria-expanded={threadWorktreeOpen()}
-                        title={`Commit, run checks, merge, or delete ${wt().slug}`}
-                        onClick={() => setThreadWorktreeOpen((v) => !v)}
-                      >
-                        <span>
-                          {wt().slug === "workspace-repo"
-                            ? "Commit"
-                            : "Commit & Merge"}
-                        </span>
-                        <Show when={wt().dirty_files > 0}>
-                          <span class="pill warning">
-                            {wt().dirty_files} dirty
-                          </span>
-                        </Show>
-                        <Show when={(wt().ahead_of_repo_head ?? 0) > 0}>
-                          <span class="pill ok-pill">
-                            {wt().ahead_of_repo_head} ahead
-                          </span>
-                        </Show>
-                      </button>
-                      <button
-                        type="button"
                         class="compact-btn"
                         title={wt().path}
                         onClick={() => void copyPath(wt().path)}
@@ -3251,28 +3226,6 @@ export default function App() {
                 </form>
               )}
             </Show>
-            <Show when={threadWorktreeOpen() && activeThreadWorktree()}>
-              {(wt) => (
-                <ThreadWorktreePanel
-                  slug={wt().slug}
-                  conversationId={activeConversationId()}
-                  coderRole={defaultRole()}
-                  refreshKey={worktreesTick()}
-                  onRefresh={() => void refreshReviewData(false)}
-                  onOpenReview={(slug) => {
-                    setThreadWorktreeOpen(false);
-                    openWorktreeInReview(slug);
-                  }}
-                  onFixFailure={(prompt) => {
-                    setDraft(prompt);
-                    setModeOverride("auto");
-                  }}
-                  onNotice={showNotice}
-                  onClose={() => setThreadWorktreeOpen(false)}
-                />
-              )}
-            </Show>
-
             <div class="stream-wrap">
               <VirtualMessageStream
                 items={messages()}
@@ -3822,6 +3775,61 @@ export default function App() {
                 </button>
               </Show>
             </div>
+
+            <Show when={activeThreadWorktree()}>
+              {(wt) => (
+                <Show
+                  when={threadWorktreeOpen()}
+                  fallback={
+                    <div class="thread-wt-dock">
+                      <button
+                        type="button"
+                        class="compact-btn thread-wt-trigger"
+                        aria-expanded={false}
+                        title={`Commit, run checks, merge, or delete ${wt().slug}`}
+                        onClick={() => setThreadWorktreeOpen(true)}
+                      >
+                        <span>
+                          {wt().slug === "workspace-repo"
+                            ? "Commit"
+                            : "Commit & Merge"}{" "}
+                          ▴
+                        </span>
+                      </button>
+                      <code class="mono-small">{wt().slug}</code>
+                      <Show when={wt().dirty_files > 0}>
+                        <span class="pill warning">
+                          {wt().dirty_files} dirty
+                        </span>
+                      </Show>
+                      <Show when={(wt().ahead_of_repo_head ?? 0) > 0}>
+                        <span class="pill ok-pill">
+                          {wt().ahead_of_repo_head} ahead
+                        </span>
+                      </Show>
+                    </div>
+                  }
+                >
+                  <ThreadWorktreePanel
+                    slug={wt().slug}
+                    conversationId={activeConversationId()}
+                    coderRole={defaultRole()}
+                    refreshKey={worktreesTick()}
+                    onRefresh={() => void refreshReviewData(false)}
+                    onOpenReview={(slug) => {
+                      setThreadWorktreeOpen(false);
+                      openWorktreeInReview(slug);
+                    }}
+                    onFixFailure={(prompt) => {
+                      setDraft(prompt);
+                      setModeOverride("auto");
+                    }}
+                    onNotice={showNotice}
+                    onClose={() => setThreadWorktreeOpen(false)}
+                  />
+                </Show>
+              )}
+            </Show>
 
             <StepsTracker
               state={activeThreadSteps()}
