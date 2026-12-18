@@ -116,12 +116,15 @@ import {
   computeComposerLayout,
   computeComposerMaxHeight,
 } from "./utils/composerHeight";
+import VirtualMessageStream, {
+  type StreamScrollHandle,
+} from "./components/VirtualMessageStream";
 import {
-  increaseMessageRenderLimit,
-  INITIAL_MESSAGE_RENDER_LIMIT,
-  MESSAGE_RENDER_BATCH_SIZE,
-  messageRenderWindow,
-} from "./utils/messageWindow";
+  createVirtualStreamCache,
+  estimateMessageHeight,
+  resetVirtualStreamCache,
+  type VirtualStreamCache,
+} from "./utils/virtualStream";
 
 type WorkspaceTab =
   | "stream"
@@ -227,9 +230,7 @@ export default function App() {
   // Cursor for the next sidebar page of threads; null once every thread is loaded.
   const [threadsCursor, setThreadsCursor] = createSignal<string | null>(null);
   const [loadingMoreThreads, setLoadingMoreThreads] = createSignal(false);
-  const [messageRenderLimit, setMessageRenderLimit] = createSignal(
-    INITIAL_MESSAGE_RENDER_LIMIT
-  );
+  const [loadingMessages, setLoadingMessages] = createSignal(false);
   const [creatingThread, setCreatingThread] = createSignal(false);
   const [editingConvId, setEditingConvId] = createSignal<string | null>(null);
   const [editingConvTitle, setEditingConvTitle] = createSignal("");
@@ -389,30 +390,16 @@ export default function App() {
   const [backupStatusEvent, setBackupStatusEvent] =
     createSignal<BackupStatusView | null>(null);
 
-  const BOTTOM_THRESHOLD_PX = 48;
   let ws: WebSocket | undefined;
-  let streamEl: HTMLElement | undefined;
+  let streamScrollHandle: StreamScrollHandle | null = null;
+  const streamCache: VirtualStreamCache = createVirtualStreamCache();
   let composerTextareaEl: HTMLTextAreaElement | undefined;
   const [composerEl, setComposerEl] = createSignal<
     HTMLTextAreaElement | undefined
   >(undefined);
   let workspaceEl: HTMLDivElement | undefined;
   let stopInspectorResize: (() => void) | null = null;
-  let lastStreamScrollTop = 0;
-  let savedStreamScrollTop = 0;
-  let scrollRafId: number | null = null;
-  let programmaticScrollUntil = 0;
   let initialSnapshotLoaded = false;
-
-  const isNearBottom = (el: HTMLElement): boolean =>
-    el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_THRESHOLD_PX;
-
-  const cancelPendingScroll = () => {
-    if (scrollRafId !== null) {
-      cancelAnimationFrame(scrollRafId);
-      scrollRafId = null;
-    }
-  };
 
   const scheduleScrollToBottom = (force = false) => {
     if (force) {
@@ -422,88 +409,7 @@ export default function App() {
       setHasUnreadBelow(true);
       return;
     }
-
-    cancelPendingScroll();
-    scrollRafId = requestAnimationFrame(() => {
-      scrollRafId = null;
-      if (!streamEl || !streamEl.isConnected) return;
-      if (!force && !pinnedToBottom()) {
-        setHasUnreadBelow(true);
-        return;
-      }
-      programmaticScrollUntil = performance.now() + 120;
-      streamEl.scrollTop = streamEl.scrollHeight;
-      lastStreamScrollTop = streamEl.scrollTop;
-      savedStreamScrollTop = streamEl.scrollTop;
-    });
-  };
-
-  const handleStreamWheel = (e: WheelEvent) => {
-    if (!streamEl) return;
-    if (e.deltaY < 0 && streamEl.scrollHeight > streamEl.clientHeight + 4) {
-      cancelPendingScroll();
-      setPinnedToBottom(false);
-    }
-  };
-
-  const handleStreamScroll = () => {
-    if (!streamEl) return;
-    const curTop = streamEl.scrollTop;
-    savedStreamScrollTop = curTop;
-
-    if (isNearBottom(streamEl)) {
-      setPinnedToBottom(true);
-      setHasUnreadBelow(false);
-    } else if (
-      curTop < lastStreamScrollTop - 1 ||
-      (curTop !== lastStreamScrollTop &&
-        performance.now() > programmaticScrollUntil)
-    ) {
-      cancelPendingScroll();
-      setPinnedToBottom(false);
-    }
-
-    lastStreamScrollTop = curTop;
-  };
-
-  const showEarlierMessages = () => {
-    if (renderedMessageWindow().hiddenCount === 0) return;
-
-    const el = streamEl;
-    const firstVisible = renderedMessageWindow().items[0];
-    const anchor = el && firstVisible
-      ? el.querySelector<HTMLElement>(
-          `article[data-stream-message-id="${firstVisible.id}"]`
-        )
-      : null;
-    const anchorTop = anchor?.getBoundingClientRect().top ?? null;
-
-    cancelPendingScroll();
-    setPinnedToBottom(false);
-    setMessageRenderLimit(
-      increaseMessageRenderLimit(
-        renderedMessageWindow().items.length,
-        messages().length
-      )
-    );
-
-    if (!el) return;
-    scrollRafId = requestAnimationFrame(() => {
-      scrollRafId = null;
-      if (streamEl !== el) return;
-
-      // Account for the prepended cards using the old first card as an anchor. Measuring
-      // the actual delta also composes correctly with native browser scroll anchoring.
-      if (anchor?.isConnected && anchorTop !== null) {
-        const delta = anchor.getBoundingClientRect().top - anchorTop;
-        if (Math.abs(delta) > 0.5) {
-          programmaticScrollUntil = performance.now() + 120;
-          el.scrollTop += delta;
-        }
-      }
-      lastStreamScrollTop = el.scrollTop;
-      savedStreamScrollTop = el.scrollTop;
-    });
+    streamScrollHandle?.scrollToBottom(force);
   };
 
   const selectWorkspaceTab = (next: WorkspaceTab) => {
@@ -583,13 +489,23 @@ export default function App() {
     selectWorkspaceTab("kernel");
   };
 
-  const fetchConversationMessages = async (cid: string) => {
-    const res = await fetch(
-      `/api/messages?conversation_id=${encodeURIComponent(cid)}&limit=200`
-    );
-    if (res.ok) {
-      setMessages(await res.json());
-      scheduleScrollToBottom(true);
+  const fetchConversationMessages = async (cid: string, forceScroll = true) => {
+    try {
+      const res = await fetch(
+        `/api/messages?conversation_id=${encodeURIComponent(cid)}&limit=200`
+      );
+      if (!res.ok) return;
+      const loaded: Message[] = await res.json();
+      if (activeConversationId() !== cid) return;
+      batch(() => {
+        setMessages(loaded);
+        setLoadingMessages(false);
+      });
+      scheduleScrollToBottom(forceScroll);
+    } finally {
+      if (activeConversationId() === cid) {
+        setLoadingMessages(false);
+      }
     }
   };
 
@@ -739,14 +655,18 @@ export default function App() {
     void ensureThreadLoaded(cid);
     batch(() => {
       setActiveConversationId(cid);
-      setMessageRenderLimit(INITIAL_MESSAGE_RENDER_LIMIT);
+      setMessages([]);
+      setLoadingMessages(true);
+      setPinnedToBottom(true);
+      setHasUnreadBelow(false);
+      resetVirtualStreamCache(streamCache);
       setSelectedDiffId(null);
       setInspectorLive(null);
       setLiveStatus(null);
       setDiffList([]);
     });
     setMobileEditConvOpen(false);
-    await fetchConversationMessages(cid);
+    await fetchConversationMessages(cid, true);
     await refreshReviewData(true);
   };
 
@@ -1082,10 +1002,14 @@ export default function App() {
             void ensureThreadLoaded(activeConversationId());
           }
           if (activeConversationId() === "main") {
+            setLoadingMessages(false);
             setMessages(data.messages ?? []);
             scheduleScrollToBottom(!initialSnapshotLoaded);
           } else {
-            void fetchConversationMessages(activeConversationId());
+            void fetchConversationMessages(
+              activeConversationId(),
+              !initialSnapshotLoaded
+            );
           }
           initialSnapshotLoaded = true;
           setActiveRuns(data.active_runs ?? []);
@@ -1631,7 +1555,6 @@ export default function App() {
     stopUnauthorized?.();
     clearTimeout(reconnectTimer);
     stopInspectorResize?.();
-    cancelPendingScroll();
     ws?.close();
   });
 
@@ -2288,9 +2211,8 @@ export default function App() {
     return ids;
   });
 
-  // Include actionable cards in the same synchronous calculation as the bounded window.
-  // Correcting the limit in an effect would let <For> unmount and recreate them on append,
-  // discarding unsent answers or handoff edits.
+  // Keep cards with unanswered prompts/handoffs mounted even when scrolled away so
+  // unsent answers or handoff edits are not discarded.
   const actionableMessageIds = createMemo(() => {
     const cid = activeConversationId();
     const ids = new Set<number>();
@@ -2307,12 +2229,48 @@ export default function App() {
     }
     return ids;
   });
-  const renderedMessageWindow = createMemo(() =>
-    messageRenderWindow(
-      messages(),
-      messageRenderLimit(),
-      actionableMessageIds()
-    )
+
+  const detachedPermissions = createMemo(() => {
+    const cid = activeConversationId();
+    const runIds = streamActiveRunIds();
+    return pendingPermissions().filter(
+      (p) => p.conversation_id === cid && !runIds.includes(p.run_id)
+    );
+  });
+
+  const detachedQuestions = createMemo(() => {
+    const cid = activeConversationId();
+    const runIds = streamActiveRunIds();
+    return pendingQuestions().filter(
+      (q) => q.conversation_id === cid && !runIds.includes(q.run_id)
+    );
+  });
+
+  const detachedDelegations = createMemo(() => {
+    const cid = activeConversationId();
+    const runIds = streamActiveRunIds();
+    const msgs = messages();
+    return pendingDelegations().filter(
+      (d) =>
+        d.conversation_id === cid &&
+        !(
+          d.source === "mcp_delegate" &&
+          d.parent_run_id &&
+          runIds.includes(d.parent_run_id)
+        ) &&
+        !(
+          d.delegated_by_message_id &&
+          msgs.some((m) => m.id === d.delegated_by_message_id)
+        )
+    );
+  });
+
+  const hasStreamTail = createMemo(
+    () =>
+      streamActiveRunIds().length > 0 ||
+      detachedPermissions().length > 0 ||
+      detachedQuestions().length > 0 ||
+      detachedDelegations().length > 0
   );
 
   const selectedDiff = createMemo(() => {
@@ -3177,36 +3135,20 @@ export default function App() {
             </Show>
 
             <div class="stream-wrap">
-              <section
-                class="stream"
-                ref={(el) => {
-                  streamEl = el;
-                  if (!el) return;
-                  queueMicrotask(() => {
-                    if (streamEl !== el) return;
-                    if (pinnedToBottom()) {
-                      scheduleScrollToBottom(true);
-                    } else {
-                      el.scrollTop = savedStreamScrollTop;
-                      lastStreamScrollTop = el.scrollTop;
-                    }
-                  });
-                }}
-                onWheel={handleStreamWheel}
-                onScroll={handleStreamScroll}
-              >
-                <Show
-                  when={
-                    messages().length > 0 ||
-                    streamActiveRunIds().length > 0 ||
-                    pendingQuestions().some(
-                      (q) => q.conversation_id === activeConversationId()
-                    ) ||
-                    pendingDelegations().some(
-                      (d) => d.conversation_id === activeConversationId()
-                    )
-                  }
-                  fallback={
+              <VirtualMessageStream
+                items={messages()}
+                conversationId={activeConversationId()}
+                pinnedIds={actionableMessageIds()}
+                empty={
+                  loadingMessages() ||
+                  (messages().length === 0 && !hasStreamTail())
+                }
+                emptyFallback={
+                  loadingMessages() ? (
+                    <div class="empty">
+                      <p class="muted">Loading stream…</p>
+                    </div>
+                  ) : (
                     <div class="empty">
                       <h3>No dispatches yet</h3>
                       <p>
@@ -3215,26 +3157,99 @@ export default function App() {
                         cold <code>@{resolvedVerifyRole()}</code>.
                       </p>
                     </div>
-                  }
-                >
-                <Show when={renderedMessageWindow().hiddenCount > 0}>
-                  <button
-                    type="button"
-                    class="load-earlier-btn"
-                    onClick={showEarlierMessages}
-                  >
-                    Show {Math.min(
-                      MESSAGE_RENDER_BATCH_SIZE,
-                      renderedMessageWindow().hiddenCount
-                    )}{" "}
-                    earlier messages
-                    <span class="load-earlier-count">
-                      {renderedMessageWindow().hiddenCount} hidden
-                    </span>
-                  </button>
-                </Show>
-                <For each={renderedMessageWindow().items}>
-                  {(m) => {
+                  )
+                }
+                pinnedToBottom={pinnedToBottom()}
+                onPinnedToBottomChange={setPinnedToBottom}
+                onHasUnreadBelowChange={setHasUnreadBelow}
+                cache={streamCache}
+                estimateHeight={estimateMessageHeight}
+                onHandle={(handle) => {
+                  streamScrollHandle = handle;
+                }}
+                hasTail={hasStreamTail()}
+                tail={
+                  <>
+                    <For each={streamActiveRunIds()}>
+                      {(runId) => {
+                        const run = createMemo(() =>
+                          activeRuns().find((r) => r.run_id === runId)
+                        );
+                        return (
+                          <Show when={run()}>
+                            {(r) => (
+                              <RunCard
+                                run={r()}
+                                permissions={pendingPermissions().filter(
+                                  (p) => p.run_id === runId
+                                )}
+                                questions={pendingQuestions().filter(
+                                  (q) => q.run_id === runId
+                                )}
+                                delegations={pendingDelegations().filter(
+                                  (d) =>
+                                    d.parent_run_id === runId &&
+                                    d.source === "mcp_delegate"
+                                )}
+                                roles={roles()}
+                                runners={runners()}
+                                onCancel={cancelRun}
+                                onRespondPermission={respondPermission}
+                                onRespondQuestion={respondQuestion}
+                                onRespondDelegation={respondDelegation}
+                              />
+                            )}
+                          </Show>
+                        );
+                      }}
+                    </For>
+
+                    <For each={detachedPermissions()}>
+                      {(perm) => (
+                        <PermissionBox
+                          permission={perm}
+                          detached={true}
+                          onRespond={respondPermission}
+                        />
+                      )}
+                    </For>
+
+                    <For each={detachedQuestions()}>
+                      {(q) => (
+                        <QuestionCard
+                          mode="live"
+                          prompt={q.prompt}
+                          role={q.role}
+                          source={q.source}
+                          onSubmit={(ids, labels, other) =>
+                            respondQuestion(
+                              q.request_id,
+                              ids,
+                              labels,
+                              other,
+                              false
+                            )
+                          }
+                          onCancel={() =>
+                            respondQuestion(q.request_id, [], [], null, true)
+                          }
+                        />
+                      )}
+                    </For>
+
+                    <For each={detachedDelegations()}>
+                      {(delegation) => (
+                        <DelegationCard
+                          delegation={delegation}
+                          roles={roles()}
+                          runners={runners()}
+                          onRespond={respondDelegation}
+                        />
+                      )}
+                    </For>
+                  </>
+                }
+                renderItem={(m) => {
                     const provider = messageMetaStr(m, "provider");
                     const model = messageMetaStr(m, "model");
                     const thinking = messageMetaStr(m, "thinking_level");
@@ -3655,109 +3670,7 @@ export default function App() {
                       </article>
                     );
                   }}
-                </For>
-
-                <For each={streamActiveRunIds()}>
-                  {(runId) => {
-                    const run = createMemo(() =>
-                      activeRuns().find((r) => r.run_id === runId)
-                    );
-                    return (
-                      <Show when={run()}>
-                        {(r) => (
-                          <RunCard
-                            run={r()}
-                            permissions={pendingPermissions().filter(
-                              (p) => p.run_id === runId
-                            )}
-                            questions={pendingQuestions().filter(
-                              (q) => q.run_id === runId
-                            )}
-                            delegations={pendingDelegations().filter(
-                              (d) =>
-                                d.parent_run_id === runId &&
-                                d.source === "mcp_delegate"
-                            )}
-                            roles={roles()}
-                            runners={runners()}
-                            onCancel={cancelRun}
-                            onRespondPermission={respondPermission}
-                            onRespondQuestion={respondQuestion}
-                            onRespondDelegation={respondDelegation}
-                          />
-                        )}
-                      </Show>
-                    );
-                  }}
-                </For>
-
-                <For
-                  each={pendingPermissions().filter(
-                    (p) =>
-                      p.conversation_id === activeConversationId() &&
-                      !streamActiveRunIds().includes(p.run_id)
-                  )}
-                >
-                  {(perm) => (
-                    <PermissionBox
-                      permission={perm}
-                      detached={true}
-                      onRespond={respondPermission}
-                    />
-                  )}
-                </For>
-
-                <For
-                  each={pendingQuestions().filter(
-                    (q) =>
-                      q.conversation_id === activeConversationId() &&
-                      !streamActiveRunIds().includes(q.run_id)
-                  )}
-                >
-                  {(q) => (
-                    <QuestionCard
-                      mode="live"
-                      prompt={q.prompt}
-                      role={q.role}
-                      source={q.source}
-                      onSubmit={(ids, labels, other) =>
-                        respondQuestion(q.request_id, ids, labels, other, false)
-                      }
-                      onCancel={() =>
-                        respondQuestion(q.request_id, [], [], null, true)
-                      }
-                    />
-                  )}
-                </For>
-
-                <For
-                  each={pendingDelegations().filter(
-                    (d) =>
-                      d.conversation_id === activeConversationId() &&
-                      !(
-                        d.source === "mcp_delegate" &&
-                        d.parent_run_id &&
-                        streamActiveRunIds().includes(d.parent_run_id)
-                      ) &&
-                      !(
-                        d.delegated_by_message_id &&
-                        renderedMessageWindow().items.some(
-                          (m) => m.id === d.delegated_by_message_id
-                        )
-                      )
-                  )}
-                >
-                  {(delegation) => (
-                    <DelegationCard
-                      delegation={delegation}
-                      roles={roles()}
-                      runners={runners()}
-                      onRespond={respondDelegation}
-                    />
-                  )}
-                </For>
-              </Show>
-              </section>
+              />
 
               <Show when={!pinnedToBottom()}>
                 <button

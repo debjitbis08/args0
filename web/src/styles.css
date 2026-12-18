@@ -307,24 +307,31 @@ body,
   gap: 10px;
 }
 
-/* Skip layout and paint for off-screen history without making it inaccessible. */
-.stream > .card {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 240px;
+.stream {
+  position: relative;
+  overflow-anchor: none;
 }
 
-.load-earlier-btn {
-  align-self: center;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--accent);
-  font-size: 12px;
+.stream-virtual-list {
+  position: relative;
+  width: 100%;
+  flex-shrink: 0;
+  overflow-anchor: none;
 }
 
-.load-earlier-count {
-  color: var(--muted);
-  font-size: 11px;
+.stream-virtual-item {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  min-width: 0;
+}
+
+.stream-tail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex-shrink: 0;
 }
 
 .scroll-bottom-btn {
