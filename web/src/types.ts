@@ -1682,3 +1682,11 @@ export interface ReviewComment {
   body: string;
   created_at: number;
 }
+
+export interface ScratchpadItem {
+  id: string;
+  text: string;
+  done: boolean;
+  created_at: number;
+  updated_at: number;
+}

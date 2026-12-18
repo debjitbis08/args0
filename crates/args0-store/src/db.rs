@@ -325,6 +325,15 @@ pub struct TokenMetricsDashboard {
     pub avg_pre_edit_tool_calls: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScratchpadItem {
+    pub id: String,
+    pub text: String,
+    pub done: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 /// External SQLite store (WAL + FTS5) — strictly outside the target Git repository.
 #[derive(Clone)]
 pub struct Store {
@@ -524,6 +533,16 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_review_dispositions_conv
                 ON review_dispositions(conversation_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS scratchpad_items (
+                id TEXT PRIMARY KEY,
+                text TEXT NOT NULL,
+                done INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_scratchpad_items_order
+                ON scratchpad_items(done ASC, created_at DESC);
             ",
         )?;
 
@@ -2788,6 +2807,121 @@ impl Store {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn list_scratchpad_items(&self) -> Result<Vec<ScratchpadItem>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, text, done, created_at, updated_at
+             FROM scratchpad_items
+             ORDER BY done ASC, created_at DESC, rowid DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let done_int: i64 = row.get(2)?;
+                Ok(ScratchpadItem {
+                    id: row.get(0)?,
+                    text: row.get(1)?,
+                    done: done_int != 0,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn create_scratchpad_item(&self, text: &str) -> Result<ScratchpadItem> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            bail!("scratchpad item text cannot be empty");
+        }
+        let conn = self.conn.lock().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO scratchpad_items (id, text, done, created_at, updated_at)
+             VALUES (?1, ?2, 0, ?3, ?4)",
+            params![id, trimmed, now, now],
+        )?;
+        Ok(ScratchpadItem {
+            id,
+            text: trimmed.to_string(),
+            done: false,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn update_scratchpad_item(
+        &self,
+        id: &str,
+        text: Option<&str>,
+        done: Option<bool>,
+    ) -> Result<Option<ScratchpadItem>> {
+        let next_text = match text {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    bail!("scratchpad item text cannot be empty");
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<ScratchpadItem> = conn
+            .query_row(
+                "SELECT id, text, done, created_at, updated_at
+                 FROM scratchpad_items
+                 WHERE id = ?1",
+                params![id],
+                |row| {
+                    let done_int: i64 = row.get(2)?;
+                    Ok(ScratchpadItem {
+                        id: row.get(0)?,
+                        text: row.get(1)?,
+                        done: done_int != 0,
+                        created_at: row.get(3)?,
+                        updated_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(mut item) = existing else {
+            return Ok(None);
+        };
+        if let Some(t) = next_text {
+            item.text = t;
+        }
+        if let Some(d) = done {
+            item.done = d;
+        }
+        item.updated_at = Utc::now().timestamp();
+        conn.execute(
+            "UPDATE scratchpad_items
+             SET text = ?1, done = ?2, updated_at = ?3
+             WHERE id = ?4",
+            params![
+                item.text,
+                if item.done { 1_i64 } else { 0_i64 },
+                item.updated_at,
+                item.id
+            ],
+        )?;
+        Ok(Some(item))
+    }
+
+    pub fn delete_scratchpad_item(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn.execute("DELETE FROM scratchpad_items WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn clear_done_scratchpad_items(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn.execute("DELETE FROM scratchpad_items WHERE done != 0", [])?;
+        Ok(deleted)
     }
 
     pub fn query_token_metrics(
@@ -6355,6 +6489,58 @@ mod check_run_migration_tests {
         let c1_only = store.list_review_dispositions(Some(&c1.id)).unwrap();
         assert_eq!(c1_only.len(), 1);
         assert_eq!(c1_only[0], d1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scratchpad_items_crud_and_ordering() {
+        let dir = std::env::temp_dir().join(format!("args0-store-sp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("test.db")).unwrap();
+
+        assert!(store.list_scratchpad_items().unwrap().is_empty());
+        assert!(store.create_scratchpad_item("   ").is_err());
+
+        let first = store.create_scratchpad_item("  fix sidebar scroll  ").unwrap();
+        assert_eq!(first.text, "fix sidebar scroll");
+        assert!(!first.done);
+
+        let second = store.create_scratchpad_item("add keyboard shortcut").unwrap();
+
+        // Newest open item first (rowid DESC tiebreaker for same-second inserts).
+        let items = store.list_scratchpad_items().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, second.id);
+        assert_eq!(items[1].id, first.id);
+
+        // Mark second as done -> moves below open items.
+        let updated = store
+            .update_scratchpad_item(&second.id, Some("add shortcut for notes"), Some(true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.text, "add shortcut for notes");
+        assert!(updated.done);
+
+        let items = store.list_scratchpad_items().unwrap();
+        assert_eq!(items[0].id, first.id);
+        assert_eq!(items[1].id, second.id);
+
+        // Empty text update rejected; missing id returns None.
+        assert!(store.update_scratchpad_item(&first.id, Some("  "), None).is_err());
+        assert!(store.update_scratchpad_item("missing", None, Some(true)).unwrap().is_none());
+
+        // Clear done removes only completed items.
+        let cleared = store.clear_done_scratchpad_items().unwrap();
+        assert_eq!(cleared, 1);
+        let items = store.list_scratchpad_items().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, first.id);
+
+        // Delete remaining item.
+        assert!(store.delete_scratchpad_item(&first.id).unwrap());
+        assert!(!store.delete_scratchpad_item(&first.id).unwrap());
+        assert!(store.list_scratchpad_items().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

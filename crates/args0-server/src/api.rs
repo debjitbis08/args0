@@ -974,6 +974,24 @@ pub fn project_router(state: AppState) -> Router {
             require_api_auth,
         ));
 
+    let scratchpad_router = Router::new()
+        .route(
+            "/api/scratchpad",
+            get(list_scratchpad_items_api).post(create_scratchpad_item_api),
+        )
+        .route(
+            "/api/scratchpad/clear-done",
+            post(clear_done_scratchpad_items_api),
+        )
+        .route(
+            "/api/scratchpad/{id}",
+            patch(update_scratchpad_item_api).delete(delete_scratchpad_item_api),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_api_auth,
+        ));
+
     Router::new()
         .route("/api/health", get(health))
         .route(
@@ -1120,6 +1138,7 @@ pub fn project_router(state: AppState) -> Router {
         .merge(checks_router)
         .merge(services_router)
         .merge(repo_analysis_router)
+        .merge(scratchpad_router)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             enforce_trusted_origin,
@@ -5494,6 +5513,77 @@ async fn record_review_disposition_api(
     }
 }
 
+#[derive(Deserialize)]
+struct CreateScratchpadItemBody {
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct UpdateScratchpadItemBody {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    done: Option<bool>,
+}
+
+async fn list_scratchpad_items_api(State(state): State<AppState>) -> Response {
+    match state.store.list_scratchpad_items() {
+        Ok(items) => Json(items).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn create_scratchpad_item_api(
+    State(state): State<AppState>,
+    Json(body): Json<CreateScratchpadItemBody>,
+) -> Response {
+    if body.text.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "text is required").into_response();
+    }
+    match state.store.create_scratchpad_item(&body.text) {
+        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn update_scratchpad_item_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateScratchpadItemBody>,
+) -> Response {
+    if let Some(ref text) = body.text {
+        if text.trim().is_empty() {
+            return (StatusCode::BAD_REQUEST, "text cannot be empty").into_response();
+        }
+    }
+    match state
+        .store
+        .update_scratchpad_item(&id, body.text.as_deref(), body.done)
+    {
+        Ok(Some(item)) => Json(item).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "scratchpad item not found").into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn delete_scratchpad_item_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.store.delete_scratchpad_item(&id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "scratchpad item not found").into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn clear_done_scratchpad_items_api(State(state): State<AppState>) -> Response {
+    match state.store.clear_done_scratchpad_items() {
+        Ok(deleted) => Json(serde_json::json!({ "deleted": deleted })).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
 async fn optimizer_metrics_api(
     State(state): State<AppState>,
     Query(query): Query<OptimizerMetricsQuery>,
@@ -7516,5 +7606,86 @@ mod tests {
 
         let new = merge_agent_update(None, "x".into(), None, None);
         assert!(new.args.is_empty() && new.env.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scratchpad_apis_roundtrip() {
+        let dir = ApiTestDir::new("scratchpad-api");
+        let state = optimizer_test_state(&dir.0, EntryPointsConfig::default());
+
+        // Reject empty text
+        let bad = create_scratchpad_item_api(
+            State(state.clone()),
+            Json(CreateScratchpadItemBody {
+                text: "   ".into(),
+            }),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // Create two items
+        let resp1 = create_scratchpad_item_api(
+            State(state.clone()),
+            Json(CreateScratchpadItemBody {
+                text: "bug: diff inspector flickers".into(),
+            }),
+        )
+        .await;
+        assert_eq!(resp1.status(), StatusCode::CREATED);
+        let bytes1 = axum::body::to_bytes(resp1.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let item1: args0_store::db::ScratchpadItem = serde_json::from_slice(&bytes1).unwrap();
+
+        let resp2 = create_scratchpad_item_api(
+            State(state.clone()),
+            Json(CreateScratchpadItemBody {
+                text: "idea: keyboard nav".into(),
+            }),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::CREATED);
+        let bytes2 = axum::body::to_bytes(resp2.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let item2: args0_store::db::ScratchpadItem = serde_json::from_slice(&bytes2).unwrap();
+
+        // Mark item2 done
+        let upd = update_scratchpad_item_api(
+            State(state.clone()),
+            Path(item2.id.clone()),
+            Json(UpdateScratchpadItemBody {
+                text: None,
+                done: Some(true),
+            }),
+        )
+        .await;
+        assert_eq!(upd.status(), StatusCode::OK);
+
+        // Clear done removes item2
+        let cleared = clear_done_scratchpad_items_api(State(state.clone())).await;
+        assert_eq!(cleared.status(), StatusCode::OK);
+        let cbytes = axum::body::to_bytes(cleared.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let cval: serde_json::Value = serde_json::from_slice(&cbytes).unwrap();
+        assert_eq!(cval["deleted"], 1);
+
+        // List shows only item1
+        let list = list_scratchpad_items_api(State(state.clone())).await;
+        assert_eq!(list.status(), StatusCode::OK);
+        let lbytes = axum::body::to_bytes(list.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let items: Vec<args0_store::db::ScratchpadItem> =
+            serde_json::from_slice(&lbytes).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, item1.id);
+
+        // Delete item1
+        let del = delete_scratchpad_item_api(State(state.clone()), Path(item1.id.clone())).await;
+        assert_eq!(del.status(), StatusCode::NO_CONTENT);
+        let del_again = delete_scratchpad_item_api(State(state), Path(item1.id)).await;
+        assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
     }
 }

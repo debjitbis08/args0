@@ -7069,3 +7069,236 @@ button.danger-btn {
 .turn-timeline > .tool-log {
   margin: 6px 0;
 }
+
+/* Topbar Scratchpad / Notes popover */
+.scratchpad-dropdown-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.scratchpad-count-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.scratchpad-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 45;
+  width: 390px;
+  max-width: calc(100vw - 24px);
+  max-height: min(76vh, 560px);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.scratchpad-popover-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.scratchpad-popover-sub {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.scratchpad-add-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.scratchpad-add-input,
+.scratchpad-edit-input {
+  flex: 1;
+  min-width: 0;
+  resize: vertical;
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
+
+.scratchpad-add-input:focus,
+.scratchpad-edit-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.scratchpad-add-btn {
+  flex-shrink: 0;
+  align-self: stretch;
+  min-height: 32px;
+}
+
+.scratchpad-error {
+  font-size: 11.5px;
+  color: var(--danger);
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.scratchpad-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+  min-height: 0;
+  max-height: 360px;
+}
+
+.scratchpad-empty {
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+  padding: 18px 10px;
+  line-height: 1.45;
+}
+
+.scratchpad-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: color-mix(in srgb, var(--bg) 55%, transparent);
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.scratchpad-item:hover {
+  border-color: var(--border);
+  background: var(--bg);
+}
+
+.scratchpad-item.is-done {
+  opacity: 0.6;
+}
+
+.scratchpad-checkbox {
+  margin: 3px 0 0;
+  flex-shrink: 0;
+  cursor: pointer;
+  accent-color: var(--accent);
+}
+
+.scratchpad-item-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.scratchpad-item.is-done .scratchpad-item-text {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+
+.scratchpad-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.scratchpad-thread-btn {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--accent);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.scratchpad-thread-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.scratchpad-thread-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.scratchpad-icon-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.scratchpad-icon-btn:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--border) 45%, transparent);
+}
+
+.scratchpad-icon-btn.danger:hover {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+}
+
+.scratchpad-edit-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.scratchpad-edit-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.scratchpad-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.scratchpad-footer-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+}

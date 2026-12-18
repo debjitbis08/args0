@@ -1,0 +1,511 @@
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  onCleanup,
+  onMount,
+  Show,
+} from "solid-js";
+import type { ScratchpadItem } from "../types";
+
+export interface ScratchpadDropdownProps {
+  /** Creates a new thread with `text` pre-populated in the composer. Returns true if created. */
+  onStartThread: (text: string) => Promise<boolean>;
+  /** True while a thread creation is already in flight. */
+  creatingThread?: boolean;
+}
+
+function sortItems(items: ScratchpadItem[]): ScratchpadItem[] {
+  return [...items].sort((a, b) => {
+    if (a.done !== b.done) return a.done ? 1 : -1;
+    return b.created_at - a.created_at;
+  });
+}
+
+export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
+  const [open, setOpen] = createSignal(false);
+  const [items, setItems] = createSignal<ScratchpadItem[]>([]);
+  const [loading, setLoading] = createSignal(false);
+  const [submitting, setSubmitting] = createSignal(false);
+  const [startingId, setStartingId] = createSignal<string | null>(null);
+  const [newText, setNewText] = createSignal("");
+  const [editingId, setEditingId] = createSignal<string | null>(null);
+  const [editingText, setEditingText] = createSignal("");
+  const [error, setError] = createSignal<string | null>(null);
+
+  let wrapEl: HTMLDivElement | undefined;
+  let triggerEl: HTMLButtonElement | undefined;
+  let inputEl: HTMLTextAreaElement | undefined;
+  let editInputEl: HTMLTextAreaElement | undefined;
+
+  const openCount = createMemo(
+    () => items().filter((item) => !item.done).length
+  );
+  const doneCount = createMemo(
+    () => items().filter((item) => item.done).length
+  );
+
+  const fetchItems = async (silent = false) => {
+    if (!silent) setLoading(true);
+    try {
+      const res = await fetch("/api/scratchpad");
+      if (!res.ok) {
+        if (!silent) {
+          setError((await res.text()) || "Failed to load notes");
+        }
+        return;
+      }
+      const data: ScratchpadItem[] = await res.json();
+      setItems(data);
+      setError(null);
+    } catch {
+      if (!silent) setError("Failed to load notes");
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  };
+
+  onMount(() => {
+    void fetchItems(true);
+  });
+
+  const toggleOpen = () => {
+    const next = !open();
+    setOpen(next);
+    if (next) {
+      setError(null);
+      void fetchItems(items().length > 0);
+      queueMicrotask(() => {
+        inputEl?.focus();
+      });
+    } else {
+      setEditingId(null);
+    }
+  };
+
+  createEffect(() => {
+    if (!open()) return;
+
+    const onPointerDown = (evt: PointerEvent) => {
+      const target = evt.target as Node | null;
+      if (wrapEl && target && !wrapEl.contains(target)) {
+        setOpen(false);
+        setEditingId(null);
+      }
+    };
+
+    const onKeyDown = (evt: KeyboardEvent) => {
+      if (evt.key === "Escape") {
+        if (editingId() !== null) {
+          setEditingId(null);
+          return;
+        }
+        setOpen(false);
+        triggerEl?.focus();
+      }
+    };
+
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    onCleanup(() => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    });
+  });
+
+  const addItem = async () => {
+    const text = newText().trim();
+    if (!text || submitting()) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/scratchpad", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      if (!res.ok) {
+        setError((await res.text()) || "Failed to add note");
+        return;
+      }
+      const created: ScratchpadItem = await res.json();
+      setItems((prev) => sortItems([created, ...prev]));
+      setNewText("");
+      queueMicrotask(() => inputEl?.focus());
+    } catch {
+      setError("Failed to add note");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const toggleDone = async (item: ScratchpadItem) => {
+    const nextDone = !item.done;
+    const prevItems = items();
+    setItems((cur) =>
+      sortItems(
+        cur.map((it) => (it.id === item.id ? { ...it, done: nextDone } : it))
+      )
+    );
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/scratchpad/${encodeURIComponent(item.id)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ done: nextDone }),
+        }
+      );
+      if (!res.ok) {
+        setItems(prevItems);
+        setError((await res.text()) || "Failed to update note");
+        return;
+      }
+      const updated: ScratchpadItem = await res.json();
+      setItems((cur) =>
+        sortItems(cur.map((it) => (it.id === updated.id ? updated : it)))
+      );
+    } catch {
+      setItems(prevItems);
+      setError("Failed to update note");
+    }
+  };
+
+  const beginEdit = (item: ScratchpadItem) => {
+    setEditingId(item.id);
+    setEditingText(item.text);
+    queueMicrotask(() => {
+      if (!editInputEl) return;
+      editInputEl.focus();
+      const end = editInputEl.value.length;
+      editInputEl.setSelectionRange(end, end);
+    });
+  };
+
+  const saveEdit = async (item: ScratchpadItem) => {
+    const trimmed = editingText().trim();
+    if (!trimmed) {
+      setEditingId(null);
+      return;
+    }
+    if (trimmed === item.text) {
+      setEditingId(null);
+      return;
+    }
+    const prevItems = items();
+    setItems((cur) =>
+      cur.map((it) => (it.id === item.id ? { ...it, text: trimmed } : it))
+    );
+    setEditingId(null);
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/scratchpad/${encodeURIComponent(item.id)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: trimmed }),
+        }
+      );
+      if (!res.ok) {
+        setItems(prevItems);
+        setError((await res.text()) || "Failed to save note");
+        return;
+      }
+      const updated: ScratchpadItem = await res.json();
+      setItems((cur) =>
+        sortItems(cur.map((it) => (it.id === updated.id ? updated : it)))
+      );
+    } catch {
+      setItems(prevItems);
+      setError("Failed to save note");
+    }
+  };
+
+  const deleteItem = async (id: string) => {
+    const prevItems = items();
+    setItems((cur) => cur.filter((it) => it.id !== id));
+    if (editingId() === id) setEditingId(null);
+    setError(null);
+    try {
+      const res = await fetch(`/api/scratchpad/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      if (!res.ok && res.status !== 404) {
+        setItems(prevItems);
+        setError((await res.text()) || "Failed to delete note");
+      }
+    } catch {
+      setItems(prevItems);
+      setError("Failed to delete note");
+    }
+  };
+
+  const clearDone = async () => {
+    const prevItems = items();
+    setItems((cur) => cur.filter((it) => !it.done));
+    setError(null);
+    try {
+      const res = await fetch("/api/scratchpad/clear-done", {
+        method: "POST",
+      });
+      if (!res.ok) {
+        setItems(prevItems);
+        setError((await res.text()) || "Failed to clear completed notes");
+      }
+    } catch {
+      setItems(prevItems);
+      setError("Failed to clear completed notes");
+    }
+  };
+
+  const handleStartThread = async (item: ScratchpadItem) => {
+    if (startingId() || props.creatingThread) return;
+    setStartingId(item.id);
+    setError(null);
+    try {
+      const ok = await props.onStartThread(item.text);
+      if (ok) {
+        setOpen(false);
+        setEditingId(null);
+      }
+    } finally {
+      setStartingId(null);
+    }
+  };
+
+  return (
+    <div ref={wrapEl} class="scratchpad-dropdown-wrap">
+      <button
+        ref={triggerEl}
+        type="button"
+        class={`usage-trigger-btn scratchpad-trigger-btn ${
+          open() ? "open" : ""
+        }`}
+        aria-haspopup="dialog"
+        aria-expanded={open()}
+        title="Scratchpad — jot down thoughts, bugs, and future work"
+        onClick={toggleOpen}
+      >
+        <svg
+          width="13"
+          height="13"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />
+          <rect x="9" y="3" width="6" height="4" rx="1" />
+          <line x1="9" y1="12" x2="15" y2="12" />
+          <line x1="9" y1="16" x2="13" y2="16" />
+        </svg>
+        <span>Notes</span>
+        <Show when={openCount() > 0}>
+          <span class="scratchpad-count-pill">{openCount()}</span>
+        </Show>
+      </button>
+
+      <Show when={open()}>
+        <div
+          class="scratchpad-popover"
+          role="dialog"
+          aria-label="Scratchpad notes"
+        >
+          <div class="scratchpad-popover-hdr">
+            <div class="usage-popover-title-wrap">
+              <span class="usage-popover-title">Notes</span>
+              <span class="scratchpad-popover-sub">
+                Thoughts, bugs &amp; future work
+              </span>
+            </div>
+            <Show when={openCount() > 0}>
+              <span class="pill muted">{openCount()} open</span>
+            </Show>
+          </div>
+
+          <form
+            class="scratchpad-add-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void addItem();
+            }}
+          >
+            <textarea
+              ref={inputEl}
+              class="scratchpad-add-input"
+              rows={2}
+              placeholder="Jot down a thought or bug… (Enter to add)"
+              value={newText()}
+              onInput={(e) => setNewText(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "Enter" &&
+                  !e.shiftKey &&
+                  !e.isComposing
+                ) {
+                  e.preventDefault();
+                  void addItem();
+                }
+              }}
+            />
+            <button
+              type="submit"
+              class="primary compact-btn scratchpad-add-btn"
+              disabled={submitting() || !newText().trim()}
+            >
+              Add
+            </button>
+          </form>
+
+          <Show when={error()}>
+            {(msg) => <div class="scratchpad-error">{msg()}</div>}
+          </Show>
+
+          <div class="scratchpad-list">
+            <Show
+              when={!loading() || items().length > 0}
+              fallback={<div class="scratchpad-empty">Loading notes…</div>}
+            >
+              <Show
+                when={items().length > 0}
+                fallback={
+                  <div class="scratchpad-empty">
+                    No notes yet. Jot down bugs or ideas here, then start a
+                    thread whenever you're ready.
+                  </div>
+                }
+              >
+                <For each={items()}>
+                  {(item) => (
+                    <div
+                      class={`scratchpad-item ${item.done ? "is-done" : ""}`}
+                    >
+                      <input
+                        type="checkbox"
+                        class="scratchpad-checkbox"
+                        checked={item.done}
+                        aria-label={
+                          item.done ? "Mark note open" : "Mark note done"
+                        }
+                        onChange={() => void toggleDone(item)}
+                      />
+                      <Show
+                        when={editingId() === item.id}
+                        fallback={
+                          <div
+                            class="scratchpad-item-text"
+                            title="Double-click to edit"
+                            onDblClick={() => beginEdit(item)}
+                          >
+                            {item.text}
+                          </div>
+                        }
+                      >
+                        <div class="scratchpad-edit-wrap">
+                          <textarea
+                            ref={editInputEl}
+                            class="scratchpad-edit-input"
+                            rows={2}
+                            value={editingText()}
+                            onInput={(e) =>
+                              setEditingText(e.currentTarget.value)
+                            }
+                            onKeyDown={(e) => {
+                              if (
+                                e.key === "Enter" &&
+                                !e.shiftKey &&
+                                !e.isComposing
+                              ) {
+                                e.preventDefault();
+                                void saveEdit(item);
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setEditingId(null);
+                              }
+                            }}
+                          />
+                          <div class="scratchpad-edit-actions">
+                            <button
+                              type="button"
+                              class="primary compact-btn"
+                              onClick={() => void saveEdit(item)}
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              class="secondary compact-btn"
+                              onClick={() => setEditingId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      </Show>
+                      <Show when={editingId() !== item.id}>
+                        <div class="scratchpad-item-actions">
+                          <button
+                            type="button"
+                            class="scratchpad-thread-btn"
+                            title="Start a new thread with this text in the composer"
+                            disabled={
+                              startingId() !== null ||
+                              Boolean(props.creatingThread)
+                            }
+                            onClick={() => void handleStartThread(item)}
+                          >
+                            {startingId() === item.id ? "…" : "→ Thread"}
+                          </button>
+                          <button
+                            type="button"
+                            class="scratchpad-icon-btn"
+                            title="Edit note"
+                            aria-label="Edit note"
+                            onClick={() => beginEdit(item)}
+                          >
+                            ✎
+                          </button>
+                          <button
+                            type="button"
+                            class="scratchpad-icon-btn danger"
+                            title="Delete note"
+                            aria-label="Delete note"
+                            onClick={() => void deleteItem(item.id)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      </Show>
+                    </div>
+                  )}
+                </For>
+              </Show>
+            </Show>
+          </div>
+
+          <Show when={doneCount() > 0}>
+            <div class="scratchpad-footer">
+              <span class="scratchpad-footer-meta">
+                {doneCount()} completed
+              </span>
+              <button
+                type="button"
+                class="secondary compact-btn"
+                onClick={() => void clearDone()}
+              >
+                Clear done
+              </button>
+            </div>
+          </Show>
+        </div>
+      </Show>
+    </div>
+  );
+}

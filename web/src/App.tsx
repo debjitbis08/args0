@@ -24,6 +24,7 @@ import ReviewConsole, { type ReviewSubTab } from "./components/ReviewConsole";
 import RunCard from "./components/RunCard";
 import TurnTimeline from "./components/TurnTimeline";
 import SettingsPanel, { type SettingsSection } from "./components/SettingsPanel";
+import ScratchpadDropdown from "./components/ScratchpadDropdown";
 import UsageDropdown from "./components/UsageDropdown";
 import VaultPanel from "./components/VaultPanel";
 import VerdictCard from "./components/VerdictCard";
@@ -704,8 +705,11 @@ export default function App() {
    * Creates an untitled thread (optionally in a group) and switches to it. The server
    * names it from the first prompt; the user can rename it any time via Edit.
    */
-  const createThread = async (rawGroup: string | null = null) => {
-    if (creatingThread()) return;
+  const createThread = async (
+    rawGroup: string | null = null,
+    initialDraft?: string
+  ): Promise<boolean> => {
+    if (creatingThread()) return false;
     setCreatingThread(true);
     try {
       const group_name = rawGroup?.trim() || null;
@@ -716,7 +720,7 @@ export default function App() {
       });
       if (!res.ok) {
         showNotice((await res.text()) || "Failed creating thread");
-        return;
+        return false;
       }
       const created: Conversation = await res.json();
       if (created.group_name && collapsedGroups()[created.group_name]) {
@@ -726,6 +730,11 @@ export default function App() {
       setMobileEditConvOpen(false);
       await switchConversation(created.id);
       selectWorkspaceTab("stream");
+      if (initialDraft !== undefined) {
+        setDraft(initialDraft);
+        focusComposer();
+      }
+      return true;
     } finally {
       setCreatingThread(false);
     }
@@ -2789,6 +2798,10 @@ export default function App() {
           >
             codex
           </button>
+          <ScratchpadDropdown
+            onStartThread={(text) => createThread(null, text)}
+            creatingThread={creatingThread()}
+          />
           <UsageDropdown
             quotas={providerQuotas()}
             onRefresh={refreshProviderQuotas}
