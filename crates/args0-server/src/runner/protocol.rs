@@ -220,6 +220,8 @@ pub enum RunnerStreamEvent {
         tool_call_id: String,
         status: Option<String>,
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<Value>,
         output: Value,
     },
     Usage {
@@ -249,11 +251,13 @@ impl RunnerStreamEvent {
                 tool_call_id,
                 status,
                 title,
+                input,
                 output,
             } => Some(Self::ToolCallUpdate {
                 tool_call_id,
                 status,
                 title,
+                input,
                 output,
             }),
             AcpEvent::Usage { usage } => Some(Self::Usage { usage }),
@@ -284,11 +288,13 @@ impl RunnerStreamEvent {
                 tool_call_id,
                 status,
                 title,
+                input,
                 output,
             } => AcpEvent::ToolCallUpdate {
                 tool_call_id,
                 status,
                 title,
+                input,
                 output,
             },
             Self::Usage { usage } => AcpEvent::Usage { usage },

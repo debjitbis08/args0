@@ -18,12 +18,15 @@ import {
 import {
   displayPath,
   effectiveToolStatus,
+  toolDisplayTitle,
   toolExitCode,
   toolInputView,
   toolOutputView,
   toolPreview,
   truncateLines,
+  type ToolInputView,
 } from "../utils/toolFormat";
+import StepChecklist from "./StepChecklist";
 
 const OUTPUT_PREVIEW_LINES = 40;
 const INPUT_PREVIEW_LINES = 20;
@@ -123,11 +126,29 @@ function MiniDiff(props: { path: string | null; oldText: string; newText: string
   );
 }
 
-function ToolInput(props: { tc: ToolCallState }) {
-  const view = createMemo(() => toolInputView(props.tc));
+function ToolInput(props: {
+  tc: ToolCallState;
+  view: ToolInputView;
+  live: boolean;
+}) {
   return (
     <Switch>
-      <Match when={view().kind === "command" && view()} keyed>
+      <Match when={props.view.kind === "steps" && props.view} keyed>
+        {(v) =>
+          v.kind === "steps" && (
+            <div class="tool-section">
+              <StepChecklist
+                steps={v.steps}
+                summary={v.summary}
+                live={props.live}
+                compact
+                showProgressHeader
+              />
+            </div>
+          )
+        }
+      </Match>
+      <Match when={props.view.kind === "command" && props.view} keyed>
         {(v) =>
           v.kind === "command" && (
             <div class="tool-section">
@@ -147,7 +168,7 @@ function ToolInput(props: { tc: ToolCallState }) {
           )
         }
       </Match>
-      <Match when={view().kind === "file" && view()} keyed>
+      <Match when={props.view.kind === "file" && props.view} keyed>
         {(v) =>
           v.kind === "file" && (
             <div class="tool-section tool-path">
@@ -159,7 +180,7 @@ function ToolInput(props: { tc: ToolCallState }) {
           )
         }
       </Match>
-      <Match when={view().kind === "edit" && view()} keyed>
+      <Match when={props.view.kind === "edit" && props.view} keyed>
         {(v) =>
           v.kind === "edit" && (
             <div class="tool-section">
@@ -168,14 +189,14 @@ function ToolInput(props: { tc: ToolCallState }) {
           )
         }
       </Match>
-      <Match when={view().kind === "query" && view()} keyed>
+      <Match when={props.view.kind === "query" && props.view} keyed>
         {(v) =>
           v.kind === "query" && (
             <div class="tool-section tool-query">{v.query}</div>
           )
         }
       </Match>
-      <Match when={view().kind === "fields" && view()} keyed>
+      <Match when={props.view.kind === "fields" && props.view} keyed>
         {(v) =>
           v.kind === "fields" && (
             <div class="tool-section">
@@ -250,6 +271,13 @@ function ToolOutput(props: { tc: ToolCallState }) {
 function ToolCallItem(props: { tc: ToolCallState; now: () => number }) {
   // Details render lazily so large inputs/outputs cost no DOM until expanded.
   const [open, setOpen] = createSignal(false);
+  const inputView = createMemo(() => toolInputView(props.tc));
+  const isSteps = () => inputView().kind === "steps";
+  const displayTitle = () => toolDisplayTitle(props.tc);
+  const kindLabel = () =>
+    isSteps() && (!props.tc.kind || props.tc.kind.toLowerCase() === "other")
+      ? "steps"
+      : props.tc.kind;
   const preview = createMemo(() => toolPreview(props.tc));
   const displayStatus = createMemo(() => effectiveToolStatus(props.tc));
   const exitCode = createMemo(() => toolExitCode(props.tc.output));
@@ -269,15 +297,24 @@ function ToolCallItem(props: { tc: ToolCallState; now: () => number }) {
       <summary class="tool-summary">
         <span class={statusClass(displayStatus())} title={statusTitle()} />
         <span class="tool-title" title={props.tc.title}>
-          {props.tc.title}
+          {displayTitle()}
         </span>
         <Show when={preview()}>
-          <code class="tool-preview" title={preview() ?? ""}>
-            {preview()}
-          </code>
+          <Show
+            when={isSteps()}
+            fallback={
+              <code class="tool-preview" title={preview() ?? ""}>
+                {preview()}
+              </code>
+            }
+          >
+            <span class="tool-preview tool-preview-text" title={preview() ?? ""}>
+              {preview()}
+            </span>
+          </Show>
         </Show>
-        <Show when={props.tc.kind}>
-          <span class="pill muted tool-kind">{props.tc.kind}</span>
+        <Show when={kindLabel()}>
+          {(k) => <span class="pill muted tool-kind">{k()}</span>}
         </Show>
         <Show when={elapsed() !== null}>
           <span
@@ -290,8 +327,14 @@ function ToolCallItem(props: { tc: ToolCallState; now: () => number }) {
       </summary>
       <Show when={open()}>
         <div class="tool-detail">
-          <ToolInput tc={props.tc} />
-          <ToolOutput tc={props.tc} />
+          <ToolInput
+            tc={props.tc}
+            view={inputView()}
+            live={isRunning(props.tc)}
+          />
+          <Show when={!isSteps() || displayStatus() === "failed"}>
+            <ToolOutput tc={props.tc} />
+          </Show>
         </div>
       </Show>
     </details>

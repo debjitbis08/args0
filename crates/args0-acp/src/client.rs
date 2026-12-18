@@ -712,6 +712,8 @@ pub enum AcpEvent {
         tool_call_id: String,
         status: Option<String>,
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<Value>,
         output: Value,
     },
     Usage {
@@ -3391,6 +3393,11 @@ fn handle_session_update<F>(
                 .or_else(|| update.get("name"))
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
+            let input = update
+                .get("rawInput")
+                .or_else(|| update.get("input"))
+                .filter(|v| !v.is_null())
+                .cloned();
             let output = update
                 .get("rawOutput")
                 .or_else(|| update.get("content"))
@@ -3400,6 +3407,7 @@ fn handle_session_update<F>(
                 tool_call_id,
                 status,
                 title,
+                input,
                 output,
             });
         }
@@ -5700,5 +5708,67 @@ for line in sys.stdin:
         assert_eq!(usage.cached_tokens, 800);
         assert_eq!(usage.cache_read_tokens, 800);
         assert_eq!(usage.cache_creation_tokens, 250);
+    }
+
+    #[test]
+    fn session_update_tool_call_update_preserves_late_raw_input() {
+        let mut full_text = String::new();
+        let mut last_usage = None;
+        let mut events = Vec::new();
+        handle_session_update(
+            &serde_json::json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_steps_1",
+                    "status": "completed",
+                    "rawInput": {
+                        "steps": [{"title": "Run tests", "status": "done"}]
+                    },
+                    "rawOutput": {"ok": true}
+                }
+            }),
+            &mut full_text,
+            &mut last_usage,
+            &mut |evt| events.push(evt),
+        );
+        handle_session_update(
+            &serde_json::json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_steps_2",
+                    "status": "completed",
+                    "rawInput": null
+                }
+            }),
+            &mut full_text,
+            &mut last_usage,
+            &mut |evt| events.push(evt),
+        );
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            AcpEvent::ToolCallUpdate {
+                tool_call_id,
+                input,
+                ..
+            } => {
+                assert_eq!(tool_call_id, "call_steps_1");
+                assert_eq!(
+                    input.as_ref().and_then(|v| v.get("steps")).and_then(|s| s.as_array()).map(Vec::len),
+                    Some(1)
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &events[1] {
+            AcpEvent::ToolCallUpdate {
+                tool_call_id,
+                input,
+                ..
+            } => {
+                assert_eq!(tool_call_id, "call_steps_2");
+                assert!(input.is_none());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

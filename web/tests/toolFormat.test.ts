@@ -3,6 +3,11 @@ import assert from "node:assert/strict";
 import {
   displayPath,
   effectiveToolStatus,
+  extractSteps,
+  formatStepsPreview,
+  normalizeStepStatus,
+  summarizeSteps,
+  toolDisplayTitle,
   toolExitCode,
   toolInputView,
   toolOutputView,
@@ -131,4 +136,152 @@ test("effectiveToolStatus treats completed calls with non-zero exit codes or isE
   );
   assert.equal(toolExitCode({ exit_code: 128 }), 128);
   assert.equal(toolExitCode(null), null);
+});
+
+test("update_steps parses all statuses, provider spellings, stringified arrays, clears, and output fallback", () => {
+  assert.equal(normalizeStepStatus("pending"), "pending");
+  assert.equal(normalizeStepStatus("IN-PROGRESS"), "in_progress");
+  assert.equal(normalizeStepStatus("completed"), "done");
+  assert.equal(normalizeStepStatus("canceled"), "skipped");
+  assert.equal(normalizeStepStatus("error"), "failed");
+  assert.equal(normalizeStepStatus("unknown"), null);
+
+  const agyCall = {
+    title: "default_api:update_steps",
+    kind: "other",
+    input: {
+      steps: [
+        { title: "Inspect protocol", status: "done" },
+        { title: "Update UI", status: "in_progress" },
+        { title: "Write tests", status: "pending" },
+        { title: "Legacy step", status: "skipped" },
+        { title: "Check edge", status: "failed" },
+      ],
+    },
+  };
+  assert.equal(toolDisplayTitle(agyCall), "Update steps");
+  assert.equal(toolDisplayTitle({ title: "Bash" }), "Bash");
+
+  const view = toolInputView(agyCall);
+  assert.equal(view.kind, "steps");
+  if (view.kind === "steps") {
+    assert.equal(view.steps.length, 5);
+    assert.deepEqual(view.summary, {
+      total: 5,
+      done: 1,
+      inProgress: 1,
+      pending: 1,
+      skipped: 1,
+      failed: 1,
+      active: [{ title: "Update UI", status: "in_progress" }],
+      allComplete: false,
+    });
+  }
+  assert.equal(toolPreview(agyCall), "1/5 done · Update UI");
+
+  // PascalCase + completed -> done + JSON-stringified steps
+  const pascal = {
+    title: "update_steps",
+    input: {
+      Steps: JSON.stringify([
+        { Title: "One", Status: "completed" },
+        { Title: "Two", Status: "IN PROGRESS" },
+      ]),
+    },
+  };
+  assert.deepEqual(extractSteps(pascal), [
+    { title: "One", status: "done" },
+    { title: "Two", status: "in_progress" },
+  ]);
+
+  // Explicit empty steps clear on update_steps
+  const cleared = { title: "update_steps", input: { steps: [] } };
+  const clearedView = toolInputView(cleared);
+  assert.equal(clearedView.kind, "steps");
+  if (clearedView.kind === "steps") {
+    assert.equal(clearedView.steps.length, 0);
+    assert.equal(clearedView.summary.allComplete, false);
+  }
+  assert.equal(toolPreview(cleared), "Cleared");
+
+  // Fallback to output when input is absent on update_steps
+  const fromOutput = {
+    title: "update_steps",
+    input: null,
+    output: { steps: [{ title: "Recover", status: "done" }] },
+  };
+  assert.deepEqual(extractSteps(fromOutput), [{ title: "Recover", status: "done" }]);
+});
+
+test("formatStepsPreview covers multi-active, failed, complete, skipped, and pending states", () => {
+  const multi = [
+    { title: "A", status: "done" as const },
+    { title: "B", status: "in_progress" as const },
+    { title: "C", status: "in_progress" as const },
+  ];
+  assert.equal(
+    formatStepsPreview(summarizeSteps(multi), multi),
+    "1/3 done · B (+1 active)"
+  );
+
+  const failed = [
+    { title: "A", status: "done" as const },
+    { title: "B", status: "failed" as const },
+    { title: "C", status: "pending" as const },
+  ];
+  assert.equal(
+    formatStepsPreview(summarizeSteps(failed), failed),
+    "1/3 done · 1 failed · B"
+  );
+
+  const doneAll = [
+    { title: "A", status: "done" as const },
+    { title: "B", status: "done" as const },
+  ];
+  assert.equal(formatStepsPreview(summarizeSteps(doneAll), doneAll), "2/2 done");
+
+  const doneSkipped = [
+    { title: "A", status: "done" as const },
+    { title: "B", status: "skipped" as const },
+  ];
+  assert.equal(
+    formatStepsPreview(summarizeSteps(doneSkipped), doneSkipped),
+    "1/2 done · 1 skipped"
+  );
+
+  const pendingOnly = [
+    { title: "A", status: "done" as const },
+    { title: "Next up", status: "pending" as const },
+  ];
+  assert.equal(
+    formatStepsPreview(summarizeSteps(pendingOnly), pendingOnly),
+    "1/2 done · Next: Next up"
+  );
+});
+
+test("TodoWrite and update_plan are title-gated and non-step payloads stay fields", () => {
+  const todo = {
+    title: "TodoWrite",
+    input: { todos: [{ content: "Check logs", status: "in_progress" }] },
+  };
+  assert.equal(toolInputView(todo).kind, "steps");
+
+  const plan = {
+    title: "update_plan",
+    input: { plan: [{ step: "Verify fix", status: "pending" }] },
+  };
+  assert.equal(toolInputView(plan).kind, "steps");
+
+  // Non-matching titles or invalid element shapes must not become steps
+  const stringSteps = { title: "manage_task", input: { steps: ["a", "b"] } };
+  assert.equal(toolInputView(stringSteps).kind, "fields");
+
+  const arbitraryPlan = {
+    title: "explain_plan",
+    input: { plan: [{ step: "Scan", status: "pending" }] },
+  };
+  assert.equal(toolInputView(arbitraryPlan).kind, "fields");
+
+  const nonStepsEmpty = { title: "custom_tool", input: { steps: [] } };
+  assert.equal(toolInputView(nonStepsEmpty).kind, "fields");
 });

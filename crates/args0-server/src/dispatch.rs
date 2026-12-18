@@ -5316,6 +5316,7 @@ fn handle_acp_event(state: &AppState, run_id: &str, evt: AcpEvent) {
             tool_call_id,
             status,
             title,
+            input,
             output,
         } => {
             let now = now_ms();
@@ -5329,6 +5330,7 @@ fn handle_acp_event(state: &AppState, run_id: &str, evt: AcpEvent) {
                             &tool_call_id,
                             status.as_deref(),
                             title.as_deref(),
+                            input.as_ref(),
                             &output,
                             now,
                             offset,
@@ -5378,6 +5380,7 @@ fn handle_acp_event(state: &AppState, run_id: &str, evt: AcpEvent) {
                 "tool_call_id": tool_call_id,
                 "status": status,
                 "title": title,
+                "input": input,
                 "output": output,
                 "started_at_ms": started_at_ms,
                 "finished_at_ms": finished_at_ms,
@@ -5743,7 +5746,15 @@ fn upsert_tool_call(
             let prev_started = existing.started_at_ms;
             let prev_finish = (existing.finished_at_ms, existing.duration_ms);
             let prev_offset = existing.text_offset;
+            let prev_input = std::mem::take(&mut existing.input);
+            let prev_output = std::mem::take(&mut existing.output);
             *existing = tc;
+            if existing.input.is_null() {
+                existing.input = prev_input;
+            }
+            if existing.output.is_null() {
+                existing.output = prev_output;
+            }
             existing.text_offset = prev_offset.or(Some(text_offset));
             existing.started_at_ms = Some(prev_started.unwrap_or(now));
             if is_terminal_tool_status(&existing.status) {
@@ -5771,6 +5782,7 @@ fn apply_tool_call_update(
     tool_call_id: &str,
     status: Option<&str>,
     title: Option<&str>,
+    input: Option<&Value>,
     output: &Value,
     now: i64,
     text_offset: usize,
@@ -5785,6 +5797,9 @@ fn apply_tool_call_update(
             }
             if let Some(t) = title {
                 existing.title = t.to_string();
+            }
+            if let Some(inp) = input.filter(|v| !v.is_null()) {
+                existing.input = inp.clone();
             }
             if !output.is_null() {
                 existing.output = output.clone();
@@ -5802,7 +5817,7 @@ fn apply_tool_call_update(
                     title: title.unwrap_or("tool").to_string(),
                     kind: None,
                     status: status.unwrap_or("in_progress").to_string(),
-                    input: Value::Null,
+                    input: input.cloned().unwrap_or(Value::Null),
                     output: output.clone(),
                     started_at_ms: None,
                     finished_at_ms: None,
@@ -6153,9 +6168,9 @@ mod tool_timing_tests {
         assert_eq!(first.text_offset, Some(7));
         let again = upsert_tool_call(&mut calls, tc("a", "completed"), 2, 42);
         assert_eq!(again.text_offset, Some(7));
-        let ph = apply_tool_call_update(&mut calls, "b", None, None, &Value::Null, 3, 9);
+        let ph = apply_tool_call_update(&mut calls, "b", None, None, None, &Value::Null, 3, 9);
         assert_eq!(ph.text_offset, Some(9));
-        let upd = apply_tool_call_update(&mut calls, "b", Some("completed"), None, &Value::Null, 4, 99);
+        let upd = apply_tool_call_update(&mut calls, "b", Some("completed"), None, None, &Value::Null, 4, 99);
         assert_eq!(upd.text_offset, Some(9));
         assert_eq!(utf16_len("a😀é"), 4);
     }
@@ -6203,7 +6218,7 @@ mod tool_timing_tests {
         upsert_tool_call(&mut calls, tc("a", "pending"), 10_000, 0);
 
         let status = Some("in_progress");
-        let mid = apply_tool_call_update(&mut calls, "a", status, None, &Value::Null, 10_400, 0);
+        let mid = apply_tool_call_update(&mut calls, "a", status, None, None, &Value::Null, 10_400, 0);
         assert_eq!(mid.started_at_ms, Some(10_000));
         assert_eq!(mid.finished_at_ms, None);
 
@@ -6213,6 +6228,7 @@ mod tool_timing_tests {
             "a",
             Some("Completed"),
             Some("Read file"),
+            None,
             &out,
             13_200,
             0,
@@ -6223,15 +6239,75 @@ mod tool_timing_tests {
         assert_eq!(done.output, out);
 
         // Unknown id: placeholder entry gets a start time.
-        let ph = apply_tool_call_update(&mut calls, "z", None, None, &Value::Null, 20_000, 0);
+        let ph = apply_tool_call_update(&mut calls, "z", None, None, None, &Value::Null, 20_000, 0);
         assert_eq!(ph.started_at_ms, Some(20_000));
         assert_eq!(ph.status, "in_progress");
         assert_eq!(calls.len(), 2);
 
         // Legacy entry without a start time gets one on update.
         let mut legacy = vec![tc("old", "in_progress")];
-        let s = apply_tool_call_update(&mut legacy, "old", None, None, &Value::Null, 5, 0);
+        let s = apply_tool_call_update(&mut legacy, "old", None, None, None, &Value::Null, 5, 0);
         assert_eq!(s.started_at_ms, Some(5));
+    }
+
+    #[test]
+    fn tool_call_update_and_resend_preserve_and_populate_input() {
+        let mut calls = Vec::new();
+        let steps_input = serde_json::json!({
+            "steps": [{"title": "Inspect", "status": "in_progress"}]
+        });
+        let updated_steps = serde_json::json!({
+            "steps": [{"title": "Inspect", "status": "done"}]
+        });
+        // Empty initial tool_call gets late rawInput on tool_call_update.
+        upsert_tool_call(&mut calls, tc("s1", "pending"), 1_000, 0);
+        let upd = apply_tool_call_update(
+            &mut calls,
+            "s1",
+            Some("completed"),
+            Some("update_steps"),
+            Some(&steps_input),
+            &serde_json::json!({"ok": true}),
+            1_200,
+            0,
+        );
+        assert_eq!(upd.input, steps_input);
+
+        // A null input on a subsequent update does not wipe existing input.
+        let keep = apply_tool_call_update(
+            &mut calls,
+            "s1",
+            Some("completed"),
+            None,
+            Some(&Value::Null),
+            &Value::Null,
+            1_300,
+            0,
+        );
+        assert_eq!(keep.input, steps_input);
+
+        // Resending tool_call with null input/output preserves prior input/output.
+        let resent = upsert_tool_call(&mut calls, tc("s1", "completed"), 1_400, 0);
+        assert_eq!(resent.input, steps_input);
+        assert_eq!(resent.output, serde_json::json!({"ok": true}));
+
+        // Resending with non-null input replaces it; unknown placeholder update accepts input.
+        let mut with_input = tc("s1", "completed");
+        with_input.input = updated_steps.clone();
+        let replaced = upsert_tool_call(&mut calls, with_input, 1_500, 0);
+        assert_eq!(replaced.input, updated_steps);
+
+        let ph = apply_tool_call_update(
+            &mut calls,
+            "s2",
+            Some("completed"),
+            Some("update_steps"),
+            Some(&steps_input),
+            &Value::Null,
+            1_600,
+            5,
+        );
+        assert_eq!(ph.input, steps_input);
     }
 
     #[test]
@@ -6239,15 +6315,15 @@ mod tool_timing_tests {
         let ttl = 300_000;
         let mut calls = Vec::new();
         upsert_tool_call(&mut calls, tc("short", "in_progress"), 0, 0);
-        let short = apply_tool_call_update(&mut calls, "short", Some("completed"), None, &Value::Null, 299_000, 0);
+        let short = apply_tool_call_update(&mut calls, "short", Some("completed"), None, None, &Value::Null, 299_000, 0);
         assert!(cold_resume_for(&short, ttl, Some(50_000), 0).is_none());
 
         upsert_tool_call(&mut calls, tc("exact", "in_progress"), 0, 0);
-        let exact = apply_tool_call_update(&mut calls, "exact", Some("completed"), None, &Value::Null, 300_000, 0);
+        let exact = apply_tool_call_update(&mut calls, "exact", Some("completed"), None, None, &Value::Null, 300_000, 0);
         assert!(cold_resume_for(&exact, ttl, Some(50_000), 0).is_none());
 
         upsert_tool_call(&mut calls, tc("long", "in_progress"), 0, 0);
-        let long = apply_tool_call_update(&mut calls, "long", Some("completed"), None, &Value::Null, 300_001, 0);
+        let long = apply_tool_call_update(&mut calls, "long", Some("completed"), None, None, &Value::Null, 300_001, 0);
         let c = cold_resume_for(&long, ttl, Some(50_000), 0).expect("cold");
         assert_eq!(c.tool_call_id, "long");
         assert_eq!(c.duration_ms, 300_001);
@@ -6263,7 +6339,7 @@ mod tool_timing_tests {
         let ttl = 1_000;
         let mut calls = Vec::new();
         upsert_tool_call(&mut calls, tc("a", "in_progress"), 0, 0);
-        let done = apply_tool_call_update(&mut calls, "a", Some("completed"), None, &Value::Null, 5_000, 0);
+        let done = apply_tool_call_update(&mut calls, "a", Some("completed"), None, None, &Value::Null, 5_000, 0);
         // Most recent usage wins over the live session value.
         assert_eq!(cold_resume_for(&done, ttl, Some(42_000), 90_000).unwrap().est_prefill_tokens, 42_000);
         // No usage this turn: live session's last_input_tokens.
@@ -6279,7 +6355,7 @@ mod tool_timing_tests {
         let mut calls = Vec::new();
         upsert_tool_call(&mut calls, tc("open", "in_progress"), 1_000, 0);
         upsert_tool_call(&mut calls, tc("done", "pending"), 1_000, 0);
-        apply_tool_call_update(&mut calls, "done", Some("completed"), None, &Value::Null, 1_200, 0);
+        apply_tool_call_update(&mut calls, "done", Some("completed"), None, None, &Value::Null, 1_200, 0);
 
         close_out_tool_calls(&mut calls, 4_000);
         assert_eq!(calls[0].finished_at_ms, Some(4_000));

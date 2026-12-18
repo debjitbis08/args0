@@ -40,7 +40,31 @@ export interface ToolCallLike {
   output?: unknown;
 }
 
+export type StepStatus =
+  | "pending"
+  | "in_progress"
+  | "done"
+  | "skipped"
+  | "failed";
+
+export interface StepItem {
+  title: string;
+  status: StepStatus;
+}
+
+export interface StepsSummary {
+  total: number;
+  done: number;
+  inProgress: number;
+  pending: number;
+  skipped: number;
+  failed: number;
+  active: StepItem[];
+  allComplete: boolean;
+}
+
 export type ToolInputView =
+  | { kind: "steps"; steps: StepItem[]; summary: StepsSummary }
   | { kind: "command"; command: string; cwd: string | null; description: string | null }
   | { kind: "file"; path: string; lines: string | null }
   | { kind: "edit"; path: string | null; oldText: string; newText: string }
@@ -73,8 +97,201 @@ function lineRange(input: unknown): string | null {
   return `${start}`;
 }
 
+const STEPS_TITLE_RE = /^(?:[a-z0-9_.-]+:)?(?:update[_ -]?steps|steps|checklist)$/i;
+const UPDATE_STEPS_TITLE_RE = /^(?:[a-z0-9_.-]+:)?update[_ -]?steps$/i;
+const TODO_TITLE_RE = /^(?:[a-z0-9_.-]+:)?todo(?:[_ -]?write)?$/i;
+const PLAN_TITLE_RE = /^(?:[a-z0-9_.-]+:)?update[_ -]?plan$/i;
+
+/** Normalizes step/todo/plan status spellings into the five canonical step statuses. */
+export function normalizeStepStatus(raw: unknown): StepStatus | null {
+  if (typeof raw !== "string") return null;
+  const norm = raw.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  switch (norm) {
+    case "pending":
+    case "todo":
+    case "not_started":
+    case "queued":
+      return "pending";
+    case "in_progress":
+    case "running":
+    case "active":
+      return "in_progress";
+    case "done":
+    case "completed":
+    case "complete":
+    case "finished":
+      return "done";
+    case "skipped":
+    case "skip":
+    case "cancelled":
+    case "canceled":
+      return "skipped";
+    case "failed":
+    case "fail":
+    case "error":
+      return "failed";
+    default:
+      return null;
+  }
+}
+
+/** Whether a tool call title refers to an agent checklist/steps update tool. */
+export function isStepsToolTitle(title: string): boolean {
+  return STEPS_TITLE_RE.test(title.trim());
+}
+
+function isTodoToolTitle(title: string): boolean {
+  return TODO_TITLE_RE.test(title.trim());
+}
+
+function isPlanToolTitle(title: string): boolean {
+  return PLAN_TITLE_RE.test(title.trim());
+}
+
+function parseStepList(
+  raw: unknown,
+  titleKeys: string[],
+  allowEmpty: boolean
+): StepItem[] | null {
+  let list: unknown = raw;
+  if (typeof list === "string") {
+    const trimmed = list.trim();
+    if (!trimmed.startsWith("[")) return null;
+    try {
+      list = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(list)) return null;
+  if (list.length === 0) return allowEmpty ? [] : null;
+  const steps: StepItem[] = [];
+  for (const item of list) {
+    if (!isObj(item)) return null;
+    const title = pickStr(item, titleKeys);
+    if (!title) return null;
+    const status = normalizeStepStatus(item.status ?? item.Status);
+    if (!status) return null;
+    steps.push({ title: title.trim(), status });
+  }
+  return steps;
+}
+
+function extractStepsFromObj(obj: unknown, title: string): StepItem[] | null {
+  if (!isObj(obj)) return null;
+  if ("steps" in obj || "Steps" in obj) {
+    const steps = parseStepList(
+      obj.steps ?? obj.Steps,
+      ["title", "Title"],
+      isStepsToolTitle(title)
+    );
+    if (steps !== null) return steps;
+  }
+  if (isTodoToolTitle(title) && "todos" in obj) {
+    const steps = parseStepList(obj.todos, ["content", "title", "Title"], true);
+    if (steps !== null) return steps;
+  }
+  if (isPlanToolTitle(title) && "plan" in obj) {
+    const steps = parseStepList(obj.plan, ["step", "title", "content"], true);
+    if (steps !== null) return steps;
+  }
+  return null;
+}
+
+/** Extracts a validated step checklist from `update_steps` (or compatible todo/plan) payloads. */
+export function extractSteps(tc: ToolCallLike): StepItem[] | null {
+  const fromInput = extractStepsFromObj(tc.input, tc.title);
+  if (fromInput !== null) return fromInput;
+  if (isStepsToolTitle(tc.title)) {
+    return extractStepsFromObj(tc.output, tc.title);
+  }
+  return null;
+}
+
+/** Computes counts and completion metadata for a list of steps. */
+export function summarizeSteps(steps: readonly StepItem[]): StepsSummary {
+  let done = 0;
+  let inProgress = 0;
+  let pending = 0;
+  let skipped = 0;
+  let failed = 0;
+  const active: StepItem[] = [];
+  for (const step of steps) {
+    switch (step.status) {
+      case "done":
+        done++;
+        break;
+      case "in_progress":
+        inProgress++;
+        active.push(step);
+        break;
+      case "pending":
+        pending++;
+        break;
+      case "skipped":
+        skipped++;
+        break;
+      case "failed":
+        failed++;
+        break;
+    }
+  }
+  const total = steps.length;
+  return {
+    total,
+    done,
+    inProgress,
+    pending,
+    skipped,
+    failed,
+    active,
+    allComplete: total > 0 && inProgress === 0 && pending === 0 && failed === 0,
+  };
+}
+
+/** Formats a compact one-line progress preview for a steps tool call. */
+export function formatStepsPreview(
+  summary: StepsSummary,
+  steps: readonly StepItem[]
+): string {
+  if (summary.total === 0) return "Cleared";
+  if (summary.active.length === 1) {
+    return `${summary.done}/${summary.total} done · ${summary.active[0].title}`;
+  }
+  if (summary.active.length > 1) {
+    return `${summary.done}/${summary.total} done · ${summary.active[0].title} (+${summary.active.length - 1} active)`;
+  }
+  if (summary.failed > 0) {
+    const firstFailed = steps.find((s) => s.status === "failed");
+    return `${summary.done}/${summary.total} done · ${summary.failed} failed${
+      firstFailed ? ` · ${firstFailed.title}` : ""
+    }`;
+  }
+  if (summary.allComplete) {
+    return `${summary.done}/${summary.total} done${
+      summary.skipped > 0 ? ` · ${summary.skipped} skipped` : ""
+    }`;
+  }
+  const firstPending = steps.find((s) => s.status === "pending");
+  return `${summary.done}/${summary.total} done${
+    firstPending ? ` · Next: ${firstPending.title}` : ""
+  }`;
+}
+
+/** Returns a human-friendly display title for tool calls such as `update_steps`. */
+export function toolDisplayTitle(tc: Pick<ToolCallLike, "title">): string {
+  if (UPDATE_STEPS_TITLE_RE.test(tc.title.trim())) {
+    return "Update steps";
+  }
+  return tc.title;
+}
+
 /** Interprets a tool's input by tool kind and the fields present. */
 export function toolInputView(tc: ToolCallLike): ToolInputView {
+  const steps = extractSteps(tc);
+  if (steps !== null) {
+    return { kind: "steps", steps, summary: summarizeSteps(steps) };
+  }
   const input = tc.input;
   const kind = (tc.kind ?? "").toLowerCase();
   const command = commandOf(input);
@@ -116,6 +333,9 @@ export function toolPreview(tc: ToolCallLike): string | null {
   const view = toolInputView(tc);
   let text: string | null = null;
   switch (view.kind) {
+    case "steps":
+      text = formatStepsPreview(view.summary, view.steps);
+      break;
     case "command":
       text = view.command;
       break;

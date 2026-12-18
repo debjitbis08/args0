@@ -7468,3 +7468,290 @@ button.danger-btn {
   align-items: center;
   gap: 6px;
 }
+
+/* Formatted update_steps checklist & persistent StepsTracker above the composer */
+.tool-preview-text {
+  font-family: inherit;
+  font-size: 11.5px;
+}
+
+.steps-detail-hdr {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.steps-detail-meta {
+  font-size: 11px;
+}
+
+.steps-detail-failed {
+  color: var(--danger-text);
+}
+
+.steps-empty {
+  font-size: 12px;
+  font-style: italic;
+  padding: 2px 0;
+}
+
+.steps-progress-bar {
+  width: 56px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+  display: flex;
+  flex-shrink: 0;
+}
+
+.steps-progress-seg {
+  height: 100%;
+  transition: width 0.2s ease;
+}
+
+.steps-progress-done {
+  background: var(--ok);
+}
+
+.steps-progress-in_progress {
+  background: var(--accent);
+}
+
+.steps-progress-failed {
+  background: var(--danger);
+}
+
+.steps-progress-skipped {
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+}
+
+.steps-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.steps-list-compact {
+  gap: 2px;
+}
+
+.step-row {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--text);
+}
+
+.step-status-in_progress {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+
+.step-status-in_progress .step-title {
+  font-weight: 600;
+}
+
+.step-status-done .step-title {
+  color: var(--muted);
+}
+
+.step-status-skipped .step-title {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.step-status-failed {
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+}
+
+.step-status-failed .step-title {
+  color: var(--danger-text);
+}
+
+.step-icon {
+  width: 14px;
+  text-align: center;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.step-status-done .step-icon {
+  color: var(--ok);
+}
+
+.step-status-in_progress .step-icon {
+  color: var(--accent);
+}
+
+.step-status-failed .step-icon {
+  color: var(--danger);
+}
+
+.step-icon-live {
+  animation: tool-dot-pulse 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .step-icon-live {
+    animation: none;
+  }
+}
+
+.step-title {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.step-tag {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.step-tag-in_progress {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent-text);
+}
+
+.step-tag-failed {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  color: var(--danger-text);
+}
+
+.steps-tracker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  flex-shrink: 0;
+}
+
+.steps-tracker-live {
+  background: color-mix(in srgb, var(--accent) 4%, var(--surface));
+}
+
+.steps-tracker-done {
+  background: color-mix(in srgb, var(--ok) 3%, var(--surface));
+}
+
+.steps-tracker-failed {
+  background: color-mix(in srgb, var(--danger) 4%, var(--surface));
+}
+
+.steps-tracker-hdr {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11.5px;
+}
+
+button.link-btn.steps-tracker-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+button.link-btn.steps-tracker-toggle:hover {
+  text-decoration: none;
+  color: var(--accent);
+}
+
+.steps-hdr-icon {
+  font-size: 11px;
+  line-height: 1;
+}
+
+.steps-hdr-icon.done {
+  color: var(--ok);
+}
+
+.steps-hdr-icon.failed {
+  color: var(--danger);
+}
+
+.steps-hdr-icon.idle {
+  color: var(--muted);
+}
+
+.steps-tracker-count {
+  color: var(--muted);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.steps-tracker-headline {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.steps-tracker-role {
+  flex-shrink: 0;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.steps-tracker-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.steps-tracker-ref {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.steps-tracker-dismiss {
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.steps-tracker-body {
+  max-height: 28vh;
+  overflow-y: auto;
+  padding: 4px 6px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+@media (max-width: 640px) {
+  .steps-tracker {
+    padding: 6px 10px;
+  }
+
+  .steps-tracker .steps-progress-bar,
+  .steps-tracker-role {
+    display: none;
+  }
+}

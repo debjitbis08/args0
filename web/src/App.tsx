@@ -30,6 +30,7 @@ import VaultPanel from "./components/VaultPanel";
 import VerdictCard from "./components/VerdictCard";
 import QueuedMessages from "./components/QueuedMessages";
 import BackgroundTasks from "./components/BackgroundTasks";
+import StepsTracker from "./components/StepsTracker";
 import ThreadWorktreePanel from "./components/ThreadWorktreePanel";
 import { cleanMessageSlice, resolveMessageDisplay } from "./utils/markdown";
 import { emitServerEvent } from "./utils/serverEvents";
@@ -127,6 +128,7 @@ import {
   resetVirtualStreamCache,
   type VirtualStreamCache,
 } from "./utils/virtualStream";
+import { deriveThreadSteps, stepsStateEquals } from "./utils/stepsTracker";
 
 type WorkspaceTab =
   | "stream"
@@ -1382,6 +1384,8 @@ export default function App() {
                         i === idx
                           ? {
                               ...tc,
+                              input: tc.input != null ? tc.input : t.input,
+                              output: tc.output != null ? tc.output : t.output,
                               started_at_ms:
                                 t.started_at_ms ?? tc.started_at_ms,
                               text_offset: t.text_offset ?? tc.text_offset,
@@ -1421,6 +1425,10 @@ export default function App() {
                           ...t,
                           status: data.status ?? t.status,
                           title: data.title ?? t.title,
+                          input:
+                            data.input !== undefined && data.input !== null
+                              ? data.input
+                              : t.input,
                           output:
                             data.output !== undefined && data.output !== null
                               ? data.output
@@ -1440,6 +1448,7 @@ export default function App() {
                       tool_call_id: data.tool_call_id ?? "",
                       title: data.title ?? "tool",
                       status: data.status ?? "in_progress",
+                      input: data.input ?? undefined,
                       output: data.output,
                       started_at_ms: data.started_at_ms ?? null,
                       finished_at_ms: data.finished_at_ms ?? null,
@@ -2369,6 +2378,12 @@ export default function App() {
     return (role?.models ?? []).filter((binding) => binding.enabled);
   });
   const hasDraft = createMemo(() => Boolean(draft().trim()));
+
+  const activeThreadSteps = createMemo(
+    () => deriveThreadSteps(activeConversationId(), activeRuns(), messages()),
+    undefined,
+    { equals: stepsStateEquals }
+  );
 
   const messageMetaStr = (m: Message, key: string): string | null => {
     const val = m.meta?.[key];
@@ -3807,6 +3822,12 @@ export default function App() {
                 </button>
               </Show>
             </div>
+
+            <StepsTracker
+              state={activeThreadSteps()}
+              conversationId={activeConversationId()}
+              onJumpToMessage={jumpToMessage}
+            />
 
             <BackgroundTasks
               slug={activeThreadWorktree()?.slug ?? null}
