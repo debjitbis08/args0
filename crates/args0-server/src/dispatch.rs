@@ -309,6 +309,20 @@ pub fn submit_user_dispatch_with_route(
     finish_admit(state, &conversation_id, run_now);
 }
 
+/// Broadcasts the updated queue and, if a queue mutation (cancel/update/invalidation)
+/// unblocked the front message, dispatches it with the busy reservation already taken.
+pub(crate) fn finish_queue_mutation(
+    state: AppState,
+    conversation_id: &str,
+    dispatch_now: Option<crate::thread_queue::QueuedMessage>,
+) {
+    broadcast_thread_queue(&state, conversation_id);
+    if let Some(next) = dispatch_now {
+        let guard = ThreadBusyGuard::adopt(&state, conversation_id);
+        dispatch_queued(state, next, guard);
+    }
+}
+
 /// Completes `ThreadQueue::admit`: dispatches the message it handed back, if any, else
 /// broadcasts the updated queue.
 pub(crate) fn finish_admit(
@@ -1196,13 +1210,21 @@ fn dispatch_single_role(
         },
     };
 
-    // Scratch dispatch holds the hub lock through remote turns too, so local and
-    // remote rotations cannot race final delivery of a queued result.
+    // Scratch dispatch holds an exclusive hub lock (including through remote turns) so
+    // rotations and cleanups cannot race. Non-scratch thread worktrees use a shared lock so
+    // a delegating role and its background child (or another unblocked role) can run
+    // concurrently in the same worktree while still tracking active use for cleanup guards.
     let _wt_lock = match scratch_guard {
         Some(guard) => Some(guard),
-        None if target_node == "local" || role.git_policy == GitPolicy::Scratch => Some(
-            state.worktree_locks.acquire(&wt_slug, &run_id, effective_provenance.parent_run_id.as_deref()).await
+        None if role.git_policy == GitPolicy::Scratch => Some(
+            state
+                .worktree_locks
+                .acquire(&wt_slug, &run_id, effective_provenance.parent_run_id.as_deref())
+                .await,
         ),
+        None if target_node == "local" => {
+            Some(state.worktree_locks.acquire_shared(&wt_slug, &run_id).await)
+        }
         None => None,
     };
     if !state
@@ -1331,6 +1353,7 @@ fn dispatch_single_role(
         Some(slot.lock_owned().await)
     };
 
+    let _prepare_lock = state.worktree_locks.prepare_lock(&wt_slug).await;
     let wt_res = if role.git_policy == GitPolicy::Scratch {
         let reused = if effective_mode == SessionMode::Continue {
             match state.worktrees.reuse_existing_scratch(&wt_slug, &scratch_owner_key, &role.name, Some(current_gen)).await {
@@ -1443,6 +1466,7 @@ fn dispatch_single_role(
             format!("Failed hydrating worktree `{}`: {err}", wt.slug),
         );
     }
+    drop(_prepare_lock);
 
     let before_tree = if wt.is_git {
         match state.worktrees.snapshot_tree(&wt.path).await {
@@ -2492,7 +2516,13 @@ fn dispatch_single_role(
             .and_then(|s| s.escalation_request.as_ref())
             .is_some_and(|e| e.revert_worktree)
     {
-        if let Some(ref tree_sha) = effective_before_tree {
+        if state.worktree_locks.active_holder_count(&wt.slug) > 1 {
+            tracing::warn!(
+                worktree = %wt.slug,
+                run_id = %run_id,
+                "Skipping light-escalation worktree rollback because another run is concurrently active in the shared worktree"
+            );
+        } else if let Some(ref tree_sha) = effective_before_tree {
             match state.worktrees.restore_tree(&wt.path, tree_sha).await {
                 Ok(()) => {
                     worktree_rolled_back = true;

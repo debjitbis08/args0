@@ -4103,14 +4103,20 @@ async fn handle_client_event(evt: ClientEvent, state: &AppState) {
         ClientEvent::UpdateQueued { id, content } => {
             let content = content.trim().to_string();
             if !content.is_empty() {
-                if let Some(conv) = state.thread_queue.update(&id, content) {
-                    broadcast_thread_queue(state, &conv);
+                if let Some((conv, dispatch_now)) =
+                    state.thread_queue.update_and_drain(&id, content)
+                {
+                    crate::dispatch::finish_queue_mutation(state.clone(), &conv, dispatch_now);
                 }
             }
         }
         ClientEvent::CancelQueued { id } => {
-            if let Some(msg) = state.thread_queue.remove(&id) {
-                broadcast_thread_queue(state, &msg.conversation_id);
+            if let Some((msg, dispatch_now)) = state.thread_queue.cancel(&id) {
+                crate::dispatch::finish_queue_mutation(
+                    state.clone(),
+                    &msg.conversation_id,
+                    dispatch_now,
+                );
             }
         }
         ClientEvent::SendQueuedNow { id } => {

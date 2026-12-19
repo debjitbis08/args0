@@ -9763,6 +9763,183 @@ while True:
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[tokio::test]
+    async fn async_delegated_child_starts_while_parent_is_still_running_in_shared_worktree() {
+        let root = std::env::temp_dir().join(format!("args0-del-concurrent-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("README.md"), "# concurrent\n").unwrap();
+        for args in [
+            vec!["init"],
+            vec!["checkout", "-B", "main"],
+            vec!["config", "user.email", "test@args0.dev"],
+            vec!["config", "user.name", "args0-test"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            StdCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .output()
+                .unwrap();
+        }
+
+        // Parent delegates to Runner with await_result=false, then waits inside its own turn
+        // for Runner to write `child_started.txt` in the shared worktree. If Runner were
+        // blocked on the worktree lock until Parent finished, Parent would time out.
+        let prop_script = root.join("conc_prop.py");
+        std::fs::write(
+            &prop_script,
+            r#"import json, os, sys, time, urllib.request
+mcp_endpoint = None
+mcp_token = None
+cwd = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif m == "session/new":
+        cwd = msg["params"]["cwd"]
+        srv = msg["params"]["mcpServers"][0]
+        args = srv["args"]
+        mcp_endpoint = args[args.index("--endpoint") + 1]
+        mcp_token = {e["name"]: e["value"] for e in srv["env"]}["ARGS0_MCP_TOKEN"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"conc-p"}}) + "\n")
+    elif m == "session/prompt":
+        req = urllib.request.Request(
+            mcp_endpoint,
+            data=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"delegate_to_role",
+                "arguments":{"target_role":"Runner","instruction":"Run concurrently","await_result":False}}}).encode("utf-8"),
+            headers={"Content-Type":"application/json","Authorization":f"Bearer {mcp_token}"},
+            method="POST",
+        )
+        resp = urllib.request.urlopen(req, timeout=5).read().decode("utf-8")
+        marker = os.path.join(cwd, "child_started.txt")
+        deadline = time.time() + 10.0
+        saw_child = False
+        while time.time() < deadline:
+            if os.path.exists(marker):
+                saw_child = True
+                break
+            time.sleep(0.05)
+        text = "saw child concurrently" if saw_child else f"child never started while parent ran ({resp})"
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"conc-p","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let run_script = root.join("conc_run.py");
+        std::fs::write(
+            &run_script,
+            r#"import json, os, sys
+cwd = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif m == "session/new":
+        cwd = msg["params"]["cwd"]
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"conc-r"}}) + "\n")
+    elif m == "session/prompt":
+        with open(os.path.join(cwd, "child_started.txt"), "w") as f:
+            f.write("started\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"conc-r","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Runner completed concurrently"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.mcp.enabled = true;
+        cfg.delegation.policy = args0_core::models::DelegationPolicy::Auto;
+        cfg.delegation.allow_peer_delegation = true;
+        cfg.acp.auto_approve_permissions = true;
+        cfg.acp.agy = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![prop_script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.acp.codex = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![run_script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+        let delivered: Arc<std::sync::Mutex<Vec<checks::CheckFollowup>>> = Arc::default();
+        {
+            let sink = Arc::clone(&delivered);
+            *state.checks.followup_hook.lock().unwrap() =
+                Some(Box::new(move |f: &checks::CheckFollowup| sink.lock().unwrap().push(f.clone())));
+        }
+
+        let proposer = state.config_snapshot().roles[0].clone();
+        let inv = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Proposer"),
+                "@Proposer delegate concurrently",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        let prop_msg = tokio::time::timeout(
+            Duration::from_secs(20),
+            dispatch::run_role_dispatch(
+                state.clone(),
+                "main".into(),
+                inv.id,
+                proposer,
+                "@Proposer delegate concurrently".into(),
+                vec![],
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("parent turn hung")
+        .unwrap();
+        assert_eq!(
+            prop_msg.content, "saw child concurrently",
+            "delegated Runner must start while Proposer is still running in the shared worktree"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while state.worktree_locks.is_locked("thread-main") {
+            assert!(tokio::time::Instant::now() < deadline, "worktree lock leaked");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(state.active_runs.lock().unwrap().is_empty());
+
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     // ---- P0-B: stale upstream session (404 NOT_FOUND) recovery ----
 
     #[test]

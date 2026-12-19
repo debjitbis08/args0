@@ -1172,8 +1172,12 @@ pub fn handle_turn_end_delegations(
         let st = state.clone();
         let conv = conversation_id.to_string();
         let parent_id = parent_msg.id;
-        // Keep the thread busy across the spawn so queued user messages wait for the child.
-        let busy = crate::dispatch::ThreadBusyGuard::enter(state, conversation_id);
+        // Keep the child's role marked busy across the spawn without blocking unrelated roles.
+        let busy = crate::dispatch::ThreadBusyGuard::enter_background(
+            state,
+            conversation_id,
+            &validated.target_role.name,
+        );
         tokio::spawn(async move {
             let _busy = busy;
             if let Err(err) =

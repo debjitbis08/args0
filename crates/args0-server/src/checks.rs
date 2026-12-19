@@ -409,35 +409,31 @@ pub fn rotate_scratch_generation(
     conversation_id: &str,
     slug: &str,
 ) -> anyhow::Result<u64> {
-    let (result, removed) = {
+    let (result, removed, dispatch_now) = {
         let mut gens = state.checks.scratch_generations.lock().unwrap();
         let prev = current_scratch_generation_locked(&mut gens, &state.store, slug);
         let min_next = prev.saturating_add(1);
         match state.store.advance_scratch_generation(slug, min_next) {
             Ok(generation) => {
                 gens.insert(slug.to_owned(), generation);
-                let removed = state.thread_queue.invalidate_scratch_generation(
-                    conversation_id,
-                    slug,
-                    generation,
-                );
-                (Ok(generation), removed)
+                let (removed, dispatch_now) = state
+                    .thread_queue
+                    .invalidate_scratch_generation_and_drain(conversation_id, slug, generation);
+                (Ok(generation), removed, dispatch_now)
             }
             Err(error) => {
                 tracing::warn!(worktree = slug, %error, "could not persist scratch generation");
                 gens.insert(slug.to_owned(), min_next);
-                let removed = state.thread_queue.invalidate_scratch_generation(
-                    conversation_id,
-                    slug,
-                    min_next,
-                );
-                (Err(error), removed)
+                let (removed, dispatch_now) = state
+                    .thread_queue
+                    .invalidate_scratch_generation_and_drain(conversation_id, slug, min_next);
+                (Err(error), removed, dispatch_now)
             }
         }
     };
     if removed > 0 {
         tracing::info!(worktree = %slug, removed, "dropped stale scratch follow-ups on rotation");
-        crate::dispatch::broadcast_thread_queue(state, conversation_id);
+        crate::dispatch::finish_queue_mutation(state.clone(), conversation_id, dispatch_now);
     }
     result
 }

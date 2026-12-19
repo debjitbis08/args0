@@ -252,7 +252,7 @@ impl ThreadQueue {
             None => args0_core::parser::parse_tokens(&msg.content).roles,
         };
         if roles.len() == 1 {
-            let r = roles[0].trim().to_ascii_lowercase();
+            let r = roles[0].trim().trim_start_matches('@').to_ascii_lowercase();
             if !r.is_empty() {
                 return Some(r);
             }
@@ -377,8 +377,28 @@ impl ThreadQueue {
 
     /// Replaces a queued message's text. Returns its conversation id, or `None` if it is
     /// no longer queued (already dispatched, delivered or cancelled).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn update(&self, id: &str, content: String) -> Option<String> {
         self.mutate_queued(id, |m| m.content = content)
+    }
+
+    /// Replaces a queued message's text and dispatches the front message if editing its
+    /// target role unblocked it (e.g. retargeted away from a running background child).
+    pub fn update_and_drain(
+        &self,
+        id: &str,
+        content: String,
+    ) -> Option<(String, Option<QueuedMessage>)> {
+        let mut inner = self.inner.lock().unwrap();
+        let m = inner
+            .queues
+            .values_mut()
+            .find_map(|q| q.iter_mut().find(|m| m.id == id))?;
+        m.content = content;
+        let conv = m.conversation_id.clone();
+        inner.revision += 1;
+        let dispatch_now = Self::take_next_if_free_locked(&mut inner, &conv);
+        Some((conv, dispatch_now))
     }
 
     /// Turns mid-turn delivery on or off for a queued message. Returns its conversation id.
@@ -399,7 +419,19 @@ impl ThreadQueue {
     }
 
     /// In-flight transports keep their hold until confirmation or release.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn invalidate_scratch_generation(&self, conversation_id: &str, slug: &str, new_gen: u64) -> usize {
+        self.invalidate_scratch_generation_and_drain(conversation_id, slug, new_gen).0
+    }
+
+    /// Drops stale scratch follow-ups and dispatches the next queued message if removing a
+    /// stale head-of-line entry unblocked the queue.
+    pub fn invalidate_scratch_generation_and_drain(
+        &self,
+        conversation_id: &str,
+        slug: &str,
+        new_gen: u64,
+    ) -> (usize, Option<QueuedMessage>) {
         let mut inner = self.inner.lock().unwrap();
         let Inner { scratch_min_gen, queues, claims, .. } = &mut *inner;
         scratch_min_gen.insert(slug.to_owned(), new_gen);
@@ -436,10 +468,15 @@ impl ThreadQueue {
         if removed > 0 {
             inner.revision += 1;
         }
-        removed
+        let dispatch_now = if removed > 0 {
+            Self::take_next_if_free_locked(&mut inner, conversation_id)
+        } else {
+            None
+        };
+        (removed, dispatch_now)
     }
 
-    /// Removes a queued message (cancel, or "send now" which then dispatches it directly).
+    /// Removes a queued message ("send now", which then dispatches it directly).
     pub fn remove(&self, id: &str) -> Option<QueuedMessage> {
         let mut inner = self.inner.lock().unwrap();
         let conv = inner
@@ -455,6 +492,26 @@ impl ThreadQueue {
         }
         inner.revision += 1;
         removed
+    }
+
+    /// Cancels a queued message and dispatches the new front message if removing the
+    /// cancelled one unblocked it (e.g. it was waiting on a background delegated role).
+    pub fn cancel(&self, id: &str) -> Option<(QueuedMessage, Option<QueuedMessage>)> {
+        let mut inner = self.inner.lock().unwrap();
+        let conv = inner
+            .queues
+            .iter()
+            .find(|(_, q)| q.iter().any(|m| m.id == id))
+            .map(|(c, _)| c.clone())?;
+        let queue = inner.queues.get_mut(&conv)?;
+        let pos = queue.iter().position(|m| m.id == id)?;
+        let removed = queue.remove(pos)?;
+        if queue.is_empty() {
+            inner.queues.remove(&conv);
+        }
+        inner.revision += 1;
+        let dispatch_now = Self::take_next_if_free_locked(&mut inner, &conv);
+        Some((removed, dispatch_now))
     }
 
     /// Claims, in order, the leading queued messages `classify` marks [`Injection::Deliver`]
@@ -777,6 +834,62 @@ mod tests {
         );
         assert_eq!(q.exit("t").map(|m| m.id), Some("coder".into()));
         assert_eq!(q.exit("t"), None);
+        assert!(!q.is_busy("t"));
+    }
+
+    #[test]
+    fn cancel_and_update_unblock_waiting_unrelated_role_during_background_turn() {
+        let q = ThreadQueue::default();
+        q.enter_background("t", "Coder");
+
+        let mut m1 = msg("m1", "t");
+        m1.content = "@Coder fix typo".into();
+        let mut m2 = msg("m2", "t");
+        m2.content = "@Planner next step".into();
+        assert!(q.admit(m1).is_none());
+        assert!(q.admit(m2).is_none());
+
+        // Cancelling the head-of-line @Coder message immediately unblocks @Planner.
+        let (removed, dispatch_now) = q.cancel("m1").unwrap();
+        assert_eq!(removed.id, "m1");
+        assert_eq!(dispatch_now.map(|m| m.id), Some("m2".into()));
+        assert_eq!(q.exit("t"), None);
+
+        // Editing a blocked @Coder message to target @Planner immediately dispatches it.
+        let mut m3 = msg("m3", "t");
+        m3.content = "@Coder another fix".into();
+        assert!(q.admit(m3).is_none());
+        let (conv, dispatch_now) = q
+            .update_and_drain("m3", "@Planner check design".into())
+            .unwrap();
+        assert_eq!(conv, "t");
+        assert_eq!(dispatch_now.map(|m| m.id), Some("m3".into()));
+        assert_eq!(q.exit("t"), None);
+
+        assert_eq!(q.exit_background_with_coalesce("t", "Coder", false), None);
+        assert!(!q.is_busy("t"));
+    }
+
+    #[test]
+    fn invalidate_scratch_unblocks_waiting_message_during_background_turn() {
+        let q = ThreadQueue::default();
+        q.enter_background("t", "Reviewer");
+
+        let mut stale = msg("stale", "t");
+        stale.explicit_roles = Some(vec!["Reviewer".into()]);
+        stale.scratch = Some(("scratch-t-reviewer".into(), 0));
+        let mut planner = msg("planner", "t");
+        planner.explicit_roles = Some(vec!["Planner".into()]);
+
+        assert!(q.admit(stale).is_none());
+        assert!(q.admit(planner).is_none());
+
+        let (removed, dispatch_now) =
+            q.invalidate_scratch_generation_and_drain("t", "scratch-t-reviewer", 1);
+        assert_eq!(removed, 1);
+        assert_eq!(dispatch_now.map(|m| m.id), Some("planner".into()));
+        assert_eq!(q.exit("t"), None);
+        assert_eq!(q.exit_background_with_coalesce("t", "Reviewer", false), None);
         assert!(!q.is_busy("t"));
     }
 

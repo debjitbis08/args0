@@ -670,20 +670,24 @@ impl SessionPool {
 
 #[derive(Default)]
 struct WorktreeLockSlot {
+    /// Exclusive holders (reentrant parent -> child stack).
     stack: Vec<String>,
     top_paused: bool,
+    /// Concurrent shared holders (non-scratch runs sharing a thread worktree).
+    shared: Vec<String>,
 }
 
 #[derive(Default)]
 struct WorktreeLockEntry {
     inner: Mutex<WorktreeLockSlot>,
     notify: Notify,
+    /// Serializes worktree creation/hydration without blocking concurrent turns.
+    prepare: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// Reentrant-to-child per-worktree lock pool.
-/// Unrelated runs targeting the same worktree serialize cleanly, while a parent run
-/// awaiting a delegated child on the same worktree yields ownership to that child
-/// and resumes once the child releases.
+/// Per-worktree lock pool supporting both exclusive (reentrant-to-child) locks for
+/// scratch/destructive operations and shared locks for concurrent roles in a thread
+/// worktree.
 #[derive(Default)]
 pub struct WorktreeLockPool {
     entries: Mutex<HashMap<String, Arc<WorktreeLockEntry>>>,
@@ -692,12 +696,17 @@ pub struct WorktreeLockPool {
 pub struct WorktreeLockGuard {
     entry: Arc<WorktreeLockEntry>,
     run_id: String,
+    shared: bool,
 }
 
 impl Drop for WorktreeLockGuard {
     fn drop(&mut self) {
         let mut slot = self.entry.inner.lock().unwrap();
-        if slot.stack.last().map(String::as_str) == Some(self.run_id.as_str()) {
+        if self.shared {
+            if let Some(pos) = slot.shared.iter().rposition(|id| id == &self.run_id) {
+                slot.shared.remove(pos);
+            }
+        } else if slot.stack.last().map(String::as_str) == Some(self.run_id.as_str()) {
             slot.stack.pop();
             slot.top_paused = !slot.stack.is_empty();
         } else if let Some(pos) = slot.stack.iter().rposition(|id| id == &self.run_id) {
@@ -770,7 +779,9 @@ impl WorktreeLockPool {
             notified.as_mut().enable();
             {
                 let mut slot = entry.inner.lock().unwrap();
-                let eligible = if slot.stack.is_empty() {
+                let eligible = if !slot.shared.is_empty() {
+                    false
+                } else if slot.stack.is_empty() {
                     true
                 } else if slot.top_paused {
                     parent_run_id
@@ -784,11 +795,43 @@ impl WorktreeLockPool {
                     return WorktreeLockGuard {
                         entry: Arc::clone(&entry),
                         run_id: run_id.to_string(),
+                        shared: false,
                     };
                 }
             }
             notified.await;
         }
+    }
+
+    /// Acquires shared access to `slug` so multiple roles (e.g. a delegating Planner and
+    /// its background Coder child) can run concurrently in the same thread worktree without
+    /// blocking each other, while still tracking active use for cleanup/promotion guards.
+    pub async fn acquire_shared(&self, slug: &str, run_id: &str) -> WorktreeLockGuard {
+        let entry = self.entry(slug);
+        loop {
+            let notified = entry.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut slot = entry.inner.lock().unwrap();
+                if slot.stack.is_empty() {
+                    slot.shared.push(run_id.to_string());
+                    return WorktreeLockGuard {
+                        entry: Arc::clone(&entry),
+                        run_id: run_id.to_string(),
+                        shared: true,
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Serializes worktree directory creation and hydration for `slug` without blocking
+    /// concurrent turns once the worktree exists.
+    pub async fn prepare_lock(&self, slug: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let entry = self.entry(slug);
+        Arc::clone(&entry.prepare).lock_owned().await
     }
 
     pub fn yield_for_child(&self, slug: &str, parent_run_id: &str) -> Option<WorktreeYieldGuard> {
@@ -808,11 +851,18 @@ impl WorktreeLockPool {
     }
 
     pub fn is_locked(&self, slug: &str) -> bool {
+        self.active_holder_count(slug) > 0
+    }
+
+    pub fn active_holder_count(&self, slug: &str) -> usize {
         let entry = {
             let map = self.entries.lock().unwrap();
             map.get(slug).cloned()
         };
-        entry.is_some_and(|e| !e.inner.lock().unwrap().stack.is_empty())
+        entry.map_or(0, |e| {
+            let slot = e.inner.lock().unwrap();
+            slot.stack.len() + slot.shared.len()
+        })
     }
 }
 
@@ -1505,6 +1555,44 @@ mod tests {
         unrelated_task.await.unwrap();
         assert!(unrelated_acquired.load(Ordering::SeqCst));
         assert!(!pool.is_locked("thread-main"));
+    }
+
+    #[tokio::test]
+    async fn worktree_lock_pool_allows_concurrent_shared_holders_and_blocks_exclusive() {
+        let pool = Arc::new(WorktreeLockPool::default());
+
+        let planner_guard = pool.acquire_shared("thread-main", "run-planner").await;
+        assert!(pool.is_locked("thread-main"));
+        assert_eq!(pool.active_holder_count("thread-main"), 1);
+
+        // Delegated Coder acquires shared access on the same thread worktree immediately.
+        let coder_guard = pool.acquire_shared("thread-main", "run-coder").await;
+        assert!(pool.is_locked("thread-main"));
+        assert_eq!(pool.active_holder_count("thread-main"), 2);
+
+        // Exclusive lock waits until all shared holders release.
+        let excl_acquired = Arc::new(AtomicBool::new(false));
+        let excl_flag = Arc::clone(&excl_acquired);
+        let pool_e = Arc::clone(&pool);
+        let excl_task = tokio::spawn(async move {
+            let _g = pool_e.acquire("thread-main", "run-exclusive", None).await;
+            excl_flag.store(true, Ordering::SeqCst);
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!excl_acquired.load(Ordering::SeqCst));
+
+        drop(planner_guard);
+        assert!(pool.is_locked("thread-main"));
+        assert_eq!(pool.active_holder_count("thread-main"), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!excl_acquired.load(Ordering::SeqCst));
+
+        drop(coder_guard);
+        excl_task.await.unwrap();
+        assert!(excl_acquired.load(Ordering::SeqCst));
+        assert!(!pool.is_locked("thread-main"));
+        assert_eq!(pool.active_holder_count("thread-main"), 0);
     }
 
     #[tokio::test]

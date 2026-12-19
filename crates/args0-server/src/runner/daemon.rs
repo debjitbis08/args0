@@ -398,12 +398,17 @@ where
     }
 
     // Lock order (matches local dispatch): worktree lock, then session reset / slot.
-    let _wt_lock = Some(
+    let _wt_lock = Some(if req.role.git_policy == GitPolicy::Scratch {
         state
             .worktree_locks
             .acquire(&effective_slug, &req.run_id, req.parent_run_id.as_deref())
-            .await,
-    );
+            .await
+    } else {
+        state
+            .worktree_locks
+            .acquire_shared(&effective_slug, &req.run_id)
+            .await
+    });
 
     let binding_id = req
         .binding_id
@@ -468,6 +473,7 @@ where
         None
     };
 
+    let _prepare_lock = state.worktree_locks.prepare_lock(&effective_slug).await;
     let wt = if let Some(existing) = reused_scratch {
         Ok(existing)
     } else if req.role.git_policy == GitPolicy::Scratch {
@@ -526,6 +532,7 @@ where
         }
         return Err(err.context(format!("failed hydrating remote worktree `{effective_slug}`")));
     }
+    drop(_prepare_lock);
 
     let before_tree = if wt.is_git {
         state.worktrees.snapshot_tree(&wt.path).await.ok()
