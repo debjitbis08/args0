@@ -262,11 +262,11 @@ export default function SettingsPanel(props: {
                 <div class="ui-style-bar-title">
                   <span>Surface Style</span>
                   <span class="pill model-pill">
-                    {activeUiStyle() === "tactile" ? "Tactile Bevel" : "Blueprint Flat"}
+                    {activeUiStyle() === "tactile" ? "Tactile Bevel" : "Flat"}
                   </span>
                 </div>
                 <p class="ui-style-bar-desc">
-                  Blueprint-density layout is always active. Optionally layer directional bevels,
+                  Compact-density layout is always active. Optionally layer directional bevels,
                   recessed wells, and press physics on top of any theme.
                 </p>
               </div>
@@ -275,7 +275,7 @@ export default function SettingsPanel(props: {
                 value={activeUiStyle()}
                 onValueChange={(v) => setUiStyle(v)}
                 options={[
-                  { value: "flat", label: "Blueprint Flat" },
+                  { value: "flat", label: "Flat" },
                   { value: "tactile", label: "Tactile Bevel" },
                 ]}
               />

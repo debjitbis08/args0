@@ -9,6 +9,7 @@ import {
   onMount,
   Show,
 } from "solid-js";
+import { SegmentGroup, Switch } from "./ui";
 import BrandLogo from "./components/BrandLogo";
 import DelegationCard from "./components/DelegationCard";
 import DiffViewer, { type FetchedFileDiff } from "./components/DiffViewer";
@@ -50,7 +51,12 @@ import {
   type LiveDiffKind,
 } from "./utils/inspectorSelection";
 import { formatDocumentTitle } from "./utils/documentTitle";
-import { leadingRoleTargets, runBlocksDraft } from "./utils/threadQueue";
+import {
+  applyComposerRole,
+  leadingRoleTargets,
+  runBlocksDraft,
+  stripSingleLeadingRole,
+} from "./utils/threadQueue";
 import {
   formatBindingBadge,
   formatRoutingTooltip,
@@ -132,6 +138,19 @@ import {
   type VirtualStreamCache,
 } from "./utils/virtualStream";
 import { deriveMessageSteps } from "./utils/stepsTracker";
+import ArchiveOutlineIcon from "@iconify-solid/mdi/archive-outline";
+import BookmarkPlusOutlineIcon from "@iconify-solid/mdi/bookmark-plus-outline";
+import ConsoleIcon from "@iconify-solid/mdi/console";
+import FileCompareIcon from "@iconify-solid/mdi/file-compare";
+import FolderOpenOutlineIcon from "@iconify-solid/mdi/folder-open-outline";
+import ForumOutlineIcon from "@iconify-solid/mdi/forum-outline";
+import PoundIcon from "@iconify-solid/mdi/pound";
+import RateReviewIcon from '@iconify-solid/mdi/rate-review';
+import ReceiptTextOutlineIcon from '@iconify-solid/mdi/receipt-text-outline';
+import PencilOutlineIcon from '@iconify-solid/mdi/pencil-outline';
+import PlusMinusVariantIcon from "@iconify-solid/mdi/plus-minus-variant";
+import PlusMinusIcon from "@iconify-solid/mdi/plus-minus";
+import TrashCanOutlineIcon from '@iconify-solid/mdi/trash-can-outline';
 
 type WorkspaceTab =
   | "stream"
@@ -297,15 +316,23 @@ export default function App() {
     Record<string, QaInteractionRecord>
   >({});
   const [draft, setDraft] = createSignal("");
-  type ComposerOverrides = {
+  type ComposerRolePrefs = {
     mode: "auto" | SessionMode;
-    node: "auto" | string;
     route: string;
   };
-  const DEFAULT_COMPOSER_OVERRIDES: ComposerOverrides = {
+  type ComposerOverrides = {
+    node: "auto" | string;
+    role: string | null;
+    byRole: Record<string, ComposerRolePrefs>;
+  };
+  const DEFAULT_COMPOSER_ROLE_PREFS: ComposerRolePrefs = {
     mode: "auto",
-    node: "auto",
     route: "auto",
+  };
+  const DEFAULT_COMPOSER_OVERRIDES: ComposerOverrides = {
+    node: "auto",
+    role: null,
+    byRole: {},
   };
   const [composerOverridesByThread, setComposerOverridesByThread] =
     createSignal<Record<string, ComposerOverrides>>({});
@@ -323,15 +350,59 @@ export default function App() {
       return { ...prev, [cid]: { ...cur, [key]: value } };
     });
   };
-  const modeOverride = () => activeComposerOverrides().mode;
-  const setModeOverride = (v: "auto" | SessionMode) =>
-    updateActiveComposerOverride("mode", v);
   const nodeOverride = () => activeComposerOverrides().node;
   const setNodeOverride = (v: "auto" | string) =>
     updateActiveComposerOverride("node", v);
-  const composerRoute = () => activeComposerOverrides().route;
+  const composerRoleOverride = () => activeComposerOverrides().role;
+  const setComposerRoleOverride = (v: string | null) =>
+    updateActiveComposerOverride("role", v);
+  const selectedComposerRole = createMemo(() => {
+    const override = composerRoleOverride();
+    if (override) {
+      const match = roles().find(
+        (r) => r.name.toLowerCase() === override.toLowerCase()
+      );
+      if (match) return match.name;
+    }
+    return defaultRole();
+  });
+  // Typing usually leaves the routed role unchanged. Keep the dependent controls from
+  // being torn down and recreated for every character while still tracking @Role edits.
+  const composerTargetRole = createMemo(() => {
+    const targets = leadingRoleTargets(draft(), selectedComposerRole());
+    return (targets[0] ?? defaultRole()).toLowerCase();
+  });
+  const activeComposerRolePrefs = () =>
+    activeComposerOverrides().byRole[composerTargetRole()] ??
+    DEFAULT_COMPOSER_ROLE_PREFS;
+  const updateActiveComposerRolePref = <K extends keyof ComposerRolePrefs>(
+    key: K,
+    value: ComposerRolePrefs[K]
+  ) => {
+    const cid = activeConversationId();
+    const roleKey = composerTargetRole();
+    setComposerOverridesByThread((prev) => {
+      const cur = prev[cid] ?? DEFAULT_COMPOSER_OVERRIDES;
+      const curRole = cur.byRole[roleKey] ?? DEFAULT_COMPOSER_ROLE_PREFS;
+      if (curRole[key] === value) return prev;
+      return {
+        ...prev,
+        [cid]: {
+          ...cur,
+          byRole: {
+            ...cur.byRole,
+            [roleKey]: { ...curRole, [key]: value },
+          },
+        },
+      };
+    });
+  };
+  const modeOverride = () => activeComposerRolePrefs().mode;
+  const setModeOverride = (v: "auto" | SessionMode) =>
+    updateActiveComposerRolePref("mode", v);
+  const composerRoute = () => activeComposerRolePrefs().route;
   const setComposerRoute = (v: string) =>
-    updateActiveComposerOverride("route", v);
+    updateActiveComposerRolePref("route", v);
   const [runners, setRunners] = createSignal<RunnerNodeView[]>([]);
   const [sessionWarmth, setSessionWarmth] = createSignal<SessionWarmthInfo[]>(
     []
@@ -790,7 +861,7 @@ export default function App() {
   // block the thread, while delegated children block only drafts addressed to their own role.
   const activeThreadBusy = createMemo(() => {
     if (activeThreadQueue().length > 0) return true;
-    const targets = leadingRoleTargets(draft(), defaultRole());
+    const targets = leadingRoleTargets(draft(), selectedComposerRole());
     return activeRuns().some(
       (r) =>
         r.conversation_id === activeConversationId() && runBlocksDraft(r, targets)
@@ -1834,8 +1905,12 @@ export default function App() {
   };
 
   const sendEvent = (type: "dispatch" | "post_note") => {
-    const content = draft().trim();
-    if (!content) return;
+    const rawContent = draft().trim();
+    if (!rawContent) return;
+    const content =
+      type === "dispatch"
+        ? applyComposerRole(rawContent, selectedComposerRole(), defaultRole())
+        : rawContent;
     setLastUserInteractionAt(Date.now());
     const payload: Record<string, unknown> = {
       type,
@@ -2190,53 +2265,20 @@ export default function App() {
     focusComposer();
   };
 
-  const insertRoleMention = (roleName: string) => {
+  const selectComposerRole = (roleName: string) => {
     const cleanRole = roleName.trim().replace(/^@+/, "");
     if (!cleanRole) return;
-    const apply = (next: string) => {
-      setDraft(next);
-      focusComposer();
-    };
-    const mention = `@${cleanRole}`;
-    const trimmedStart = draft().trimStart();
-    if (!trimmedStart) {
-      apply(`${mention} `);
-      return;
+    const next =
+      cleanRole.toLowerCase() === defaultRole().toLowerCase()
+        ? null
+        : cleanRole;
+    setComposerRoleOverride(next);
+    const cur = draft();
+    const stripped = stripSingleLeadingRole(cur);
+    if (stripped !== cur) {
+      setDraft(stripped);
     }
-
-    const lineBreakIdx = trimmedStart.search(/\r?\n/);
-    const firstLine =
-      lineBreakIdx >= 0 ? trimmedStart.slice(0, lineBreakIdx) : trimmedStart;
-    const restOfDraft =
-      lineBreakIdx >= 0 ? trimmedStart.slice(lineBreakIdx) : "";
-
-    const prefixMatch = firstLine.match(
-      /^(?:["'`]?@[A-Za-z0-9_-]+["'`]?(?:(?:,\s*|\s+(?:and|&)\s+|\s+)(?=["'`]?@[A-Za-z0-9_-]+["'`]?))*)(?::)?/
-    );
-    if (!prefixMatch || !prefixMatch[0]) {
-      apply(`${mention} ${trimmedStart}`);
-      return;
-    }
-
-    const rawPrefix = prefixMatch[0];
-    const hasTrailingColon = rawPrefix.endsWith(":");
-    const prefixBody = hasTrailingColon ? rawPrefix.slice(0, -1) : rawPrefix;
-    const existingRoles = [...prefixBody.matchAll(/@([A-Za-z0-9_-]+)/g)].map(
-      (m) => m[1].toLowerCase()
-    );
-    if (existingRoles.includes(cleanRole.toLowerCase())) {
-      return;
-    }
-
-    const afterPrefix = firstLine.slice(rawPrefix.length);
-    const updatedPrefix = `${prefixBody} ${mention}${hasTrailingColon ? ":" : ""}`;
-    if (!afterPrefix && !restOfDraft) {
-      apply(`${updatedPrefix} `);
-      return;
-    }
-    const spacer =
-      afterPrefix.length > 0 && !/^[\s,.:;!?]/.test(afterPrefix) ? " " : "";
-    apply(`${updatedPrefix}${spacer}${afterPrefix}${restOfDraft}`);
+    focusComposer();
   };
 
   const inspectMessageDiff = (messageId: number) => {
@@ -2379,11 +2421,10 @@ export default function App() {
     return id !== null ? diffCache()[id] : undefined;
   });
 
-  // Typing usually leaves the routed role unchanged. Keep the dependent controls from
-  // being torn down and recreated for every character while still tracking @Role edits.
-  const composerTargetRole = createMemo(() => {
-    const match = draft().trimStart().match(/^@([A-Za-z0-9_-]+)/);
-    return (match ? match[1] : defaultRole()).toLowerCase();
+  const activeRoleSegmentValue = createMemo(() => {
+    const target = composerTargetRole();
+    const match = roles().find((r) => r.name.toLowerCase() === target);
+    return match ? match.name : selectedComposerRole();
   });
   const composerWarmth = createMemo(
     () =>
@@ -2604,8 +2645,7 @@ export default function App() {
           </form>
         }
       >
-        <button
-          type="button"
+        <div
           class="thread-select-btn"
           onClick={() => {
             void switchConversation(c.id);
@@ -2615,74 +2655,76 @@ export default function App() {
           <span class="thread-title">{c.title}</span>
           <span class="thread-select-meta">
             {renderPendingBadge(pendingByThread().get(c.id))}
-            <span class="muted mono-small">#{c.id}</span>
+            <span class="thread-item-btns">
+              <button
+                type="button"
+                class="link-btn"
+                title="Edit thread title or group"
+                onClick={() => {
+                  setEditingConvId(c.id);
+                  setEditingConvTitle(c.title);
+                  setEditingConvGroup(c.group_name ?? "");
+                }}
+              >
+                <PencilOutlineIcon height="1em" />
+              </button>
+              <Show when={c.id !== "main"}>
+                <button
+                  type="button"
+                  class="link-btn danger-link"
+                  title="Delete thread"
+                  onClick={() => void deleteConversation(c.id)}
+                >
+                  <TrashCanOutlineIcon height="1em" />
+                </button>
+              </Show>
+            </span>
           </span>
-        </button>
-        <Show when={worktreesByThread().get(c.id)}>
-          {(wts) => (
-            <div class="thread-wt-row">
-              <For each={wts()}>
-                {(wt) => (
-                  <button
-                    type="button"
-                    class={`thread-wt-chip ${
-                      wt.dirty_files > 0 || (wt.ahead_of_repo_head ?? 0) > 0
-                        ? "has-changes"
-                        : ""
-                    }`}
-                    title={`Open worktree ${wt.slug} in Review (${wt.head ?? "?"})`}
-                    onClick={() => openWorktreeInReview(wt.slug)}
-                  >
-                    <svg
-                      class="thread-wt-icon"
-                      viewBox="0 0 16 16"
-                      aria-hidden="true"
+        </div>
+        <div class="flex items-center gap-gutter-md">
+          <span class="muted mono-small">#{c.id}</span>
+          <Show when={worktreesByThread().get(c.id)}>
+            {(wts) => (
+              <div class="thread-wt-row">
+                <For each={wts()}>
+                  {(wt) => (
+                    <button
+                      type="button"
+                      class={`thread-wt-chip ${
+                        wt.dirty_files > 0 || (wt.ahead_of_repo_head ?? 0) > 0
+                          ? "has-changes"
+                          : ""
+                      }`}
+                      title={`Open worktree ${wt.slug} in Review (${wt.head ?? "?"})`}
+                      onClick={() => openWorktreeInReview(wt.slug)}
                     >
-                      <path
-                        d="M5 3v10M5 6c0 2 6 1 6 4v3M5 3a1.5 1.5 0 1 0 0 .01M11 13a1.5 1.5 0 1 0 0 .01"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.4"
-                        stroke-linecap="round"
-                      />
-                    </svg>
-                    <span>
-                      {wt.dirty_files}d
-                      {(wt.ahead_of_repo_head ?? 0) > 0
-                        ? ` · +${wt.ahead_of_repo_head}`
-                        : ""}
-                      {(wt.behind_repo_head ?? 0) > 0
-                        ? ` · ↓${wt.behind_repo_head}`
-                        : ""}
-                    </span>
-                  </button>
-                )}
-              </For>
-            </div>
-          )}
-        </Show>
-        <div class="thread-item-btns">
-          <button
-            type="button"
-            class="link-btn"
-            title="Edit thread title or group"
-            onClick={() => {
-              setEditingConvId(c.id);
-              setEditingConvTitle(c.title);
-              setEditingConvGroup(c.group_name ?? "");
-            }}
-          >
-            Edit
-          </button>
-          <Show when={c.id !== "main"}>
-            <button
-              type="button"
-              class="link-btn danger-link"
-              title="Delete thread"
-              onClick={() => void deleteConversation(c.id)}
-            >
-              Del
-            </button>
+                      <svg
+                        class="thread-wt-icon"
+                        viewBox="0 0 16 16"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M5 3v10M5 6c0 2 6 1 6 4v3M5 3a1.5 1.5 0 1 0 0 .01M11 13a1.5 1.5 0 1 0 0 .01"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="1.4"
+                          stroke-linecap="round"
+                        />
+                      </svg>
+                      <span>
+                        {wt.dirty_files}d
+                        {(wt.ahead_of_repo_head ?? 0) > 0
+                          ? ` · +${wt.ahead_of_repo_head}`
+                          : ""}
+                        {(wt.behind_repo_head ?? 0) > 0
+                          ? ` · ↓${wt.behind_repo_head}`
+                          : ""}
+                      </span>
+                    </button>
+                  )}
+                </For>
+              </div>
+            )}
           </Show>
         </div>
       </Show>
@@ -2813,22 +2855,23 @@ export default function App() {
         </div>
         <div class="acp-badges">
           <Show when={tab() === "stream"}>
-            <button
-              type="button"
-              class="secondary compact-btn"
-              onClick={toggleInspectorFromTopbar}
-            >
-              {isWideDesktop()
-                ? inspectorOpen()
-                  ? "Hide Inspector"
-                  : "Show Inspector"
-                : inspectorExpanded()
-                ? "Hide Inspector"
-                : "Diff Inspector"}
-              <Show when={!showInspector() && diffList().length > 0}>
-                {` (${diffList().length})`}
-              </Show>
-            </button>
+              <Switch.Root
+                onCheckedChange={() => toggleInspectorFromTopbar()}
+                checked={isWideDesktop() ? inspectorOpen() : inspectorExpanded()}
+                title={isWideDesktop() ? "Toggle Inspector" : "Toggle Diff Inspector"}
+              >
+              <Switch.Control>
+                <Switch.Thumb>
+                  <PlusMinusIcon width="1em" height="1em" />
+                </Switch.Thumb>
+                <Show when={!showInspector() && diffList().length > 0}>
+                  <span class="switch-inner-label">
+                    {`${diffList().length}`}
+                  </span>
+                </Show>
+              </Switch.Control>
+              <Switch.HiddenInput />
+            </Switch.Root>
           </Show>
           <ScratchpadDropdown
             onStartThread={(text) => createThread(null, text)}
@@ -2887,7 +2930,10 @@ export default function App() {
                 class={tab() === "stream" ? "active" : ""}
                 onClick={() => selectWorkspaceTab("stream")}
               >
-                <span>Stream</span>
+                <span class="flex items-center gap-gutter-sm">
+                  <span class="ui-icon" aria-hidden="true"><ForumOutlineIcon /></span>
+                  <span>Stream</span>
+                </span>
                 <Show when={activeRuns().length > 0}>
                   <span class="pill running">{activeRuns().length}</span>
                 </Show>
@@ -2897,14 +2943,20 @@ export default function App() {
                 class={tab() === "files" ? "active" : ""}
                 onClick={() => selectWorkspaceTab("files")}
               >
-                <span>Files</span>
+                <span class="flex items-center gap-gutter-sm">
+                  <span class="ui-icon" aria-hidden="true"><FolderOpenOutlineIcon /></span>
+                  <span>Files</span>
+                </span>
               </button>
               <button
                 type="button"
                 class={tab() === "review" ? "active" : ""}
                 onClick={() => selectWorkspaceTab("review")}
               >
-                <span>Review</span>
+                <span class="flex items-center gap-gutter-sm">
+                  <span class="ui-icon" aria-hidden="true"><RateReviewIcon /></span>
+                  <span>Review</span>
+                </span>
                 <Show when={diffList().length > 0}>
                   <span class="pill muted">{diffList().length}</span>
                 </Show>
@@ -2914,7 +2966,10 @@ export default function App() {
                 class={tab() === "ledger" ? "active" : ""}
                 onClick={() => selectWorkspaceTab("ledger")}
               >
-                <span>Ledger</span>
+                <span class="flex items-center gap-gutter-sm">
+                  <span class="ui-icon" aria-hidden="true"><ReceiptTextOutlineIcon /></span>
+                  <span>Ledger</span>
+                </span>
               </button>
               <Show when={kernelEnabled()}>
                 <button
@@ -3667,13 +3722,15 @@ export default function App() {
                           )}
                         </For>
 
-                        <div class="card-actions-bar">
+                        <div class="card-actions-bar card-actions-bar--icons">
                           <button
                             type="button"
-                            class="link-btn"
+                            class="card-action-icon-btn"
+                            title={`Cite #${m.id}`}
+                            aria-label={`Cite #${m.id}`}
                             onClick={() => insertToken(`#${m.id}`)}
                           >
-                            Cite #{m.id}
+                            <PoundIcon aria-hidden="true" />
                           </button>
                           <Show
                             when={
@@ -3683,51 +3740,65 @@ export default function App() {
                               m.diff_blob
                             }
                           >
-                            <button
-                              type="button"
-                              class="link-btn"
-                              onClick={() =>
-                                askReferee(
-                                  `@${resolvedVerifyRole()} ${profile() === "dev" ? "review" : "verify"} #${m.id}`
-                                )
-                              }
-                            >
-                              {profile() === "dev" ? "Review" : "Verify"} (@
-                              {resolvedVerifyRole()})
-                            </button>
+                            {(() => {
+                              const label = `${profile() === "dev" ? "Review" : "Verify"} (@${resolvedVerifyRole()})`;
+                              return (
+                                <button
+                                  type="button"
+                                  class="card-action-icon-btn"
+                                  title={label}
+                                  aria-label={label}
+                                  onClick={() =>
+                                    askReferee(
+                                      `@${resolvedVerifyRole()} ${profile() === "dev" ? "review" : "verify"} #${m.id}`
+                                    )
+                                  }
+                                >
+                                  <RateReviewIcon aria-hidden="true" />
+                                </button>
+                              );
+                            })()}
                           </Show>
                           <button
                             type="button"
-                            class="link-btn"
+                            class="card-action-icon-btn"
+                            title="Save to Ledger"
+                            aria-label="Save to Ledger"
                             onClick={() => promoteMessageToLedger(m)}
                           >
-                            Save to Ledger
+                            <BookmarkPlusOutlineIcon aria-hidden="true" />
                           </button>
                           <Show when={m.kind === "artifact" && artifactsEnabled()}>
                             <button
                               type="button"
-                              class="link-btn"
+                              class="card-action-icon-btn"
+                              title="Open Vault"
+                              aria-label="Open Vault"
                               onClick={() => selectWorkspaceTab("vault")}
                             >
-                              Open Vault
+                              <ArchiveOutlineIcon aria-hidden="true" />
                             </button>
                           </Show>
                           <Show when={m.kind === "cell" && kernelEnabled()}>
                             <button
                               type="button"
-                              class="link-btn"
+                              class="card-action-icon-btn"
+                              title="Open Kernel"
+                              aria-label="Open Kernel"
                               onClick={() => selectWorkspaceTab("kernel")}
                             >
-                              Open Kernel
+                              <ConsoleIcon aria-hidden="true" />
                             </button>
                           </Show>
                           <Show when={m.diff_blob}>
                             <button
                               type="button"
-                              class="link-btn"
+                              class="card-action-icon-btn"
+                              title="Inspect Diff"
+                              aria-label="Inspect Diff"
                               onClick={() => inspectMessageDiff(m.id)}
                             >
-                              Inspect Diff
+                              <FileCompareIcon aria-hidden="true" />
                             </button>
                           </Show>
                         </div>
@@ -3859,24 +3930,19 @@ export default function App() {
               }}
             >
               <div class="composer-toolbar">
-                <div class="role-chips">
-                  <For each={roles()}>
-                    {(r) => (
-                      <button
-                        type="button"
-                        class="chip-btn"
-                        title={
-                          r.model
-                            ? `${formatProvider(r.provider)} · ${r.model}`
-                            : formatProvider(r.provider)
-                        }
-                        onClick={() => insertRoleMention(r.name)}
-                      >
-                        @{r.name}
-                      </button>
-                    )}
-                  </For>
-                </div>
+                <SegmentGroup
+                  aria-label="Target role"
+                  class="composer-role-seg"
+                  value={activeRoleSegmentValue()}
+                  onValueChange={selectComposerRole}
+                  options={roles().map((r) => ({
+                    value: r.name,
+                    label: `@${r.name}`,
+                    title: r.model
+                      ? `${formatProvider(r.provider)} · ${r.model}`
+                      : formatProvider(r.provider),
+                  }))}
+                />
                 <div class="composer-selects">
                   {(() => {
                     const info = composerWarmth();
@@ -3969,8 +4035,8 @@ export default function App() {
                   rows={1}
                   placeholder={
                     profile() === "dev"
-                      ? `@${defaultRole()} implement or fix...`
-                      : `@${defaultRole()} verify #1...`
+                      ? `@${selectedComposerRole()} implement or fix...`
+                      : `@${selectedComposerRole()} verify #1...`
                   }
                   value={draft()}
                   onInput={(e) => setDraft(e.currentTarget.value)}

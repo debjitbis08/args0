@@ -436,9 +436,9 @@ export default function UsageDropdown(props: UsageDropdownProps) {
                                                       {formatMeterReadout(meter)}
                                                     </span>
                                                   </div>
-                                                  <div class="usage-bar">
+                                                  <div class="ui-progress-track usage-bar">
                                                     <div
-                                                      class={`usage-bar-fill ${meterSeverity(
+                                                      class={`ui-progress-fill usage-bar-fill ${meterSeverity(
                                                         meter
                                                       )}`}
                                                       style={{

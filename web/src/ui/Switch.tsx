@@ -1,5 +1,5 @@
 import { Switch as ArkSwitch } from "@ark-ui/solid/switch";
-import { Show, type JSX } from "solid-js";
+import { Show, splitProps, type ComponentProps, type JSX } from "solid-js";
 
 export interface SwitchProps {
   checked?: boolean;
@@ -7,25 +7,81 @@ export interface SwitchProps {
   onCheckedChange?: (checked: boolean) => void;
   disabled?: boolean;
   label?: JSX.Element;
+  thumbIcon?: JSX.Element;
+  title?: string;
   class?: string;
 }
 
-export function Switch(props: SwitchProps) {
+function joinClass(base: string, extra?: string) {
+  return extra ? `${base} ${extra}` : base;
+}
+
+function SwitchRoot(props: ComponentProps<typeof ArkSwitch.Root>) {
+  const [local, rest] = splitProps(props, ["class"]);
   return (
     <ArkSwitch.Root
+      {...rest}
+      class={joinClass("ui-switch-root", local.class)}
+    />
+  );
+}
+
+function SwitchControl(props: ComponentProps<typeof ArkSwitch.Control>) {
+  const [local, rest] = splitProps(props, ["class"]);
+  return (
+    <ArkSwitch.Control
+      {...rest}
+      class={joinClass("ui-switch-control", local.class)}
+    />
+  );
+}
+
+function SwitchThumb(props: ComponentProps<typeof ArkSwitch.Thumb>) {
+  const [local, rest] = splitProps(props, ["class"]);
+  return (
+    <ArkSwitch.Thumb
+      {...rest}
+      class={joinClass("ui-switch-thumb", local.class)}
+    />
+  );
+}
+
+function SwitchLabel(props: ComponentProps<typeof ArkSwitch.Label>) {
+  const [local, rest] = splitProps(props, ["class"]);
+  return (
+    <ArkSwitch.Label
+      {...rest}
+      class={joinClass("ui-switch-label", local.class)}
+    />
+  );
+}
+
+function SwitchBase(props: SwitchProps) {
+  return (
+    <SwitchRoot
       checked={props.checked}
       defaultChecked={props.defaultChecked}
       disabled={props.disabled}
       onCheckedChange={(details) => props.onCheckedChange?.(details.checked)}
-      class={`ui-switch-root ${props.class ?? ""}`.trim()}
+      title={props.title}
+      class={props.class}
     >
-      <ArkSwitch.Control class="ui-switch-control">
-        <ArkSwitch.Thumb class="ui-switch-thumb" />
-      </ArkSwitch.Control>
+      <SwitchControl>
+        <SwitchThumb>{props.thumbIcon}</SwitchThumb>
+      </SwitchControl>
       <Show when={props.label}>
-        <ArkSwitch.Label class="ui-switch-label">{props.label}</ArkSwitch.Label>
+        <SwitchLabel>{props.label}</SwitchLabel>
       </Show>
       <ArkSwitch.HiddenInput />
-    </ArkSwitch.Root>
+    </SwitchRoot>
   );
 }
+
+export const Switch = Object.assign(SwitchBase, {
+  ...ArkSwitch,
+  Root: SwitchRoot,
+  Control: SwitchControl,
+  Thumb: SwitchThumb,
+  Label: SwitchLabel,
+  HiddenInput: ArkSwitch.HiddenInput,
+});

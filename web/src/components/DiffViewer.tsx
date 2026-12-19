@@ -7,6 +7,7 @@ import {
   untrack,
 } from "solid-js";
 import type { DiffFileStat, DiffLineSide, ReviewComment } from "../types";
+import { Lamp, SegmentGroup } from "../ui";
 
 export type NewReviewComment = Omit<ReviewComment, "id" | "created_at">;
 
@@ -1197,57 +1198,50 @@ export default function DiffViewer(props: {
       <Show when={sections().length > 0}>
         <div class="diff-toolbar">
           <div class="diff-mode-toggle">
-            <button
-              type="button"
-              class={`compact-btn ${mode() === "unified" ? "primary" : ""}`}
-              onClick={() => setMode("unified")}
-            >
-              Unified
-            </button>
-            <button
-              type="button"
-              class={`compact-btn ${mode() === "split" ? "primary" : ""}`}
-              title={
-                props.onRequestExpand
-                  ? "Side-by-side split view (auto-expands inspector if narrow)"
-                  : "Side-by-side split view"
-              }
-              onClick={selectSplitMode}
-            >
-              Split
-            </button>
+            <SegmentGroup<"unified" | "split">
+              aria-label="Diff view mode"
+              value={mode()}
+              onValueChange={(next) => {
+                if (next === "split") {
+                  selectSplitMode();
+                } else {
+                  setMode("unified");
+                }
+              }}
+              options={[
+                { value: "unified", label: "Unified" },
+                { value: "split", label: "Split" },
+              ]}
+            />
             <Show when={mode() === "unified"}>
               <button
                 type="button"
-                class={`compact-btn ${wrapLines() ? "primary" : ""}`}
+                class="compact-btn diff-lamp-btn"
                 title="Toggle soft line wrapping"
                 aria-pressed={wrapLines()}
                 onClick={toggleWrapLines}
               >
-                Wrap
-              </button>
-            </Show>
-            <Show when={anyExpanded()}>
-              <button
-                type="button"
-                class="compact-btn"
-                onClick={() => setExpandedPaths({})}
-              >
-                Collapse all
+                <Lamp color="amber" on={wrapLines()} />
+                <span>Wrap</span>
               </button>
             </Show>
             <Show
               when={
-                visibleSections().length > 0 &&
-                visibleSections().length <= MAX_EXPAND_ALL_FILES
+                anyExpanded() ||
+                (visibleSections().length > 0 &&
+                  visibleSections().length <= MAX_EXPAND_ALL_FILES)
               }
             >
               <button
                 type="button"
-                class="compact-btn"
-                onClick={expandAllVisible}
+                class="compact-btn diff-lamp-btn"
+                aria-pressed={anyExpanded()}
+                onClick={() =>
+                  anyExpanded() ? setExpandedPaths({}) : expandAllVisible()
+                }
               >
-                Expand all
+                <Lamp color="amber" on={anyExpanded()} />
+                <span>{anyExpanded() ? "Collapse all" : "Expand all"}</span>
               </button>
             </Show>
           </div>
@@ -1301,9 +1295,10 @@ export default function DiffViewer(props: {
                 <button
                   type="button"
                   class="chip-btn"
+                  title={sec.path}
                   onClick={() => openAndScrollToSection(sec, idx())}
                 >
-                  <span>{sec.path}</span>
+                  <span>{splitPathDisplay(sec.path).file}</span>
                   <span class="stat-add">+{sec.additions}</span>
                   <span class="stat-del">-{sec.deletions}</span>
                 </button>
@@ -1328,6 +1323,7 @@ export default function DiffViewer(props: {
           </Show>
         }
       >
+        <div class="diff-file-list">
         <For each={paginatedSections()}>
           {(sec, idx) => {
             const isExpanded = () => Boolean(expandedPaths()[sec.path]);
@@ -1365,6 +1361,18 @@ export default function DiffViewer(props: {
                     })()}
                   </button>
                   <span class="diff-hdr-right">
+                    <Show when={commentsForPath(sec.path).length > 0}>
+                      <span
+                        class="pill diff-comment-count"
+                        title="Review comments on this file"
+                      >
+                        💬 {commentsForPath(sec.path).length}
+                      </span>
+                    </Show>
+                    <span class="diff-stats">
+                      <span class="stat-add">+{sec.additions}</span>
+                      <span class="stat-del">-{sec.deletions}</span>
+                    </span>
                     <Show when={props.onOpenFile}>
                       <button
                         type="button"
@@ -1376,18 +1384,6 @@ export default function DiffViewer(props: {
                         <span class="diff-open-label-short">Open</span>
                       </button>
                     </Show>
-                    <Show when={commentsForPath(sec.path).length > 0}>
-                      <span
-                        class="pill diff-comment-count"
-                        title="Review comments on this file"
-                      >
-                        💬 {commentsForPath(sec.path).length}
-                      </span>
-                    </Show>
-                    <span class="diff-stats">
-                      <span class="stat-add">+{sec.additions}</span>{" "}
-                      <span class="stat-del">-{sec.deletions}</span>
-                    </span>
                   </span>
                 </div>
 
@@ -1416,6 +1412,7 @@ export default function DiffViewer(props: {
             );
           }}
         </For>
+        </div>
 
         <Show when={remainingFiles() > 0}>
           <div class="diff-more-bar">

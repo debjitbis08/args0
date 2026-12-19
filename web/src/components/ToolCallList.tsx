@@ -10,6 +10,7 @@ import {
   Switch,
 } from "solid-js";
 import type { ToolCallState } from "../types";
+import { Lamp, type LampColor } from "../ui";
 import {
   formatDurationMs,
   isTerminalToolStatus,
@@ -34,8 +35,24 @@ const INPUT_PREVIEW_LINES = 20;
 const isRunning = (tc: ToolCallState) =>
   tc.finished_at_ms == null && !isTerminalToolStatus(tc.status);
 
-const statusClass = (status: string) =>
-  `tool-dot status-${status.trim().toLowerCase().replace(/[^a-z_]/g, "")}`;
+const statusLamp = (
+  status: string,
+): { color: LampColor; on: boolean; blink: boolean } => {
+  switch (status.trim().toLowerCase().replace(/[^a-z_]/g, "")) {
+    case "completed":
+      return { color: "green", on: true, blink: false };
+    case "failed":
+    case "error":
+    case "denied":
+      return { color: "red", on: true, blink: false };
+    case "pending":
+    case "in_progress":
+      return { color: "blue", on: true, blink: true };
+    case "cancelled":
+    default:
+      return { color: "neutral", on: false, blink: false };
+  }
+};
 
 function CopyButton(props: { text: () => string; label?: string }) {
   const [copied, setCopied] = createSignal(false);
@@ -295,7 +312,12 @@ function ToolCallItem(props: { tc: ToolCallState; now: () => number }) {
       onToggle={(e) => setOpen(e.currentTarget.open)}
     >
       <summary class="tool-summary">
-        <span class={statusClass(displayStatus())} title={statusTitle()} />
+        <Lamp
+          color={statusLamp(displayStatus()).color}
+          on={statusLamp(displayStatus()).on}
+          blink={statusLamp(displayStatus()).blink}
+          title={statusTitle()}
+        />
         <span class="tool-title" title={props.tc.title}>
           {displayTitle()}
         </span>

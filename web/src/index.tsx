@@ -10,7 +10,7 @@ import {
   installApiFetchInterceptor,
 } from "./utils/apiAuth";
 import "./styles.css";
-import "./styles/blueprint.css";
+import "./styles/base.css";
 import "./styles/tactile.css";
 
 initTheme();

@@ -16,6 +16,22 @@
   --tac-raised-top: color-mix(in srgb, var(--surface) 88%, var(--tac-highlight-strong));
   --tac-raised-bot: color-mix(in srgb, var(--bg) 70%, var(--surface));
   --tac-sunken-bg: color-mix(in srgb, var(--surface-alt) 86%, var(--surface));
+
+  /* Keycap button lighting (Up / Hover / Pressing / Latched / Focus / Disabled) */
+  --tac-key-border: color-mix(in srgb, var(--border) 68%, rgba(255, 255, 255, 0.16));
+  --tac-key-well: color-mix(in srgb, var(--surface-alt) 92%, black);
+  --tac-key-skirt: color-mix(in srgb, var(--surface-alt) 88%, black);
+  --tac-key-top: color-mix(in srgb, var(--border) 48%, var(--surface));
+  --tac-key-bot: color-mix(in srgb, var(--surface) 82%, var(--surface-alt));
+  --tac-key-top-hover: color-mix(in srgb, var(--border) 64%, var(--surface));
+  --tac-key-bot-hover: color-mix(in srgb, var(--border) 24%, var(--surface));
+  --tac-key-pressed-top: color-mix(in srgb, var(--surface-alt) 52%, var(--surface));
+  --tac-key-pressed-bot: color-mix(in srgb, var(--surface) 84%, var(--border));
+  --tac-key-rim-top: rgba(255, 255, 255, 0.22);
+  --tac-key-rim-hover: rgba(255, 255, 255, 0.3);
+  --tac-key-rim-pressed: rgba(255, 255, 255, 0.08);
+  --tac-key-shadow: rgba(0, 0, 0, 0.56);
+  --tac-key-focus-ring: color-mix(in srgb, var(--text) 92%, transparent);
 }
 
 :root[data-ui-style="tactile"][data-theme-mode="light"] {
@@ -27,6 +43,22 @@
   --tac-raised-top: color-mix(in srgb, var(--bg) 92%, white);
   --tac-raised-bot: color-mix(in srgb, var(--surface) 88%, var(--border));
   --tac-sunken-bg: color-mix(in srgb, var(--surface-alt) 90%, var(--surface));
+
+  /* Keycap button lighting (light mode) */
+  --tac-key-border: color-mix(in srgb, var(--border) 78%, var(--text));
+  --tac-key-well: color-mix(in srgb, var(--border) 48%, var(--surface-alt));
+  --tac-key-skirt: color-mix(in srgb, var(--border) 72%, var(--text));
+  --tac-key-top: color-mix(in srgb, var(--bg) 96%, white);
+  --tac-key-bot: color-mix(in srgb, var(--surface) 90%, var(--border));
+  --tac-key-top-hover: white;
+  --tac-key-bot-hover: color-mix(in srgb, var(--bg) 82%, var(--surface));
+  --tac-key-pressed-top: color-mix(in srgb, var(--surface-alt) 78%, var(--border));
+  --tac-key-pressed-bot: color-mix(in srgb, var(--surface) 92%, var(--bg));
+  --tac-key-rim-top: rgba(255, 255, 255, 0.88);
+  --tac-key-rim-hover: rgba(255, 255, 255, 0.96);
+  --tac-key-rim-pressed: rgba(255, 255, 255, 0.45);
+  --tac-key-shadow: color-mix(in srgb, var(--text) 22%, transparent);
+  --tac-key-focus-ring: color-mix(in srgb, var(--text) 85%, transparent);
 }
 
 /* ==========================================================================
@@ -68,7 +100,7 @@
 :root[data-ui-style="tactile"] button:not([class]),
 :root[data-ui-style="tactile"] button.secondary,
 :root[data-ui-style="tactile"] button.compact-btn,
-:root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost),
+:root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost):not(.ui-btn--primary):not(.ui-btn--destructive),
 :root[data-ui-style="tactile"] .settings-btn,
 :root[data-ui-style="tactile"] .sidebar-toggle-btn,
 :root[data-ui-style="tactile"] .chip-btn,
@@ -85,16 +117,23 @@
 :root[data-ui-style="tactile"] .question-other-row button,
 :root[data-ui-style="tactile"] .folder-picker-actions button,
 :root[data-ui-style="tactile"] .ui-collapsible-trigger {
-  background: linear-gradient(180deg, var(--tac-raised-top) 0%, var(--tac-raised-bot) 100%);
-  border: 1px solid var(--tac-shadow-strong);
+  background: linear-gradient(180deg, var(--tac-key-top) 0%, var(--tac-key-bot) 100%);
+  border: 1px solid var(--tac-key-border);
+  border-radius: var(--bp-radius-lg);
   box-shadow:
-    inset 1px 1px 0 var(--tac-highlight-strong),
-    inset -1px -1px 0 color-mix(in srgb, var(--surface-alt) 78%, transparent),
-    0 1px 3px -1px var(--tac-shadow-soft);
-  transition: transform 60ms ease, box-shadow 80ms ease, filter 80ms ease;
+    inset 0 1px 0 var(--tac-key-rim-top),
+    inset 0 -1px 0 color-mix(in srgb, var(--tac-key-skirt) 35%, transparent),
+    0 2px 0 var(--tac-key-skirt),
+    0 3px 5px -1px var(--tac-key-shadow);
+  transition: transform 65ms ease, box-shadow 85ms ease, background 85ms ease, border-color 85ms ease;
 }
 
-/* Bevel-aware padding so labels stay clear of the 2px highlight/shadow edge */
+/* Preserve pill silhouette on floating scroll button */
+:root[data-ui-style="tactile"] .scroll-bottom-btn {
+  border-radius: 999px;
+}
+
+/* Bevel-aware padding so labels stay clear of the keycap rim */
 :root[data-ui-style="tactile"] button:not([class]),
 :root[data-ui-style="tactile"] button.primary,
 :root[data-ui-style="tactile"] button.secondary,
@@ -121,10 +160,11 @@
   padding: 0;
 }
 
+/* Hover: brighter keycap face while remaining raised */
 :root[data-ui-style="tactile"] button:not([class]):hover:not(:disabled),
 :root[data-ui-style="tactile"] button.secondary:hover:not(:disabled),
 :root[data-ui-style="tactile"] button.compact-btn:hover:not(:disabled),
-:root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost):hover:not(:disabled):not([data-disabled]),
+:root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost):not(.ui-btn--primary):not(.ui-btn--destructive):hover:not(:disabled):not([data-disabled]),
 :root[data-ui-style="tactile"] .settings-btn:hover:not(:disabled),
 :root[data-ui-style="tactile"] .sidebar-toggle-btn:hover:not(:disabled),
 :root[data-ui-style="tactile"] .chip-btn:hover:not(:disabled),
@@ -133,26 +173,102 @@
 :root[data-ui-style="tactile"] .inspector-close-btn:hover:not(:disabled),
 :root[data-ui-style="tactile"] .usage-trigger-btn:hover:not(:disabled),
 :root[data-ui-style="tactile"] .usage-hdr-btn:hover:not(:disabled),
+:root[data-ui-style="tactile"] .folder-picker-icon-btn:hover:not(:disabled),
+:root[data-ui-style="tactile"] .scratchpad-add-btn:hover:not(:disabled),
+:root[data-ui-style="tactile"] .scratchpad-thread-btn:hover:not(:disabled),
+:root[data-ui-style="tactile"] .composer-footer .composer-actions button:hover:not(:disabled),
+:root[data-ui-style="tactile"] .delegation-actions button:hover:not(:disabled),
+:root[data-ui-style="tactile"] .question-other-row button:hover:not(:disabled),
+:root[data-ui-style="tactile"] .folder-picker-actions button:hover:not(:disabled),
 :root[data-ui-style="tactile"] .ui-collapsible-trigger:hover:not([data-disabled]) {
-  filter: brightness(1.05);
+  background: linear-gradient(180deg, var(--tac-key-top-hover) 0%, var(--tac-key-bot-hover) 100%);
+  box-shadow:
+    inset 0 1px 0 var(--tac-key-rim-hover),
+    inset 0 -1px 0 color-mix(in srgb, var(--tac-key-skirt) 35%, transparent),
+    0 2px 0 var(--tac-key-skirt),
+    0 4px 7px -1px var(--tac-key-shadow);
 }
 
-/* Pressed / Sunken Reversal */
+/* Pressing: keycap travels down 2px and skirt collapses */
 :root[data-ui-style="tactile"] button:not([class]):active:not(:disabled),
 :root[data-ui-style="tactile"] button.secondary:active:not(:disabled),
 :root[data-ui-style="tactile"] button.compact-btn:active:not(:disabled),
-:root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost):active:not(:disabled):not([data-disabled]),
-:root[data-ui-style="tactile"] .ui-btn[data-pressed="true"],
+:root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost):not(.ui-btn--primary):not(.ui-btn--destructive):active:not(:disabled):not([data-disabled]),
+:root[data-ui-style="tactile"] .settings-btn:active:not(:disabled),
+:root[data-ui-style="tactile"] .sidebar-toggle-btn:active:not(:disabled),
+:root[data-ui-style="tactile"] .chip-btn:active:not(:disabled),
+:root[data-ui-style="tactile"] .diff-badge-btn:active:not(:disabled),
+:root[data-ui-style="tactile"] .scroll-bottom-btn:active:not(:disabled),
+:root[data-ui-style="tactile"] .inspector-close-btn:active:not(:disabled),
+:root[data-ui-style="tactile"] .usage-trigger-btn:active:not(:disabled),
+:root[data-ui-style="tactile"] .usage-hdr-btn:active:not(:disabled),
+:root[data-ui-style="tactile"] .folder-picker-icon-btn:active:not(:disabled),
+:root[data-ui-style="tactile"] .scratchpad-add-btn:active:not(:disabled),
+:root[data-ui-style="tactile"] .scratchpad-thread-btn:active:not(:disabled),
+:root[data-ui-style="tactile"] .composer-footer .composer-actions button:active:not(:disabled),
+:root[data-ui-style="tactile"] .delegation-actions button:active:not(:disabled),
+:root[data-ui-style="tactile"] .question-other-row button:active:not(:disabled),
+:root[data-ui-style="tactile"] .folder-picker-actions button:active:not(:disabled),
+:root[data-ui-style="tactile"] .ui-collapsible-trigger:active:not([data-disabled]) {
+  background: linear-gradient(180deg, var(--tac-key-pressed-top) 0%, var(--tac-key-pressed-bot) 100%);
+  border-color: color-mix(in srgb, var(--tac-key-border) 88%, var(--tac-key-well));
+  box-shadow:
+    inset 0 2px 3px color-mix(in srgb, var(--tac-key-shadow) 60%, transparent),
+    inset 0 -1px 0 var(--tac-key-rim-pressed),
+    0 0 0 var(--tac-key-skirt),
+    0 1px 1px var(--tac-key-shadow);
+  transform: translateY(2px);
+}
+
+/* Latched / Held / Open */
+:root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost):not(.ui-btn--primary):not(.ui-btn--destructive)[data-pressed="true"],
+:root[data-ui-style="tactile"] button:not([class])[aria-pressed="true"],
+:root[data-ui-style="tactile"] button.secondary[aria-pressed="true"],
+:root[data-ui-style="tactile"] button.compact-btn[aria-pressed="true"],
 :root[data-ui-style="tactile"] .settings-btn.active,
 :root[data-ui-style="tactile"] .sidebar-toggle-btn.collapsed,
 :root[data-ui-style="tactile"] .chip-btn.active-chip,
 :root[data-ui-style="tactile"] .usage-trigger-btn.open,
 :root[data-ui-style="tactile"] .ui-collapsible-trigger[data-state="open"] {
-  background: var(--tac-sunken-bg);
+  background: linear-gradient(180deg, var(--tac-key-pressed-top) 0%, var(--tac-key-pressed-bot) 100%);
+  border-color: color-mix(in srgb, var(--tac-key-border) 84%, var(--tac-key-well));
   box-shadow:
-    inset 2px 2px 4px var(--tac-shadow-strong),
-    inset -1px -1px 0 var(--tac-highlight-soft);
+    inset 0 2px 4px color-mix(in srgb, var(--tac-key-shadow) 55%, transparent),
+    inset 0 -1px 0 var(--tac-key-rim-pressed),
+    0 1px 0 color-mix(in srgb, var(--tac-key-skirt) 75%, transparent),
+    0 1px 2px var(--tac-key-shadow);
   transform: translateY(1px);
+}
+
+/* Indicator lamp dot glow inside latched / active tactile buttons */
+:root[data-ui-style="tactile"] .ui-lamp:not([data-on]):not(.is-on) {
+  box-shadow:
+    inset 0 1px 1.5px rgb(0 0 0 / 0.45),
+    0 1px 0 var(--tac-highlight-soft);
+}
+
+:root[data-ui-style="tactile"] :is(.ui-btn, .settings-btn, .chip-btn, .usage-trigger-btn, button) .dot {
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.35),
+    0 0 0 1px rgba(0, 0, 0, 0.45);
+}
+
+:root[data-ui-style="tactile"] :is(.ui-btn[data-pressed="true"], .settings-btn.active, .chip-btn.active-chip, .usage-trigger-btn.open, button[aria-pressed="true"]) .dot {
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.5),
+    0 0 6px 1px color-mix(in srgb, var(--warn) 65%, transparent);
+}
+
+:root[data-ui-style="tactile"] :is(.ui-btn, .settings-btn, .chip-btn, .usage-trigger-btn, button) .dot.ok {
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.5),
+    0 0 6px 1px color-mix(in srgb, var(--ok) 60%, transparent);
+}
+
+:root[data-ui-style="tactile"] :is(.ui-btn, .settings-btn, .chip-btn, .usage-trigger-btn, button) .dot.live {
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.5),
+    0 0 6px 1px color-mix(in srgb, var(--accent) 65%, transparent);
 }
 
 /* Active navigation rows get a recessed well without turning inactive links into 3D buttons */
@@ -165,57 +281,176 @@
     inset -1px -1px 0 var(--tac-highlight-soft);
 }
 
-/* Primary Accent Tactile Button */
+/* Primary Accent Tactile Keycap */
 :root[data-ui-style="tactile"] button.primary,
 :root[data-ui-style="tactile"] .ui-btn--primary {
   background: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--accent) 92%, white) 0%,
-    var(--accent) 58%,
-    color-mix(in srgb, var(--purple) 36%, var(--accent)) 100%
+    color-mix(in srgb, var(--accent) 88%, white) 0%,
+    var(--accent) 56%,
+    color-mix(in srgb, var(--purple) 26%, var(--accent)) 100%
   );
   color: var(--on-accent);
-  border: 1px solid color-mix(in srgb, var(--accent) 45%, black);
+  border: 1px solid color-mix(in srgb, var(--accent) 56%, black);
+  border-radius: var(--bp-radius-lg);
   box-shadow:
-    inset 1px 1px 0 color-mix(in srgb, white 28%, transparent),
-    inset -1px -1px 0 color-mix(in srgb, black 28%, transparent),
-    0 2px 4px -1px var(--tac-shadow-soft);
+    inset 0 1px 0 color-mix(in srgb, white 34%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, black 22%, transparent),
+    0 2px 0 color-mix(in srgb, var(--accent) 44%, black),
+    0 3px 5px -1px var(--tac-key-shadow);
+  transition: transform 65ms ease, box-shadow 85ms ease, background 85ms ease, border-color 85ms ease;
+}
+
+:root[data-ui-style="tactile"] button.primary:hover:not(:disabled),
+:root[data-ui-style="tactile"] .ui-btn--primary:hover:not(:disabled):not([data-disabled]) {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent) 78%, white) 0%,
+    color-mix(in srgb, var(--accent) 94%, white) 58%,
+    color-mix(in srgb, var(--purple) 20%, var(--accent)) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, white 42%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, black 20%, transparent),
+    0 2px 0 color-mix(in srgb, var(--accent) 44%, black),
+    0 4px 7px -1px var(--tac-key-shadow);
 }
 
 :root[data-ui-style="tactile"] button.primary:active:not(:disabled),
-:root[data-ui-style="tactile"] .ui-btn--primary:active:not(:disabled),
+:root[data-ui-style="tactile"] .ui-btn--primary:active:not(:disabled):not([data-disabled]) {
+  background: color-mix(in srgb, var(--accent) 82%, black);
+  box-shadow:
+    inset 0 2px 3px color-mix(in srgb, black 42%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, white 14%, transparent),
+    0 0 0 color-mix(in srgb, var(--accent) 44%, black),
+    0 1px 1px var(--tac-key-shadow);
+  transform: translateY(2px);
+}
+
 :root[data-ui-style="tactile"] .ui-btn--primary[data-pressed="true"] {
   background: color-mix(in srgb, var(--accent) 82%, black);
   box-shadow:
-    inset 2px 2px 4px color-mix(in srgb, black 45%, transparent),
-    inset -1px -1px 0 color-mix(in srgb, white 14%, transparent);
+    inset 0 2px 4px color-mix(in srgb, black 42%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, white 14%, transparent),
+    0 1px 0 color-mix(in srgb, var(--accent) 44%, black),
+    0 1px 2px var(--tac-key-shadow);
   transform: translateY(1px);
 }
 
-/* Destructive Tactile Button */
+/* Destructive Tactile Keycap */
 :root[data-ui-style="tactile"] button.danger-btn,
 :root[data-ui-style="tactile"] .ui-btn--destructive {
   background: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--danger) 92%, white) 0%,
+    color-mix(in srgb, var(--danger) 88%, white) 0%,
     var(--danger) 100%
   );
   color: var(--on-accent);
-  border: 1px solid color-mix(in srgb, var(--danger) 48%, black);
+  border: 1px solid color-mix(in srgb, var(--danger) 56%, black);
+  border-radius: var(--bp-radius-lg);
   box-shadow:
-    inset 1px 1px 0 color-mix(in srgb, white 24%, transparent),
-    inset -1px -1px 0 color-mix(in srgb, black 28%, transparent),
-    0 2px 4px -1px var(--tac-shadow-soft);
+    inset 0 1px 0 color-mix(in srgb, white 30%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, black 22%, transparent),
+    0 2px 0 color-mix(in srgb, var(--danger) 44%, black),
+    0 3px 5px -1px var(--tac-key-shadow);
+  transition: transform 65ms ease, box-shadow 85ms ease, background 85ms ease, border-color 85ms ease;
+}
+
+:root[data-ui-style="tactile"] button.danger-btn:hover:not(:disabled),
+:root[data-ui-style="tactile"] .ui-btn--destructive:hover:not(:disabled):not([data-disabled]) {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--danger) 78%, white) 0%,
+    color-mix(in srgb, var(--danger) 94%, white) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, white 38%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, black 20%, transparent),
+    0 2px 0 color-mix(in srgb, var(--danger) 44%, black),
+    0 4px 7px -1px var(--tac-key-shadow);
 }
 
 :root[data-ui-style="tactile"] button.danger-btn:active:not(:disabled),
-:root[data-ui-style="tactile"] .ui-btn--destructive:active:not(:disabled),
+:root[data-ui-style="tactile"] .ui-btn--destructive:active:not(:disabled):not([data-disabled]) {
+  background: color-mix(in srgb, var(--danger) 82%, black);
+  box-shadow:
+    inset 0 2px 3px color-mix(in srgb, black 42%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, white 14%, transparent),
+    0 0 0 color-mix(in srgb, var(--danger) 44%, black),
+    0 1px 1px var(--tac-key-shadow);
+  transform: translateY(2px);
+}
+
 :root[data-ui-style="tactile"] .ui-btn--destructive[data-pressed="true"] {
   background: color-mix(in srgb, var(--danger) 82%, black);
   box-shadow:
-    inset 2px 2px 4px color-mix(in srgb, black 45%, transparent),
-    inset -1px -1px 0 color-mix(in srgb, white 14%, transparent);
+    inset 0 2px 4px color-mix(in srgb, black 42%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, white 14%, transparent),
+    0 1px 0 color-mix(in srgb, var(--danger) 44%, black),
+    0 1px 2px var(--tac-key-shadow);
   transform: translateY(1px);
+}
+
+/* Focus: crisp high-contrast outer ring with gap around the keycap */
+:root[data-ui-style="tactile"] button:not([class]):focus-visible,
+:root[data-ui-style="tactile"] button.primary:focus-visible,
+:root[data-ui-style="tactile"] button.secondary:focus-visible,
+:root[data-ui-style="tactile"] button.compact-btn:focus-visible,
+:root[data-ui-style="tactile"] button.danger-btn:focus-visible,
+:root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost):focus-visible,
+:root[data-ui-style="tactile"] .settings-btn:focus-visible,
+:root[data-ui-style="tactile"] .sidebar-toggle-btn:focus-visible,
+:root[data-ui-style="tactile"] .chip-btn:focus-visible,
+:root[data-ui-style="tactile"] .diff-badge-btn:focus-visible,
+:root[data-ui-style="tactile"] .scroll-bottom-btn:focus-visible,
+:root[data-ui-style="tactile"] .inspector-close-btn:focus-visible,
+:root[data-ui-style="tactile"] .usage-trigger-btn:focus-visible,
+:root[data-ui-style="tactile"] .usage-hdr-btn:focus-visible,
+:root[data-ui-style="tactile"] .folder-picker-icon-btn:focus-visible,
+:root[data-ui-style="tactile"] .scratchpad-add-btn:focus-visible,
+:root[data-ui-style="tactile"] .scratchpad-thread-btn:focus-visible,
+:root[data-ui-style="tactile"] .composer-footer .composer-actions button:focus-visible,
+:root[data-ui-style="tactile"] .delegation-actions button:focus-visible,
+:root[data-ui-style="tactile"] .question-other-row button:focus-visible,
+:root[data-ui-style="tactile"] .folder-picker-actions button:focus-visible,
+:root[data-ui-style="tactile"] .ui-collapsible-trigger:focus-visible {
+  outline: 2px solid var(--tac-key-focus-ring);
+  outline-offset: 2px;
+}
+
+/* Disabled: flattened low-contrast keycap */
+:root[data-ui-style="tactile"] button:not([class]):disabled,
+:root[data-ui-style="tactile"] button.primary:disabled,
+:root[data-ui-style="tactile"] button.secondary:disabled,
+:root[data-ui-style="tactile"] button.compact-btn:disabled,
+:root[data-ui-style="tactile"] button.danger-btn:disabled,
+:root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost):disabled,
+:root[data-ui-style="tactile"] .ui-btn:not(.ui-btn--ghost)[data-disabled],
+:root[data-ui-style="tactile"] .settings-btn:disabled,
+:root[data-ui-style="tactile"] .sidebar-toggle-btn:disabled,
+:root[data-ui-style="tactile"] .chip-btn:disabled,
+:root[data-ui-style="tactile"] .diff-badge-btn:disabled,
+:root[data-ui-style="tactile"] .scroll-bottom-btn:disabled,
+:root[data-ui-style="tactile"] .inspector-close-btn:disabled,
+:root[data-ui-style="tactile"] .usage-trigger-btn:disabled,
+:root[data-ui-style="tactile"] .usage-hdr-btn:disabled,
+:root[data-ui-style="tactile"] .folder-picker-icon-btn:disabled,
+:root[data-ui-style="tactile"] .scratchpad-add-btn:disabled,
+:root[data-ui-style="tactile"] .scratchpad-thread-btn:disabled,
+:root[data-ui-style="tactile"] .composer-footer .composer-actions button:disabled,
+:root[data-ui-style="tactile"] .delegation-actions button:disabled,
+:root[data-ui-style="tactile"] .question-other-row button:disabled,
+:root[data-ui-style="tactile"] .folder-picker-actions button:disabled,
+:root[data-ui-style="tactile"] .ui-collapsible-trigger[data-disabled] {
+  background: color-mix(in srgb, var(--tac-key-bot) 80%, var(--surface-alt));
+  border-color: color-mix(in srgb, var(--tac-key-border) 55%, transparent);
+  color: var(--muted);
+  opacity: 0.55;
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--tac-key-rim-top) 35%, transparent),
+    0 1px 0 color-mix(in srgb, var(--tac-key-skirt) 45%, transparent);
+  transform: none;
+  cursor: not-allowed;
 }
 
 /* ==========================================================================
@@ -259,9 +494,198 @@
 }
 
 :root[data-ui-style="tactile"] .tool-log {
-  background: var(--surface-alt);
-  border: 1px solid var(--tac-shadow-strong);
-  box-shadow: var(--tac-inset);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--surface) 92%, var(--border)) 0%,
+    var(--surface) 100%
+  );
+  border: 1px solid var(--tac-key-border);
+  border-radius: var(--bp-radius-lg);
+  box-shadow:
+    inset 0 1px 0 var(--tac-highlight-soft),
+    0 2px 6px -2px var(--tac-key-shadow);
+}
+
+:root[data-ui-style="tactile"] .tool-log > summary {
+  padding: 5px 10px;
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  background: color-mix(in srgb, var(--surface-alt) 32%, var(--surface));
+}
+
+:root[data-ui-style="tactile"] .tool-log[open] > summary {
+  border-bottom: 1px solid var(--tac-shadow-strong);
+  box-shadow: 0 1px 0 color-mix(in srgb, var(--tac-highlight-soft) 40%, transparent);
+}
+
+:root[data-ui-style="tactile"] .tool-log .tool-list {
+  padding: 0;
+}
+
+:root[data-ui-style="tactile"] .tool-item {
+  padding: 5px 10px;
+  transition: background-color 80ms ease;
+}
+
+:root[data-ui-style="tactile"] .tool-item + .tool-item {
+  border-top: 1px dotted color-mix(in srgb, var(--border) 78%, transparent);
+}
+
+:root[data-ui-style="tactile"] .tool-item:hover {
+  background: color-mix(in srgb, var(--text) 3%, transparent);
+}
+
+:root[data-ui-style="tactile"] .tool-summary .tool-title {
+  font-weight: 600;
+  color: var(--text);
+}
+
+:root[data-ui-style="tactile"] .tool-summary::after {
+  content: "+";
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  margin-left: 4px;
+  border-radius: var(--bp-radius-xs);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1;
+  color: var(--muted);
+  background: linear-gradient(180deg, var(--tac-key-top) 0%, var(--tac-key-bot) 100%);
+  border: 1px solid var(--tac-key-border);
+  box-shadow:
+    inset 0 1px 0 var(--tac-key-rim-top),
+    0 1px 0 var(--tac-key-skirt);
+}
+
+:root[data-ui-style="tactile"] .tool-item[open] > .tool-summary::after {
+  content: "−";
+  color: var(--text);
+  background: linear-gradient(180deg, var(--tac-key-pressed-top) 0%, var(--tac-key-pressed-bot) 100%);
+  box-shadow:
+    inset 0 1px 2px color-mix(in srgb, var(--tac-key-shadow) 50%, transparent),
+    inset 0 -1px 0 var(--tac-key-rim-pressed);
+}
+
+:root[data-ui-style="tactile"] .tool-summary .tool-duration {
+  padding: 1px 6px;
+  border-radius: var(--bp-radius-xs);
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--accent-text);
+  background: color-mix(
+    in srgb,
+    var(--accent) 12%,
+    color-mix(in srgb, var(--surface-alt) 86%, black)
+  );
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--tac-shadow-strong));
+  box-shadow:
+    inset 0 1.5px 3px color-mix(in srgb, var(--tac-key-shadow) 74%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, var(--tac-highlight-soft) 50%, transparent),
+    0 1px 0 color-mix(in srgb, var(--tac-highlight-soft) 65%, transparent);
+}
+
+:root[data-ui-style="tactile"] .tool-summary .tool-duration-live {
+  color: var(--warn-text);
+  background: color-mix(
+    in srgb,
+    var(--warn) 14%,
+    color-mix(in srgb, var(--surface-alt) 86%, black)
+  );
+  border-color: color-mix(in srgb, var(--warn) 38%, var(--tac-shadow-strong));
+}
+
+:root[data-ui-style="tactile"][data-theme-mode="light"] .tool-summary .tool-duration {
+  background: color-mix(in srgb, var(--accent) 10%, var(--tac-sunken-bg));
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--tac-shadow-strong));
+  box-shadow:
+    inset 0 1.5px 3px color-mix(in srgb, var(--text) 18%, transparent),
+    0 1px 0 rgba(255, 255, 255, 0.78);
+}
+
+:root[data-ui-style="tactile"] .tool-detail {
+  gap: 6px;
+  margin: 6px 0 3px 3px;
+  padding-left: 14px;
+  border-left: 1px dotted color-mix(in srgb, var(--border) 90%, transparent);
+}
+
+:root[data-ui-style="tactile"] .tool-section-label {
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+:root[data-ui-style="tactile"] .tool-block .tool-io {
+  padding: 8px 10px;
+  border-radius: var(--bp-radius-md);
+  background:
+    repeating-linear-gradient(
+      0deg,
+      rgba(255, 255, 255, 0.015) 0px,
+      rgba(255, 255, 255, 0.015) 1px,
+      transparent 1px,
+      transparent 3px
+    ),
+    linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--accent) 8%, color-mix(in srgb, var(--surface) 78%, var(--border))) 0%,
+      color-mix(in srgb, var(--accent) 4%, color-mix(in srgb, var(--surface-alt) 88%, black)) 100%
+    );
+  border: 1px solid color-mix(in srgb, var(--accent) 16%, var(--border));
+  box-shadow:
+    inset 0 2px 5px color-mix(in srgb, var(--tac-key-shadow) 62%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, var(--tac-highlight-soft) 45%, transparent),
+    0 1px 0 color-mix(in srgb, var(--tac-highlight-soft) 45%, transparent);
+  color: var(--text);
+}
+
+:root[data-ui-style="tactile"][data-theme-mode="light"] .tool-block .tool-io {
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--accent) 6%, var(--bg)) 0%,
+    color-mix(in srgb, var(--accent) 5%, var(--surface-alt)) 100%
+  );
+  border-color: color-mix(in srgb, var(--accent) 22%, var(--tac-shadow-strong));
+  box-shadow:
+    inset 0 2px 4px color-mix(in srgb, var(--text) 14%, transparent),
+    0 1px 0 rgba(255, 255, 255, 0.72);
+}
+
+:root[data-ui-style="tactile"] .tool-block > .tool-block-actions {
+  top: 5px;
+  right: 5px;
+}
+
+:root[data-ui-style="tactile"] .tool-copy-btn {
+  padding: 2px 7px;
+  font-size: 9.5px;
+  font-weight: 500;
+  border-radius: var(--bp-radius-xs);
+  background: linear-gradient(180deg, var(--tac-key-top) 0%, var(--tac-key-bot) 100%);
+  border: 1px solid var(--tac-key-border);
+  color: var(--muted);
+  box-shadow:
+    inset 0 1px 0 var(--tac-key-rim-top),
+    0 1px 0 var(--tac-key-skirt);
+  opacity: 0.85;
+}
+
+:root[data-ui-style="tactile"] .tool-copy-btn:hover,
+:root[data-ui-style="tactile"] .tool-copy-btn:focus-visible {
+  opacity: 1;
+  color: var(--text);
+  background: linear-gradient(180deg, var(--tac-key-top-hover) 0%, var(--tac-key-bot-hover) 100%);
+}
+
+:root[data-ui-style="tactile"] .tool-copy-btn:active {
+  transform: translateY(1px);
+  box-shadow: inset 0 1px 2px color-mix(in srgb, var(--tac-key-shadow) 50%, transparent);
 }
 
 :root[data-ui-style="tactile"] .ui-dialog-content {
@@ -295,7 +719,8 @@
 :root[data-ui-style="tactile"] .field select,
 :root[data-ui-style="tactile"] .field textarea,
 :root[data-ui-style="tactile"] .theme-preview-code,
-:root[data-ui-style="tactile"] .ui-collapsible-content {
+:root[data-ui-style="tactile"] .ui-collapsible-content,
+:root[data-ui-style="tactile"] .scratchpad-add-input {
   background: var(--tac-sunken-bg);
   border: 1px solid var(--tac-shadow-strong);
   box-shadow:
@@ -358,29 +783,205 @@
   transform: translateY(1px);
 }
 
-/* SegmentGroup */
+/* SegmentGroup (recessed slot with raised unselected keys and depressed active key) */
 :root[data-ui-style="tactile"] .ui-seg-root {
   padding: 3px;
   gap: 3px;
-  background: var(--tac-sunken-bg);
-  border: 1px solid var(--tac-shadow-strong);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--surface-alt) 90%, black);
+  border: 1px solid color-mix(in srgb, var(--surface-alt) 84%, var(--border));
   box-shadow:
-    inset 2px 2px 4px var(--tac-shadow-strong),
-    inset -1px -1px 0 var(--tac-highlight-soft);
+    inset 0 2px 4px color-mix(in srgb, var(--tac-key-shadow) 78%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, var(--tac-highlight-soft) 35%, transparent),
+    0 1px 0 color-mix(in srgb, var(--tac-highlight-soft) 65%, transparent);
 }
 
 :root[data-ui-style="tactile"] .ui-seg-item {
   padding: 3px 11px;
+  border-radius: var(--bp-radius-md);
+  color: var(--muted);
+  background: linear-gradient(180deg, var(--tac-key-top) 0%, var(--tac-key-bot) 100%);
+  border: 1px solid var(--tac-key-border);
+  box-shadow:
+    inset 0 1px 0 var(--tac-key-rim-top),
+    inset 0 -1px 0 color-mix(in srgb, var(--tac-key-skirt) 32%, transparent),
+    0 1px 0 var(--tac-key-skirt),
+    0 2px 3px color-mix(in srgb, var(--tac-key-shadow) 42%, transparent);
+  transition: transform 65ms ease, box-shadow 85ms ease, background 85ms ease, color 85ms ease;
+}
+
+:root[data-ui-style="tactile"] .ui-seg-item:hover:not([data-disabled]):not([data-state="checked"]) {
+  color: var(--text);
+  background: linear-gradient(180deg, var(--tac-key-top-hover) 0%, var(--tac-key-bot-hover) 100%);
+  box-shadow:
+    inset 0 1px 0 var(--tac-key-rim-hover),
+    0 1px 0 var(--tac-key-skirt),
+    0 2px 4px color-mix(in srgb, var(--tac-key-shadow) 48%, transparent);
 }
 
 :root[data-ui-style="tactile"] .ui-seg-item[data-state="checked"] {
-  background: linear-gradient(180deg, var(--tac-raised-top) 0%, var(--tac-raised-bot) 100%);
-  border: 1px solid var(--tac-shadow-strong);
-  color: var(--accent-text);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent) 22%, var(--tac-key-pressed-top)) 0%,
+    color-mix(in srgb, var(--accent) 14%, var(--tac-key-pressed-bot)) 100%
+  );
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--tac-key-border));
+  color: color-mix(in srgb, var(--accent) 85%, var(--text));
+  font-weight: 600;
   box-shadow:
-    inset 1px 1px 0 var(--tac-highlight-strong),
-    inset -1px -1px 0 color-mix(in srgb, var(--surface-alt) 80%, transparent),
-    0 1px 2px var(--tac-shadow-soft);
+    inset 0 2px 4px color-mix(in srgb, var(--tac-key-shadow) 55%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, var(--accent) 28%, var(--tac-key-rim-pressed));
+  transform: translateY(0.5px);
+}
+
+:root[data-ui-style="tactile"] .ui-seg-item[data-focus] {
+  outline: 2px solid var(--tac-key-focus-ring);
+  outline-offset: 1px;
+  box-shadow:
+    inset 0 2px 4px color-mix(in srgb, var(--tac-key-shadow) 65%, transparent),
+    inset 0 -1px 0 var(--tac-key-rim-pressed);
+}
+
+:root[data-ui-style="tactile"][data-theme-mode="light"] .ui-seg-root {
+  background: color-mix(in srgb, var(--surface-alt) 86%, var(--border));
+  border-color: color-mix(in srgb, var(--border) 80%, var(--text));
+  box-shadow:
+    inset 0 2px 4px color-mix(in srgb, var(--text) 18%, transparent),
+    0 1px 0 rgba(255, 255, 255, 0.78);
+}
+
+:root[data-ui-style="tactile"] .diff-mode-toggle {
+  align-items: center;
+}
+
+:root[data-ui-style="tactile"] .diff-mode-toggle .ui-seg-root {
+  height: calc(var(--bp-control-h-sm) + 4px);
+  padding: 3px;
+  gap: 2px;
+  align-items: stretch;
+}
+
+:root[data-ui-style="tactile"] .diff-mode-toggle .ui-seg-item {
+  height: 100%;
+  min-height: 0;
+  padding: 0 9px;
+  line-height: 1;
+}
+
+/* Quieter diff panel chrome in tactile mode */
+:root[data-ui-style="tactile"] .diff-file-list {
+  border-color: var(--tac-key-border);
+  box-shadow:
+    inset 0 1px 0 var(--tac-highlight-soft),
+    0 2px 6px -2px var(--tac-key-shadow);
+}
+
+:root[data-ui-style="tactile"] .diff-file + .diff-file {
+  border-top-color: var(--tac-shadow-strong);
+}
+
+:root[data-ui-style="tactile"] .diff-toc .chip-btn {
+  background: color-mix(in srgb, var(--surface) 75%, var(--bg));
+  border-color: color-mix(in srgb, var(--border) 80%, transparent);
+  box-shadow: none;
+  color: var(--muted);
+}
+
+:root[data-ui-style="tactile"] .diff-toc .chip-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: color-mix(in srgb, var(--surface) 95%, var(--border));
+  box-shadow: none;
+}
+
+:root[data-ui-style="tactile"] .diff-open-btn {
+  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  box-shadow: none;
+  color: var(--muted);
+}
+
+:root[data-ui-style="tactile"] .diff-open-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  border-color: var(--tac-key-border);
+  box-shadow: none;
+}
+
+:root[data-ui-style="tactile"] .diff-open-btn:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: inset 0 1px 2px color-mix(in srgb, var(--tac-key-shadow) 45%, transparent);
+}
+
+:root[data-ui-style="tactile"] .diff-filter-input {
+  background: var(--tac-sunken-bg);
+  border: 1px solid var(--tac-shadow-strong);
+  border-radius: var(--bp-radius-md);
+  box-shadow:
+    inset 0 1.5px 3px color-mix(in srgb, var(--tac-key-shadow) 55%, transparent),
+    0 1px 0 color-mix(in srgb, var(--tac-highlight-soft) 50%, transparent);
+}
+
+/* Composer select controls (mode / model / node) */
+:root[data-ui-style="tactile"] .mode-select-wrap select {
+  border-radius: var(--bp-radius-md);
+  background: linear-gradient(180deg, var(--tac-key-top) 0%, var(--tac-key-bot) 100%);
+  border: 1px solid var(--tac-key-border);
+  color: var(--text);
+  box-shadow:
+    inset 0 1px 0 var(--tac-key-rim-top),
+    inset 0 -1px 0 color-mix(in srgb, var(--tac-key-skirt) 32%, transparent),
+    0 1px 0 var(--tac-key-skirt),
+    0 2px 3px color-mix(in srgb, var(--tac-key-shadow) 38%, transparent);
+}
+
+:root[data-ui-style="tactile"] .mode-select-wrap select:hover:not(:disabled) {
+  background: linear-gradient(180deg, var(--tac-key-top-hover) 0%, var(--tac-key-bot-hover) 100%);
+  box-shadow:
+    inset 0 1px 0 var(--tac-key-rim-hover),
+    0 1px 0 var(--tac-key-skirt),
+    0 2px 4px color-mix(in srgb, var(--tac-key-shadow) 45%, transparent);
+}
+
+:root[data-ui-style="tactile"] .mode-select-wrap select:active:not(:disabled) {
+  background: linear-gradient(180deg, var(--tac-key-pressed-top) 0%, var(--tac-key-pressed-bot) 100%);
+  box-shadow:
+    inset 0 1.5px 3px color-mix(in srgb, var(--tac-key-shadow) 55%, transparent),
+    inset 0 -1px 0 var(--tac-key-rim-pressed);
+  transform: translateY(1px);
+}
+
+:root[data-ui-style="tactile"] .mode-select-wrap select:focus-visible {
+  outline: 2px solid var(--tac-key-focus-ring);
+  outline-offset: 2px;
+  box-shadow:
+    inset 0 1px 0 var(--tac-key-rim-top),
+    0 1px 0 var(--tac-key-skirt);
+}
+
+/* File tree selected row recessed slot & guide rails */
+:root[data-ui-style="tactile"] .tree-row.selected {
+  background: color-mix(in srgb, var(--surface-alt) 88%, black);
+  border: 1px solid color-mix(in srgb, var(--surface-alt) 82%, var(--border));
+  box-shadow:
+    inset 0 2px 4px color-mix(in srgb, var(--tac-key-shadow) 70%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, var(--tac-highlight-soft) 45%, transparent),
+    0 1px 0 color-mix(in srgb, var(--tac-highlight-soft) 55%, transparent);
+}
+
+:root[data-ui-style="tactile"][data-theme-mode="light"] .tree-row.selected {
+  background: var(--tac-sunken-bg);
+  border-color: var(--tac-shadow-strong);
+  box-shadow:
+    inset 0 1.5px 3px color-mix(in srgb, var(--text) 16%, transparent),
+    0 1px 0 rgba(255, 255, 255, 0.72);
+}
+
+:root[data-ui-style="tactile"] .tree-children::before {
+  background: color-mix(in srgb, var(--border) 68%, transparent);
+}
+
+:root[data-ui-style="tactile"] .leaf-icon {
+    color: color-mix(in srgb, var(--border) 68%, transparent);
 }
 
 /* Switch */
@@ -404,6 +1005,8 @@
   height: 16px;
   border-radius: 3px;
   background: linear-gradient(180deg, var(--tac-raised-top) 0%, var(--tac-raised-bot) 100%);
+  color: var(--text);
+  font-size: 12px;
   border: 1px solid var(--tac-shadow-strong);
   box-shadow:
     inset 1px 1px 0 var(--tac-highlight-strong),
@@ -417,6 +1020,7 @@
     color-mix(in srgb, var(--accent) 92%, white) 0%,
     var(--accent) 100%
   );
+  color: var(--on-accent);
   border-color: color-mix(in srgb, var(--accent) 45%, black);
 }
 

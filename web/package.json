@@ -31,6 +31,7 @@
     "@codemirror/view": "^6.44.3",
     "@fontsource-variable/geist": "^5.3.1",
     "@fontsource-variable/geist-mono": "^5.3.1",
+    "@iconify-solid/mdi": "gitlab:iconify-icons/solid#mdi",
     "dompurify": "^3.5.1",
     "katex": "^0.19.1",
     "marked": "^18.4.1",

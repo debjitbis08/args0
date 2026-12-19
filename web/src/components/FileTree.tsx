@@ -7,34 +7,17 @@ import {
   Show,
   untrack,
 } from "solid-js";
+import ChevronDownIcon from "@iconify-solid/mdi/chevron-down";
+import ChevronRightIcon from "@iconify-solid/mdi/chevron-right";
+import FileDocumentOutlineIcon from "@iconify-solid/mdi/file-document-outline";
+import FolderOpenOutlineIcon from "@iconify-solid/mdi/folder-open-outline";
+import FolderOutlineIcon from "@iconify-solid/mdi/folder-outline";
+import PencilOutlineIcon from "@iconify-solid/mdi/pencil-outline";
+import PlusIcon from "@iconify-solid/mdi/plus";
+import TrashCanOutlineIcon from "@iconify-solid/mdi/trash-can-outline";
+import HorizontalLineIcon from '@iconify-solid/mdi/horizontal-line';
 import type { FileEntry, FileListResponse, WorktreeInfo } from "../types";
-
-function formatKindTag(entry: FileEntry): string {
-  if (entry.is_dir) return "";
-  switch (entry.kind) {
-    case "markdown":
-      return "md";
-    case "csv":
-      return "csv";
-    case "tsv":
-      return "tsv";
-    case "json":
-      return "json";
-    case "jsonl":
-      return "jsonl";
-    case "image":
-      return "img";
-    case "binary":
-      return "bin";
-    default: {
-      const dot = entry.name.lastIndexOf(".");
-      if (dot > 0 && dot < entry.name.length - 1) {
-        return entry.name.slice(dot + 1, dot + 5).toLowerCase();
-      }
-      return "txt";
-    }
-  }
-}
+import { Lamp } from "../ui";
 
 function gitStatusClass(code: string | undefined): string {
   if (!code) return "";
@@ -353,7 +336,12 @@ export default function FileTree(props: {
           const isConfirmingDel = () => confirmDeletePath() === entry.path;
 
           return (
-            <div class="tree-node">
+            <div
+              class="tree-node"
+              role="treeitem"
+              aria-expanded={entry.is_dir ? isExpanded() : undefined}
+              aria-selected={isSelected()}
+            >
               <Show
                 when={!isRenaming()}
                 fallback={
@@ -392,8 +380,8 @@ export default function FileTree(props: {
                 }
               >
                 <div
-                  class={`tree-row ${isSelected() ? "selected" : ""}`}
-                  style={{ "padding-left": `${depth * 14 + 8}px` }}
+                  class={`tree-row ${entry.is_dir ? "is-dir" : "is-file"} ${isSelected() ? "selected" : ""}`}
+                  style={{ "margin-left": `${depth * 14 + 8}px` }}
                 >
                   <button
                     type="button"
@@ -407,25 +395,54 @@ export default function FileTree(props: {
                       }
                     }}
                   >
-                    <span class="tree-caret">
-                      {entry.is_dir ? (isExpanded() ? "▾" : "▸") : "·"}
+                    <span class="tree-caret" aria-hidden="true"
+                      style={!entry.is_dir && depth > 0 ? "margin-left: -9px" : ""}
+                    >
+                      <Show when={entry.is_dir}
+                        fallback={
+                          <HorizontalLineIcon height="1em"
+                            class="leaf-icon"
+                            style={depth === 0 ? "display: none" : ""}
+                          />
+                        }
+                      >
+                        <Show
+                          when={isExpanded()}
+                          fallback={<ChevronRightIcon width="14" height="14" />}
+                        >
+                          <ChevronDownIcon width="14" height="14" />
+                        </Show>
+                      </Show>
                     </span>
-                    <span class="tree-name">{entry.name}</span>
+                    <span class="tree-entry-icon" aria-hidden="true"
+                      style={!entry.is_dir ? "margin-left: 8px" : ""}
+                    >
+                      <Show
+                        when={entry.is_dir}
+                        fallback={<FileDocumentOutlineIcon width="14" height="14" />}
+                      >
+                        <Show
+                          when={isExpanded()}
+                          fallback={<FolderOutlineIcon width="14" height="14" />}
+                        >
+                          <FolderOpenOutlineIcon width="14" height="14" />
+                        </Show>
+                      </Show>
+                    </span>
+                    <span
+                      class={`tree-name ${status() ? gitStatusClass(status()!) : ""}`}
+                    >
+                      {entry.name}
+                    </span>
                     <Show when={entry.is_dir && dirHasChanges(entry.path)}>
-                      <span
-                        class="tree-dirty-dot"
+                      <Lamp
+                        color="amber"
+                        on
                         title="Contains modified or untracked files"
                       />
                     </Show>
-                    <Show when={!entry.is_dir}>
-                      <span class="tree-kind-tag">{formatKindTag(entry)}</span>
-                    </Show>
-                    <Show when={status()}>
-                      {(st) => (
-                        <span class={`tree-git-badge ${gitStatusClass(st())}`}>
-                          {st()}
-                        </span>
-                      )}
+                    <Show when={!entry.is_dir && isSelected()}>
+                      <Lamp color="green" on class="tree-selected-lamp" />
                     </Show>
                   </button>
 
@@ -435,19 +452,21 @@ export default function FileTree(props: {
                         type="button"
                         class="tree-act-btn"
                         title={`New file inside ${entry.path}`}
+                        aria-label={`New file inside ${entry.path}`}
                         onClick={(e) => {
                           e.stopPropagation();
                           if (!isExpanded()) toggleDir(entry.path);
                           openCreateForm("file", entry.path);
                         }}
                       >
-                        +
+                        <PlusIcon width="13" height="13" />
                       </button>
                     </Show>
                     <button
                       type="button"
                       class="tree-act-btn"
                       title={`Rename ${entry.name}`}
+                      aria-label={`Rename ${entry.name}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         setCreateMode(null);
@@ -456,7 +475,7 @@ export default function FileTree(props: {
                         setRenameDraft(entry.path);
                       }}
                     >
-                      Ren
+                      <PencilOutlineIcon width="13" height="13" />
                     </button>
                     <Show
                       when={isConfirmingDel()}
@@ -465,13 +484,14 @@ export default function FileTree(props: {
                           type="button"
                           class="tree-act-btn danger-link"
                           title={`Delete ${entry.name}`}
+                          aria-label={`Delete ${entry.name}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             setRenamingPath(null);
                             setConfirmDeletePath(entry.path);
                           }}
                         >
-                          Del
+                          <TrashCanOutlineIcon width="13" height="13" />
                         </button>
                       }
                     >
@@ -502,28 +522,34 @@ export default function FileTree(props: {
               </Show>
 
               <Show when={entry.is_dir && isExpanded()}>
-                <Show when={loadingDirs().has(entry.path)}>
-                  <div
-                    class="muted tree-loading"
-                    style={{ "padding-left": `${(depth + 1) * 14 + 8}px` }}
-                  >
-                    Loading...
-                  </div>
-                </Show>
-                <Show
-                  when={
-                    !loadingDirs().has(entry.path) &&
-                    (dirCache()[entry.path]?.length ?? 0) === 0
-                  }
+                <div
+                  class="tree-children"
+                  role="group"
+                  style={{ "--tree-guide-x": `${depth * 14 + 14}px` }}
                 >
-                  <div
-                    class="muted tree-loading"
-                    style={{ "padding-left": `${(depth + 1) * 14 + 8}px` }}
+                  <Show when={loadingDirs().has(entry.path)}>
+                    <div
+                      class="muted tree-loading"
+                      style={{ "padding-left": `${(depth + 1) * 14 + 8}px` }}
+                    >
+                      Loading...
+                    </div>
+                  </Show>
+                  <Show
+                    when={
+                      !loadingDirs().has(entry.path) &&
+                      (dirCache()[entry.path]?.length ?? 0) === 0
+                    }
                   >
-                    (empty)
-                  </div>
-                </Show>
-                {renderNodeList(entry.path, depth + 1)}
+                    <div
+                      class="muted tree-loading"
+                      style={{ "padding-left": `${(depth + 1) * 14 + 8}px` }}
+                    >
+                      (empty)
+                    </div>
+                  </Show>
+                  {renderNodeList(entry.path, depth + 1)}
+                </div>
               </Show>
             </div>
           );

@@ -5,6 +5,11 @@ import {
   type ActiveStepsState,
 } from "../utils/stepsTracker";
 import StepChecklist, { StepsProgressBar } from "./StepChecklist";
+import ProgressCheckIcon from '@iconify-solid/mdi/progress-check';
+import ProgressCloseIcon from '@iconify-solid/mdi/progress-close';
+import ProgressClockIcon from '@iconify-solid/mdi/progress-clock';
+import ChevronRightIcon from '@iconify-solid/mdi/chevron-right';
+import ChevronDownIcon from '@iconify-solid/mdi/chevron-down';
 
 export interface StepsTrackerProps {
   state: ActiveStepsState | null;
@@ -55,7 +60,11 @@ export default function StepsTracker(props: StepsTrackerProps) {
               aria-expanded={!collapsed(s())}
               onClick={() => setUserCollapsed(!collapsed(s()))}
             >
-              <span>{collapsed(s()) ? "▸" : "▾"}</span>
+              <span class="flex items-center">{collapsed(s()) ? (
+                <ChevronRightIcon height="1em" />
+              ) : (
+                <ChevronDownIcon height="1em" />
+              )}</span>
               <Show
                 when={s().live}
                 fallback={
@@ -64,13 +73,19 @@ export default function StepsTracker(props: StepsTrackerProps) {
                     fallback={
                       <Show
                         when={s().summary.failed > 0}
-                        fallback={<span class="steps-hdr-icon idle">○</span>}
+                        fallback={<span class="steps-hdr-icon idle">
+                          <ProgressClockIcon height="1em" />
+                        </span>}
                       >
-                        <span class="steps-hdr-icon failed">✕</span>
+                        <span class="steps-hdr-icon failed">
+                          <ProgressCloseIcon height="1em" />
+                        </span>
                       </Show>
                     }
                   >
-                    <span class="steps-hdr-icon done">✓</span>
+                    <span class="steps-hdr-icon done">
+                      <ProgressCheckIcon height="1em" />
+                    </span>
                   </Show>
                 }
               >

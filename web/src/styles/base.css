@@ -1,0 +1,1216 @@
+/* ==========================================================================
+   Compact Workbench Baseline + Ark UI Primitive Styles
+   ==========================================================================
+   High-information-density developer workbench geometry: compact control
+   heights (24-28px), crisp 1px structural borders, tighter radii (3-5px),
+   tabular numerals for telemetry/badges, and consistent Ark UI headless
+   primitive styling across all 10 themes.
+   ========================================================================== */
+
+:root {
+  --bp-radius-xs: 3px;
+  --bp-radius-sm: 4px;
+  --bp-radius-md: 5px;
+  --bp-radius-lg: 6px;
+  --bp-control-h-sm: 24px;
+  --bp-control-h: 28px;
+  --bp-control-h-lg: 32px;
+  --bp-font-size-xs: 11px;
+  --bp-font-size-sm: 12px;
+  --bp-font-size-md: 13px;
+  --bp-focus-ring: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+/* Tabular metrics on pills, badges, counters, and IDs */
+.pill,
+.badge,
+.id,
+.id-btn,
+.tool-status,
+.catalog-stats {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==========================================================================
+   Compact Workbench Baseline Overrides
+   ========================================================================== */
+
+.topbar {
+  padding: 6px 12px;
+  gap: 8px;
+  min-height: 40px;
+}
+
+.pill,
+.badge {
+  font-size: 10.5px;
+  line-height: 1.25;
+  padding: 2px 7px;
+  border-radius: var(--bp-radius-xs);
+}
+
+.settings-btn {
+  min-height: var(--bp-control-h-sm);
+  padding: 3px 9px;
+  font-size: var(--bp-font-size-xs);
+  border-radius: var(--bp-radius-sm);
+}
+
+.sidebar-toggle-btn {
+  width: var(--bp-control-h-sm);
+  height: var(--bp-control-h-sm);
+  min-height: var(--bp-control-h-sm);
+  padding: 0;
+  border-radius: var(--bp-radius-sm);
+}
+
+button {
+  border-radius: var(--bp-radius-sm);
+  padding: 5px 10px;
+  font-size: var(--bp-font-size-sm);
+  line-height: 1.3;
+}
+
+button:not([class]),
+button.primary,
+button.secondary {
+  min-height: var(--bp-control-h);
+}
+
+button.compact-btn {
+  min-height: var(--bp-control-h-sm);
+  padding: 3px 8px;
+  font-size: var(--bp-font-size-xs);
+}
+
+button.link-btn,
+.id-btn,
+.thread-select-btn {
+  min-height: auto;
+  padding: 0;
+}
+
+button.danger-btn {
+  min-height: var(--bp-control-h-sm);
+  padding: 3px 9px;
+  font-size: var(--bp-font-size-xs);
+}
+
+.chip-btn,
+.diff-badge-btn {
+  min-height: 22px;
+  padding: 3px 8px;
+  font-size: 11px;
+  border-radius: var(--bp-radius-xs);
+}
+
+.card {
+  border-radius: var(--bp-radius-md);
+}
+
+.inspector-select,
+.role-name-input,
+.search-row input,
+.field input,
+.field select,
+.field textarea {
+  border-radius: var(--bp-radius-sm);
+  padding: 5px 9px;
+  font-size: var(--bp-font-size-sm);
+}
+
+.composer {
+  gap: 8px;
+  padding: 10px 12px;
+}
+
+.composer-input-box {
+  border-radius: var(--bp-radius-md);
+}
+
+.composer-textarea {
+  padding: 9px 12px 6px;
+  font-size: 13px;
+  line-height: 1.48;
+  min-height: 38px;
+}
+
+.composer-footer {
+  padding: 5px 8px 7px 12px;
+}
+
+.composer-footer .composer-actions button {
+  min-height: var(--bp-control-h-sm);
+  padding: 4px 11px;
+  font-size: var(--bp-font-size-xs);
+  border-radius: var(--bp-radius-sm);
+}
+
+.settings-sidebar {
+  padding: 12px 10px;
+}
+
+.settings-nav button {
+  min-height: var(--bp-control-h);
+  padding: 6px 10px;
+  font-size: var(--bp-font-size-sm);
+  border-radius: var(--bp-radius-sm);
+}
+
+.settings-section {
+  padding: 16px 20px;
+  gap: 14px;
+}
+
+.theme-card {
+  border-radius: var(--bp-radius-md);
+  padding: 12px 14px;
+}
+
+.theme-preview-card {
+  border-radius: var(--bp-radius-md);
+  padding: 14px 16px;
+  align-items: start;
+}
+
+.inspector {
+  gap: 8px;
+  padding: 10px 12px;
+}
+
+/* ==========================================================================
+   Ark UI Primitive Kit (.ui-*) — Flat Baseline
+   ========================================================================== */
+
+/* Buttons */
+.ui-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: var(--bp-control-h);
+  padding: 5px 12px;
+  border-radius: var(--bp-radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--bp-font-size-sm);
+  font-weight: 500;
+  line-height: 1.25;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 100ms ease, border-color 100ms ease, color 100ms ease;
+}
+
+.ui-btn:hover:not(:disabled):not([data-disabled]) {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--surface) 60%, var(--bg));
+}
+
+.ui-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--bp-focus-ring);
+}
+
+.ui-btn:disabled,
+.ui-btn[data-disabled] {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.ui-btn--sm {
+  min-height: var(--bp-control-h-sm);
+  padding: 3px 9px;
+  font-size: var(--bp-font-size-xs);
+}
+
+.ui-btn--primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+.ui-btn--primary:hover:not(:disabled):not([data-disabled]) {
+  filter: brightness(1.06);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.ui-btn--destructive {
+  background: color-mix(in srgb, var(--danger) 16%, var(--bg));
+  border-color: color-mix(in srgb, var(--danger) 62%, var(--border));
+  color: var(--danger-text);
+  font-weight: 600;
+}
+
+.ui-btn--destructive:hover:not(:disabled):not([data-disabled]) {
+  background: color-mix(in srgb, var(--danger) 24%, var(--bg));
+  border-color: var(--danger);
+}
+
+.ui-btn--ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+
+.ui-btn--ghost:hover:not(:disabled):not([data-disabled]) {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border-color: transparent;
+  color: var(--text);
+}
+
+/* Text Input */
+.ui-input {
+  width: 100%;
+  min-height: var(--bp-control-h);
+  padding: 5px 10px;
+  border-radius: var(--bp-radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--bp-font-size-sm);
+  transition: border-color 100ms ease, box-shadow 100ms ease;
+}
+
+.ui-input::placeholder {
+  color: var(--muted);
+  opacity: 0.72;
+}
+
+.ui-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--bp-focus-ring);
+}
+
+/* Divider */
+.ui-divider {
+  height: 1px;
+  width: 100%;
+  background: var(--border);
+  margin: 2px 0;
+}
+
+/* Ark UI SegmentGroup */
+.ui-seg-root {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--bp-radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  position: relative;
+}
+
+.ui-seg-item {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 3px 10px;
+  border-radius: var(--bp-radius-xs);
+  border: 1px solid transparent;
+  font-size: var(--bp-font-size-xs);
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
+}
+
+.ui-seg-item:hover:not([data-disabled]) {
+  color: var(--text);
+}
+
+.ui-seg-item[data-state="checked"] {
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg));
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ui-seg-item[data-disabled] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ui-seg-item[data-focus] {
+  box-shadow: var(--bp-focus-ring);
+}
+
+.composer-role-seg {
+  flex-wrap: wrap;
+}
+
+/* Ark UI Switch */
+.ui-switch-root {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.ui-switch-root[data-disabled] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ui-switch-control {
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border-radius: var(--bp-radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.ui-switch-control .switch-inner-label {
+    font-size: 12px;
+    line-height: 16px;
+    letter-spacing: 0px;
+    font-weight: 500;
+    margin-left: auto;
+    margin-right: 3px;
+}
+
+.ui-switch-control[data-state="checked"] {
+  background: color-mix(in srgb, var(--accent) 32%, var(--surface-alt));
+  border-color: color-mix(in srgb, var(--accent) 70%, var(--border));
+}
+
+.ui-switch-control[data-focus] {
+  box-shadow: var(--bp-focus-ring);
+}
+
+.ui-switch-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 2px;
+  background: var(--muted);
+  color: var(--bg);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 130ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 120ms ease;
+}
+
+.ui-switch-thumb[data-state="checked"] {
+  transform: translateX(16px);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.ui-switch-label {
+  font-size: var(--bp-font-size-sm);
+  color: var(--text);
+}
+
+/* Ark UI Checkbox */
+.ui-checkbox-root {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.ui-checkbox-root[data-disabled] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ui-checkbox-control {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--bp-radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--on-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background-color 100ms ease, border-color 100ms ease;
+}
+
+.ui-checkbox-control[data-state="checked"],
+.ui-checkbox-control[data-state="indeterminate"] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.ui-checkbox-control[data-focus] {
+  box-shadow: var(--bp-focus-ring);
+}
+
+.ui-checkbox-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+}
+
+.ui-checkbox-label {
+  font-size: var(--bp-font-size-sm);
+  color: var(--text);
+}
+
+/* Ark UI Tabs */
+.ui-tabs-root {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ui-tabs-list {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 6px;
+}
+
+.ui-tabs-trigger {
+  min-height: var(--bp-control-h-sm);
+  padding: 4px 10px;
+  border-radius: var(--bp-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--bp-font-size-xs);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
+}
+
+.ui-tabs-trigger:hover:not([data-disabled]) {
+  color: var(--text);
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+}
+
+.ui-tabs-trigger[data-selected] {
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg));
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  color: var(--accent-text);
+}
+
+.ui-tabs-trigger:focus-visible {
+  outline: none;
+  box-shadow: var(--bp-focus-ring);
+}
+
+.ui-tabs-content {
+  outline: none;
+}
+
+/* Ark UI Collapsible */
+.ui-collapsible-root {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ui-collapsible-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: var(--bp-control-h);
+  padding: 6px 10px;
+  border-radius: var(--bp-radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--bp-font-size-sm);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ui-collapsible-trigger:hover:not([data-disabled]) {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.ui-collapsible-trigger[data-state="open"] {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+
+.ui-collapsible-chevron {
+  font-size: 10px;
+  color: var(--muted);
+  transition: transform 120ms ease;
+}
+
+.ui-collapsible-trigger[data-state="open"] .ui-collapsible-chevron {
+  transform: rotate(90deg);
+  color: var(--accent);
+}
+
+.ui-collapsible-content {
+  padding: 10px 12px;
+  border-radius: var(--bp-radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  font-size: var(--bp-font-size-sm);
+  color: var(--text);
+}
+
+/* Ark UI Dialog */
+.ui-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.52);
+  z-index: 900;
+}
+
+.ui-dialog-positioner {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 910;
+}
+
+.ui-dialog-content {
+  width: 100%;
+  max-width: 520px;
+  max-height: 85vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--bp-radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  overflow: hidden;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.45);
+}
+
+.ui-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.ui-dialog-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ui-dialog-body {
+  padding: 12px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* Appearance Showcase Panel (Settings -> Appearance) */
+.ui-style-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--bp-radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.ui-style-bar-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ui-style-bar-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ui-style-bar-desc {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.tactile-showcase-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  padding-top: 4px;
+}
+
+.tactile-showcase-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tactile-showcase-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.tactile-showcase-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ==========================================================================
+   Design Tokens & Utility Classes (Zero-Dependency)
+   ========================================================================== */
+
+:root {
+  /* Spacing */
+  --spacing-gutter-xs: 4px;
+  --spacing-gutter-sm: 8px;
+  --spacing-gutter-md: 12px;
+  --spacing-gutter-lg: 16px;
+  --spacing-gutter-xl: 24px;
+  --spacing-section: 32px;
+  --spacing-page-margin: 16px;
+
+  /* Transition durations */
+  --duration-state-change: 90ms;
+  --duration-surface-enter: 180ms;
+  --duration-surface-exit: 120ms;
+
+  /* Transition delays */
+  --delay-state-change: 0ms;
+  --delay-surface-enter: 0ms;
+  --delay-surface-exit: 0ms;
+
+  /* Transition timing functions */
+  --ease-state-change: ease-out;
+  --ease-surface-enter: cubic-bezier(0.2, 0, 0, 1);
+  --ease-surface-exit: cubic-bezier(0.3, 0, 1, 1);
+}
+
+/* Flex helpers */
+.flex {
+  display: flex;
+}
+
+.items-center {
+  align-items: center;
+}
+
+/* Gap utilities */
+.gap-gutter-xs { gap: var(--spacing-gutter-xs); }
+.gap-gutter-sm { gap: var(--spacing-gutter-sm); }
+.gap-gutter-md { gap: var(--spacing-gutter-md); }
+.gap-gutter-lg { gap: var(--spacing-gutter-lg); }
+.gap-gutter-xl { gap: var(--spacing-gutter-xl); }
+.gap-section { gap: var(--spacing-section); }
+.gap-page-margin { gap: var(--spacing-page-margin); }
+
+/* Padding utilities */
+.p-gutter-xs { padding: var(--spacing-gutter-xs); }
+.p-gutter-sm { padding: var(--spacing-gutter-sm); }
+.p-gutter-md { padding: var(--spacing-gutter-md); }
+.p-gutter-lg { padding: var(--spacing-gutter-lg); }
+.p-gutter-xl { padding: var(--spacing-gutter-xl); }
+.p-section { padding: var(--spacing-section); }
+.p-page-margin { padding: var(--spacing-page-margin); }
+
+.px-gutter-xs { padding-inline: var(--spacing-gutter-xs); }
+.px-gutter-sm { padding-inline: var(--spacing-gutter-sm); }
+.px-gutter-md { padding-inline: var(--spacing-gutter-md); }
+.px-gutter-lg { padding-inline: var(--spacing-gutter-lg); }
+.px-gutter-xl { padding-inline: var(--spacing-gutter-xl); }
+.px-section { padding-inline: var(--spacing-section); }
+.px-page-margin { padding-inline: var(--spacing-page-margin); }
+
+.py-gutter-xs { padding-block: var(--spacing-gutter-xs); }
+.py-gutter-sm { padding-block: var(--spacing-gutter-sm); }
+.py-gutter-md { padding-block: var(--spacing-gutter-md); }
+.py-gutter-lg { padding-block: var(--spacing-gutter-lg); }
+.py-gutter-xl { padding-block: var(--spacing-gutter-xl); }
+.py-section { padding-block: var(--spacing-section); }
+.py-page-margin { padding-block: var(--spacing-page-margin); }
+
+/* Margin utilities */
+.m-gutter-xs { margin: var(--spacing-gutter-xs); }
+.m-gutter-sm { margin: var(--spacing-gutter-sm); }
+.m-gutter-md { margin: var(--spacing-gutter-md); }
+.m-gutter-lg { margin: var(--spacing-gutter-lg); }
+.m-gutter-xl { margin: var(--spacing-gutter-xl); }
+.m-section { margin: var(--spacing-section); }
+.m-page-margin { margin: var(--spacing-page-margin); }
+
+/* Typography utilities */
+.text-headline-lg {
+  font-size: 22px;
+  line-height: 28px;
+  letter-spacing: -0.3px;
+  font-weight: 700;
+}
+
+.text-headline-md {
+  font-size: 16px;
+  line-height: 22px;
+  letter-spacing: -0.1px;
+  font-weight: 600;
+}
+
+.text-title-md {
+  font-size: 14px;
+  line-height: 20px;
+  letter-spacing: 0px;
+  font-weight: 600;
+}
+
+.text-title-sm {
+  font-size: 13px;
+  line-height: 18px;
+  letter-spacing: 0px;
+  font-weight: 600;
+}
+
+.text-body-md {
+  font-size: 13px;
+  line-height: 20px;
+  letter-spacing: 0px;
+  font-weight: 400;
+}
+
+.text-body-sm {
+  font-size: 12px;
+  line-height: 18px;
+  letter-spacing: 0px;
+  font-weight: 400;
+}
+
+.text-label-lg {
+  font-size: 13px;
+  line-height: 18px;
+  letter-spacing: 0.1px;
+  font-weight: 600;
+}
+
+.text-label-md {
+  font-size: 12px;
+  line-height: 16px;
+  letter-spacing: 0.1px;
+  font-weight: 500;
+}
+
+.text-label-sm {
+  font-size: 12px;
+  line-height: 14px;
+  letter-spacing: 0.3px;
+  font-weight: 600;
+}
+
+.text-mono-md {
+  font-size: 12px;
+  line-height: 18px;
+  letter-spacing: 0px;
+  font-weight: 400;
+}
+
+.text-mono-sm {
+  font-size: 12px;
+  line-height: 16px;
+  letter-spacing: 0px;
+  font-weight: 500;
+}
+
+/* Transition utilities */
+.duration-state-change { transition-duration: var(--duration-state-change); }
+.duration-surface-enter { transition-duration: var(--duration-surface-enter); }
+.duration-surface-exit { transition-duration: var(--duration-surface-exit); }
+
+.delay-state-change { transition-delay: var(--delay-state-change); }
+.delay-surface-enter { transition-delay: var(--delay-surface-enter); }
+.delay-surface-exit { transition-delay: var(--delay-surface-exit); }
+
+.ease-state-change { transition-timing-function: var(--ease-state-change); }
+.ease-surface-enter { transition-timing-function: var(--ease-surface-enter); }
+.ease-surface-exit { transition-timing-function: var(--ease-surface-exit); }
+
+.ui-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1em;
+  height: 1em;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.ui-icon svg {
+  width: 1em;
+  height: 1em;
+  display: block;
+}
+
+/* ==========================================================================
+   Lamp Indicator (.ui-lamp)
+   ========================================================================== */
+
+@keyframes ui-lamp-warm {
+  0% {
+    filter: brightness(0.72);
+    transform: scale(0.92);
+  }
+  55% {
+    filter: brightness(1.16);
+    transform: scale(1.06);
+  }
+  100% {
+    filter: brightness(1);
+    transform: scale(1);
+  }
+}
+
+@keyframes ui-lamp-blink {
+  0%,
+  100% {
+    opacity: 1;
+    filter: brightness(1);
+  }
+  50% {
+    opacity: 0.35;
+    filter: brightness(0.75);
+  }
+}
+
+.ui-lamp {
+  --c: var(--ok);
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  vertical-align: middle;
+  flex: 0 0 auto;
+  background:
+    radial-gradient(circle at 35% 30%, rgb(255 255 255 / 0.25), transparent 55%),
+    color-mix(in oklab, var(--c) var(--lamp-off, 22%), var(--surface-alt));
+  box-shadow:
+    inset 0 1px 1.5px rgb(0 0 0 / 0.45),
+    0 1px 0 color-mix(in srgb, var(--border) 42%, transparent);
+}
+
+.ui-lamp[data-lamp="green"] {
+  --c: var(--ok);
+}
+
+.ui-lamp[data-lamp="amber"] {
+  --c: var(--warn);
+}
+
+.ui-lamp[data-lamp="red"] {
+  --c: var(--danger);
+}
+
+.ui-lamp[data-lamp="blue"] {
+  --c: var(--accent);
+}
+
+.ui-lamp[data-lamp="purple"] {
+  --c: var(--purple);
+}
+
+.ui-lamp[data-lamp="neutral"] {
+  --c: var(--text);
+}
+
+.ui-lamp[data-on],
+.ui-lamp.is-on {
+  color: var(--c);
+  background:
+    radial-gradient(circle at 35% 30%, rgb(255 255 255 / 0.85), transparent 45%),
+    var(--c);
+  box-shadow:
+    0 0 6px 1px color-mix(in srgb, var(--c) 62%, transparent),
+    0 0 2px color-mix(in srgb, var(--c) 85%, transparent),
+    inset 0 1px 1px rgb(255 255 255 / 0.35);
+}
+
+:root[data-theme-mode="light"] .ui-lamp[data-on],
+:root[data-theme-mode="light"] .ui-lamp.is-on {
+  box-shadow:
+    0 0 5px color-mix(in srgb, var(--c) 45%, transparent),
+    0 0 1.5px color-mix(in srgb, var(--c) 70%, transparent),
+    inset 0 1px 1px rgb(255 255 255 / 0.5);
+}
+
+.ui-lamp:where([data-on], .is-on):not([data-blink]) {
+  animation: ui-lamp-warm 0.14s var(--ease-state-change, ease-out);
+}
+
+.ui-lamp:where([data-on], .is-on)[data-blink] {
+  animation: ui-lamp-blink 1.2s ease-in-out infinite;
+}
+
+.ui-lamp-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--bp-font-size-sm);
+  line-height: 1.3;
+  color: var(--text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-lamp:where([data-on], .is-on),
+  .ui-lamp:where([data-on], .is-on)[data-blink] {
+    animation: none;
+  }
+}
+
+/* ==========================================================================
+   Ark UI Steps with Recessed Lamp Wells (.ui-steps-*)
+   ========================================================================== */
+
+.ui-steps-root {
+  display: flex;
+  flex-direction: column;
+}
+
+.ui-steps-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ui-steps-item {
+  display: flex;
+  align-items: stretch;
+  gap: 7px;
+  min-width: 0;
+}
+
+.ui-steps-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: 0 0 14px;
+  align-self: stretch;
+  padding-top: 2px;
+}
+
+.ui-steps-indicator {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background:
+    radial-gradient(
+      circle at 50% 42%,
+      color-mix(in srgb, var(--surface-alt) 82%, black) 0%,
+      color-mix(in srgb, var(--surface-alt) 96%, black) 100%
+    );
+  border: 1px solid color-mix(in srgb, var(--surface-alt) 92%, black);
+  box-shadow:
+    inset 0 1.5px 3px rgb(0 0 0 / 0.72),
+    inset 0 -1px 1px color-mix(in srgb, var(--border) 32%, transparent),
+    0 1px 0 var(--tac-highlight-soft, color-mix(in srgb, var(--border) 42%, transparent));
+}
+
+.ui-steps-indicator .ui-lamp {
+  width: 6px;
+  height: 6px;
+}
+
+.ui-steps-item[data-status="done"] .ui-steps-indicator {
+  background:
+    radial-gradient(
+      circle at 50% 50%,
+      color-mix(in srgb, var(--ok) 24%, transparent) 0%,
+      transparent 68%
+    ),
+    radial-gradient(
+      circle at 50% 42%,
+      color-mix(in srgb, var(--surface-alt) 82%, black) 0%,
+      color-mix(in srgb, var(--surface-alt) 96%, black) 100%
+    );
+}
+
+.ui-steps-item[data-status="in_progress"] .ui-steps-indicator {
+  background:
+    radial-gradient(
+      circle at 50% 50%,
+      color-mix(in srgb, var(--warn) 32%, transparent) 0%,
+      transparent 68%
+    ),
+    radial-gradient(
+      circle at 50% 42%,
+      color-mix(in srgb, var(--surface-alt) 82%, black) 0%,
+      color-mix(in srgb, var(--surface-alt) 96%, black) 100%
+    );
+}
+
+.ui-steps-item[data-status="failed"] .ui-steps-indicator {
+  background:
+    radial-gradient(
+      circle at 50% 50%,
+      color-mix(in srgb, var(--danger) 28%, transparent) 0%,
+      transparent 68%
+    ),
+    radial-gradient(
+      circle at 50% 42%,
+      color-mix(in srgb, var(--surface-alt) 82%, black) 0%,
+      color-mix(in srgb, var(--surface-alt) 96%, black) 100%
+    );
+}
+
+.ui-steps-separator {
+  flex: 1 1 auto;
+  width: 1.5px;
+  min-height: 4px;
+  margin: 0;
+  border-radius: 0;
+  background: color-mix(in srgb, var(--border) 56%, var(--surface-alt));
+  box-shadow:
+    inset 0 1px 1px rgb(0 0 0 / 0.45),
+    1px 0 0 color-mix(in srgb, var(--border) 22%, transparent);
+}
+
+.ui-steps-item[data-status="done"] .ui-steps-separator {
+  background: var(--text);
+  box-shadow:
+    0 0 0 1px rgb(0 0 0 / 0.65),
+    0 0 3px color-mix(in srgb, var(--text) 24%, transparent);
+}
+
+.ui-steps-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 18px;
+  padding: 1px 0 4px;
+}
+
+.ui-steps-item:last-child .ui-steps-body {
+  padding-bottom: 1px;
+}
+
+.steps-list-compact .ui-steps-body {
+  min-height: 16px;
+  padding: 0 0 2px;
+}
+
+.steps-list-compact .ui-steps-item:last-child .ui-steps-body {
+  padding-bottom: 0;
+}
+
+:root[data-theme-mode="light"] .ui-steps-indicator {
+  background:
+    radial-gradient(
+      circle at 50% 42%,
+      color-mix(in srgb, var(--surface-alt) 92%, var(--text)) 0%,
+      color-mix(in srgb, var(--surface-alt) 96%, black) 100%
+    );
+  border-color: color-mix(in srgb, var(--border) 82%, var(--text));
+  box-shadow:
+    inset 0 2px 4px color-mix(in srgb, var(--text) 30%, transparent),
+    0 1px 0 rgba(255, 255, 255, 0.78);
+}
+
+:root[data-theme-mode="light"] .ui-steps-item[data-status="done"] .ui-steps-separator {
+  background: color-mix(in srgb, var(--text) 78%, white);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--border) 75%, transparent),
+    0 1px 0 rgba(255, 255, 255, 0.65);
+}
+
+/* ==========================================================================
+   Recessed Progress Track & Luminous Fill (.ui-progress-*)
+   ========================================================================== */
+
+.ui-progress-track {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  height: 7px;
+  padding: 1px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface-alt) 88%, black);
+  border: 1px solid color-mix(in srgb, var(--surface-alt) 94%, black);
+  box-shadow:
+    inset 0 1.5px 3px rgb(0 0 0 / 0.72),
+    0 1px 0 var(--tac-highlight-soft, color-mix(in srgb, var(--border) 38%, transparent));
+  overflow: hidden;
+}
+
+.ui-progress-fill {
+  --progress-color: var(--text);
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--progress-color) 86%, white) 0%,
+    var(--progress-color) 62%,
+    color-mix(in srgb, var(--progress-color) 82%, black) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.45),
+    0 1px 2px rgb(0 0 0 / 0.42);
+  transition: width 0.2s ease;
+}
+
+.ui-progress-fill:not(:first-child) {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+.ui-progress-fill:not(:last-child) {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+:root[data-theme-mode="light"] .ui-progress-track {
+  background: color-mix(in srgb, var(--surface-alt) 86%, var(--border));
+  border-color: color-mix(in srgb, var(--border) 82%, var(--text));
+  box-shadow:
+    inset 0 1.5px 3px color-mix(in srgb, var(--text) 24%, transparent),
+    0 1px 0 rgba(255, 255, 255, 0.78);
+}
+
+:root[data-theme-mode="light"] .ui-progress-fill {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.55),
+    0 1px 1.5px color-mix(in srgb, var(--text) 18%, transparent);
+}

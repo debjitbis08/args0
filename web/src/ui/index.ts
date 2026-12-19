@@ -2,6 +2,7 @@ export { Button, type ButtonProps, type ButtonSize, type ButtonVariant } from ".
 export { Checkbox, type CheckboxProps } from "./Checkbox";
 export { Collapsible, type CollapsibleProps } from "./Collapsible";
 export { Dialog, type DialogProps } from "./Dialog";
+export { Lamp, type LampColor, type LampProps } from "./Lamp";
 export {
   SegmentGroup,
   type SegmentGroupProps,

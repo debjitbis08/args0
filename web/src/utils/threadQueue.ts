@@ -79,3 +79,38 @@ export function runBlocksDraft(
     (target) => target.toLowerCase() === run.role.toLowerCase()
   );
 }
+
+/**
+ * Ensures a dispatched message is routed to `selectedRole` when the draft does not
+ * already begin with an explicit leading `@Role` mention. Leaves unadorned messages
+ * targeting `defaultRole` untouched so backend default routing stays clean.
+ */
+export function applyComposerRole(
+  content: string,
+  selectedRole: string,
+  defaultRole: string
+): string {
+  const trimmed = content.trim();
+  if (!trimmed) return "";
+  if (leadingRoleTargets(trimmed, "").length > 0) return trimmed;
+  const target = selectedRole.trim().replace(/^@+/, "");
+  const fallback = defaultRole.trim().replace(/^@+/, "");
+  if (target && target.toLowerCase() !== fallback.toLowerCase()) {
+    return `@${target} ${trimmed}`;
+  }
+  return trimmed;
+}
+
+/**
+ * Strips a single plain leading `@Role` prefix (e.g. `@Coder hello` -> `hello`)
+ * when the user switches roles via the composer segmented control. Preserves
+ * multi-role prefixes and explicit tier/binding selectors (`@Coder:light`, `@Coder[opus]`).
+ */
+export function stripSingleLeadingRole(content: string): string {
+  const match = content.match(/^\s*@([A-Za-z0-9_-]+)(?::)?(?:\s+|$)/);
+  if (!match) return content;
+  const rest = content.slice(match[0].length);
+  // Don't strip if the remainder starts with another role mention (`@A @B` or `@A and @B`).
+  if (/^(?:(?:and|&|,)\s+)?@[A-Za-z0-9_-]+/i.test(rest)) return content;
+  return rest;
+}

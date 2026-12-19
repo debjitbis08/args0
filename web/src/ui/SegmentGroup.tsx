@@ -5,6 +5,7 @@ export interface SegmentOption<T extends string = string> {
   value: T;
   label: JSX.Element;
   disabled?: boolean;
+  title?: string;
 }
 
 export interface SegmentGroupProps<T extends string = string> {
@@ -34,6 +35,7 @@ export function SegmentGroup<T extends string = string>(
           <ArkSegmentGroup.Item
             value={opt.value}
             disabled={opt.disabled}
+            title={opt.title}
             class="ui-seg-item"
           >
             <ArkSegmentGroup.ItemText>{opt.label}</ArkSegmentGroup.ItemText>

@@ -88,8 +88,8 @@ long_tool_call_action = "warn"
 
 [optimizer.session.provider_cache_ttl_secs]
 codex = 300
-agy = 240
 claude-code = 300
+agy = 240
 
 [optimizer.entry_points]
 enabled = true
@@ -186,9 +186,9 @@ standing_discipline = "Implement clean, idiomatic changes in the shared thread w
 [roles.acp_config]
 
 [[roles.models]]
-id = "hydrogen"
+id = "helium"
 provider = "agy"
-model = "gemini-4-hydrogen"
+model = "gemini-helium"
 thinking_level = "medium"
 agent_mode = "auto"
 tier = "light"
@@ -380,6 +380,7 @@ soft_warn_percent = 85.0
 hard_block_percent = 98.0
 quota_stale_secs = 900
 allow_tier_fallback_on_exhaustion = true
+allow_credit_overflow = true
 allow_tier_downgrade_under_pressure = false
 auto_failover_on_zero_progress_rate_limit = true
 slice_fresh_for_light = true
@@ -405,7 +406,7 @@ id = "neon"
 provider = "agy"
 model = "gemini-4-neon"
 thinking_level = "medium"
-agent_mode = "auto"
+agent_mode = "plan"
 tier = "standard"
 family = "gemini"
 quota_pool = "gemini_models"
@@ -420,7 +421,7 @@ id = "opus"
 provider = "claude-code"
 model = "opus"
 thinking_level = "medium"
-agent_mode = "auto"
+agent_mode = "plan"
 tier = "standard"
 family = "claude"
 quota_pool = "plan"
@@ -434,12 +435,27 @@ description = "Cross-family standard planner fallback"
 id = "astra"
 provider = "codex"
 model = "gpt-6.3-astra"
+thinking_level = "medium"
 tier = "heavy"
 family = "openai"
 quota_pool = "codex"
 priority = 0
 enabled = true
 description = "Heavy planner for tricky architecture or subtle invariants"
+
+[roles.models.acp_config]
+
+[[roles.models]]
+id = "carbon"
+provider = "agy"
+model = "gemini-4-carbon"
+thinking_level = "medium"
+agent_mode = "plan"
+tier = "heavy"
+family = "gemini"
+quota_pool = "gemini_models"
+priority = 1
+enabled = true
 
 [roles.models.acp_config]
 
@@ -450,6 +466,7 @@ soft_warn_percent = 85.0
 hard_block_percent = 98.0
 quota_stale_secs = 900
 allow_tier_fallback_on_exhaustion = true
+allow_credit_overflow = true
 allow_tier_downgrade_under_pressure = false
 auto_failover_on_zero_progress_rate_limit = false
 slice_fresh_for_light = true
@@ -578,6 +595,7 @@ soft_warn_percent = 85.0
 hard_block_percent = 98.0
 quota_stale_secs = 900
 allow_tier_fallback_on_exhaustion = true
+allow_credit_overflow = true
 allow_tier_downgrade_under_pressure = false
 auto_failover_on_zero_progress_rate_limit = false
 slice_fresh_for_light = true
