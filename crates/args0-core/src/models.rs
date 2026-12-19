@@ -287,6 +287,10 @@ pub struct RoleRoutingPolicy {
     /// If every binding in the requested tier is exhausted/unavailable, fall back to an adjacent tier.
     #[serde(default = "default_true")]
     pub allow_tier_fallback_on_exhaustion: bool,
+    /// Allow a binding whose primary plan pool is exhausted to continue using an available
+    /// sibling credit/extra-usage pool on the same provider, ranked below non-overflow peers (default: true).
+    #[serde(default = "default_true")]
+    pub allow_credit_overflow: bool,
     /// Opt-in: downgrade `heavy` cold starts to `standard`/`light` when `heavy` is pressured (default: false).
     #[serde(default)]
     pub allow_tier_downgrade_under_pressure: bool,
@@ -312,6 +316,7 @@ impl Default for RoleRoutingPolicy {
             hard_block_percent: default_hard_block_pct(),
             quota_stale_secs: default_quota_stale_secs(),
             allow_tier_fallback_on_exhaustion: true,
+            allow_credit_overflow: true,
             allow_tier_downgrade_under_pressure: false,
             auto_failover_on_zero_progress_rate_limit: false,
             slice_fresh_for_light: true,

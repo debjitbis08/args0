@@ -15,6 +15,9 @@ use uuid::Uuid;
 pub enum QuotaHealthState {
     Healthy,
     Pressured,
+    /// Primary plan pool is exhausted, but an available sibling credit/extra-usage pool
+    /// allows the binding to continue as a lower-priority overflow fallback.
+    Overflow,
     Exhausted,
     #[default]
     Unknown,
@@ -25,6 +28,8 @@ pub struct BindingQuotaHealth {
     pub state: QuotaHealthState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow_pool_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_percent: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,6 +191,7 @@ impl RouteScorer for DeterministicScorer {
                 .pacing_ratio
                 .map(|p| (p.clamp(0.0, 10.0) / 0.25).floor() as i32)
                 .unwrap_or(4);
+            let is_overflow = c.quota_health.state == QuotaHealthState::Overflow;
             let base_pressured = c.quota_health.state == QuotaHealthState::Pressured;
             let pressured = match policy.quota_mode {
                 QuotaRoutingMode::PriorityThenHeadroom => {
@@ -198,6 +204,7 @@ impl RouteScorer for DeterministicScorer {
             };
             match policy.quota_mode {
                 QuotaRoutingMode::PriorityThenHeadroom => (
+                    is_overflow,
                     pressured,
                     if pressured { headroom_bucket_10pct } else { 0 },
                     0i32,
@@ -205,6 +212,7 @@ impl RouteScorer for DeterministicScorer {
                     c.config_index,
                 ),
                 QuotaRoutingMode::PacingAware => (
+                    is_overflow,
                     pressured,
                     -pacing_bucket,
                     headroom_bucket_10pct,
@@ -212,17 +220,23 @@ impl RouteScorer for DeterministicScorer {
                     c.config_index,
                 ),
                 QuotaRoutingMode::PreferHeadroom => (
+                    is_overflow,
                     pressured,
                     headroom_bucket_10pct,
                     0i32,
                     c.binding.priority,
                     c.config_index,
                 ),
-                QuotaRoutingMode::StrictPriority => {
-                    (pressured, 0i32, 0i32, c.binding.priority, c.config_index)
-                }
+                QuotaRoutingMode::StrictPriority => (
+                    is_overflow,
+                    pressured,
+                    0i32,
+                    0i32,
+                    c.binding.priority,
+                    c.config_index,
+                ),
                 QuotaRoutingMode::IgnoreQuota => {
-                    (false, 0i32, 0i32, c.binding.priority, c.config_index)
+                    (false, false, 0i32, 0i32, c.binding.priority, c.config_index)
                 }
             }
         });
@@ -417,6 +431,65 @@ fn match_quota_pool<'a>(
     )
 }
 
+fn is_overflow_credit_pool(pool: &QuotaPool) -> bool {
+    let pid = slugify_label(&pool.pool_id);
+    if matches!(
+        pid.as_str(),
+        "extra-usage" | "credits" | "credit" | "overage" | "payg"
+    ) {
+        return true;
+    }
+    pool.label.as_deref().is_some_and(|l| {
+        matches!(
+            slugify_label(l).as_str(),
+            "extra-usage" | "credits" | "credit" | "overage" | "payg"
+        )
+    })
+}
+
+fn overflow_pool_is_available(pool: &QuotaPool, policy: &RoleRoutingPolicy) -> bool {
+    if pool.state.as_deref().is_some_and(|s| {
+        s.eq_ignore_ascii_case("exhausted")
+            || s.eq_ignore_ascii_case("unavailable")
+            || s.eq_ignore_ascii_case("disabled")
+    }) {
+        return false;
+    }
+    if pool.meters.is_empty() {
+        return pool
+            .state
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("available"));
+    }
+    for m in &pool.meters {
+        if m.status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("exceeded"))
+        {
+            return false;
+        }
+        if meter_used_percent(m).is_some_and(|u| u >= policy.hard_block_percent) {
+            return false;
+        }
+        if m.remaining.is_some_and(|rem| !rem.is_finite() || rem <= 0.0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_available_overflow_pool<'a>(
+    primary_pool_id: &str,
+    pools: &'a [QuotaPool],
+    policy: &RoleRoutingPolicy,
+) -> Option<&'a QuotaPool> {
+    pools.iter().find(|p| {
+        !p.pool_id.eq_ignore_ascii_case(primary_pool_id)
+            && is_overflow_credit_pool(p)
+            && overflow_pool_is_available(p, policy)
+    })
+}
+
 pub fn evaluate_binding_quota_health(
     binding: &RoleModelBinding,
     effective_family: &str,
@@ -525,11 +598,21 @@ pub fn evaluate_binding_quota_health(
         (None, None) => None,
     };
 
+    let mut overflow_pool_id: Option<String> = None;
     let state = if all_exceeded_expired {
         stale = true;
         QuotaHealthState::Unknown
     } else if pool_exhausted || !exceeded_meters.is_empty() {
-        QuotaHealthState::Exhausted
+        if policy.allow_credit_overflow {
+            if let Some(ov) = find_available_overflow_pool(&pool.pool_id, &pq.pools, policy) {
+                overflow_pool_id = Some(ov.pool_id.clone());
+                QuotaHealthState::Overflow
+            } else {
+                QuotaHealthState::Exhausted
+            }
+        } else {
+            QuotaHealthState::Exhausted
+        }
     } else if any_warning {
         QuotaHealthState::Pressured
     } else {
@@ -540,6 +623,7 @@ pub fn evaluate_binding_quota_health(
         BindingQuotaHealth {
             state,
             pool_id: Some(pool.pool_id.clone()),
+            overflow_pool_id,
             used_percent: effective_used,
             pacing_ratio: min_pacing,
             resets_at: earliest_reset.map(|(_, s)| s),
@@ -669,6 +753,17 @@ where
             .collect()
     };
 
+    let push_overflow_warning = |ev: &Evaluated, warnings: &mut Vec<String>| {
+        if ev.health.state == QuotaHealthState::Overflow {
+            let primary = ev.health.pool_id.as_deref().unwrap_or("plan");
+            let overflow = ev.health.overflow_pool_id.as_deref().unwrap_or("credits");
+            warnings.push(format!(
+                "Binding `{}` primary quota pool `{primary}` is exhausted; continuing via overflow pool `{overflow}`",
+                ev.binding.id
+            ));
+        }
+    };
+
     // Step 1 — Explicit binding_id override.
     if let Some(ref explicit_id) = req.explicit_binding_id {
         let needle = explicit_id.trim();
@@ -736,6 +831,7 @@ where
                     found.binding.id
                 ));
             }
+            push_overflow_warning(found, &mut warnings);
             let telemetry = build_telemetry(None);
             return Ok(ResolvedBinding {
                 binding: found.binding.clone(),
@@ -782,6 +878,16 @@ where
                     && peer.skip_reason.is_none()
                     && peer.binding.tier == ev.binding.tier
                     && peer.health.state == QuotaHealthState::Healthy
+            })
+    };
+
+    let overflow_with_non_overflow_peer = |ev: &Evaluated| {
+        ev.health.state == QuotaHealthState::Overflow
+            && evaluated.iter().any(|peer| {
+                !peer.binding.id.eq_ignore_ascii_case(&ev.binding.id)
+                    && peer.skip_reason.is_none()
+                    && peer.binding.tier == ev.binding.tier
+                    && peer.health.state != QuotaHealthState::Overflow
             })
     };
 
@@ -833,6 +939,14 @@ where
                 ));
                 continue;
             }
+            if overflow_with_non_overflow_peer(ev) {
+                warnings.push(format!(
+                    "Warm session `{}` for @{} is on credit overflow; failing over to non-overflow peer",
+                    ev.binding.id, role.name
+                ));
+                continue;
+            }
+            push_overflow_warning(ev, &mut warnings);
             let telemetry = build_telemetry(None);
             return Ok(ResolvedBinding {
                 binding: ev.binding.clone(),
@@ -889,9 +1003,10 @@ where
                 }
                 continue;
             }
-            if pressured_with_healthy_peer(ev) {
+            if pressured_with_healthy_peer(ev) || overflow_with_non_overflow_peer(ev) {
                 continue;
             }
+            push_overflow_warning(ev, &mut warnings);
             let telemetry = build_telemetry(None);
             return Ok(ResolvedBinding {
                 binding: ev.binding.clone(),
@@ -1038,6 +1153,7 @@ where
 
     if let Some((eval_idx, reason, propensity)) = select_from_tiers(&primary_tiers, &mut warnings)? {
         let ev = &evaluated[eval_idx];
+        push_overflow_warning(ev, &mut warnings);
         let telemetry = build_telemetry(None);
         return Ok(ResolvedBinding {
             binding: ev.binding.clone(),
@@ -1079,6 +1195,7 @@ where
                     fb_tier.as_str(),
                     ev.binding.id
                 ));
+                push_overflow_warning(ev, &mut warnings);
                 let telemetry = build_telemetry(None);
                 return Ok(ResolvedBinding {
                     binding: ev.binding.clone(),
@@ -1601,7 +1718,21 @@ mod tests {
             evaluate_binding_quota_health(&opus_auto, "claude", &policy, &claude_quotas, now_ms);
         assert_eq!(warn_plan, None);
         assert_eq!(health_plan.pool_id.as_deref(), Some("plan"));
-        assert_eq!(health_plan.state, QuotaHealthState::Exhausted);
+        assert_eq!(health_plan.state, QuotaHealthState::Overflow);
+        assert_eq!(health_plan.overflow_pool_id.as_deref(), Some("extra_usage"));
+
+        // With credit overflow disabled, exhausted plan stays Exhausted.
+        let mut no_overflow_policy = policy.clone();
+        no_overflow_policy.allow_credit_overflow = false;
+        let (health_no_ov, _) = evaluate_binding_quota_health(
+            &opus_auto,
+            "claude",
+            &no_overflow_policy,
+            &claude_quotas,
+            now_ms,
+        );
+        assert_eq!(health_no_ov.state, QuotaHealthState::Exhausted);
+        assert_eq!(health_no_ov.overflow_pool_id, None);
 
         // Explicit override to "extra_usage" selects that pool instead.
         let mut opus_extra = opus_auto.clone();
@@ -2113,5 +2244,163 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("excluded"));
+    }
+
+    #[test]
+    fn credit_overflow_ranks_below_non_overflow_peers_and_continues_when_alone() {
+        let now_ms = 1_000_000_000i64;
+        let mut policy = RoleRoutingPolicy::default();
+        policy.quota_mode = QuotaRoutingMode::PacingAware;
+
+        let role = make_role(
+            RoleClass::Worker,
+            vec![
+                make_binding("opus", ModelTier::Standard, AcpProvider::ClaudeCode, "opus", 0),
+                make_binding("codex", ModelTier::Standard, AcpProvider::Codex, "gpt-5.3-codex", 1),
+            ],
+            policy.clone(),
+        );
+
+        let mut quotas = HashMap::new();
+        quotas.insert(
+            "claude-code".to_string(),
+            make_multi_pool_quota(
+                "claude-code",
+                vec![
+                    simple_pool("plan", Some("Plan usage"), 100.0, Some("exhausted"), Some("exceeded")),
+                    simple_pool("extra_usage", Some("Extra usage"), 16.0, Some("available"), None),
+                ],
+                now_ms,
+            ),
+        );
+        quotas.insert(
+            "codex".to_string(),
+            make_multi_pool_quota(
+                "codex",
+                vec![
+                    simple_pool("codex", Some("Codex"), 90.0, Some("available"), Some("warning")),
+                    QuotaPool {
+                        pool_id: "credits".into(),
+                        label: Some("Credits".into()),
+                        description: None,
+                        url: None,
+                        state: Some("available".into()),
+                        meters: vec![QuotaMeter {
+                            meter_id: "balance".into(),
+                            label: None,
+                            used_percent: None,
+                            used: None,
+                            limit: None,
+                            remaining: Some(500.0),
+                            unit: Some("credits".into()),
+                            window: None,
+                            resets_at: None,
+                            status: None,
+                        }],
+                    },
+                ],
+                now_ms,
+            ),
+        );
+
+        // Even though `codex` is Pressured (90%), it is preferred over `opus` on Overflow.
+        let res = resolve_role_binding(
+            &role,
+            &base_req(now_ms),
+            |_, _| true,
+            &quotas,
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(res.binding.id, "codex");
+        assert_eq!(res.quota_health.state, QuotaHealthState::Pressured);
+
+        // Warm affinity on an Overflow binding yields to a non-overflow same-tier peer.
+        let mut warm_req = base_req(now_ms);
+        warm_req.effective_mode = SessionMode::Continue;
+        warm_req.warm_bindings = vec![WarmBindingInfo {
+            binding_id: "opus".into(),
+            provider: "claude-code".into(),
+            last_used_at_ms: now_ms - 10_000,
+            last_turn_finished_at_ms: now_ms - 10_000,
+            turn_count: 1,
+            last_input_tokens: 1000,
+            last_slice_id: None,
+        }];
+        let warm_res = resolve_role_binding(
+            &role,
+            &warm_req,
+            |_, _| true,
+            &quotas,
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(warm_res.binding.id, "codex");
+
+        // When `codex` is also exhausted with 0 credits remaining, `opus` continues via `extra_usage`.
+        quotas.insert(
+            "codex".to_string(),
+            make_multi_pool_quota(
+                "codex",
+                vec![
+                    simple_pool("codex", Some("Codex"), 100.0, Some("exhausted"), Some("exceeded")),
+                    QuotaPool {
+                        pool_id: "credits".into(),
+                        label: Some("Credits".into()),
+                        description: None,
+                        url: None,
+                        state: Some("available".into()),
+                        meters: vec![QuotaMeter {
+                            meter_id: "balance".into(),
+                            label: None,
+                            used_percent: None,
+                            used: None,
+                            limit: None,
+                            remaining: Some(0.0),
+                            unit: Some("credits".into()),
+                            window: None,
+                            resets_at: None,
+                            status: None,
+                        }],
+                    },
+                ],
+                now_ms,
+            ),
+        );
+        let overflow_res = resolve_role_binding(
+            &role,
+            &base_req(now_ms),
+            |_, _| true,
+            &quotas,
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(overflow_res.binding.id, "opus");
+        assert_eq!(overflow_res.quota_health.state, QuotaHealthState::Overflow);
+        assert_eq!(
+            overflow_res.quota_health.overflow_pool_id.as_deref(),
+            Some("extra_usage")
+        );
+        assert!(overflow_res
+            .warnings
+            .iter()
+            .any(|w| w.contains("continuing via overflow pool `extra_usage`")));
+
+        // With `allow_credit_overflow = false`, both are exhausted and routing fails.
+        let mut no_ov_role = role.clone();
+        no_ov_role.routing.allow_credit_overflow = false;
+        let err = resolve_role_binding(
+            &no_ov_role,
+            &base_req(now_ms),
+            |_, _| true,
+            &quotas,
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap_err();
+        assert!(err.contains("quota-exhausted"));
     }
 }

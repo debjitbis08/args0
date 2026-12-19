@@ -18,6 +18,7 @@ export function defaultRoleRoutingPolicy(): RoleRoutingPolicy {
     hard_block_percent: 98,
     quota_stale_secs: 900,
     allow_tier_fallback_on_exhaustion: true,
+    allow_credit_overflow: true,
     allow_tier_downgrade_under_pressure: false,
     auto_failover_on_zero_progress_rate_limit: false,
     slice_fresh_for_light: true,

@@ -64,6 +64,7 @@ export interface RoleRoutingPolicy {
   hard_block_percent: number;
   quota_stale_secs: number;
   allow_tier_fallback_on_exhaustion: boolean;
+  allow_credit_overflow: boolean;
   allow_tier_downgrade_under_pressure: boolean;
   auto_failover_on_zero_progress_rate_limit: boolean;
   slice_fresh_for_light: boolean;
@@ -80,6 +81,7 @@ export interface PreviewRouteResponse {
   quota_health?: {
     state: string;
     pool_id?: string | null;
+    overflow_pool_id?: string | null;
     used_percent?: number | null;
     pacing_ratio?: number | null;
     resets_at?: string | null;
