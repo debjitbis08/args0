@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { defineConfig } from "vite";
 import solid from "vite-plugin-solid";
 import { VitePWA } from "vite-plugin-pwa";
@@ -36,6 +37,10 @@ export default defineConfig({
   ],
   build: {
     rollupOptions: {
+      input: {
+        main: resolve(__dirname, "index.html"),
+        uiKit: resolve(__dirname, "ui-kit.html"),
+      },
       output: {
         manualChunks(id) {
           if (

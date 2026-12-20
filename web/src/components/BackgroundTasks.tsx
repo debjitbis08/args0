@@ -6,6 +6,7 @@ import {
   onCleanup,
   Show,
 } from "solid-js";
+import { Lamp } from "../ui";
 import type {
   BackgroundView,
   CheckLogEvent,
@@ -364,9 +365,16 @@ export default function BackgroundTasks(props: BackgroundTasksProps) {
     return (
       <div class={`bg-task bg-task-${p.run.status}`}>
         <div class="bg-task-main">
-          <span
-            class={`check-dot check-dot-${active() ? p.run.status : p.run.status === "passed" ? "passed" : "failed"}`}
-            aria-hidden="true"
+          <Lamp
+            color={
+              active()
+                ? "blue"
+                : p.run.status === "passed"
+                  ? "green"
+                  : "red"
+            }
+            on
+            blink={active()}
           />
           <span class="pill muted bg-task-kind">{label().kind}</span>
           <span class="bg-task-name">{label().name}</span>
@@ -453,7 +461,7 @@ export default function BackgroundTasks(props: BackgroundTasksProps) {
             {(p) => (
               <div class="bg-task bg-task-awaiting">
                 <div class="bg-task-main">
-                  <span class="check-dot check-dot-awaiting" aria-hidden="true" />
+                  <Lamp color="amber" on blink />
                   <span class="pill muted bg-task-kind">job</span>
                   <span class="bg-task-name">{taskLabel(p.name).name}</span>
                   <span class="bg-task-status">

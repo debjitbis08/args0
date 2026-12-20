@@ -1,4 +1,5 @@
 import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { Lamp, type LampColor } from "../ui";
 import type {
   ServiceInstanceView,
   ServiceLogEvent,
@@ -44,6 +45,23 @@ function statusClass(status?: ServiceStatus | null): string {
       return "failed";
     default:
       return "never-run";
+  }
+}
+
+function statusLamp(status?: ServiceStatus | null): {
+  color: LampColor;
+  on: boolean;
+  blink: boolean;
+} {
+  switch (status) {
+    case "ready":
+      return { color: "green", on: true, blink: false };
+    case "starting":
+      return { color: "blue", on: true, blink: true };
+    case "failed":
+      return { color: "red", on: true, blink: false };
+    default:
+      return { color: "neutral", on: false, blink: false };
   }
 }
 
@@ -298,7 +316,11 @@ export default function ServicesPanel(props: {
     return (
       <div class={`check-row service-row check-${statusClass(status())}`}>
         <div class="check-row-main">
-          <span class={`check-dot check-dot-${statusClass(status())}`} aria-hidden="true" />
+          <Lamp
+            color={statusLamp(status()).color}
+            on={statusLamp(status()).on}
+            blink={statusLamp(status()).blink}
+          />
           <span class="check-name" title={s.spec.description ?? s.spec.cmd}>
             {s.spec.name}
           </span>

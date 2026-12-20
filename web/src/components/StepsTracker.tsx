@@ -5,6 +5,7 @@ import {
   type ActiveStepsState,
 } from "../utils/stepsTracker";
 import StepChecklist, { StepsProgressBar } from "./StepChecklist";
+import { Lamp } from "../ui";
 import ProgressCheckIcon from '@iconify-solid/mdi/progress-check';
 import ProgressCloseIcon from '@iconify-solid/mdi/progress-close';
 import ProgressClockIcon from '@iconify-solid/mdi/progress-clock';
@@ -89,7 +90,7 @@ export default function StepsTracker(props: StepsTrackerProps) {
                   </Show>
                 }
               >
-                <span class="dot live" />
+                <Lamp color="blue" on blink />
               </Show>
               <span>Steps</span>
               <span class="steps-tracker-count mono-small">

@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, For, Index, Show } from "solid-js";
+import { Lamp } from "../ui";
 import {
   formatProvider,
   toAcpProviderValue,
@@ -812,14 +813,19 @@ export default function RoleStudio(props: {
                 <article class="card catalog-card">
                   <div class="card-meta role-card-hdr">
                     <div class="run-hdr-left">
-                      <span
-                        class={`dot ${
+                      <Lamp
+                        color={
                           statusLabel() === "ready"
-                            ? "ok"
+                            ? "green"
                             : statusLabel() === "probing"
-                              ? "live"
-                              : "off"
-                        }`}
+                              ? "blue"
+                              : "amber"
+                        }
+                        on={
+                          statusLabel() === "ready" ||
+                          statusLabel() === "probing"
+                        }
+                        blink={statusLabel() === "probing"}
                       />
                       <strong>{cat.provider}</strong>
                       <span class="pill muted">{cat.program}</span>

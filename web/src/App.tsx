@@ -142,6 +142,7 @@ import {
 import { deriveMessageSteps } from "./utils/stepsTracker";
 import ArchiveOutlineIcon from "@iconify-solid/mdi/archive-outline";
 import BookmarkPlusOutlineIcon from "@iconify-solid/mdi/bookmark-plus-outline";
+import CogOutlineIcon from "@iconify-solid/mdi/cog-outline";
 import ConsoleIcon from "@iconify-solid/mdi/console";
 import DockLeftIcon from "@iconify-solid/mdi/dock-left";
 import DockRightIcon from "@iconify-solid/mdi/dock-right";
@@ -504,6 +505,10 @@ export default function App() {
   let composerTextareaEl: HTMLTextAreaElement | undefined;
   const [composerEl, setComposerEl] = createSignal<
     HTMLTextAreaElement | undefined
+  >(undefined);
+  let mainEl: HTMLElement | undefined;
+  const [composerDockEl, setComposerDockEl] = createSignal<
+    HTMLDivElement | undefined
   >(undefined);
   let workspaceEl: HTMLDivElement | undefined;
   let stopInspectorResize: (() => void) | null = null;
@@ -1764,6 +1769,24 @@ export default function App() {
     const el = composerEl();
     if (tab() !== "stream" || !el) return;
     queueMicrotask(() => syncComposerHeight(el));
+  });
+
+  createEffect(() => {
+    const dock = composerDockEl();
+    if (tab() !== "stream" || !dock || !mainEl) return;
+    const syncDockHeight = () => {
+      mainEl?.style.setProperty(
+        "--composer-dock-h",
+        `${Math.ceil(dock.getBoundingClientRect().height)}px`
+      );
+    };
+    syncDockHeight();
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(syncDockHeight);
+      ro.observe(dock);
+    }
+    onCleanup(() => ro?.disconnect());
   });
 
   createEffect(() => {
@@ -3169,7 +3192,7 @@ export default function App() {
           </aside>
         </Show>
 
-        <main class="main">
+        <main class="main" ref={mainEl}>
           <Show when={tab() === "stream"}>
             <Show when={mobileEditConvOpen() && activeConversation()}>
               {(cur) => (
@@ -3766,7 +3789,8 @@ export default function App() {
               </Show>
             </div>
 
-            <BackgroundTasks
+            <div class="composer-dock" ref={setComposerDockEl}>
+              <BackgroundTasks
               slug={activeThreadWorktree()?.slug ?? null}
               lastInteractionAt={lastUserInteractionAt()}
               resolveSourceRef={(sourceRunId) => {
@@ -4026,6 +4050,7 @@ export default function App() {
                 </div>
               </div>
             </form>
+            </div>
           </Show>
 
           <Show when={filesVisited()}>
@@ -4530,52 +4555,94 @@ export default function App() {
         </Show>
       </div>
 
-      <nav class="bottom-nav">
+      <nav class="bottom-nav" aria-label="Primary navigation">
         <button
+          type="button"
           class={tab() === "stream" ? "active" : ""}
+          aria-label="Stream"
+          aria-current={tab() === "stream" ? "page" : undefined}
+          title="Stream"
           onClick={() => selectWorkspaceTab("stream")}
         >
-          Stream
+          <span class="ui-icon" aria-hidden="true">
+            <ForumOutlineIcon />
+          </span>
         </button>
         <button
+          type="button"
           class={tab() === "files" ? "active" : ""}
+          aria-label="Files"
+          aria-current={tab() === "files" ? "page" : undefined}
+          title="Files"
           onClick={() => selectWorkspaceTab("files")}
         >
-          Files
+          <span class="ui-icon" aria-hidden="true">
+            <FolderOpenOutlineIcon />
+          </span>
         </button>
         <button
+          type="button"
           class={tab() === "review" ? "active" : ""}
+          aria-label="Review"
+          aria-current={tab() === "review" ? "page" : undefined}
+          title="Review"
           onClick={() => selectWorkspaceTab("review")}
         >
-          Review
+          <span class="ui-icon" aria-hidden="true">
+            <RateReviewIcon />
+          </span>
         </button>
         <Show when={kernelEnabled()}>
           <button
+            type="button"
             class={tab() === "kernel" ? "active" : ""}
+            aria-label="Kernel"
+            aria-current={tab() === "kernel" ? "page" : undefined}
+            title="Kernel"
             onClick={() => selectWorkspaceTab("kernel")}
           >
-            Kernel
+            <span class="ui-icon" aria-hidden="true">
+              <ConsoleIcon />
+            </span>
           </button>
         </Show>
         <Show when={artifactsEnabled()}>
           <button
+            type="button"
             class={tab() === "vault" ? "active" : ""}
+            aria-label="Vault"
+            aria-current={tab() === "vault" ? "page" : undefined}
+            title="Vault"
             onClick={() => selectWorkspaceTab("vault")}
           >
-            Vault
+            <span class="ui-icon" aria-hidden="true">
+              <ArchiveOutlineIcon />
+            </span>
           </button>
         </Show>
         <button
+          type="button"
           class={tab() === "ledger" ? "active" : ""}
+          aria-label="Ledger"
+          aria-current={tab() === "ledger" ? "page" : undefined}
+          title="Ledger"
           onClick={() => selectWorkspaceTab("ledger")}
         >
-          Ledger
+          <span class="ui-icon" aria-hidden="true">
+            <ReceiptTextOutlineIcon />
+          </span>
         </button>
         <button
+          type="button"
           class={tab() === "settings" ? "active" : ""}
+          aria-label="Settings"
+          aria-current={tab() === "settings" ? "page" : undefined}
+          title="Settings"
           onClick={() => openSettings()}
         >
-          Settings
+          <span class="ui-icon" aria-hidden="true">
+            <CogOutlineIcon />
+          </span>
         </button>
       </nav>
     </div>

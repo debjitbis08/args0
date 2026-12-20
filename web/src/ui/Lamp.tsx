@@ -20,6 +20,20 @@ export function Lamp(props: LampProps) {
 
   const cls = () => (local.class ? `ui-lamp ${local.class}` : "ui-lamp");
   const color = () => local.color ?? "green";
+  const phaseDelay = `-${(Math.random() * 12).toFixed(2)}s`;
+
+  const indicatorStyle = (
+    extraStyle: JSX.HTMLAttributes<HTMLSpanElement>["style"]
+  ): JSX.HTMLAttributes<HTMLSpanElement>["style"] => {
+    if (!local.blink) return extraStyle;
+    if (typeof extraStyle === "string") {
+      return `${extraStyle};--lamp-delay:${phaseDelay}`;
+    }
+    return {
+      ...(extraStyle ?? {}),
+      "--lamp-delay": phaseDelay,
+    };
+  };
 
   const indicator = (extraProps?: JSX.HTMLAttributes<HTMLSpanElement>) => (
     <span
@@ -29,6 +43,7 @@ export function Lamp(props: LampProps) {
       data-blink={local.blink ? "" : undefined}
       aria-hidden={local.label || !rest["aria-label"] ? "true" : undefined}
       {...extraProps}
+      style={indicatorStyle(extraProps?.style)}
     />
   );
 

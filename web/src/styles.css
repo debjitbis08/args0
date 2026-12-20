@@ -64,6 +64,7 @@ textarea {
 }
 
 .shell {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100dvh;
@@ -98,7 +99,8 @@ textarea {
     position: relative;
   }
 
-  .topbar .project-switcher {
+  .topbar .project-switcher,
+  .topbar .settings-btn {
     display: none;
   }
 
@@ -211,7 +213,7 @@ textarea {
 }
 .dot.live {
   background: var(--accent);
-  animation: pulse 1.3s ease-in-out infinite;
+  animation: pulse 2.4s ease-in-out infinite;
 }
 
 @keyframes pulse {
@@ -415,6 +417,41 @@ textarea {
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+}
+
+.stream-wrap::before,
+.stream-wrap::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 36px;
+  pointer-events: none;
+  z-index: 10;
+}
+
+.stream-wrap::before {
+  top: 0;
+  background: linear-gradient(
+    to bottom,
+    var(--bg) 0%,
+    color-mix(in srgb, var(--bg) 78%, transparent) 24%,
+    color-mix(in srgb, var(--bg) 42%, transparent) 52%,
+    color-mix(in srgb, var(--bg) 14%, transparent) 78%,
+    transparent 100%
+  );
+}
+
+.stream-wrap::after {
+  bottom: 0;
+  background: linear-gradient(
+    to top,
+    var(--bg) 0%,
+    color-mix(in srgb, var(--bg) 78%, transparent) 24%,
+    color-mix(in srgb, var(--bg) 42%, transparent) 52%,
+    color-mix(in srgb, var(--bg) 14%, transparent) 78%,
+    transparent 100%
+  );
 }
 
 .stream,
@@ -861,6 +898,12 @@ textarea {
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 8px;
+}
+
+.composer-dock {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
 }
 
 .composer {
@@ -1856,47 +1899,129 @@ button.danger-btn {
 }
 
 /* Mobile bottom bar */
+:root {
+  --mobile-nav-h: 0px;
+}
+
 .bottom-nav {
   display: flex;
-  overflow-x: auto;
-  border-top: 1px solid var(--border);
-  background: var(--surface);
+  overflow-x: hidden;
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+  background: color-mix(in srgb, var(--surface) 65%, transparent);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  backdrop-filter: blur(18px) saturate(160%);
   padding-bottom: env(safe-area-inset-bottom);
   flex-shrink: 0;
 }
 
 .bottom-nav button {
-  flex: 1 0 auto;
-  min-width: 68px;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 50px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   white-space: nowrap;
   border: none;
   border-radius: 0;
-  padding: 12px 10px;
+  padding: 0;
   background: transparent;
   color: var(--muted);
+  font-size: 21px;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.bottom-nav button .ui-icon {
+  font-size: 21px;
 }
 
 .bottom-nav button.active {
   color: var(--accent);
-  font-weight: 600;
 }
 
-/* Narrow screens: share the width evenly so every tab (incl. Settings) stays visible
-   instead of scrolling off the right edge. */
-@media (max-width: 720px) {
-  .bottom-nav button {
-    flex: 1 1 0;
-    min-width: 0;
-    padding: 12px 2px;
-    font-size: 12px;
-    overflow: hidden;
-    text-overflow: ellipsis;
+.bottom-nav button:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+@media (max-width: 959px) {
+  :root {
+    --mobile-nav-h: calc(50px + env(safe-area-inset-bottom));
   }
-}
 
-@media (max-width: 360px) {
-  .bottom-nav button {
-    font-size: 11px;
+  .main {
+    position: relative;
+  }
+
+  .bottom-nav {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 30;
+  }
+
+  .composer-dock {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: var(--mobile-nav-h);
+    z-index: 20;
+    pointer-events: none;
+    background: transparent;
+  }
+
+  .composer-dock > * {
+    pointer-events: auto;
+  }
+
+  .composer-dock .composer {
+    background: transparent;
+    border-top: none;
+    pointer-events: none;
+  }
+
+  .composer-dock .composer > * {
+    pointer-events: auto;
+  }
+
+  .composer-dock .queued-messages,
+  .composer-dock .background-tasks {
+    margin: 0 8px 6px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--surface) 88%, transparent);
+    -webkit-backdrop-filter: blur(16px) saturate(150%);
+    backdrop-filter: blur(16px) saturate(150%);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+  }
+
+  .stream {
+    padding-bottom: calc(var(--mobile-nav-h) + var(--composer-dock-h, 88px) + 14px);
+  }
+
+  .stream-wrap::after {
+    bottom: 0;
+    height: calc(var(--mobile-nav-h) + var(--composer-dock-h, 88px) + 44px);
+    background: linear-gradient(
+      to top,
+      color-mix(in srgb, var(--bg) 42%, transparent) 0%,
+      color-mix(in srgb, var(--bg) 34%, transparent) calc(100% - 44px),
+      color-mix(in srgb, var(--bg) 14%, transparent) calc(100% - 22px),
+      transparent 100%
+    );
+  }
+
+  .scroll-bottom-btn {
+    bottom: calc(var(--mobile-nav-h) + var(--composer-dock-h, 88px) + 12px);
+  }
+
+  .panel {
+    padding-bottom: calc(var(--mobile-nav-h) + 16px);
+  }
+
+  .settings-section {
+    padding-bottom: calc(var(--mobile-nav-h) + 16px);
   }
 }
 

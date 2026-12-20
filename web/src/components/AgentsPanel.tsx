@@ -6,6 +6,7 @@ import {
   onMount,
   Show,
 } from "solid-js";
+import { Lamp, type LampColor } from "../ui";
 import type {
   AgentsOverviewResponse,
   ConfiguredAgentView,
@@ -309,27 +310,29 @@ export default function AgentsPanel(props: {
 
   const agentStatus = (
     agent: ConfiguredAgentView
-  ): { dot: string; label: string } => {
+  ): { color: LampColor; on: boolean; blink: boolean; label: string } => {
     const cat = agent.catalog;
     if (testingKey() === agent.provider || cat.probing) {
-      return { dot: "live", label: "Testing..." };
+      return { color: "blue", on: true, blink: true, label: "Testing..." };
     }
     if (!agent.available) {
-      return { dot: "off", label: "Not Connected" };
+      return { color: "amber", on: false, blink: false, label: "Not Connected" };
     }
     if (cat.probed && !cat.error) {
-      return { dot: "ok", label: "Connected" };
+      return { color: "green", on: true, blink: false, label: "Connected" };
     }
     if (cat.probed && cat.error) {
       const needsAuth =
         (cat.auth_methods?.length ?? 0) > 0 ||
         /auth|login|sign in|token/i.test(cat.error);
       return {
-        dot: "off",
+        color: "amber",
+        on: false,
+        blink: false,
         label: needsAuth ? "Sign-in Required" : "Connection Error",
       };
     }
-    return { dot: "ok", label: "Ready to Test" };
+    return { color: "green", on: true, blink: false, label: "Ready to Test" };
   };
 
   const updateDraft = (provider: string, patch: Partial<AgentFormDraft>) => {
@@ -389,7 +392,11 @@ export default function AgentsPanel(props: {
                 <article class="card agent-card">
                   <div class="role-editor-top">
                     <div class="run-hdr-left">
-                      <span class={`dot ${status().dot}`} />
+                      <Lamp
+                        color={status().color}
+                        on={status().on}
+                        blink={status().blink}
+                      />
                       <strong>{agent.display_name}</strong>
                       <span class="pill muted">{agent.provider}</span>
                       <span class="pill">{status().label}</span>
@@ -692,8 +699,16 @@ export default function AgentsPanel(props: {
               <article class="card registry-card">
                 <div class="role-editor-top">
                   <div class="run-hdr-left">
-                    <span
-                      class={`dot ${item.connected ? "ok" : item.installed ? "live" : "off"}`}
+                    <Lamp
+                      color={
+                        item.connected
+                          ? "green"
+                          : item.installed
+                            ? "blue"
+                            : "amber"
+                      }
+                      on={item.connected || item.installed}
+                      blink={!item.connected && item.installed}
                     />
                     <strong>{item.name}</strong>
                     <Show when={item.version}>

@@ -112,7 +112,7 @@
 :root[data-ui-style="tactile"] .folder-picker-icon-btn,
 :root[data-ui-style="tactile"] .scratchpad-add-btn,
 :root[data-ui-style="tactile"] .scratchpad-thread-btn,
-:root[data-ui-style="tactile"] .composer-footer .composer-actions button,
+:root[data-ui-style="tactile"] .composer-footer .composer-actions button:not(.primary),
 :root[data-ui-style="tactile"] .delegation-actions button,
 :root[data-ui-style="tactile"] .question-other-row button,
 :root[data-ui-style="tactile"] .folder-picker-actions button,
@@ -176,7 +176,7 @@
 :root[data-ui-style="tactile"] .folder-picker-icon-btn:hover:not(:disabled),
 :root[data-ui-style="tactile"] .scratchpad-add-btn:hover:not(:disabled),
 :root[data-ui-style="tactile"] .scratchpad-thread-btn:hover:not(:disabled),
-:root[data-ui-style="tactile"] .composer-footer .composer-actions button:hover:not(:disabled),
+:root[data-ui-style="tactile"] .composer-footer .composer-actions button:not(.primary):hover:not(:disabled),
 :root[data-ui-style="tactile"] .delegation-actions button:hover:not(:disabled),
 :root[data-ui-style="tactile"] .question-other-row button:hover:not(:disabled),
 :root[data-ui-style="tactile"] .folder-picker-actions button:hover:not(:disabled),
@@ -205,7 +205,7 @@
 :root[data-ui-style="tactile"] .folder-picker-icon-btn:active:not(:disabled),
 :root[data-ui-style="tactile"] .scratchpad-add-btn:active:not(:disabled),
 :root[data-ui-style="tactile"] .scratchpad-thread-btn:active:not(:disabled),
-:root[data-ui-style="tactile"] .composer-footer .composer-actions button:active:not(:disabled),
+:root[data-ui-style="tactile"] .composer-footer .composer-actions button:not(.primary):active:not(:disabled),
 :root[data-ui-style="tactile"] .delegation-actions button:active:not(:disabled),
 :root[data-ui-style="tactile"] .question-other-row button:active:not(:disabled),
 :root[data-ui-style="tactile"] .folder-picker-actions button:active:not(:disabled),
@@ -1178,9 +1178,30 @@
     0 12px 32px rgba(0, 0, 0, 0.45);
 }
 
+@media (max-width: 959px) {
+  :root[data-ui-style="tactile"] .composer-input-box {
+    border-radius: 16px;
+    background: color-mix(in srgb, var(--tac-sunken-bg) 90%, transparent);
+    -webkit-backdrop-filter: blur(18px) saturate(155%);
+    backdrop-filter: blur(18px) saturate(155%);
+    box-shadow:
+      inset 2px 2px 4px var(--tac-shadow-strong),
+      inset -1px -1px 0 var(--tac-highlight-soft),
+      0 8px 28px rgba(0, 0, 0, 0.34);
+  }
+
+  :root[data-ui-style="tactile"] .composer-input-box:focus-within {
+    box-shadow:
+      inset 2px 2px 4px var(--tac-shadow-strong),
+      inset -1px -1px 0 var(--tac-highlight-soft),
+      0 0 0 2px color-mix(in srgb, var(--accent) 32%, transparent),
+      0 8px 28px rgba(0, 0, 0, 0.34);
+  }
+}
+
 @media (max-width: 720px) {
   :root[data-ui-style="tactile"] .composer-input-box {
-    border-radius: 14px;
+    border-radius: 16px;
   }
 
   :root[data-ui-style="tactile"] .composer-footer .composer-actions button.composer-note-btn,

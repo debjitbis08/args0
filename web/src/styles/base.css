@@ -163,6 +163,21 @@ button.danger-btn {
 }
 /* Narrow screens: settings sections and their cards each padded ~20px left too little
    room for content; tighten both. */
+@media (max-width: 959px) {
+  .composer {
+    background: transparent;
+    border-top: none;
+  }
+
+  .composer-input-box {
+    border-radius: 16px;
+    background: color-mix(in srgb, var(--surface) 88%, transparent);
+    -webkit-backdrop-filter: blur(18px) saturate(155%);
+    backdrop-filter: blur(18px) saturate(155%);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
+  }
+}
+
 @media (max-width: 720px) {
   .settings-section {
     padding: 14px 10px;
@@ -178,7 +193,7 @@ button.danger-btn {
   }
 
   .composer-input-box {
-    border-radius: 14px;
+    border-radius: 16px;
   }
 
   .composer-textarea {
@@ -681,6 +696,15 @@ button.danger-btn {
 }
 
 /* Ark UI Dialog */
+.ui-dialog-backdrop[hidden],
+.ui-dialog-positioner[hidden],
+.ui-dialog-content[hidden],
+.ui-dialog-backdrop[data-state="closed"],
+.ui-dialog-positioner[data-state="closed"],
+.ui-dialog-content[data-state="closed"] {
+  display: none;
+}
+
 .ui-dialog-backdrop {
   position: fixed;
   inset: 0;
@@ -1008,24 +1032,40 @@ button.danger-btn {
 
 @keyframes ui-lamp-blink {
   0%,
-  49% {
+  12%,
+  24%,
+  36%,
+  52%,
+  64%,
+  71.2%,
+  79%,
+  91% {
     opacity: 1;
-    filter: brightness(1.08);
-    box-shadow:
-      0 0 7px 1.5px color-mix(in srgb, var(--c) 72%, transparent),
-      0 0 2px color-mix(in srgb, var(--c) 95%, transparent),
-      inset 0 1px 1px rgb(255 255 255 / 0.45);
-  }
-  50%,
-  100% {
-    opacity: 0.3;
-    filter: brightness(0.68);
     background:
-      radial-gradient(circle at 35% 30%, rgb(255 255 255 / 0.18), transparent 55%),
+      radial-gradient(circle at 35% 30%, rgb(255 255 255 / 0.85), transparent 45%),
+      var(--c);
+    box-shadow:
+      0 0 6px 1px color-mix(in srgb, var(--c) 62%, transparent),
+      0 0 2px color-mix(in srgb, var(--c) 85%, transparent),
+      inset 0 1px 1px rgb(255 255 255 / 0.35);
+  }
+  6%,
+  18%,
+  30%,
+  46%,
+  58%,
+  70%,
+  72.6%,
+  85%,
+  95.5%,
+  100% {
+    opacity: 1;
+    background:
+      radial-gradient(circle at 35% 30%, rgb(255 255 255 / 0.25), transparent 55%),
       color-mix(in oklab, var(--c) var(--lamp-off, 22%), var(--surface-alt));
     box-shadow:
-      inset 0 1px 1.5px rgb(0 0 0 / 0.55),
-      0 1px 0 color-mix(in srgb, var(--border) 35%, transparent);
+      inset 0 1px 1.5px rgb(0 0 0 / 0.45),
+      0 1px 0 color-mix(in srgb, var(--border) 42%, transparent);
   }
 }
 
@@ -1094,7 +1134,8 @@ button.danger-btn {
 }
 
 .ui-lamp:where([data-on], .is-on)[data-blink] {
-  animation: ui-lamp-blink 0.9s steps(1, end) infinite;
+  animation: ui-lamp-blink 12s steps(1, end) infinite;
+  animation-delay: var(--lamp-delay, 0s);
 }
 
 .ui-lamp-field {

@@ -6,6 +6,7 @@ import {
   onCleanup,
   Show,
 } from "solid-js";
+import { Lamp, type LampColor } from "../ui";
 import type {
   CheckLogEvent,
   CheckStaleReason,
@@ -69,6 +70,28 @@ function stateClass(state: CheckState, latest?: CheckRun | null): string {
     return latest?.status === "passed" ? "stale-pass" : "stale-fail";
   }
   return state;
+}
+
+function stateLamp(state: CheckState, latest?: CheckRun | null): {
+  color: LampColor;
+  on: boolean;
+  blink: boolean;
+} {
+  switch (stateClass(state, latest)) {
+    case "passed":
+      return { color: "green", on: true, blink: false };
+    case "failed":
+      return { color: "red", on: true, blink: false };
+    case "running":
+    case "queued":
+      return { color: "blue", on: true, blink: true };
+    case "stale-pass":
+      return { color: "green", on: false, blink: false };
+    case "stale-fail":
+      return { color: "red", on: false, blink: false };
+    default:
+      return { color: "neutral", on: false, blink: false };
+  }
 }
 
 function tailLines(text: string, n: number): string {
@@ -471,12 +494,10 @@ export default function ChecksStrip(props: {
               return (
                 <div class={`check-row check-${stateClass(c.state, c.latest)}`}>
                   <div class="check-row-main">
-                    <span
-                      class={`check-dot check-dot-${stateClass(
-                        c.state,
-                        c.latest
-                      )}`}
-                      aria-hidden="true"
+                    <Lamp
+                      color={stateLamp(c.state, c.latest).color}
+                      on={stateLamp(c.state, c.latest).on}
+                      blink={stateLamp(c.state, c.latest).blink}
                     />
                     <span class="check-name" title={c.spec.description ?? c.spec.cmd}>
                       {c.spec.name}

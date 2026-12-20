@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { PermissionBox } from "./PermissionBox";
+import { Lamp } from "../ui";
 import type {
   ActiveRunView,
   DelegationProposalPatch,
@@ -109,7 +110,7 @@ export default function RunCard(props: {
     <article class="card run-card">
       <div class="card-meta run-hdr">
         <div class="run-hdr-left">
-          <span class="dot live" />
+          <Lamp color="blue" on blink />
           <span class="role">@{props.run.role}</span>
           <span class="pill">{props.run.provider}</span>
           <Show when={formatBindingBadge(props.run.binding_id, props.run.tier)}>
