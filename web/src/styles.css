@@ -6711,28 +6711,71 @@ button.card-action-icon-btn:focus-visible {
   background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
-.usage-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--border);
+.usage-ring-stack {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  margin: -1px 0;
   flex-shrink: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg) 72%, var(--surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border) 90%, transparent);
+  color: var(--muted);
 }
 
-.usage-dot.ok {
-  background: var(--ok);
+.usage-ark-ring {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
 }
 
-.usage-dot.warn {
-  background: var(--warn);
+.usage-ark-ring.outer {
+  --size: 16px;
+  --thickness: 2px;
 }
 
-.usage-dot.danger {
-  background: var(--danger);
+.usage-ark-ring.inner {
+  --size: 10px;
+  --thickness: 1.75px;
 }
 
-.usage-dot.loading {
-  background: var(--accent);
+.usage-ark-ring [data-part="circle-track"] {
+  stroke: color-mix(in srgb, var(--muted) 26%, transparent);
+}
+
+.usage-ark-ring.inner [data-part="circle-track"] {
+  stroke: color-mix(in srgb, var(--muted) 18%, transparent);
+}
+
+.usage-ark-ring.outer [data-part="circle-range"] {
+  stroke: currentColor;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.25s ease;
+}
+
+.usage-ark-ring.inner [data-part="circle-range"] {
+  stroke: color-mix(in srgb, var(--text) 82%, var(--accent));
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.25s ease;
+}
+
+.usage-ring-stack.ok {
+  color: var(--ok);
+}
+
+.usage-ring-stack.warn {
+  color: var(--warn);
+}
+
+.usage-ring-stack.danger {
+  color: var(--danger);
+}
+
+.usage-ring-stack.loading {
+  color: var(--accent);
   animation: pulse 1.2s ease-in-out infinite;
 }
 

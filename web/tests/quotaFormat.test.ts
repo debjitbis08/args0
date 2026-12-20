@@ -163,13 +163,55 @@ test("meterSeverity and summarizeQuotaHealth reflect exhausted Claude Pro, Antig
   assert.equal(summary.severity, "danger");
   assert.equal(summary.anyLoading, true);
   assert.equal(summary.latestUpdatedMs, 3000);
+  assert.equal(typeof summary.avgUsedPercent, "number");
 
   const healthyOnly = summarizeQuotaHealth([quotas[0]]);
   assert.equal(healthyOnly.severity, "ok");
   assert.equal(healthyOnly.anyLoading, false);
+  assert.equal(typeof healthyOnly.avgUsedPercent, "number");
 
   const emptySummary = summarizeQuotaHealth([]);
   assert.equal(emptySummary.severity, "none");
+  assert.equal(emptySummary.avgUsedPercent, null);
+  assert.equal(emptySummary.avgElapsedPercent, null);
+
+  const avgSummary = summarizeQuotaHealth(
+    [
+      {
+        provider: "claude",
+        display_name: "Claude",
+        available: true,
+        supported: true,
+        source: "cli",
+        loading: false,
+        fetched: true,
+        updated_at_ms: 1000,
+        pools: [
+          {
+            pool_id: "default",
+            state: "available",
+            meters: [
+              {
+                meter_id: "five_hour",
+                window: "PT5H",
+                used_percent: 60,
+                resets_at: new Date(Date.parse("2026-01-01T05:00:00Z")).toISOString(),
+              },
+              {
+                meter_id: "daily",
+                window: "P1D",
+                used_percent: 20,
+                resets_at: new Date(Date.parse("2026-01-01T14:30:00Z")).toISOString(),
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    Date.parse("2026-01-01T02:30:00Z")
+  );
+  assert.equal(avgSummary.avgUsedPercent, 40);
+  assert.equal(avgSummary.avgElapsedPercent, 50);
 });
 
 test("isSafeHttpUrl and isQuotaStale validate URL schemes and freshness", () => {

@@ -1,3 +1,4 @@
+import { Progress } from "@ark-ui/solid/progress";
 import {
   createEffect,
   createMemo,
@@ -82,7 +83,7 @@ export default function UsageDropdown(props: UsageDropdownProps) {
   let wrapEl: HTMLDivElement | undefined;
   let triggerEl: HTMLButtonElement | undefined;
 
-  const summary = createMemo(() => summarizeQuotaHealth(props.quotas));
+  const summary = createMemo(() => summarizeQuotaHealth(props.quotas, nowMs()));
   const isBusy = createMemo(() => summary().anyLoading || refreshingAll());
   const overallPace = createMemo(() =>
     summarizeOverallPace(props.quotas, nowMs())
@@ -144,10 +145,30 @@ export default function UsageDropdown(props: UsageDropdownProps) {
     });
   });
 
-  const dotClass = createMemo(() => {
-    if (isBusy()) return "usage-dot loading";
+  const ringClass = createMemo(() => {
+    if (isBusy()) return "usage-ring-stack loading";
     const sev = summary().severity;
-    return sev === "none" ? "usage-dot" : `usage-dot ${sev}`;
+    return sev === "none" ? "usage-ring-stack" : `usage-ring-stack ${sev}`;
+  });
+
+  const outerRingValue = createMemo(() =>
+    isBusy() ? null : (summary().avgUsedPercent ?? 0)
+  );
+
+  const innerRingValue = createMemo(() =>
+    isBusy() ? null : (summary().avgElapsedPercent ?? 0)
+  );
+
+  const triggerTitle = createMemo(() => {
+    const used = summary().avgUsedPercent;
+    if (used == null) return "Quick agent usage & quota";
+    const elapsed = summary().avgElapsedPercent;
+    if (elapsed == null) {
+      return `Quick agent usage & quota (${formatPercent(used)} avg used)`;
+    }
+    return `Quick agent usage & quota (${formatPercent(used)} avg used · ${formatPercent(
+      elapsed
+    )} avg window elapsed)`;
   });
 
   const ageLabel = createMemo(() => {
@@ -164,26 +185,35 @@ export default function UsageDropdown(props: UsageDropdownProps) {
         class={`usage-trigger-btn ${open() ? "open" : ""}`}
         aria-expanded={open()}
         aria-haspopup="dialog"
-        title="Quick agent usage & quota"
+        title={triggerTitle()}
         aria-label="Usage"
         onClick={toggleOpen}
       >
-        <svg
-          width="14"
-          height="14"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          <path d="M12 14l4-4" />
-          <path d="M3.34 19a10 10 0 1 1 17.32 0" />
-        </svg>
+        <span class={ringClass()} aria-hidden="true">
+          <Progress.Root
+            class="usage-ark-ring outer"
+            value={outerRingValue()}
+            min={0}
+            max={100}
+          >
+            <Progress.Circle>
+              <Progress.CircleTrack />
+              <Progress.CircleRange />
+            </Progress.Circle>
+          </Progress.Root>
+          <Progress.Root
+            class="usage-ark-ring inner"
+            value={innerRingValue()}
+            min={0}
+            max={100}
+          >
+            <Progress.Circle>
+              <Progress.CircleTrack />
+              <Progress.CircleRange />
+            </Progress.Circle>
+          </Progress.Root>
+        </span>
         <span class="topbar-btn-label">Usage</span>
-        <span class={dotClass()} aria-hidden="true" />
         <svg
           class={`usage-chevron ${open() ? "open" : ""}`}
           width="12"

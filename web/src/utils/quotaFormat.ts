@@ -160,13 +160,22 @@ export function meterSeverity(meter: QuotaMeter): QuotaSeverity {
   return "ok";
 }
 
-export function summarizeQuotaHealth(quotas: ProviderQuota[]): {
+export function summarizeQuotaHealth(
+  quotas: ProviderQuota[],
+  nowMs = Date.now()
+): {
   severity: QuotaOverallSeverity;
   anyLoading: boolean;
   latestUpdatedMs: number | null;
+  avgUsedPercent: number | null;
+  avgElapsedPercent: number | null;
 } {
   let anyLoading = false;
   let latestUpdatedMs: number | null = null;
+  let usedSum = 0;
+  let usedCount = 0;
+  let elapsedSum = 0;
+  let elapsedCount = 0;
   let hasData = false;
   let hasWarn = false;
   let hasDanger = false;
@@ -184,13 +193,29 @@ export function summarizeQuotaHealth(quotas: ProviderQuota[]): {
       hasData = true;
     }
     for (const pool of agent.pools) {
-      if (pool.state?.trim().toLowerCase() === "exhausted") {
+      const isExhausted = pool.state?.trim().toLowerCase() === "exhausted";
+      if (isExhausted) {
         hasDanger = true;
       }
+      let poolHasUsedPercent = false;
       for (const meter of pool.meters) {
+        if (typeof meter.used_percent === "number" && Number.isFinite(meter.used_percent)) {
+          poolHasUsedPercent = true;
+          usedSum += Math.min(100, Math.max(0, meter.used_percent));
+          usedCount += 1;
+        }
+        const elapsed = meterElapsedFraction(meter, nowMs);
+        if (elapsed !== null) {
+          elapsedSum += elapsed * 100;
+          elapsedCount += 1;
+        }
         const sev = meterSeverity(meter);
         if (sev === "danger") hasDanger = true;
         else if (sev === "warn") hasWarn = true;
+      }
+      if (isExhausted && !poolHasUsedPercent) {
+        usedSum += 100;
+        usedCount += 1;
       }
     }
   }
@@ -203,7 +228,10 @@ export function summarizeQuotaHealth(quotas: ProviderQuota[]): {
     ? "ok"
     : "none";
 
-  return { severity, anyLoading, latestUpdatedMs };
+  const avgUsedPercent = usedCount > 0 ? usedSum / usedCount : null;
+  const avgElapsedPercent = elapsedCount > 0 ? elapsedSum / elapsedCount : null;
+
+  return { severity, anyLoading, latestUpdatedMs, avgUsedPercent, avgElapsedPercent };
 }
 
 export function isSafeHttpUrl(url?: string | null): boolean {
@@ -261,6 +289,18 @@ function windowStartMs(window: string | null | undefined, resetMs: number): numb
   }
   const dur = windowDurationMs(w);
   return dur == null ? null : resetMs - dur;
+}
+
+/**
+ * Fraction (0..1) of a meter's window that has elapsed, or null if unknown/expired.
+ */
+export function meterElapsedFraction(meter: QuotaMeter, nowMs = Date.now()): number | null {
+  const resetMs = meter.resets_at ? Date.parse(meter.resets_at) : Number.NaN;
+  if (Number.isNaN(resetMs) || resetMs <= nowMs) return null;
+  const startMs = windowStartMs(meter.window, resetMs);
+  if (startMs == null || startMs >= resetMs) return null;
+  const windowMs = resetMs - startMs;
+  return Math.min(1, Math.max(0, (nowMs - startMs) / windowMs));
 }
 
 export function formatDurationShort(ms: number): string {
