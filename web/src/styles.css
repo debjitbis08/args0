@@ -88,6 +88,86 @@ textarea {
   flex-wrap: wrap;
 }
 
+.brand {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* Narrow screens: keep the right-hand controls on one compact icon-only row so the
+   topbar doesn't grow tall; the brand side wraps within whatever space is left. */
+@media (max-width: 720px) {
+  .topbar {
+    padding: 8px 10px;
+  }
+
+  .acp-badges {
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+    gap: 4px;
+  }
+
+  .acp-badges .topbar-btn-label,
+  .acp-badges .usage-chevron,
+  .topbar .brand-logo .brand-text,
+  .topbar-profile-pill,
+  .topbar-live-pill,
+  .topbar-git-policy {
+    display: none;
+  }
+
+  .acp-badges .usage-trigger-btn,
+  .acp-badges .settings-btn {
+    padding: 5px 7px;
+  }
+
+  .topbar .project-switcher {
+    max-width: 38vw;
+  }
+
+  /* Anchor dropdown popovers to the full topbar width (not their now-small triggers) so
+     they stay on-screen and sit just below the header whatever its height. */
+  .topbar {
+    position: relative;
+  }
+
+  .topbar .usage-dropdown-wrap,
+  .topbar .scratchpad-dropdown-wrap {
+    position: static;
+  }
+
+  .topbar .usage-popover,
+  .topbar .scratchpad-popover {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 8px;
+    right: 8px;
+    width: auto;
+    max-width: none;
+  }
+}
+
+/* Phones: the sailboat mark alone identifies the app; give its width to the project name. */
+@media (max-width: 480px) {
+
+  /* Room left beside the dot, mark and the icon-only controls. */
+  .topbar .project-switcher {
+    max-width: calc(100vw - 250px);
+  }
+}
+
+/* iOS Safari zooms the page when a focused field's font is under 16px; keep fields at
+   16px on iOS touch devices so focusing the composer or any input doesn't zoom. */
+@supports (-webkit-touch-callout: none) {
+  @media (max-width: 959px) {
+    input,
+    textarea,
+    select,
+    .cm-content {
+      font-size: 16px !important;
+    }
+  }
+}
+
 .dot {
   width: 8px;
   height: 8px;
@@ -1037,6 +1117,11 @@ button.danger-btn {
 .studio-sub {
   margin: 3px 0 0;
   font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.studio-roles-hdr > div:first-child {
+  min-width: 0;
 }
 
 .mono-small {
@@ -1046,8 +1131,18 @@ button.danger-btn {
 
 .catalog-grid {
   display: grid;
-  grid-template-columns: 1fr;
+  /* minmax(0, …): long binary-path pills must wrap, not stretch the card off-screen. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+}
+
+.catalog-card .run-hdr-left {
+  min-width: 0;
+}
+
+.catalog-card .pill {
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .catalog-card {
@@ -1197,6 +1292,12 @@ button.danger-btn {
   align-items: center;
   gap: 6px;
   padding: 6px 0;
+}
+
+/* Long labels (e.g. MCP config paths) wrap instead of running off narrow screens. */
+.checkbox-row > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .checkbox-row input {
@@ -1432,6 +1533,25 @@ button.danger-btn {
 .bottom-nav button.active {
   color: var(--accent);
   font-weight: 600;
+}
+
+/* Narrow screens: share the width evenly so every tab (incl. Settings) stays visible
+   instead of scrolling off the right edge. */
+@media (max-width: 720px) {
+  .bottom-nav button {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 12px 2px;
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+@media (max-width: 360px) {
+  .bottom-nav button {
+    font-size: 11px;
+  }
 }
 
 /* Desktop Workbench Layout (>= 960px) */
@@ -1855,6 +1975,21 @@ button.danger-btn {
   gap: 8px;
   font-size: 12px;
   min-width: 0;
+}
+
+/* Let the thread picker shrink (and clip its label) rather than overlap the right-hand
+   buttons on narrow screens. */
+.thread-bar-left .inspector-select {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 720px) {
+  .thread-bar {
+    padding: 8px 10px;
+  }
 }
 
 .thread-bar-new {
@@ -2496,6 +2631,11 @@ button.card-action-icon-btn:focus-visible {
   flex-wrap: wrap;
   gap: 6px;
   align-items: center;
+}
+
+.wt-status-bar .pill {
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .warn-banner {
@@ -3686,7 +3826,7 @@ button.card-action-icon-btn:focus-visible {
 
 .opt-tables-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr));
   gap: 14px;
 }
 
@@ -3849,7 +3989,7 @@ button.card-action-icon-btn:focus-visible {
 
 .runner-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(310px, 100%), 1fr));
   gap: 12px;
 }
 
@@ -6514,6 +6654,22 @@ button.card-action-icon-btn:focus-visible {
 .project-switcher {
   position: relative;
   display: inline-flex;
+  min-width: 0;
+}
+
+.project-switcher-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.project-switcher-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .project-switcher-menu {

@@ -298,6 +298,7 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
         aria-haspopup="dialog"
         aria-expanded={open()}
         title="Scratchpad — jot down thoughts, bugs, and future work"
+        aria-label="Notes"
         onClick={toggleOpen}
       >
         <svg
@@ -316,7 +317,7 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
           <line x1="9" y1="12" x2="15" y2="12" />
           <line x1="9" y1="16" x2="13" y2="16" />
         </svg>
-        <span>Notes</span>
+        <span class="topbar-btn-label">Notes</span>
         <Show when={totalCount() > 0}>
           <span class="scratchpad-count-pill">{totalCount()}</span>
         </Show>

@@ -161,6 +161,17 @@ button.danger-btn {
   padding: 16px 20px;
   gap: 14px;
 }
+/* Narrow screens: settings sections and their cards each padded ~20px left too little
+   room for content; tighten both. */
+@media (max-width: 720px) {
+  .settings-section {
+    padding: 14px 10px;
+  }
+
+  .settings-section .opt-section {
+    padding: 12px;
+  }
+}
 
 .theme-card {
   border-radius: var(--bp-radius-md);

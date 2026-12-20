@@ -97,8 +97,8 @@ export default function ProjectSwitcher(props: { project: string }) {
     <span ref={wrapEl} class="project-switcher">
       <button
         type="button"
-        class="pill pill-btn"
-        title="Switch project"
+        class="pill pill-btn project-switcher-btn"
+        title={`Switch project (${props.project})`}
         aria-haspopup="listbox"
         aria-expanded={open()}
         onClick={() => {
@@ -107,7 +107,8 @@ export default function ProjectSwitcher(props: { project: string }) {
           if (next) void load();
         }}
       >
-        {props.project} ▾
+        <span class="project-switcher-name">{props.project}</span>
+        <span aria-hidden="true">▾</span>
       </button>
       <Show when={open()}>
         <div class="project-switcher-menu card" role="listbox">

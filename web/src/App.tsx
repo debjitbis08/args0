@@ -2818,15 +2818,15 @@ export default function App() {
           <ProjectSwitcher project={project()} />
           <button
             type="button"
-            class="pill model-pill pill-btn"
+            class="pill model-pill pill-btn topbar-profile-pill"
             title="Configure workspace profile"
             onClick={() => openSettings("workspace")}
           >
             {profile()}
           </button>
-          <span class="pill muted">{gitPolicy()}</span>
+          <span class="pill muted topbar-git-policy">{gitPolicy()}</span>
           <Show when={activeRuns().length > 0}>
-            <span class="pill running">{activeRuns().length} live</span>
+            <span class="pill running topbar-live-pill">{activeRuns().length} live</span>
           </Show>
           <Show when={totalPendingQuestions() > 0}>
             <button
@@ -2900,6 +2900,7 @@ export default function App() {
             type="button"
             class={`settings-btn ${tab() === "settings" ? "active" : ""}`}
             title="Settings & Themes"
+            aria-label="Settings"
             onClick={() =>
               tab() === "settings" ? closeSettings() : openSettings()
             }
@@ -2918,7 +2919,7 @@ export default function App() {
               <circle cx="12" cy="12" r="3" />
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
             </svg>
-            <span>Settings</span>
+            <span class="topbar-btn-label">Settings</span>
           </button>
         </div>
       </header>

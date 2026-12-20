@@ -165,6 +165,7 @@ export default function UsageDropdown(props: UsageDropdownProps) {
         aria-expanded={open()}
         aria-haspopup="dialog"
         title="Quick agent usage & quota"
+        aria-label="Usage"
         onClick={toggleOpen}
       >
         <svg
@@ -181,7 +182,7 @@ export default function UsageDropdown(props: UsageDropdownProps) {
           <path d="M12 14l4-4" />
           <path d="M3.34 19a10 10 0 1 1 17.32 0" />
         </svg>
-        <span>Usage</span>
+        <span class="topbar-btn-label">Usage</span>
         <span class={dotClass()} aria-hidden="true" />
         <svg
           class={`usage-chevron ${open() ? "open" : ""}`}
