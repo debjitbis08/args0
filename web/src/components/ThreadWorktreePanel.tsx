@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, on, Show } from "solid-js";
 import ChecksStrip from "./ChecksStrip";
+import { Button } from "../ui";
 import {
   fetchChecksReadiness,
   readinessKey,
@@ -590,17 +591,17 @@ export default function ThreadWorktreePanel(props: {
                     : `Merge message (optional, default from ${st().slug})…`
                 }
               />
-              <button
-                type="button"
-                class="compact-btn"
-                disabled={
-                  generatingMsg() || actionBusy() || !hasChangesToShip()
-                }
+              <Button
+                size="sm"
+                lamp="amber"
+                pending={generatingMsg()}
+                pendingLabel="Generating…"
+                disabled={actionBusy() || !hasChangesToShip()}
                 title="Generate a commit message from the current worktree diff"
                 onClick={() => void handleGenerateMessage()}
               >
-                {generatingMsg() ? "Generating…" : "✨ Generate"}
-              </button>
+                Generate
+              </Button>
             </div>
 
             <Show when={readinessWarning() && hasChangesToShip()}>

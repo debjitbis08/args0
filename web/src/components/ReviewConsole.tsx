@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import ChecksStrip from "./ChecksStrip";
 import ServicesPanel from "./ServicesPanel";
+import { Button } from "../ui";
 import {
   fetchChecksReadiness,
   readinessKey,
@@ -1505,11 +1506,12 @@ export default function ReviewConsole(props: {
                           onInput={(e) => setCommitMsg(e.currentTarget.value)}
                           placeholder={`Merge changes from ${st().slug}`}
                         />
-                        <button
-                          type="button"
-                          class="compact-btn"
+                        <Button
+                          size="sm"
+                          lamp="amber"
+                          pending={generatingMsg()}
+                          pendingLabel="Generating…"
                           disabled={
-                            generatingMsg() ||
                             actionBusy() ||
                             (st().dirty_files === 0 &&
                               st().ahead_of_repo_head === 0)
@@ -1517,8 +1519,8 @@ export default function ReviewConsole(props: {
                           title="Generate a commit message from the current worktree diff"
                           onClick={() => void handleGenerateCommitMsg()}
                         >
-                          {generatingMsg() ? "Generating…" : "✨ Generate"}
-                        </button>
+                          Generate
+                        </Button>
                       </div>
                     </label>
                     <label class="field">

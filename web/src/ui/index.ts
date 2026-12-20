@@ -3,6 +3,7 @@ export { Checkbox, type CheckboxProps } from "./Checkbox";
 export { Collapsible, type CollapsibleProps } from "./Collapsible";
 export { Dialog, type DialogProps } from "./Dialog";
 export { Lamp, type LampColor, type LampProps } from "./Lamp";
+export { Meter, type MeterLevel, type MeterProps } from "./Meter";
 export {
   SegmentGroup,
   type SegmentGroupProps,

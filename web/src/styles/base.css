@@ -346,6 +346,22 @@ button.danger-btn {
   color: var(--text);
 }
 
+.ui-btn--lamp {
+  gap: 7px;
+  white-space: nowrap;
+}
+
+.ui-btn--lamp[data-pending="true"] {
+  opacity: 0.94;
+  cursor: wait;
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+  color: var(--text);
+}
+
+.ui-btn--lamp .ui-btn-lamp {
+  flex-shrink: 0;
+}
+
 /* Text Input */
 .ui-input {
   width: 100%;
@@ -552,7 +568,7 @@ button.danger-btn {
   color: var(--text);
 }
 
-/* Ark UI Tabs */
+/* Ark UI Tabs (segmented control track, left-aligned items) */
 .ui-tabs-root {
   display: flex;
   flex-direction: column;
@@ -560,36 +576,46 @@ button.danger-btn {
 }
 
 .ui-tabs-list {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
-  border-bottom: 1px solid var(--border);
-  padding-bottom: 6px;
+  justify-content: flex-start;
+  width: 100%;
+  gap: 2px;
+  padding: 3px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
 }
 
 .ui-tabs-trigger {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   min-height: var(--bp-control-h-sm);
-  padding: 4px 10px;
-  border-radius: var(--bp-radius-sm);
+  padding: 4px 12px;
+  border-radius: var(--bp-radius-md);
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
   font-size: var(--bp-font-size-xs);
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
-  transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
 }
 
-.ui-tabs-trigger:hover:not([data-disabled]) {
+.ui-tabs-trigger:hover:not([data-disabled]):not([data-selected]) {
   color: var(--text);
-  background: color-mix(in srgb, var(--surface) 75%, transparent);
 }
 
 .ui-tabs-trigger[data-selected] {
-  background: color-mix(in srgb, var(--accent) 14%, var(--bg));
-  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
-  color: var(--accent-text);
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--border) 85%, var(--text));
+  color: var(--text);
+  box-shadow: 0 1px 2px color-mix(in srgb, black 20%, transparent);
 }
 
 .ui-tabs-trigger:focus-visible {
@@ -982,13 +1008,24 @@ button.danger-btn {
 
 @keyframes ui-lamp-blink {
   0%,
-  100% {
+  49% {
     opacity: 1;
-    filter: brightness(1);
+    filter: brightness(1.08);
+    box-shadow:
+      0 0 7px 1.5px color-mix(in srgb, var(--c) 72%, transparent),
+      0 0 2px color-mix(in srgb, var(--c) 95%, transparent),
+      inset 0 1px 1px rgb(255 255 255 / 0.45);
   }
-  50% {
-    opacity: 0.35;
-    filter: brightness(0.75);
+  50%,
+  100% {
+    opacity: 0.3;
+    filter: brightness(0.68);
+    background:
+      radial-gradient(circle at 35% 30%, rgb(255 255 255 / 0.18), transparent 55%),
+      color-mix(in oklab, var(--c) var(--lamp-off, 22%), var(--surface-alt));
+    box-shadow:
+      inset 0 1px 1.5px rgb(0 0 0 / 0.55),
+      0 1px 0 color-mix(in srgb, var(--border) 35%, transparent);
   }
 }
 
@@ -1057,7 +1094,7 @@ button.danger-btn {
 }
 
 .ui-lamp:where([data-on], .is-on)[data-blink] {
-  animation: ui-lamp-blink 1.2s ease-in-out infinite;
+  animation: ui-lamp-blink 0.9s steps(1, end) infinite;
 }
 
 .ui-lamp-field {
@@ -1297,4 +1334,83 @@ button.danger-btn {
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.55),
     0 1px 1.5px color-mix(in srgb, var(--text) 18%, transparent);
+}
+
+/* ==========================================================================
+   Ark UI Segmented Linear Meter (.ui-meter*)
+   ========================================================================== */
+
+.ui-meter {
+  --meter-color: var(--ok);
+  --meter-bg: color-mix(in srgb, var(--surface-alt) 84%, black);
+  --meter-gap: color-mix(in srgb, var(--bg) 92%, black);
+  --meter-cell: color-mix(in srgb, var(--meter-color) 11%, var(--meter-bg));
+  width: 100%;
+}
+
+.ui-meter[data-level="ok"] {
+  --meter-color: var(--ok);
+}
+
+.ui-meter[data-level="warn"] {
+  --meter-color: var(--warn);
+}
+
+.ui-meter[data-level="danger"] {
+  --meter-color: var(--danger);
+}
+
+.ui-meter-track {
+  position: relative;
+  width: 100%;
+  height: 10px;
+  padding: 1px;
+  border-radius: 3px;
+  background: var(--meter-cell);
+  border: 1px solid color-mix(in srgb, var(--border) 70%, black);
+  box-shadow:
+    inset 0 1px 2px rgb(0 0 0 / 0.65),
+    0 1px 0 var(--tac-highlight-soft, color-mix(in srgb, var(--border) 32%, transparent));
+  overflow: hidden;
+}
+
+.ui-meter-track::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: repeating-linear-gradient(
+    to right,
+    transparent 0,
+    transparent calc(5% - 1.5px),
+    var(--meter-gap) calc(5% - 1.5px),
+    var(--meter-gap) 5%
+  );
+  z-index: 1;
+}
+
+.ui-meter-range {
+  height: 100%;
+  border-radius: 1px;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--meter-color) 82%, white) 0%,
+    var(--meter-color) 55%,
+    color-mix(in srgb, var(--meter-color) 82%, black) 100%
+  );
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  transition: width 0.2s ease, background 0.2s ease;
+}
+
+:root[data-theme-mode="light"] .ui-meter {
+  --meter-bg: color-mix(in srgb, var(--surface-alt) 86%, var(--border));
+  --meter-gap: color-mix(in srgb, var(--surface) 92%, white);
+  --meter-cell: color-mix(in srgb, var(--meter-color) 12%, var(--meter-bg));
+}
+
+:root[data-theme-mode="light"] .ui-meter-track {
+  border-color: color-mix(in srgb, var(--border) 82%, var(--text));
+  box-shadow:
+    inset 0 1px 2px color-mix(in srgb, var(--text) 18%, transparent),
+    0 1px 0 rgba(255, 255, 255, 0.78);
 }

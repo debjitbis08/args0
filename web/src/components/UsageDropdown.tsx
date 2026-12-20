@@ -8,6 +8,7 @@ import {
   Show,
 } from "solid-js";
 import type { ProviderQuota, QuotaMeter, QuotaPool } from "../types";
+import { Meter } from "../ui";
 import {
   computeMeterPace,
   formatMeterAmount,
@@ -467,21 +468,12 @@ export default function UsageDropdown(props: UsageDropdownProps) {
                                                       {formatMeterReadout(meter)}
                                                     </span>
                                                   </div>
-                                                  <div class="ui-progress-track usage-bar">
-                                                    <div
-                                                      class={`ui-progress-fill usage-bar-fill ${meterSeverity(
-                                                        meter
-                                                      )}`}
-                                                      style={{
-                                                        width: `${Math.min(
-                                                          100,
-                                                          Math.max(
-                                                            0,
-                                                            meter.used_percent ?? 0
-                                                          )
-                                                        )}%`,
-                                                      }}
-                                                    />
+                                                  <Meter
+                                                    class="usage-bar"
+                                                    value={meter.used_percent ?? 0}
+                                                    level={meterSeverity(meter)}
+                                                    aria-label={`${agent.display_name} ${label()}`}
+                                                  >
                                                     <Show when={pace()}>
                                                       {(p) => (
                                                         <div
@@ -495,7 +487,7 @@ export default function UsageDropdown(props: UsageDropdownProps) {
                                                         />
                                                       )}
                                                     </Show>
-                                                  </div>
+                                                  </Meter>
                                                   <Show when={countdown()}>
                                                     {(c) => (
                                                       <div

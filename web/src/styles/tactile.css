@@ -756,31 +756,73 @@
    Ark UI Interactive Controls in Tactile Mode
    ========================================================================== */
 
-/* Tabs */
-:root[data-ui-style="tactile"] .ui-tabs-trigger {
-  padding: 4px 11px;
-  background: linear-gradient(180deg, var(--tac-raised-top) 0%, var(--tac-raised-bot) 100%);
-  border: 1px solid var(--tac-shadow-strong);
-  color: var(--text);
+/* Tabs (recessed segmented control track with raised active pill) */
+:root[data-ui-style="tactile"] .ui-tabs-list {
+  padding: 3px;
+  gap: 2px;
+  border-radius: 8px;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--surface-alt) 94%, black) 0%,
+    color-mix(in srgb, var(--surface-alt) 78%, var(--surface)) 100%
+  );
+  border: 1px solid color-mix(in srgb, var(--tac-shadow-strong) 80%, transparent);
   box-shadow:
-    inset 1px 1px 0 var(--tac-highlight-strong),
-    inset -1px -1px 0 color-mix(in srgb, var(--surface-alt) 78%, transparent),
-    0 1px 3px -1px var(--tac-shadow-soft);
-  transition: transform 60ms ease, box-shadow 80ms ease, filter 80ms ease;
+    inset 0 2px 6px color-mix(in srgb, var(--tac-key-shadow) 82%, transparent),
+    inset 0 1px 1px color-mix(in srgb, var(--tac-key-shadow) 65%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, var(--tac-highlight-soft) 28%, transparent),
+    0 1px 0 color-mix(in srgb, var(--tac-highlight-strong) 55%, transparent);
 }
 
-:root[data-ui-style="tactile"] .ui-tabs-trigger:hover:not([data-disabled]) {
-  filter: brightness(1.06);
+:root[data-ui-style="tactile"] .ui-tabs-trigger {
+  padding: 4px 12px;
+  border-radius: var(--bp-radius-md);
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  box-shadow: none;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+:root[data-ui-style="tactile"] .ui-tabs-trigger:hover:not([data-disabled]):not([data-selected]) {
+  color: var(--text);
+  background: color-mix(in srgb, var(--surface) 30%, transparent);
 }
 
 :root[data-ui-style="tactile"] .ui-tabs-trigger[data-selected] {
-  background: var(--tac-sunken-bg);
-  color: var(--accent-text);
-  border-color: color-mix(in srgb, var(--accent) 55%, var(--tac-shadow-strong));
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--tac-key-top) 92%, var(--border)) 0%,
+    var(--tac-key-bot) 100%
+  );
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--tac-key-border) 88%, transparent);
   box-shadow:
-    inset 2px 2px 4px var(--tac-shadow-strong),
-    inset -1px -1px 0 var(--tac-highlight-soft);
-  transform: translateY(1px);
+    inset 0 1px 0 color-mix(in srgb, var(--tac-key-rim-top) 90%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, var(--tac-key-skirt) 28%, transparent),
+    0 2px 5px color-mix(in srgb, var(--tac-key-shadow) 62%, transparent),
+    0 1px 1px color-mix(in srgb, var(--tac-key-shadow) 45%, transparent);
+}
+
+:root[data-ui-style="tactile"][data-theme-mode="light"] .ui-tabs-list {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--surface-alt) 82%, var(--border)) 0%,
+    color-mix(in srgb, var(--surface-alt) 92%, var(--bg)) 100%
+  );
+  border-color: color-mix(in srgb, var(--border) 80%, var(--text));
+  box-shadow:
+    inset 0 2px 4px color-mix(in srgb, var(--text) 14%, transparent),
+    0 1px 0 rgba(255, 255, 255, 0.78);
+}
+
+:root[data-ui-style="tactile"][data-theme-mode="light"] .ui-tabs-trigger[data-selected] {
+  background: linear-gradient(180deg, #ffffff 0%, color-mix(in srgb, var(--bg) 96%, var(--surface)) 100%);
+  border-color: color-mix(in srgb, var(--border) 85%, var(--text));
+  color: var(--text);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 1px 3px color-mix(in srgb, var(--text) 16%, transparent);
 }
 
 /* SegmentGroup (recessed slot with raised unselected keys and depressed active key) */
@@ -1024,28 +1066,103 @@
   border-color: color-mix(in srgb, var(--accent) 45%, black);
 }
 
-/* Checkbox */
-:root[data-ui-style="tactile"] .ui-checkbox-control {
+/* Checkbox (tactile keycap: raised unchecked, pressed down when checked) */
+:root[data-ui-style="tactile"] .ui-checkbox-control,
+:root[data-ui-style="tactile"] input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 18px;
   height: 18px;
-  background: var(--tac-sunken-bg);
-  border: 1px solid var(--tac-shadow-strong);
+  margin: 0;
+  cursor: pointer;
+  border-radius: 5px;
+  border: 1px solid var(--tac-key-border);
+  background: linear-gradient(180deg, var(--tac-key-top) 0%, var(--tac-key-bot) 100%);
+  color: var(--text);
   box-shadow:
-    inset 2px 2px 4px var(--tac-shadow-strong),
-    inset -1px -1px 0 var(--tac-highlight-soft);
+    inset 0 1px 0 var(--tac-key-rim-top),
+    inset 0 -1px 0 color-mix(in srgb, var(--tac-key-skirt) 32%, transparent),
+    0 2px 0 var(--tac-key-skirt),
+    0 3px 5px color-mix(in srgb, var(--tac-key-shadow) 45%, transparent);
+  transition:
+    transform 70ms cubic-bezier(0.2, 0.7, 0.2, 1),
+    box-shadow 70ms cubic-bezier(0.2, 0.7, 0.2, 1),
+    background 70ms ease,
+    border-color 70ms ease;
+}
+
+:root[data-ui-style="tactile"] .ui-checkbox-root:hover:not([data-disabled]) .ui-checkbox-control:not([data-state="checked"]):not([data-state="indeterminate"]),
+:root[data-ui-style="tactile"] input[type="checkbox"]:hover:not(:disabled):not(:checked) {
+  background: linear-gradient(180deg, var(--tac-key-top-hover) 0%, var(--tac-key-bot-hover) 100%);
+  box-shadow:
+    inset 0 1px 0 var(--tac-key-rim-hover),
+    inset 0 -1px 0 color-mix(in srgb, var(--tac-key-skirt) 32%, transparent),
+    0 2px 0 var(--tac-key-skirt),
+    0 3px 6px color-mix(in srgb, var(--tac-key-shadow) 52%, transparent);
 }
 
 :root[data-ui-style="tactile"] .ui-checkbox-control[data-state="checked"],
-:root[data-ui-style="tactile"] .ui-checkbox-control[data-state="indeterminate"] {
+:root[data-ui-style="tactile"] .ui-checkbox-control[data-state="indeterminate"],
+:root[data-ui-style="tactile"] input[type="checkbox"]:checked,
+:root[data-ui-style="tactile"] input[type="checkbox"]:indeterminate {
+    transform: translateY(1.5px);
+    color: var(--text);
+    background: linear-gradient(180deg,
+        color-mix(in srgb, var(--surface-alt) 94%, black) 0%,
+        color-mix(in srgb, var(--surface-alt) 78%, var(--surface)) 100%);
+    border: 1px solid color-mix(in srgb, var(--tac-shadow-strong) 80%, transparent);
+    box-shadow: inset 0 2px 6px
+        color-mix(in srgb, var(--tac-key-shadow) 82%, transparent), inset 0 1px 1px
+        color-mix(in srgb, var(--tac-key-shadow) 65%, transparent), inset 0 -1px 0 color-mix(in srgb, var(--tac-highlight-soft) 28%, transparent), 0 1px 0 color-mix(in srgb, var(--tac-highlight-strong) 55%, transparent);
+}
+
+:root[data-ui-style="tactile"] input[type="checkbox"]:checked::after {
+  content: "";
+  width: 4px;
+  height: 7px;
+  border-right: 2px solid var(--text);
+  border-bottom: 2px solid var(--text);
+  transform: translateY(-1px) rotate(45deg);
+}
+
+:root[data-ui-style="tactile"] input[type="checkbox"]:indeterminate::after {
+  content: "";
+  width: 9px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--text);
+}
+
+:root[data-ui-style="tactile"] .ui-checkbox-control[data-focus],
+:root[data-ui-style="tactile"] input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--tac-key-focus-ring);
+  outline-offset: 2px;
+}
+
+:root[data-ui-style="tactile"] input[type="checkbox"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Lamp Action Button (latched / waiting state) */
+:root[data-ui-style="tactile"] .ui-btn--lamp[data-pending="true"] {
+  transform: translateY(1px);
+  opacity: 0.96;
+  cursor: wait;
   background: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--accent) 94%, white) 0%,
-    var(--accent) 100%
+    var(--tac-key-pressed-top) 0%,
+    var(--tac-key-pressed-bot) 100%
   );
-  border-color: color-mix(in srgb, var(--accent) 48%, black);
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--tac-key-border));
   box-shadow:
-    inset 1px 1px 0 color-mix(in srgb, white 26%, transparent),
-    inset -1px -1px 0 color-mix(in srgb, black 26%, transparent);
+    inset 0 2px 4px color-mix(in srgb, var(--tac-key-shadow) 68%, transparent),
+    inset 0 -1px 0 var(--tac-key-rim-pressed);
 }
 
 /* Mobile composer popovers and compact circular action buttons */
