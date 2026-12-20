@@ -9,7 +9,7 @@ import {
   onMount,
   Show,
 } from "solid-js";
-import { SegmentGroup, Switch } from "./ui";
+import { SegmentGroup, Tabs } from "./ui";
 import BrandLogo from "./components/BrandLogo";
 import DelegationCard from "./components/DelegationCard";
 import DiffViewer, { type FetchedFileDiff } from "./components/DiffViewer";
@@ -20,6 +20,7 @@ import MarkdownView from "./components/MarkdownView";
 import ProfileGate from "./components/ProfileGate";
 import AuthGate from "./components/AuthGate";
 import ProjectSwitcher from "./components/ProjectSwitcher";
+import MobileHeaderMenu from "./components/MobileHeaderMenu";
 import QuestionCard, { QaProvenance } from "./components/QuestionCard";
 import ReviewConsole, { type ReviewSubTab } from "./components/ReviewConsole";
 import RunCard from "./components/RunCard";
@@ -142,6 +143,8 @@ import { deriveMessageSteps } from "./utils/stepsTracker";
 import ArchiveOutlineIcon from "@iconify-solid/mdi/archive-outline";
 import BookmarkPlusOutlineIcon from "@iconify-solid/mdi/bookmark-plus-outline";
 import ConsoleIcon from "@iconify-solid/mdi/console";
+import DockLeftIcon from "@iconify-solid/mdi/dock-left";
+import DockRightIcon from "@iconify-solid/mdi/dock-right";
 import FileCompareIcon from "@iconify-solid/mdi/file-compare";
 import FolderOpenOutlineIcon from "@iconify-solid/mdi/folder-open-outline";
 import ForumOutlineIcon from "@iconify-solid/mdi/forum-outline";
@@ -150,7 +153,6 @@ import RateReviewIcon from '@iconify-solid/mdi/rate-review';
 import ReceiptTextOutlineIcon from '@iconify-solid/mdi/receipt-text-outline';
 import PencilOutlineIcon from '@iconify-solid/mdi/pencil-outline';
 import PlusMinusVariantIcon from "@iconify-solid/mdi/plus-minus-variant";
-import PlusMinusIcon from "@iconify-solid/mdi/plus-minus";
 import TrashCanOutlineIcon from '@iconify-solid/mdi/trash-can-outline';
 
 type WorkspaceTab =
@@ -258,7 +260,8 @@ export default function App() {
   const [editingConvTitle, setEditingConvTitle] = createSignal("");
   const [editingConvGroup, setEditingConvGroup] = createSignal("");
   const [mobileEditConvOpen, setMobileEditConvOpen] = createSignal(false);
-  const [threadWorktreeOpen, setThreadWorktreeOpen] = createSignal(false);
+  const [drawerTab, setDrawerTab] = createSignal<"diff" | "merge" | "notes">("diff");
+  const [scratchpadCount, setScratchpadCount] = createSignal(0);
   const [collapsedGroups, setCollapsedGroups] = createSignal<
     Record<string, boolean>
   >(loadCollapsedGroups());
@@ -868,11 +871,6 @@ export default function App() {
         r.conversation_id === activeConversationId() && runBlocksDraft(r, targets)
     );
   });
-
-  const pendingOptionSuffix = (cid: string) => {
-    const n = pendingByThread().get(cid)?.total ?? 0;
-    return n > 0 ? ` — ${n} waiting` : "";
-  };
 
   const submitUpdateConversation = async (id: string) => {
     const title = editingConvTitle().trim();
@@ -2298,6 +2296,7 @@ export default function App() {
 
   const inspectMessageDiff = (messageId: number) => {
     setInspectorLive(null);
+    setDrawerTab("diff");
     if (tab() === "stream") {
       if (isWideDesktop()) {
         if (!inspectorOpen()) setInspectorOpenPersisted(true);
@@ -2798,25 +2797,45 @@ export default function App() {
               aria-pressed={!sidebarCollapsed()}
               onClick={toggleSidebarCollapsed}
             >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <rect x="3" y="3" width="18" height="18" rx="2" />
-                <line x1="9" y1="3" x2="9" y2="21" />
-              </svg>
+              <DockLeftIcon width="16" height="16" aria-hidden="true" />
             </button>
           </Show>
-          <span class={`dot ${connected() ? "ok" : "off"}`} />
           <BrandLogo onClick={() => selectWorkspaceTab("stream")} />
           <ProjectSwitcher project={project()} />
+          <MobileHeaderMenu
+            project={project()}
+            activeTab={tab()}
+            activeConversation={activeConversation()}
+            activeConversationId={activeConversationId()}
+            conversations={conversations()}
+            groupedThreads={groupedThreads()}
+            activeWorktree={activeThreadWorktree()}
+            creatingThread={creatingThread()}
+            otherPendingBadge={() =>
+              renderPendingBadge(
+                sumPendingCounts(
+                  [...pendingByThread()]
+                    .filter(([cid]) => cid !== activeConversationId())
+                    .map(([, counts]) => counts)
+                ),
+                "thread-bar-waiting"
+              )
+            }
+            renderPendingBadge={(counts) => renderPendingBadge(counts)}
+            pendingByThread={pendingByThread()}
+            onSwitchConversation={(cid) => switchConversation(cid)}
+            onSelectStream={() => selectWorkspaceTab("stream")}
+            onCreateThread={() => createThread()}
+            onEditThread={() => {
+              const cur = activeConversation();
+              if (cur) {
+                setEditingConvTitle(cur.title);
+                setEditingConvGroup(cur.group_name ?? "");
+                setMobileEditConvOpen(true);
+              }
+            }}
+            onCopyWorktreePath={(path) => copyPath(path)}
+          />
           <button
             type="button"
             class="pill model-pill pill-btn topbar-profile-pill"
@@ -2869,29 +2888,6 @@ export default function App() {
           </Show>
         </div>
         <div class="acp-badges">
-          <Show when={tab() === "stream"}>
-              <Switch.Root
-                onCheckedChange={() => toggleInspectorFromTopbar()}
-                checked={isWideDesktop() ? inspectorOpen() : inspectorExpanded()}
-                title={isWideDesktop() ? "Toggle Inspector" : "Toggle Diff Inspector"}
-              >
-              <Switch.Control>
-                <Switch.Thumb>
-                  <PlusMinusIcon width="1em" height="1em" />
-                </Switch.Thumb>
-                <Show when={!showInspector() && diffList().length > 0}>
-                  <span class="switch-inner-label">
-                    {`${diffList().length}`}
-                  </span>
-                </Show>
-              </Switch.Control>
-              <Switch.HiddenInput />
-            </Switch.Root>
-          </Show>
-          <ScratchpadDropdown
-            onStartThread={(text) => createThread(null, text)}
-            creatingThread={creatingThread()}
-          />
           <UsageDropdown
             quotas={providerQuotas()}
             onRefresh={refreshProviderQuotas}
@@ -2922,6 +2918,24 @@ export default function App() {
             </svg>
             <span class="topbar-btn-label">Settings</span>
           </button>
+          <Show when={tab() === "stream"}>
+            <button
+              type="button"
+              class={`sidebar-toggle-btn ${showInspector() ? "" : "collapsed"}`}
+              title={
+                showInspector()
+                  ? "Hide right drawer"
+                  : "Show right drawer (Diff, Merge & Notes)"
+              }
+              aria-label={
+                showInspector() ? "Hide right drawer" : "Show right drawer"
+              }
+              aria-pressed={showInspector()}
+              onClick={toggleInspectorFromTopbar}
+            >
+              <DockRightIcon width="16" height="16" aria-hidden="true" />
+            </button>
+          </Show>
         </div>
       </header>
 
@@ -3157,96 +3171,6 @@ export default function App() {
 
         <main class="main">
           <Show when={tab() === "stream"}>
-            <div class="thread-bar">
-              <div class="thread-bar-left">
-                <span class="muted">Thread</span>
-                {renderPendingBadge(
-                  sumPendingCounts(
-                    [...pendingByThread()]
-                      .filter(([cid]) => cid !== activeConversationId())
-                      .map(([, counts]) => counts)
-                  ),
-                  "thread-bar-waiting"
-                )}
-                <select
-                  class="inspector-select"
-                  value={activeConversationId()}
-                  onChange={(e) => void switchConversation(e.currentTarget.value)}
-                >
-                  <Show
-                    when={groupedThreads().hasGroups}
-                    fallback={
-                      <For each={conversations()}>
-                        {(c) => (
-                          <option value={c.id}>
-                            {c.title} (#{c.id}){pendingOptionSuffix(c.id)}
-                          </option>
-                        )}
-                      </For>
-                    }
-                  >
-                    <For each={groupedThreads().ungrouped}>
-                      {(c) => (
-                        <option value={c.id}>
-                          {c.title} (#{c.id}){pendingOptionSuffix(c.id)}
-                        </option>
-                      )}
-                    </For>
-                    <For each={groupedThreads().groups}>
-                      {(grp) => (
-                        <optgroup label={grp.name}>
-                          <For each={grp.items}>
-                            {(c) => (
-                              <option value={c.id}>
-                                {c.title} (#{c.id}){pendingOptionSuffix(c.id)}
-                              </option>
-                            )}
-                          </For>
-                        </optgroup>
-                      )}
-                    </For>
-                  </Show>
-                </select>
-              </div>
-              <div class="thread-bar-right">
-                <Show when={activeThreadWorktree()}>
-                  {(wt) => (
-                    <>
-                      <button
-                        type="button"
-                        class="compact-btn"
-                        title={wt().path}
-                        onClick={() => void copyPath(wt().path)}
-                      >
-                        Copy WT Path
-                      </button>
-                    </>
-                  )}
-                </Show>
-                <button
-                  type="button"
-                  class="compact-btn"
-                  onClick={() => {
-                    const cur = activeConversation();
-                    if (cur && !mobileEditConvOpen()) {
-                      setEditingConvTitle(cur.title);
-                      setEditingConvGroup(cur.group_name ?? "");
-                    }
-                    setMobileEditConvOpen((v) => !v);
-                  }}
-                >
-                  {mobileEditConvOpen() ? "Close" : "Edit"}
-                </button>
-                <button
-                  type="button"
-                  class="compact-btn"
-                  disabled={creatingThread()}
-                  onClick={() => void createThread()}
-                >
-                  + Thread
-                </button>
-              </div>
-            </div>
             <Show when={mobileEditConvOpen() && activeConversation()}>
               {(cur) => (
                 <form
@@ -3271,6 +3195,13 @@ export default function App() {
                   />
                   <button type="submit" class="primary compact-btn">
                     Save
+                  </button>
+                  <button
+                    type="button"
+                    class="compact-btn"
+                    onClick={() => setMobileEditConvOpen(false)}
+                  >
+                    Cancel
                   </button>
                   <Show when={cur().id !== "main"}>
                     <button
@@ -3835,61 +3766,6 @@ export default function App() {
               </Show>
             </div>
 
-            <Show when={activeThreadWorktree()}>
-              {(wt) => (
-                <Show
-                  when={threadWorktreeOpen()}
-                  fallback={
-                    <div class="thread-wt-dock">
-                      <button
-                        type="button"
-                        class="compact-btn thread-wt-trigger"
-                        aria-expanded={false}
-                        title={`Commit, run checks, merge, or delete ${wt().slug}`}
-                        onClick={() => setThreadWorktreeOpen(true)}
-                      >
-                        <span>
-                          {wt().slug === "workspace-repo"
-                            ? "Commit"
-                            : "Commit & Merge"}{" "}
-                          ▴
-                        </span>
-                      </button>
-                      <code class="mono-small">{wt().slug}</code>
-                      <Show when={wt().dirty_files > 0}>
-                        <span class="pill warning">
-                          {wt().dirty_files} dirty
-                        </span>
-                      </Show>
-                      <Show when={(wt().ahead_of_repo_head ?? 0) > 0}>
-                        <span class="pill ok-pill">
-                          {wt().ahead_of_repo_head} ahead
-                        </span>
-                      </Show>
-                    </div>
-                  }
-                >
-                  <ThreadWorktreePanel
-                    slug={wt().slug}
-                    conversationId={activeConversationId()}
-                    coderRole={defaultRole()}
-                    refreshKey={worktreesTick()}
-                    onRefresh={() => void refreshReviewData(false)}
-                    onOpenReview={(slug) => {
-                      setThreadWorktreeOpen(false);
-                      openWorktreeInReview(slug);
-                    }}
-                    onFixFailure={(prompt) => {
-                      setDraft(prompt);
-                      setModeOverride("auto");
-                    }}
-                    onNotice={showNotice}
-                    onClose={() => setThreadWorktreeOpen(false)}
-                  />
-                </Show>
-              )}
-            </Show>
-
             <BackgroundTasks
               slug={activeThreadWorktree()?.slug ?? null}
               lastInteractionAt={lastUserInteractionAt()}
@@ -4340,7 +4216,7 @@ export default function App() {
             }`}
           >
             <div class="inspector-hdr">
-              <strong>Diff Inspector</strong>
+              <strong>Inspector</strong>
               <div class="inspector-hdr-actions">
                 <Show when={isWideDesktop()}>
                   <button
@@ -4358,42 +4234,65 @@ export default function App() {
                 </Show>
                 <button
                   type="button"
-                  class="link-btn"
-                  onClick={() => {
-                    setInspectorExpanded(false);
-                    selectWorkspaceTab("review");
-                  }}
-                >
-                  Open Review
-                </button>
-                <button
-                  type="button"
                   class="compact-btn inspector-close-btn"
                   title={
                     showExpandedInspector() && !isWideDesktop()
-                      ? "Close diff inspector (Esc)"
-                      : "Hide diff inspector"
+                      ? "Close drawer (Esc)"
+                      : "Hide drawer"
                   }
-                  aria-label="Close diff inspector"
+                  aria-label="Close drawer"
                   onClick={closeInspector}
                 >
                   ×
                 </button>
               </div>
             </div>
-            <Show
-              when={diffList().length > 0 || liveOptions().length > 0}
-              fallback={
-                <p class="muted side-empty">
-                  Per-turn diffs from worktree edits appear here automatically.
-                </p>
-              }
-            >
-              <select
-                class="inspector-select"
-                aria-label="Diff to inspect"
-                onChange={(e) => selectInspectorValue(e.currentTarget.value)}
-              >
+            <Tabs
+              class="inspector-tabs"
+              value={drawerTab()}
+              onValueChange={(v) => setDrawerTab(v)}
+              items={[
+                {
+                  value: "diff",
+                  label: (
+                    <span class="inspector-tab-label">
+                      <span>Diff</span>
+                      <Show when={diffList().length > 0}>
+                        <span class="inspector-tab-count">
+                          {diffList().length}
+                        </span>
+                      </Show>
+                    </span>
+                  ),
+                  content: (
+                    <div class="inspector-tab-pane">
+                      <div class="inspector-diff-toolbar">
+                        <Show when={diffList().length > 0 || liveOptions().length > 0}>
+                          <button
+                            type="button"
+                            class="link-btn"
+                            onClick={() => {
+                              setInspectorExpanded(false);
+                              selectWorkspaceTab("review");
+                            }}
+                          >
+                            Open Review
+                          </button>
+                        </Show>
+                      </div>
+                      <Show
+                        when={diffList().length > 0 || liveOptions().length > 0}
+                        fallback={
+                          <p class="muted side-empty">
+                            Per-turn diffs from worktree edits appear here automatically.
+                          </p>
+                        }
+                      >
+                        <select
+                          class="inspector-select"
+                          aria-label="Diff to inspect"
+                          onChange={(e) => selectInspectorValue(e.currentTarget.value)}
+                        >
                 <Show when={inspectorValue() === ""}>
                   <option value="" selected disabled>
                     Select a diff…
@@ -4550,6 +4449,83 @@ export default function App() {
                 </Show>
               </div>
             </Show>
+                    </div>
+                  ),
+                },
+                {
+                  value: "merge",
+                  label: (
+                    <span class="inspector-tab-label">
+                      <span>
+                        {activeThreadWorktree()?.slug === "workspace-repo"
+                          ? "Commit"
+                          : "Merge"}
+                      </span>
+                      <Show when={(activeThreadWorktree()?.dirty_files ?? 0) > 0}>
+                        <span class="inspector-tab-count warn">
+                          {activeThreadWorktree()!.dirty_files}
+                        </span>
+                      </Show>
+                    </span>
+                  ),
+                  content: (
+                    <div class="inspector-tab-pane inspector-merge-pane">
+                      <Show
+                        when={activeThreadWorktree()}
+                        fallback={
+                          <p class="muted side-empty">
+                            No worktree is active for this thread yet. Once an agent edits files, commit &amp; merge controls appear here.
+                          </p>
+                        }
+                      >
+                        {(wt) => (
+                          <ThreadWorktreePanel
+                            slug={wt().slug}
+                            conversationId={activeConversationId()}
+                            coderRole={defaultRole()}
+                            refreshKey={worktreesTick()}
+                            onRefresh={() => void refreshReviewData(false)}
+                            onOpenReview={(slug) => {
+                              setInspectorExpanded(false);
+                              openWorktreeInReview(slug);
+                            }}
+                            onFixFailure={(prompt) => {
+                              setDraft(prompt);
+                              setModeOverride("auto");
+                            }}
+                            onNotice={showNotice}
+                          />
+                        )}
+                      </Show>
+                    </div>
+                  ),
+                },
+                {
+                  value: "notes",
+                  label: (
+                    <span class="inspector-tab-label">
+                      <span>Notes</span>
+                      <Show when={scratchpadCount() > 0}>
+                        <span class="inspector-tab-count">
+                          {scratchpadCount()}
+                        </span>
+                      </Show>
+                    </span>
+                  ),
+                  content: (
+                    <div class="inspector-tab-pane inspector-notes-pane">
+                      <ScratchpadDropdown
+                        inline
+                        onCountChange={setScratchpadCount}
+                        onStartThread={(text) => createThread(null, text)}
+                        onAfterStartThread={() => setInspectorExpanded(false)}
+                        creatingThread={creatingThread()}
+                      />
+                    </div>
+                  ),
+                },
+              ]}
+            />
           </aside>
         </Show>
       </div>

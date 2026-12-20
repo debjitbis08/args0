@@ -25,7 +25,7 @@ export default function ThreadWorktreePanel(props: {
   onOpenReview: (slug: string) => void;
   onFixFailure?: (prompt: string) => void;
   onNotice?: (msg: string) => void;
-  onClose: () => void;
+  onClose?: () => void;
 }) {
   const [status, setStatus] = createSignal<WorktreeStatusResponse | null>(null);
   const [loading, setLoading] = createSignal(false);
@@ -316,7 +316,7 @@ export default function ThreadWorktreePanel(props: {
       props.onNotice?.(msg);
       props.onRefresh();
       if (data.worktree_removed) {
-        props.onClose();
+        props.onClose?.();
       } else {
         await loadStatus(st.slug);
       }
@@ -423,7 +423,7 @@ export default function ThreadWorktreePanel(props: {
       }
       props.onNotice?.(`Deleted worktree ${st.slug}`);
       props.onRefresh();
-      props.onClose();
+      props.onClose?.();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -509,14 +509,16 @@ export default function ThreadWorktreePanel(props: {
           >
             {loading() ? "…" : "↻"}
           </button>
-          <button
-            type="button"
-            class="compact-btn"
-            aria-label="Close worktree panel"
-            onClick={props.onClose}
-          >
-            ×
-          </button>
+          <Show when={props.onClose}>
+            <button
+              type="button"
+              class="compact-btn"
+              aria-label="Close worktree panel"
+              onClick={() => props.onClose?.()}
+            >
+              ×
+            </button>
+          </Show>
         </div>
       </div>
 

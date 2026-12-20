@@ -19,6 +19,12 @@ export interface ScratchpadDropdownProps {
   onStartThread: (text: string) => Promise<boolean>;
   /** True while a thread creation is already in flight. */
   creatingThread?: boolean;
+  /** Render inline (e.g. inside the right drawer) without a trigger button or popover chrome. */
+  inline?: boolean;
+  /** Called whenever the total note count changes. */
+  onCountChange?: (count: number) => void;
+  /** Called after successfully starting a thread from note(s) in inline mode. */
+  onAfterStartThread?: () => void;
 }
 
 export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
@@ -79,6 +85,10 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
 
   onMount(() => {
     void fetchItems(true);
+  });
+
+  createEffect(() => {
+    props.onCountChange?.(totalCount());
   });
 
   const toggleOpen = () => {
@@ -262,6 +272,7 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
       if (ok) {
         setOpen(false);
         setEditingId(null);
+        props.onAfterStartThread?.();
       }
     } finally {
       setStartingId(null);
@@ -281,6 +292,7 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
         setSelectedIds(new Set<string>());
         setOpen(false);
         setEditingId(null);
+        props.onAfterStartThread?.();
       }
     } finally {
       setStartingSelected(false);
@@ -288,45 +300,50 @@ export default function ScratchpadDropdown(props: ScratchpadDropdownProps) {
   };
 
   return (
-    <div ref={wrapEl} class="scratchpad-dropdown-wrap">
-      <button
-        ref={triggerEl}
-        type="button"
-        class={`usage-trigger-btn scratchpad-trigger-btn ${
-          open() ? "open" : ""
-        }`}
-        aria-haspopup="dialog"
-        aria-expanded={open()}
-        title="Scratchpad — jot down thoughts, bugs, and future work"
-        aria-label="Notes"
-        onClick={toggleOpen}
-      >
-        <svg
-          width="13"
-          height="13"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
+    <div
+      ref={wrapEl}
+      class={props.inline ? "scratchpad-inline-wrap" : "scratchpad-dropdown-wrap"}
+    >
+      <Show when={!props.inline}>
+        <button
+          ref={triggerEl}
+          type="button"
+          class={`usage-trigger-btn scratchpad-trigger-btn ${
+            open() ? "open" : ""
+          }`}
+          aria-haspopup="dialog"
+          aria-expanded={open()}
+          title="Scratchpad — jot down thoughts, bugs, and future work"
+          aria-label="Notes"
+          onClick={toggleOpen}
         >
-          <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />
-          <rect x="9" y="3" width="6" height="4" rx="1" />
-          <line x1="9" y1="12" x2="15" y2="12" />
-          <line x1="9" y1="16" x2="13" y2="16" />
-        </svg>
-        <span class="topbar-btn-label">Notes</span>
-        <Show when={totalCount() > 0}>
-          <span class="scratchpad-count-pill">{totalCount()}</span>
-        </Show>
-      </button>
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />
+            <rect x="9" y="3" width="6" height="4" rx="1" />
+            <line x1="9" y1="12" x2="15" y2="12" />
+            <line x1="9" y1="16" x2="13" y2="16" />
+          </svg>
+          <span class="topbar-btn-label">Notes</span>
+          <Show when={totalCount() > 0}>
+            <span class="scratchpad-count-pill">{totalCount()}</span>
+          </Show>
+        </button>
+      </Show>
 
-      <Show when={open()}>
+      <Show when={props.inline || open()}>
         <div
-          class="scratchpad-popover"
-          role="dialog"
+          class={props.inline ? "scratchpad-inline-panel" : "scratchpad-popover"}
+          role={props.inline ? "region" : "dialog"}
           aria-label="Scratchpad notes"
         >
           <div class="scratchpad-popover-hdr">
