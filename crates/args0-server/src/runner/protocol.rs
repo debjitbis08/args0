@@ -133,6 +133,11 @@ pub struct RunnerNodeStatus {
     pub kernel_running: bool,
     pub kernel_forks: usize,
     pub active_runs: usize,
+    /// Optional explicit set of live `run_id`s currently executing on this runner node,
+    /// allowing Hub `RemoteFencing` leases to clear immediately once a disconnected/cancelled
+    /// run is confirmed absent (`None` on older runner protocol peers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_ids: Option<Vec<String>>,
     pub error: Option<String>,
     pub checked_at: i64,
 }
@@ -198,6 +203,8 @@ pub struct RunnerDispatchRequest {
     pub scratch_source_worktree: Option<String>,
     #[serde(default)]
     pub tool_isolation: ToolIsolationConfig,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

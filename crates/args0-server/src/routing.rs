@@ -1338,6 +1338,7 @@ mod tests {
                 GitPolicy::ReviewGated
             },
             worktree_scope: None,
+            default_lease: None,
             kernel_access: false,
             want_verdict: class == RoleClass::Reviewer,
             verdict_schema: None,

@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use uuid::Uuid;
 
 /// Interval between batched `check_log` WebSocket broadcasts.
@@ -258,11 +258,24 @@ fn prune_run_logs(dir: &Path, keep: usize, exclude: Option<&Path>) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckPhase {
+    /// Queued and still eligible for cross-slice coalescing before start-tree capture.
+    QueuedOpen,
+    /// Worker has reserved execution and is capturing `start_tree`; coalescing is closed.
+    CapturingStartTree,
+    /// Process is actively running.
+    Running,
+}
+
 struct ActiveCheck {
     run: CheckRun,
     log: Arc<Mutex<BoundedLog>>,
     cancel_tx: watch::Sender<bool>,
     done_rx: watch::Receiver<Option<CheckRun>>,
+    phase: CheckPhase,
+    requires_writer_quiescence: bool,
+    subscriber_count: usize,
 }
 
 struct QueuedCheckJob {
@@ -289,6 +302,9 @@ pub struct CheckManager {
     /// can remove the active entry and then publish the terminal run to waiters.
     done_senders: Mutex<HashMap<String, watch::Sender<Option<CheckRun>>>>,
     queues: Mutex<HashMap<String, WorktreeQueue>>,
+    /// Notified whenever a queued check on any worktree starts requiring writer quiescence,
+    /// waking any writer currently awaiting an earlier/coalesced check so it detaches cleanly.
+    quiescence_notify: Notify,
     /// Worktrees currently being removed (refcounted for overlapping cleanups); new runs
     /// are refused while any `WorktreeClosingGuard` for the slug is alive.
     closing: Mutex<HashMap<String, usize>>,
@@ -463,6 +479,9 @@ pub const JOB_FOLLOWUP_HEADER: &str = "[args0 job result]";
 pub struct EnqueuedCheck {
     pub run: CheckRun,
     pub created: bool,
+    /// True when the caller is an active writer and must detach immediately to avoid a
+    /// writer-quiescence wait cycle (`#895 B2`).
+    pub force_detach: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -563,7 +582,33 @@ impl CheckManager {
         if *a.cancel_tx.borrow() {
             return false;
         }
+        a.phase = CheckPhase::Running;
         a.run = run.without_output();
+        true
+    }
+
+    fn try_begin_start_tree_capture(&self, run_id: &str) -> bool {
+        let mut map = self.active.lock().unwrap();
+        let Some(a) = map.get_mut(run_id) else {
+            return false;
+        };
+        if *a.cancel_tx.borrow() {
+            return false;
+        }
+        a.phase = CheckPhase::CapturingStartTree;
+        true
+    }
+
+    pub fn cancel_if_sole_subscriber(&self, run_id: &str) -> bool {
+        let mut map = self.active.lock().unwrap();
+        let Some(a) = map.get_mut(run_id) else {
+            return false;
+        };
+        if a.subscriber_count > 1 {
+            a.subscriber_count -= 1;
+            return false;
+        }
+        a.cancel_tx.send_replace(true);
         true
     }
 }
@@ -703,6 +748,7 @@ pub fn enqueue_checks_with_source(
     let mut new_jobs: Vec<QueuedCheckJob> = Vec::new();
     let mut created: Vec<CheckRun> = Vec::new();
     let mut spawn_worker = false;
+    let mut notify_quiescence = false;
     {
         // Hold the registry lock across lookup + insert + FIFO queue append so concurrent
         // requests for the same worktree/check/definition reuse one active run and any new
@@ -719,23 +765,74 @@ pub fn enqueue_checks_with_source(
         if !worktree_checkout_exists(&worktree_path) {
             bail!("worktree `{worktree}` no longer exists; checks cannot be started");
         }
+        let sibling_writers = state
+            .worktree_locks
+            .active_non_paused_writers_other_than(worktree, source_run_id.as_deref());
+        let caller_is_writer = source_run_id.as_deref().is_some_and(|rid| {
+            state
+                .worktree_locks
+                .lease_for_run(worktree, rid)
+                .is_some_and(|k| k.is_writer())
+        });
+        let needs_quiescence = sibling_writers > 0;
+        let has_any_writers = state.worktree_locks.has_active_writers(worktree);
+
         let mut done_senders = state.checks.done_senders.lock().unwrap();
         for spec in specs {
             let fingerprint = check_fingerprint(&spec, &worktree_env);
-            let latest_active = active
-                .values()
-                .filter(|a| a.run.worktree == worktree && a.run.name == spec.name)
-                .max_by_key(|a| a.run.created_at);
-            if let Some(existing) = latest_active.filter(|a| {
-                a.run.spec_fingerprint.as_deref() == Some(fingerprint.as_str())
-                    && !*a.cancel_tx.borrow()
-            }) {
+            let same_caller_or_idle_ui = |a: &ActiveCheck| -> bool {
+                match (&source_run_id, &a.run.source_run_id) {
+                    (Some(me), Some(orig)) => me == orig,
+                    (None, None) => !has_any_writers,
+                    _ => false,
+                }
+            };
+            let existing_id = active
+                .iter()
+                .filter(|(_, a)| {
+                    a.run.worktree == worktree
+                        && a.run.name == spec.name
+                        && a.run.spec_fingerprint.as_deref() == Some(fingerprint.as_str())
+                        && !*a.cancel_tx.borrow()
+                        && (a.phase == CheckPhase::QueuedOpen || same_caller_or_idle_ui(a))
+                })
+                .max_by_key(|(_, a)| a.run.created_at)
+                .map(|(id, _)| id.clone());
+            if let Some(eid) = existing_id {
+                let target_created_at = active.get(&eid).expect("just found").run.created_at;
+                let any_quiescence_ahead = active.values().any(|a| {
+                    a.run.worktree == worktree
+                        && !*a.cancel_tx.borrow()
+                        && a.requires_writer_quiescence
+                        && a.run.created_at <= target_created_at
+                });
+                let existing = active.get_mut(&eid).expect("just found");
+                if needs_quiescence
+                    && existing.phase == CheckPhase::QueuedOpen
+                    && !existing.requires_writer_quiescence
+                {
+                    existing.requires_writer_quiescence = true;
+                    notify_quiescence = true;
+                }
+                existing.subscriber_count = existing.subscriber_count.saturating_add(1);
+                let force_detach = caller_is_writer
+                    && (needs_quiescence
+                        || existing.requires_writer_quiescence
+                        || any_quiescence_ahead);
                 result.push(EnqueuedCheck {
                     run: existing.run.clone(),
                     created: false,
+                    force_detach,
                 });
                 continue;
             }
+            let created_at = state.checks.next_created_at();
+            let any_quiescence_ahead = active.values().any(|a| {
+                a.run.worktree == worktree
+                    && !*a.cancel_tx.borrow()
+                    && a.requires_writer_quiescence
+                    && a.run.created_at <= created_at
+            });
             let run = CheckRun {
                 id: Uuid::new_v4().simple().to_string(),
                 worktree: worktree.to_string(),
@@ -745,7 +842,7 @@ pub fn enqueue_checks_with_source(
                 tree_sha: None,
                 status: CheckStatus::Queued,
                 exit_code: None,
-                created_at: state.checks.next_created_at(),
+                created_at,
                 started_at: None,
                 finished_at: None,
                 duration_ms: None,
@@ -756,6 +853,9 @@ pub fn enqueue_checks_with_source(
                 error: None,
                 source_run_id: source_run_id.clone(),
             };
+            if needs_quiescence {
+                notify_quiescence = true;
+            }
             let (cancel_tx, _) = watch::channel(false);
             let (done_tx, done_rx) = watch::channel(None);
             done_senders.insert(run.id.clone(), done_tx);
@@ -766,6 +866,9 @@ pub fn enqueue_checks_with_source(
                     log: Arc::new(Mutex::new(BoundedLog::default())),
                     cancel_tx,
                     done_rx,
+                    phase: CheckPhase::QueuedOpen,
+                    requires_writer_quiescence: needs_quiescence,
+                    subscriber_count: 1,
                 },
             );
             new_jobs.push(QueuedCheckJob {
@@ -778,6 +881,7 @@ pub fn enqueue_checks_with_source(
             result.push(EnqueuedCheck {
                 run: run.clone(),
                 created: true,
+                force_detach: caller_is_writer && (needs_quiescence || any_quiescence_ahead),
             });
             created.push(run);
         }
@@ -790,6 +894,9 @@ pub fn enqueue_checks_with_source(
                 spawn_worker = true;
             }
         }
+    }
+    if notify_quiescence {
+        state.checks.quiescence_notify.notify_waiters();
     }
     for run in &created {
         persist(state, run);
@@ -869,6 +976,9 @@ pub fn enqueue_job(
                 log: Arc::new(Mutex::new(BoundedLog::default())),
                 cancel_tx,
                 done_rx,
+                phase: CheckPhase::Running,
+                requires_writer_quiescence: false,
+                subscriber_count: 1,
             },
         );
         run
@@ -907,12 +1017,59 @@ impl Drop for WorktreeWorkerGuard {
     }
 }
 
+/// True when any still-active check in `run_ids` (or any non-cancelled check queued ahead of
+/// them on `worktree`) requires writer quiescence, meaning an active writer awaiting `run_ids`
+/// synchronously would otherwise wait on itself.
+pub fn worktree_has_quiescence_barrier_for_runs(
+    state: &AppState,
+    worktree: &str,
+    run_ids: &[String],
+) -> bool {
+    let active = state.checks.active.lock().unwrap();
+    let Some(max_target_created_at) = run_ids
+        .iter()
+        .filter_map(|id| active.get(id))
+        .filter(|a| !*a.cancel_tx.borrow())
+        .map(|a| a.run.created_at)
+        .max()
+    else {
+        return false;
+    };
+    active.values().any(|a| {
+        a.run.worktree == worktree
+            && !*a.cancel_tx.borrow()
+            && a.requires_writer_quiescence
+            && a.run.created_at <= max_target_created_at
+    })
+}
+
+/// Resolves as soon as any still-active check in `run_ids` (or any check ahead of them on
+/// `worktree`) becomes gated on writer quiescence (e.g. when a sibling writer or UI action
+/// coalesces onto a `QueuedOpen` check while the originating writer is already awaiting).
+pub async fn wait_for_writer_quiescence_detach(
+    state: &AppState,
+    worktree: &str,
+    run_ids: &[String],
+) {
+    loop {
+        let notified = state.checks.quiescence_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if worktree_has_quiescence_barrier_for_runs(state, worktree, run_ids) {
+            return;
+        }
+        notified.await;
+    }
+}
+
 async fn run_worktree_queue(state: AppState, worktree: String) {
     let mut guard = WorktreeWorkerGuard {
         manager: Arc::clone(&state.checks),
         worktree: worktree.clone(),
         armed: true,
     };
+    let mut wave_budget: HashSet<String> = HashSet::new();
+    let mut wave_hold: Option<crate::state::WaveCheckHoldGuard> = None;
     loop {
         let mut job = {
             let mut queues = state.checks.queues.lock().unwrap();
@@ -930,6 +1087,59 @@ async fn run_worktree_queue(state: AppState, worktree: String) {
                 break;
             }
         }
+        let in_current_wave = wave_budget.remove(&job.run_id);
+        if !in_current_wave && wave_hold.is_some() {
+            // Arrived after the bounded wave snapshot: release the wave hold and yield so
+            // waiting FIFO writer tickets can enter before post-wave checks run.
+            wave_hold = None;
+            wave_budget.clear();
+            tokio::task::yield_now().await;
+        }
+        let quiescence_info = {
+            let mut map = state.checks.active.lock().unwrap();
+            if let Some(a) = map.get_mut(&job.run_id) {
+                let live_other_writers = state
+                    .worktree_locks
+                    .active_non_paused_writers_other_than(&worktree, a.run.source_run_id.as_deref());
+                let newly_upgraded = !a.requires_writer_quiescence && live_other_writers > 0;
+                if newly_upgraded {
+                    a.requires_writer_quiescence = true;
+                }
+                Some((
+                    a.requires_writer_quiescence,
+                    newly_upgraded,
+                    a.cancel_tx.subscribe(),
+                ))
+            } else {
+                None
+            }
+        };
+        if quiescence_info.as_ref().is_some_and(|(_, upgraded, _)| *upgraded) {
+            state.checks.quiescence_notify.notify_waiters();
+        }
+        if let Some((true, _, cancel_rx)) = quiescence_info {
+            if wave_hold.is_none() {
+                wave_hold = state
+                    .worktree_locks
+                    .wait_for_writers_idle_and_hold_wave(&worktree, &job.run_id, cancel_rx)
+                    .await;
+                if wave_hold.is_some() {
+                    // Bounded check wave (`#895 B2`): snapshot the set of jobs ALREADY queued
+                    // when writers reached quiescence so continuously arriving checks cannot
+                    // starve waiting FIFO writer tickets indefinitely.
+                    wave_budget.clear();
+                    let queues = state.checks.queues.lock().unwrap();
+                    if let Some(q) = queues.get(&worktree) {
+                        for pending_job in &q.pending {
+                            wave_budget.insert(pending_job.run_id.clone());
+                        }
+                    }
+                }
+            }
+        } else if !in_current_wave {
+            wave_hold = None;
+            wave_budget.clear();
+        }
         execute_check(
             &state,
             &worktree,
@@ -939,6 +1149,10 @@ async fn run_worktree_queue(state: AppState, worktree: String) {
             &job.run_id,
         )
         .await;
+        if wave_budget.is_empty() && wave_hold.is_some() {
+            wave_hold = None;
+            tokio::task::yield_now().await;
+        }
     }
 }
 
@@ -1188,6 +1402,15 @@ async fn execute_check(
         }
     }
 
+    // Atomically close cross-slice coalescing BEFORE capturing `start_tree` (`#895 B2`) so
+    // any concurrent request arriving during the snapshot starts a fresh queued run.
+    if !spec.job && !state.checks.try_begin_start_tree_capture(run_id) {
+        run.status = CheckStatus::Cancelled;
+        run.started_at = None;
+        run.error = Some("cancelled before start".into());
+        return finalize(state, run, &log);
+    }
+
     // Jobs don't attest to a tree (they routinely write outputs), so skip both snapshots.
     let start_tree = if spec.job {
         None
@@ -1422,7 +1645,7 @@ pub fn cancel_owned_on_turn_cancel(
             _ = all_done => {}
             _ = wait_for_cancel(&mut cancel_rx) => {
                 for id in &owned {
-                    st.checks.cancel(id);
+                    st.checks.cancel_if_sole_subscriber(id);
                 }
             }
         }
@@ -2277,5 +2500,297 @@ mod tests {
         let recovered = rotate_scratch_generation(&state, "conv-fail", &slug).unwrap();
         assert_eq!(recovered, 3);
         assert_eq!(state.store.get_scratch_generation(&slug).unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn review_906_writer_self_wait_cycles_and_bounded_wave_holds() {
+        use crate::mcp::{execute_hub_tool, McpTurnContext};
+        use crate::state::WorktreeLeaseKind;
+        use args0_acp::worktree::WorktreeManager;
+        use args0_core::config::ProjectConfig;
+        use args0_core::interaction::DelegationProvenance;
+        use args0_core::models::GitPolicy;
+        use args0_store::blobs::BlobStore;
+        use args0_store::db::Store;
+
+        let root = std::env::temp_dir().join(format!("args0-chk906-{}", Uuid::new_v4().simple()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        let wt = data.join("worktrees").join("thread-main");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: /dev/null\n").unwrap();
+
+        let mut cfg = ProjectConfig::default_for_profile(
+            &repo,
+            args0_core::models::WorkspaceProfile::Dev,
+        );
+        // Set `check_detach_after_secs = 0` so any remaining self-wait cycle would hang forever!
+        cfg.optimizer.session.check_detach_after_secs = 0;
+        cfg.checks = vec![
+            CheckSpec::new("ui-fast", "echo ui-fast"),
+            CheckSpec::new("writer-fast", "echo writer-fast"),
+            CheckSpec::new("slow-first", "sleep 0.35 && echo slow-first"),
+            CheckSpec::new("second-open", "echo second-open"),
+        ];
+        let coder_role = cfg
+            .roles
+            .iter()
+            .find(|r| r.name == "Coder")
+            .cloned()
+            .unwrap();
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo, cfg, store, blobs, worktrees);
+
+        // --- (1a) Head-of-line UI check cycle ---
+        let mut writer_a = state
+            .worktree_locks
+            .acquire_lease(
+                "thread-main",
+                "run-writer-a",
+                None,
+                "Coder",
+                false,
+                0,
+                WorktreeLeaseKind::ScopedWrite {
+                    globs: vec!["src/a/**".to_string()],
+                },
+                None,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+
+        // UI queues `ui-fast` while writer A is active -> `ui-fast` requires quiescence and blocks queue head.
+        let ui_enq = enqueue_checks(
+            &state,
+            "thread-main",
+            wt.clone(),
+            vec![CheckSpec::new("ui-fast", "echo ui-fast")],
+            "user",
+        )
+        .unwrap();
+        assert_eq!(ui_enq.len(), 1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Writer A (with NO sibling writers!) calls `check_run` for `writer-fast` behind `ui-fast`.
+        let (_c_tx, c_rx) = watch::channel(false);
+        let turn_a = McpTurnContext {
+            run_id: "run-writer-a".into(),
+            invocation_id: 1,
+            worktree_slug: "thread-main".into(),
+            worktree_path: wt.clone(),
+            target_node: "local".into(),
+            provenance: DelegationProvenance::default(),
+            cancel_rx: c_rx.clone(),
+            git_policy: GitPolicy::ReviewGated,
+            binding_id: None,
+            conversation_incarnation: None,
+        };
+        let hol_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            execute_hub_tool(
+                &state,
+                &coder_role,
+                "main",
+                false,
+                false,
+                &turn_a,
+                "check_run",
+                json!({ "names": ["writer-fast"] }),
+            ),
+        )
+        .await
+        .expect("head-of-line check_run must detach instead of deadlocking")
+        .unwrap();
+        assert_eq!(hol_res.get("detached").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            hol_res.get("reason").and_then(|v| v.as_str()),
+            Some("writer_quiescence")
+        );
+
+        writer_a.mark_finalized();
+        drop(writer_a);
+        let ui_done = await_run(&state, &ui_enq[0].run.id).await.unwrap();
+        assert_eq!(ui_done.status, CheckStatus::Passed);
+        let wf_id = hol_res["runs"][0]["run_id"].as_str().unwrap().to_string();
+        let wf_done = await_run(&state, &wf_id).await.unwrap();
+        assert_eq!(wf_done.status, CheckStatus::Passed);
+
+        // --- (1b) Late quiescence upgrade while writer A is already awaiting synchronously ---
+        let mut writer_a2 = state
+            .worktree_locks
+            .acquire_lease(
+                "thread-main",
+                "run-writer-a2",
+                None,
+                "Coder",
+                false,
+                0,
+                WorktreeLeaseKind::ScopedWrite {
+                    globs: vec!["src/a/**".to_string()],
+                },
+                None,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let turn_a2 = McpTurnContext {
+            run_id: "run-writer-a2".into(),
+            ..turn_a.clone()
+        };
+        let st_call = state.clone();
+        let role_call = coder_role.clone();
+        let wait_fut = tokio::spawn(async move {
+            execute_hub_tool(
+                &st_call,
+                &role_call,
+                "main",
+                false,
+                false,
+                &turn_a2,
+                "check_run",
+                json!({ "names": ["slow-first", "second-open"] }),
+            )
+            .await
+        });
+        // Give `slow-first` 60ms to start running while `second-open` remains `QueuedOpen`.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let mut writer_b = state
+            .worktree_locks
+            .acquire_lease(
+                "thread-main",
+                "run-writer-b",
+                None,
+                "Coder",
+                false,
+                0,
+                WorktreeLeaseKind::ScopedWrite {
+                    globs: vec!["src/b/**".to_string()],
+                },
+                None,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        // Writer B joins `second-open`, upgrading it to `requires_writer_quiescence = true`!
+        let b_enq = enqueue_checks_with_source(
+            &state,
+            "thread-main",
+            wt.clone(),
+            vec![CheckSpec::new("second-open", "echo second-open")],
+            "@Coder",
+            Some("run-writer-b".into()),
+        )
+        .unwrap();
+        assert!(!b_enq[0].created, "writer B should coalesce onto QueuedOpen second-open");
+        assert!(b_enq[0].force_detach);
+
+        // Writer A2 MUST wake immediately and detach rather than hanging on `second-open`!
+        let late_res = tokio::time::timeout(Duration::from_secs(2), wait_fut)
+            .await
+            .expect("late-upgraded writer wait must detach instead of deadlocking")
+            .unwrap()
+            .unwrap();
+        assert_eq!(late_res.get("detached").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            late_res.get("reason").and_then(|v| v.as_str()),
+            Some("writer_quiescence")
+        );
+
+        // --- (Minor #7) Bounded wave holds waiting FIFO writer across snapshotted wave, then yields before late check ---
+        let b_extra = enqueue_checks_with_source(
+            &state,
+            "thread-main",
+            wt.clone(),
+            vec![CheckSpec::new("wave-second", "sleep 0.15 && echo wave-second")],
+            "user",
+            None,
+        )
+        .unwrap();
+
+        let wave_second_id = b_extra[0].run.id.clone();
+        let late_id_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let late_id_for_writer = Arc::clone(&late_id_slot);
+        let st_writer = state.clone();
+        let ws_id_for_writer = wave_second_id.clone();
+        let fifo_writer_task = tokio::spawn(async move {
+            let mut g = st_writer
+                .worktree_locks
+                .acquire_lease(
+                    "thread-main",
+                    "fifo-writer-after-wave",
+                    None,
+                    "Coder",
+                    false,
+                    0,
+                    WorktreeLeaseKind::ExclusiveWrite {
+                        carved_to_children: Vec::new(),
+                    },
+                    None,
+                    None,
+                    |_| {},
+                )
+                .await
+                .unwrap();
+            // At the exact instant FIFO writer enters:
+            // 1. `wave-second` (part of snapshotted wave budget) MUST already be terminal (`Passed`);
+            // 2. `post-wave-late` (enqueued after wave start) MUST still be `Queued` waiting for us!
+            let ws_cur = get_run(&st_writer, &ws_id_for_writer).expect("wave-second exists");
+            assert_eq!(
+                ws_cur.status,
+                CheckStatus::Passed,
+                "FIFO writer must not enter before snapshotted wave-second finishes"
+            );
+            if let Some(late_id) = late_id_for_writer.lock().unwrap().clone() {
+                let late_cur = get_run(&st_writer, &late_id).expect("post-wave-late exists");
+                assert_eq!(
+                    late_cur.status,
+                    CheckStatus::Queued,
+                    "FIFO writer must enter before post-wave check runs"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            g.mark_finalized();
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Let `slow-first` finish while writers A2 & B are still active so `second-open` pops and
+        // parks at the head of the queue waiting for writer quiescence, then release A2 & B!
+        let slow_first_id = late_res["runs"][0]["run_id"].as_str().unwrap().to_string();
+        let _ = await_run(&state, &slow_first_id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Release active writers A2 and B so the snapshotted wave (`second-open` + `wave-second`) starts!
+        writer_a2.mark_finalized();
+        drop(writer_a2);
+        writer_b.mark_finalized();
+        drop(writer_b);
+
+        // Wait for `second-open` to finish so `wave-second` is actively executing inside the wave,
+        // then enqueue `post-wave-late` AFTER the wave budget was snapshotted.
+        let _ = await_run(&state, &b_enq[0].run.id).await.unwrap();
+        let late_enq = enqueue_checks(
+            &state,
+            "thread-main",
+            wt.clone(),
+            vec![CheckSpec::new("post-wave-late", "echo post-wave-late")],
+            "user",
+        )
+        .unwrap();
+        *late_id_slot.lock().unwrap() = Some(late_enq[0].run.id.clone());
+
+        let _ = await_run(&state, &wave_second_id).await.unwrap();
+        fifo_writer_task.await.unwrap();
+        let late_done = await_run(&state, &late_enq[0].run.id).await.unwrap();
+        assert_eq!(late_done.status, CheckStatus::Passed);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

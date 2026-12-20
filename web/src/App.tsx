@@ -1415,6 +1415,20 @@ export default function App() {
             }
           }
           break;
+        case "run_waiting_for_lease":
+          setActiveRuns((prev) =>
+            prev.map((r) =>
+              r.run_id === data.run_id
+                ? {
+                    ...r,
+                    waiting_on_runs: Array.isArray(data.waiting_on_runs)
+                      ? data.waiting_on_runs
+                      : [],
+                  }
+                : r
+            )
+          );
+          break;
         case "run_delta":
           setActiveRuns((prev) =>
             prev.map((r) => {

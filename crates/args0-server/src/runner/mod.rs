@@ -194,7 +194,8 @@ impl RunnerManager {
             .map(|w| w.len())
             .unwrap_or(0);
         let (kernel_running, kernel_forks) = state.kernel.summary_snapshot();
-        let active_runs = state.active_runs.lock().unwrap().len();
+        let active_run_ids: Vec<String> = state.active_runs.lock().unwrap().keys().cloned().collect();
+        let active_runs = active_run_ids.len();
         let hardware = detect_hardware_info().await;
         RunnerNodeStatus {
             id: "local".into(),
@@ -209,6 +210,7 @@ impl RunnerManager {
             kernel_running,
             kernel_forks,
             active_runs,
+            active_run_ids: Some(active_run_ids),
             error: None,
             checked_at: Utc::now().timestamp(),
         }
@@ -271,6 +273,17 @@ impl RunnerManager {
                 st.id = remote.config().id.clone();
                 st.name = remote.config().name.clone();
                 st.is_local = false;
+                if st.online {
+                    if let Some(ref live_ids) = st.active_run_ids {
+                        state
+                            .worktree_locks
+                            .clear_confirmed_remote_fences(&st.id, live_ids);
+                    } else if st.active_runs == 0 {
+                        state
+                            .worktree_locks
+                            .clear_confirmed_remote_fences(&st.id, &[]);
+                    }
+                }
                 st
             }
             Err(err) => RunnerNodeStatus {
@@ -286,6 +299,7 @@ impl RunnerManager {
                 kernel_running: false,
                 kernel_forks: 0,
                 active_runs: 0,
+                active_run_ids: None,
                 error: Some(err.to_string()),
                 checked_at: Utc::now().timestamp(),
             },
@@ -331,6 +345,7 @@ impl RunnerManager {
                         kernel_running: false,
                         kernel_forks: 0,
                         active_runs: 0,
+                        active_run_ids: None,
                         error: Some(err.to_string()),
                         checked_at: Utc::now().timestamp(),
                     },
@@ -341,6 +356,17 @@ impl RunnerManager {
         let mut results = vec![local];
         for h in handles {
             if let Ok(st) = h.await {
+                if st.online && !st.is_local {
+                    if let Some(ref live_ids) = st.active_run_ids {
+                        state
+                            .worktree_locks
+                            .clear_confirmed_remote_fences(&st.id, live_ids);
+                    } else if st.active_runs == 0 {
+                        state
+                            .worktree_locks
+                            .clear_confirmed_remote_fences(&st.id, &[]);
+                    }
+                }
                 self.record_status(&st.id, st.clone());
                 results.push(st);
             }

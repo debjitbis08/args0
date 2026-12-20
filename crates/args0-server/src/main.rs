@@ -2121,6 +2121,7 @@ for raw in sys.stdin:
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: true,
             want_verdict: false,
             verdict_schema: None,
@@ -6977,6 +6978,7 @@ for raw in sys.stdin:
             default_mode: SessionMode::Fresh,
             git_policy: GitPolicy::ReviewGated,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: false,
             want_verdict: false,
             verdict_schema: None,
@@ -10127,6 +10129,7 @@ for raw in sys.stdin:
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: false,
             want_verdict: false,
             verdict_schema: None,
@@ -10295,6 +10298,7 @@ for raw in sys.stdin:
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: false,
             want_verdict: false,
             verdict_schema: None,
@@ -10590,6 +10594,7 @@ for raw in sys.stdin:
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: false,
             want_verdict: false,
             verdict_schema: None,
@@ -10759,8 +10764,12 @@ for raw in sys.stdin:
                 delegations: Vec::new(),
                 child_message_ids: Vec::new(),
                 before_tree: None,
+                turn_start_disk_tree: None,
                 git_commits: Vec::new(),
                 escalation_request: None,
+                evidenced_write_paths: HashMap::new(),
+                pre_transfer_diffs: Vec::new(),
+                lease_violations: Vec::new(),
             },
         ));
         ret
@@ -11981,6 +11990,7 @@ for raw in sys.stdin:
             default_mode: SessionMode::Fresh,
             git_policy: GitPolicy::Scratch,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: false,
             want_verdict: false,
             verdict_schema: None,
@@ -12576,6 +12586,7 @@ for raw in sys.stdin:
             default_mode: SessionMode::Fresh,
             git_policy: GitPolicy::Scratch,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: false,
             want_verdict: false,
             verdict_schema: None,
@@ -12763,6 +12774,873 @@ for raw in sys.stdin:
         assert_eq!(final_results[3].content, "fresh review done");
         assert!(state.checks.live_run(&hang_run_id).is_none());
         assert!(state.store.get_check_run(&hang_run_id).unwrap().is_none());
+
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn parallel_scoped_slices_preserve_warm_session_diffs_and_coalesce_quiescence_checks() {
+        use args0_core::checks::CheckSpec;
+        use args0_core::models::{ModelTier, RoleModelBinding};
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!("args0-par-slices-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        let sync = root.join("sync");
+        std::fs::create_dir_all(repo.join("crates")).unwrap();
+        std::fs::create_dir_all(repo.join("web")).unwrap();
+        std::fs::create_dir_all(&sync).unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join("crates/lib.rs"), "pub fn v() -> i32 { 0 }\n").unwrap();
+        std::fs::write(repo.join("web/app.ts"), "export const v = 0;\n").unwrap();
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let script = root.join("par_slices_acp.py");
+        std::fs::write(
+            &script,
+            r#"import json, os, sys, time, urllib.request
+sync_dir = os.environ["SYNC_DIR"]
+spawns_file = os.path.join(sync_dir, "spawns")
+endpoint = token = cwd = None
+my_spawn = 0
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def call(rpc_id, name, args):
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps({"jsonrpc":"2.0","id":rpc_id,"method":"tools/call","params":{"name":name,"arguments":args}}).encode(),
+        headers={"Content-Type":"application/json","Authorization":f"Bearer {token}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode())["result"]
+def wait_for(path, timeout=15.0):
+    deadline = time.time() + timeout
+    while not os.path.exists(path):
+        if time.time() > deadline:
+            raise RuntimeError(f"timed out waiting for {path}")
+        time.sleep(0.02)
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        emit({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif m == "session/new":
+        cwd = msg["params"]["cwd"]
+        srv = msg["params"]["mcpServers"][0]
+        endpoint = srv["args"][srv["args"].index("--endpoint") + 1]
+        token = {e["name"]: e["value"] for e in srv["env"]}["ARGS0_MCP_TOKEN"]
+        prev = int(open(spawns_file).read().strip()) if os.path.exists(spawns_file) else 0
+        my_spawn = prev + 1
+        with open(spawns_file, "w") as f:
+            f.write(str(my_spawn))
+        emit({"jsonrpc":"2.0","id":rid,"result":{"sessionId":f"sess-{my_spawn}"}})
+    elif m == "session/prompt":
+        full_prompt = "\n".join(p.get("text", "") for p in msg["params"]["prompt"] if isinstance(p, dict))
+        prompt_text = full_prompt.split('Instruction\n')[-1]
+        if "WARM_CODER_INIT" in prompt_text:
+            reply = f"warm-spawn-{my_spawn}"
+        elif "WARM_CODER_CONTINUE" in prompt_text:
+            reply = f"warm-reused-{my_spawn}"
+        elif "EXCLUSIVE_WITH_READONLY" in prompt_text:
+            with open(os.path.join(cwd, "shared.txt"), "w") as f:
+                f.write("exclusive-edit\n")
+            open(os.path.join(sync_dir, "excl_wrote"), "w").close()
+            wait_for(os.path.join(sync_dir, "ro_done"))
+            reply = "exclusive-done"
+        elif "/plan READONLY_DURING_EXCL" in prompt_text:
+            wait_for(os.path.join(sync_dir, "excl_wrote"))
+            reply = "readonly-done"
+        elif "SLICE_CRATES" in prompt_text:
+            open(os.path.join(sync_dir, "slice_crates_started"), "w").close()
+            wait_for(os.path.join(sync_dir, "slice_web_started"))
+            with open(os.path.join(cwd, "crates/lib.rs"), "w") as f:
+                f.write("pub fn v() -> i32 { 42 }\n")
+            chk = json.loads(call(10, "check_run", {"names": ["fast"]})["content"][0]["text"])
+            with open(os.path.join(sync_dir, "chk_crates.json"), "w") as f:
+                json.dump(chk, f)
+            open(os.path.join(sync_dir, "slice_crates_checked"), "w").close()
+            reply = "slice-crates-ok"
+        elif "SLICE_WEB" in prompt_text:
+            open(os.path.join(sync_dir, "slice_web_started"), "w").close()
+            wait_for(os.path.join(sync_dir, "slice_crates_started"))
+            wait_for(os.path.join(sync_dir, "slice_crates_exited"))
+            with open(os.path.join(cwd, "web/app.ts"), "w") as f:
+                f.write("export const v = 99;\n")
+            # Slice Web is now the LAST active writer joining the already-queued quiescence check!
+            chk = json.loads(call(11, "check_run", {"names": ["fast"]})["content"][0]["text"])
+            with open(os.path.join(sync_dir, "chk_web.json"), "w") as f:
+                json.dump(chk, f)
+            reply = "slice-web-ok"
+        else:
+            reply = "ok"
+        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":f"sess-{my_spawn}","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":reply}}}})
+        emit({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+    elif rid is not None:
+        emit({"jsonrpc":"2.0","id":rid,"result":{}})
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default_for_profile(&repo, args0_core::models::WorkspaceProfile::Dev);
+        cfg.mcp.enabled = true;
+        cfg.acp.auto_approve_permissions = true;
+        // Disable timeout-based detach (`check_detach_after_secs = 0`) to prove `#895 B2`
+        // quiescence detaching prevents the last-writer deadlock without relying on timeouts!
+        cfg.optimizer.session.check_detach_after_secs = 0;
+        let check_counter = sync.join("check_invocations");
+        cfg.checks = vec![CheckSpec::new(
+            "fast",
+            format!("echo 1 >> {}", check_counter.display()),
+        )];
+        let cmd_spec = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: HashMap::from([("SYNC_DIR".to_string(), sync.to_string_lossy().into_owned())]),
+        };
+        cfg.acp.agy = cmd_spec.clone();
+        cfg.acp.codex = cmd_spec.clone();
+        cfg.acp.claude_code = cmd_spec;
+        for r in &mut cfg.roles {
+            if r.name == "Coder" {
+                r.models = vec![
+                    RoleModelBinding {
+                        id: "std".into(),
+                        provider: AcpProvider::Agy,
+                        model: Some("std-m".into()),
+                        thinking_level: None,
+                        agent_mode: None,
+                        acp_config: HashMap::new(),
+                        tier: ModelTier::Standard,
+                        family: Some("gemini".into()),
+                        quota_pool: None,
+                        runner_node: None,
+                        priority: 0,
+                        enabled: true,
+                        description: None,
+                    },
+                    RoleModelBinding {
+                        id: "lite".into(),
+                        provider: AcpProvider::Agy,
+                        model: Some("lite-m".into()),
+                        thinking_level: None,
+                        agent_mode: None,
+                        acp_config: HashMap::new(),
+                        tier: ModelTier::Light,
+                        family: Some("gemini".into()),
+                        quota_pool: None,
+                        runner_node: None,
+                        priority: 0,
+                        enabled: true,
+                        description: None,
+                    },
+                ];
+            }
+        }
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let mut state = AppState::new(repo.clone(), cfg.clone(), store, blobs, worktrees);
+        state.agents_dir = root.join("agents");
+
+        let coder = cfg.roles.iter().find(|r| r.name == "Coder").unwrap().clone();
+        let planner = cfg.roles.iter().find(|r| r.name == "Planner").unwrap().clone();
+
+        let mk_inv = |role_name: &str, text: &str| {
+            state
+                .store
+                .insert_message(
+                    "main",
+                    MessageKind::Invocation,
+                    Some(role_name),
+                    text,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    &HashMap::new(),
+                )
+                .unwrap()
+        };
+
+        // 1. Warm up `@Coder` (`lite` binding) in `Continue` mode (`spawn-1`).
+        let inv_warm = mk_inv("Coder", "WARM_CODER_INIT");
+        let warm1 = dispatch::run_role_dispatch_with_provenance(
+            state.clone(),
+            "main".into(),
+            inv_warm.id,
+            coder.clone(),
+            inv_warm.content,
+            vec![],
+            Some(SessionMode::Continue),
+            None,
+            args0_core::interaction::DelegationProvenance {
+                requested_tier: Some(ModelTier::Light),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(warm1.content, "warm-spawn-1");
+
+        // 2. `#895` Scenario 1: ReadOnly `/plan` finishes mid-way through an `ExclusiveWrite` turn ->
+        //    `ExclusiveWrite` retains 100% of its `turn_diff`!
+        let inv_excl = mk_inv("Coder", "EXCLUSIVE_WITH_READONLY");
+        let st_excl = state.clone();
+        let coder_excl = coder.clone();
+        let excl_task = tokio::spawn(async move {
+            dispatch::run_role_dispatch(
+                st_excl,
+                "main".into(),
+                inv_excl.id,
+                coder_excl,
+                inv_excl.content,
+                vec![],
+                Some(SessionMode::Continue),
+                None,
+            )
+            .await
+            .unwrap()
+        });
+        let inv_ro = mk_inv("Planner", "/plan READONLY_DURING_EXCL");
+        let ro_msg = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv_ro.id,
+            planner.clone(),
+            inv_ro.content,
+            vec![],
+            Some(SessionMode::Continue),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ro_msg.content, "readonly-done");
+        assert_eq!(ro_msg.meta.get("lease_mode").and_then(Value::as_str), Some("read-only"));
+        std::fs::write(sync.join("ro_done"), "").unwrap();
+        let excl_msg = excl_task.await.unwrap();
+        assert_eq!(excl_msg.content, "exclusive-done");
+        assert!(
+            excl_msg.diff_blob.is_some(),
+            "ExclusiveWrite turn must retain its diff after concurrent ReadOnly turn completes"
+        );
+
+        // 3. Fan out TWO parallel `@Coder (tier="light", mode="fresh")` slices with disjoint `write_paths`.
+        //    They synchronize on `slice_crates_started` + `slice_web_started` (proving simultaneous execution!).
+        let inv_s1 = mk_inv("Coder", "SLICE_CRATES");
+        let inv_s2 = mk_inv("Coder", "SLICE_WEB");
+        let st_s1 = state.clone();
+        let st_s2 = state.clone();
+        let coder_s1 = coder.clone();
+        let coder_s2 = coder.clone();
+        let sync_s1 = sync.clone();
+
+        let t1 = tokio::spawn(async move {
+            let m = dispatch::run_role_dispatch_with_provenance(
+                st_s1,
+                "main".into(),
+                inv_s1.id,
+                coder_s1,
+                inv_s1.content,
+                vec![],
+                Some(SessionMode::Fresh),
+                None,
+                args0_core::interaction::DelegationProvenance {
+                    delegation_depth: 1,
+                    requested_tier: Some(ModelTier::Light),
+                    write_paths: vec!["crates/**".into()],
+                    ..Default::default()
+                },
+                Some("run-slice-crates".into()),
+            )
+            .await
+            .unwrap();
+            std::fs::write(sync_s1.join("slice_crates_exited"), "").unwrap();
+            m
+        });
+
+        let t2 = tokio::spawn(async move {
+            dispatch::run_role_dispatch_with_provenance(
+                st_s2,
+                "main".into(),
+                inv_s2.id,
+                coder_s2,
+                inv_s2.content,
+                vec![],
+                Some(SessionMode::Fresh),
+                None,
+                args0_core::interaction::DelegationProvenance {
+                    delegation_depth: 1,
+                    requested_tier: Some(ModelTier::Light),
+                    write_paths: vec!["web/**".into()],
+                    ..Default::default()
+                },
+                Some("run-slice-web".into()),
+            )
+            .await
+            .unwrap()
+        });
+
+        let (m1, m2) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(t1, t2)
+        })
+        .await
+        .expect("parallel slices hung");
+        let m1 = m1.unwrap();
+        let m2 = m2.unwrap();
+        assert_eq!(m1.content, "slice-crates-ok");
+        assert_eq!(m2.content, "slice-web-ok");
+
+        // Verify pure unblended per-slice turn diffs!
+        let diff1 = String::from_utf8(state.blobs.get(m1.diff_blob.as_deref().unwrap()).unwrap()).unwrap();
+        let diff2 = String::from_utf8(state.blobs.get(m2.diff_blob.as_deref().unwrap()).unwrap()).unwrap();
+        assert!(diff1.contains("crates/lib.rs") && !diff1.contains("web/app.ts"), "{diff1}");
+        assert!(diff2.contains("web/app.ts") && !diff2.contains("crates/lib.rs"), "{diff2}");
+
+        // Verify `#895 B2`: BOTH slices detached on `writer_quiescence` (even the last writer with
+        // `check_detach_after_secs = 0`) and coalesced onto the SAME queued check run!
+        let chk_crates: Value =
+            serde_json::from_str(&std::fs::read_to_string(sync.join("chk_crates.json")).unwrap()).unwrap();
+        let chk_web: Value =
+            serde_json::from_str(&std::fs::read_to_string(sync.join("chk_web.json")).unwrap()).unwrap();
+        assert_eq!(chk_crates["detached"], true, "{chk_crates}");
+        assert_eq!(chk_web["detached"], true, "{chk_web}");
+        assert_eq!(
+            chk_crates["runs"][0]["run_id"], chk_web["runs"][0]["run_id"],
+            "second slice must coalesce onto queued quiescence check"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !check_counter.exists() {
+            assert!(tokio::time::Instant::now() < deadline, "coalesced check never executed");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let invocations = std::fs::read_to_string(&check_counter).unwrap().lines().count();
+        assert_eq!(invocations, 1, "coalesced wave check must execute once");
+
+        // 4. Verify the warm `Continue` `@Coder` (`lite` binding, `spawn-1`) was NOT wiped by the parallel Fresh slices!
+        let inv_warm2 = mk_inv("Coder", "WARM_CODER_CONTINUE");
+        let warm2 = dispatch::run_role_dispatch_with_provenance(
+            state.clone(),
+            "main".into(),
+            inv_warm2.id,
+            coder,
+            inv_warm2.content,
+            vec![],
+            Some(SessionMode::Continue),
+            None,
+            args0_core::interaction::DelegationProvenance {
+                requested_tier: Some(ModelTier::Light),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(warm2.content, "warm-reused-1");
+
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn awaited_child_rollback_preserves_parent_pre_yield_edits_and_protects_human_ide_edits() {
+        use args0_core::models::{ModelTier, RoleModelBinding};
+        use std::collections::HashMap;
+
+        let root = std::env::temp_dir().join(format!("args0-await-rb-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join("src/a.rs"), "A0\n").unwrap();
+        std::fs::write(repo.join("src/human.rs"), "H0\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let script = root.join("await_rb_acp.py");
+        std::fs::write(
+            &script,
+            r#"import json, os, sys, urllib.request
+endpoint = token = cwd = None
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def call(rpc_id, name, args):
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps({"jsonrpc":"2.0","id":rpc_id,"method":"tools/call","params":{"name":name,"arguments":args}}).encode(),
+        headers={"Content-Type":"application/json","Authorization":f"Bearer {token}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode())["result"]
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        emit({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif m == "session/new":
+        cwd = msg["params"]["cwd"]
+        srv = msg["params"]["mcpServers"][0]
+        endpoint = srv["args"][srv["args"].index("--endpoint") + 1]
+        token = {e["name"]: e["value"] for e in srv["env"]}["ARGS0_MCP_TOKEN"]
+        emit({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"rb-sess"}})
+    elif m == "session/prompt":
+        full_prompt = "\n".join(p.get("text", "") for p in msg["params"]["prompt"] if isinstance(p, dict))
+        prompt_text = full_prompt.split('Instruction\n')[-1]
+        if "PARENT_A1_THEN_AWAIT" in prompt_text:
+            with open(os.path.join(cwd, "src/a.rs"), "w") as f:
+                f.write("A1\n")
+            res = call(1, "delegate_to_role", {
+                "target_role": "Coder",
+                "tier": "light",
+                "mode": "fresh",
+                "write_paths": ["src/**"],
+                "await_result": True,
+                "instruction": "CHILD_EDIT_A2_AND_ESCALATE",
+            })
+            reply = "parent-after-child:" + res["content"][0]["text"]
+        elif "CHILD_EDIT_A2_AND_ESCALATE" in prompt_text:
+            assert open(os.path.join(cwd, "src/a.rs")).read() == "A1\n"
+            # Simulate agent file edit with recorded tool_call + tool_call_update evidence on `src/a.rs`,
+            # while a human concurrently edits `src/human.rs` inside `src/**` without tool-call attribution!
+            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rb-sess","update":{"sessionUpdate":"tool_call","toolCallId":"tc-a2","title":"write_file","kind":"write","status":"in_progress","rawInput":{"Path":"src/a.rs"}}}})
+            with open(os.path.join(cwd, "src/a.rs"), "w") as f:
+                f.write("A2\n")
+            emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rb-sess","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-a2","status":"completed","rawInput":{"Path":"src/a.rs"}}}})
+            with open(os.path.join(cwd, "src/human.rs"), "w") as f:
+                f.write("H1_HUMAN_IDE\n")
+            call(2, "request_escalation", {
+                "reason": "need standard model",
+                "category": "complex_invariant",
+                "suggested_tier": "standard",
+                "revert_worktree": True,
+            })
+            reply = "child-escalated"
+        else:
+            reply = "ok"
+        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rb-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":reply}}}})
+        emit({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+    elif rid is not None:
+        emit({"jsonrpc":"2.0","id":rid,"result":{}})
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default_for_profile(&repo, args0_core::models::WorkspaceProfile::Dev);
+        cfg.mcp.enabled = true;
+        cfg.acp.auto_approve_permissions = true;
+        cfg.delegation.policy = args0_core::models::DelegationPolicy::Auto;
+        cfg.workflow.auto_rollback_on_light_escalation = true;
+        let cmd_spec = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.acp.agy = cmd_spec.clone();
+        cfg.acp.codex = cmd_spec;
+        for r in &mut cfg.roles {
+            if r.name == "Coder" {
+                r.models = vec![RoleModelBinding {
+                    id: "lite".into(),
+                    provider: AcpProvider::Agy,
+                    model: Some("lite-m".into()),
+                    thinking_level: None,
+                    agent_mode: None,
+                    acp_config: HashMap::new(),
+                    tier: ModelTier::Light,
+                    family: Some("gemini".into()),
+                    quota_pool: None,
+                    runner_node: None,
+                    priority: 0,
+                    enabled: true,
+                    description: None,
+                }];
+            }
+        }
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let mut state = AppState::new(repo.clone(), cfg.clone(), store, blobs, worktrees);
+        state.agents_dir = root.join("agents");
+        let planner = cfg.roles.iter().find(|r| r.name == "Planner").unwrap().clone();
+
+        let inv = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Planner"),
+                "PARENT_A1_THEN_AWAIT",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let parent_msg = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv.id,
+            planner,
+            inv.content,
+            vec![],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            parent_msg.content.contains("child-escalated"),
+            "awaited child must have executed and returned to parent: {}",
+            parent_msg.content
+        );
+        let wt_path = state.worktrees.resolve_worktree_path("thread-main").unwrap();
+        // `#895 B1`: Child's light rollback restored `A1` (parent's pre-yield edit), NOT `A0`!
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join("src/a.rs")).unwrap(),
+            "A1\n"
+        );
+        // `#895 B4`: Unattributed human IDE edit inside `src/**` was NOT erased by rollback!
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join("src/human.rs")).unwrap(),
+            "H1_HUMAN_IDE\n"
+        );
+        // Parent's turn diff still carries its `A0 -> A1` attribution!
+        let parent_diff =
+            String::from_utf8(state.blobs.get(parent_msg.diff_blob.as_deref().unwrap()).unwrap())
+                .unwrap();
+        assert!(parent_diff.contains("+A1"), "{parent_diff}");
+
+        state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn review_906_scoped_commit_preserves_parent_diff_idle_reseed_and_lease_enforcement() {
+        use args0_core::models::{GitPolicy, ModelTier, RoleModelBinding};
+        use std::collections::HashMap;
+
+        let root = std::env::temp_dir().join(format!("args0-rev906-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join("src/parent.rs"), "P0\n").unwrap();
+        std::fs::write(repo.join("src/child.rs"), "C0\n").unwrap();
+        std::fs::write(repo.join("src/unowned.rs"), "U0\n").unwrap();
+        std::fs::write(repo.join("src/idle.rs"), "I0\n").unwrap();
+        std::fs::write(repo.join("src/agent_next.rs"), "N0\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let script = root.join("rev906_acp.py");
+        std::fs::write(
+            &script,
+            r#"import json, os, sys, urllib.request
+endpoint = token = cwd = None
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def read_msg():
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if raw:
+            return json.loads(raw)
+    return None
+def call(rpc_id, name, args):
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps({"jsonrpc":"2.0","id":rpc_id,"method":"tools/call","params":{"name":name,"arguments":args}}).encode(),
+        headers={"Content-Type":"application/json","Authorization":f"Bearer {token}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode())["result"]
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        emit({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif m == "session/new":
+        cwd = msg["params"]["cwd"]
+        srv = msg["params"]["mcpServers"][0]
+        endpoint = srv["args"][srv["args"].index("--endpoint") + 1]
+        token = {e["name"]: e["value"] for e in srv["env"]}["ARGS0_MCP_TOKEN"]
+        emit({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"rev906-sess"}})
+    elif m == "session/prompt":
+        full_prompt = "\n".join(p.get("text", "") for p in msg["params"]["prompt"] if isinstance(p, dict))
+        prompt_text = full_prompt.split('Instruction\n')[-1]
+        if "PARENT_EDIT_BOTH_AND_AWAIT_COMMIT" in prompt_text:
+            with open(os.path.join(cwd, "src/parent.rs"), "w") as f:
+                f.write("P1_UNFLUSHED_PARENT\n")
+            with open(os.path.join(cwd, "src/child.rs"), "w") as f:
+                f.write("C1_PRE_YIELD\n")
+            res = call(1, "delegate_to_role", {
+                "target_role": "Coder",
+                "tier": "light",
+                "mode": "fresh",
+                "write_paths": ["src/child.rs"],
+                "await_result": True,
+                "instruction": "CHILD_COMMIT_AND_TEST_LEASE",
+            })
+            reply = "parent-done:" + res["content"][0]["text"]
+        elif "CHILD_COMMIT_AND_TEST_LEASE" in prompt_text:
+            # 1. Request permission for an unparseable file mutation under ScopedWrite -> must be rejected!
+            emit({
+                "jsonrpc": "2.0",
+                "id": "perm-unparsed",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "rev906-sess",
+                    "toolCall": {"title": "edit_file", "kind": "edit", "rawInput": {}},
+                    "options": [
+                        {"optionId": "allow_once", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+                    ],
+                },
+            })
+            perm_resp = read_msg()
+            selected = perm_resp["result"]["outcome"]["optionId"]
+            assert selected == "reject_once", f"expected reject_once for unparseable scoped mutation, got {perm_resp}"
+
+            # 2. Legitimate scoped edit + git_commit on `src/child.rs`
+            with open(os.path.join(cwd, "src/child.rs"), "w") as f:
+                f.write("C2_COMMITTED_BY_CHILD\n")
+            c_res = call(2, "git_commit", {
+                "message": "feat: child scoped commit",
+                "paths": ["src/child.rs"],
+            })
+            assert "commit_sha" in c_res["content"][0]["text"], f"git_commit failed: {c_res}"
+
+            # 3. Simulate an unseen out-of-lease shell write (`src/unowned.rs`)
+            with open(os.path.join(cwd, "src/unowned.rs"), "w") as f:
+                f.write("U1_SHELL_WRITE\n")
+            reply = "child-committed"
+        elif "NEXT_TURN_AFTER_IDLE_EDIT" in prompt_text:
+            with open(os.path.join(cwd, "src/agent_next.rs"), "w") as f:
+                f.write("N1_AGENT\n")
+            reply = "next-turn-done"
+        else:
+            reply = "ok"
+        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rev906-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":reply}}}})
+        emit({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+    elif rid is not None:
+        emit({"jsonrpc":"2.0","id":rid,"result":{}})
+"#,
+        )
+        .unwrap();
+
+        let mut cfg =
+            ProjectConfig::default_for_profile(&repo, args0_core::models::WorkspaceProfile::Dev);
+        cfg.mcp.enabled = true;
+        cfg.acp.auto_approve_permissions = true;
+        cfg.git_policy = GitPolicy::BranchAuto;
+        cfg.delegation.policy = args0_core::models::DelegationPolicy::Auto;
+        let cmd_spec = AcpCommandSpec {
+            program: "python3".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+        };
+        cfg.acp.agy = cmd_spec.clone();
+        cfg.acp.codex = cmd_spec;
+        for r in &mut cfg.roles {
+            if r.name == "Planner" || r.name == "Coder" {
+                r.git_policy = GitPolicy::BranchAuto;
+            }
+            if r.name == "Coder" {
+                r.models = vec![RoleModelBinding {
+                    id: "lite".into(),
+                    provider: AcpProvider::Agy,
+                    model: Some("lite-m".into()),
+                    thinking_level: None,
+                    agent_mode: None,
+                    acp_config: HashMap::new(),
+                    tier: ModelTier::Light,
+                    family: Some("gemini".into()),
+                    quota_pool: None,
+                    runner_node: None,
+                    priority: 0,
+                    enabled: true,
+                    description: None,
+                }];
+            }
+        }
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let mut state = AppState::new(repo.clone(), cfg.clone(), store, blobs, worktrees);
+        state.agents_dir = root.join("agents");
+        let planner = cfg.roles.iter().find(|r| r.name == "Planner").unwrap().clone();
+
+        let inv1 = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Planner"),
+                "PARENT_EDIT_BOTH_AND_AWAIT_COMMIT",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let parent_msg = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv1.id,
+            planner.clone(),
+            inv1.content,
+            vec![],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            parent_msg.content.contains("child-committed"),
+            "expected child commit result in parent output: {}",
+            parent_msg.content
+        );
+        // Major #5: child's unattributed out-of-lease shell write was surfaced in both child
+        // metadata/warning and parent's awaited delegation result!
+        assert!(
+            parent_msg.content.contains("unattributed:src/unowned.rs"),
+            "parent delegation result must surface child lease_violations: {}",
+            parent_msg.content
+        );
+        let all_msgs = state.store.list_messages(Some("main"), 50).unwrap();
+        let child_msg = all_msgs
+            .iter()
+            .find(|m| m.kind == MessageKind::Result && m.role.as_deref() == Some("Coder"))
+            .expect("child result persisted");
+        assert!(
+            child_msg.content.contains("[args0 lease warning:")
+                && child_msg.content.contains("unattributed:src/unowned.rs"),
+            "child turn output must surface lease warning: {}",
+            child_msg.content
+        );
+
+        // Major #2: Parent's unflushed dirty edit on `src/parent.rs` MUST still be present in
+        // Parent's turn_diff (never swallowed by Child's post-commit baseline refresh)!
+        let parent_diff = String::from_utf8(
+            state
+                .blobs
+                .get(parent_msg.diff_blob.as_deref().expect("parent diff blob"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            parent_diff.contains("+P1_UNFLUSHED_PARENT"),
+            "parent's unflushed edit on src/parent.rs must survive child's git_commit: {parent_diff}"
+        );
+
+        // Major #3: While the worktree is idle between turns, a human edits `src/idle.rs`.
+        // The next ExclusiveWrite turn must reseed `canonical_tree` and NOT attribute `src/idle.rs`!
+        let wt_path = state.worktrees.resolve_worktree_path("thread-main").unwrap();
+        std::fs::write(wt_path.join("src/idle.rs"), "I1_IDLE_HUMAN_EDIT\n").unwrap();
+
+        let inv2 = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Invocation,
+                Some("Planner"),
+                "NEXT_TURN_AFTER_IDLE_EDIT",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let next_msg = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            inv2.id,
+            planner,
+            inv2.content,
+            vec![],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let next_diff = String::from_utf8(
+            state
+                .blobs
+                .get(next_msg.diff_blob.as_deref().expect("next diff blob"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(next_diff.contains("+N1_AGENT"), "{next_diff}");
+        assert!(
+            !next_diff.contains("I1_IDLE_HUMAN_EDIT") && !next_diff.contains("src/idle.rs"),
+            "idle human edit between turns must NOT be attributed to next turn's diff: {next_diff}"
+        );
 
         state.sessions.reset_all_sessions().await;
         let _ = std::fs::remove_dir_all(&root);

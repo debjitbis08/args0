@@ -2162,6 +2162,27 @@ pub struct WorkflowConfig {
     /// Diff file-count threshold above which a critical `@Reviewer:heavy` review is triggered automatically (default: 8).
     #[serde(default = "default_critical_diff_files")]
     pub critical_diff_files: usize,
+    /// Maximum concurrent ephemeral parallel slices running per thread (default: 4).
+    #[serde(default = "default_max_parallel_slices_per_thread")]
+    pub max_parallel_slices_per_thread: usize,
+    /// Maximum seconds a turn waits in the FIFO worktree lease queue before timing out (default: 600; 0 disables).
+    #[serde(default = "default_lease_wait_timeout_secs")]
+    pub lease_wait_timeout_secs: u64,
+    /// Seconds the hub fences a shared remote checkout after an unacknowledged disconnect/cancel (default: 60).
+    #[serde(default = "default_remote_fence_timeout_secs")]
+    pub remote_fence_timeout_secs: u64,
+}
+
+fn default_max_parallel_slices_per_thread() -> usize {
+    4
+}
+
+fn default_lease_wait_timeout_secs() -> u64 {
+    600
+}
+
+fn default_remote_fence_timeout_secs() -> u64 {
+    60
 }
 
 impl Default for WorkflowConfig {
@@ -2176,6 +2197,9 @@ impl Default for WorkflowConfig {
             critical_paths: Vec::new(),
             critical_diff_lines: default_critical_diff_lines(),
             critical_diff_files: default_critical_diff_files(),
+            max_parallel_slices_per_thread: default_max_parallel_slices_per_thread(),
+            lease_wait_timeout_secs: default_lease_wait_timeout_secs(),
+            remote_fence_timeout_secs: default_remote_fence_timeout_secs(),
         }
     }
 }
@@ -2283,6 +2307,7 @@ pub fn default_roles() -> Vec<Role> {
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: true,
             want_verdict: false,
             verdict_schema: None,
@@ -2308,6 +2333,7 @@ pub fn default_roles() -> Vec<Role> {
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: true,
             want_verdict: false,
             verdict_schema: None,
@@ -2333,6 +2359,7 @@ pub fn default_roles() -> Vec<Role> {
             default_mode: SessionMode::Fresh,
             git_policy: GitPolicy::Scratch,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: true,
             want_verdict: true,
             verdict_schema: None,
@@ -2363,6 +2390,7 @@ pub fn default_dev_roles() -> Vec<Role> {
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: false,
             want_verdict: false,
             verdict_schema: None,
@@ -2388,6 +2416,7 @@ pub fn default_dev_roles() -> Vec<Role> {
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: false,
             want_verdict: false,
             verdict_schema: None,
@@ -2396,7 +2425,7 @@ pub fn default_dev_roles() -> Vec<Role> {
             can_delegate: true,
             auto_approve_permissions: None,
             runner_node: None,
-            standing_discipline: "Inspect the codebase carefully, clarify ambiguous tradeoffs with ask_user, produce concrete implementation specs and architecture decisions (#IDs). When you already hold the context, implement the change yourself; delegate to @Coder only for a cheaper tier (tier=\"light\" for well-specified mechanical slices backed by checks) or a stronger one (tier=\"heavy\" for tricky or high-risk changes), never to a peer at your own tier.".into(),
+            standing_discipline: "Inspect the codebase carefully, clarify ambiguous tradeoffs with ask_user, produce concrete implementation specs and architecture decisions (#IDs). When you already hold the context, implement the change yourself; delegate to @Coder only for a cheaper tier (tier=\"light\" for well-specified mechanical slices backed by checks) or a stronger one (tier=\"heavy\" for tricky or high-risk changes), never to a peer at your own tier. When fanning out parallel @Coder slices in a shared thread worktree, land shared interface/module-wiring edits (`mod.rs`, `lib.rs`, `types.ts`, `Cargo.toml`) upfront first, then delegate leaf slices with `mode=\"fresh\"` and provably disjoint `write_paths` globs.".into(),
             tool_isolation: None,
             models: Vec::new(),
             review_strategy: None,
@@ -2413,6 +2442,7 @@ pub fn default_dev_roles() -> Vec<Role> {
             default_mode: SessionMode::Fresh,
             git_policy: GitPolicy::Scratch,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: false,
             want_verdict: true,
             verdict_schema: Some(VerdictSchema::CodeReview),

@@ -18,7 +18,7 @@ use args0_core::interaction::{QuestionPrompt, QuestionResponse};
 use args0_core::models::{GitPolicy, SessionMode};
 use chrono::Utc;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,6 +39,7 @@ pub struct RunnerDaemonState {
     pub mcp: Arc<McpBridgeHub>,
     pub auth_token: Option<String>,
     pub active_runs: Arc<AtomicUsize>,
+    pub active_run_ids: Arc<Mutex<HashSet<String>>>,
 }
 
 impl RunnerDaemonState {
@@ -67,6 +68,7 @@ impl RunnerDaemonState {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             active_runs: Arc::new(AtomicUsize::new(0)),
+            active_run_ids: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -107,11 +109,16 @@ impl RunnerDaemonState {
     }
 }
 
-struct ActiveRunGuard(Arc<AtomicUsize>);
+struct ActiveRunGuard {
+    count: Arc<AtomicUsize>,
+    ids: Arc<Mutex<HashSet<String>>>,
+    run_id: String,
+}
 
 impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.ids.lock().unwrap().remove(&self.run_id);
+        self.count.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -262,6 +269,7 @@ async fn build_daemon_status(state: &RunnerDaemonState) -> RunnerNodeStatus {
         .unwrap_or(0);
     let (kernel_running, kernel_forks) = state.kernel.summary_snapshot();
     let active_runs = state.active_runs.load(Ordering::SeqCst);
+    let active_run_ids: Vec<String> = state.active_run_ids.lock().unwrap().iter().cloned().collect();
     let hardware = detect_hardware_info().await;
     RunnerNodeStatus {
         id: state.node_name.clone(),
@@ -276,6 +284,7 @@ async fn build_daemon_status(state: &RunnerDaemonState) -> RunnerNodeStatus {
         kernel_running,
         kernel_forks,
         active_runs,
+        active_run_ids: Some(active_run_ids),
         error: None,
         checked_at: Utc::now().timestamp(),
     }
@@ -360,7 +369,12 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     state.active_runs.fetch_add(1, Ordering::SeqCst);
-    let _active_guard = ActiveRunGuard(Arc::clone(&state.active_runs));
+    state.active_run_ids.lock().unwrap().insert(req.run_id.clone());
+    let _active_guard = ActiveRunGuard {
+        count: Arc::clone(&state.active_runs),
+        ids: Arc::clone(&state.active_run_ids),
+        run_id: req.run_id.clone(),
+    };
     let writer_arc = Arc::new(AsyncMutex::new(writer));
 
     let outcome_res = execute_daemon_dispatch(state, &mut reader, &writer_arc, req).await;
@@ -398,16 +412,35 @@ where
     }
 
     // Lock order (matches local dispatch): worktree lock, then session reset / slot.
-    let _wt_lock = Some(if req.role.git_policy == GitPolicy::Scratch {
+    let mut _wt_lock = Some(if req.role.git_policy == GitPolicy::Scratch {
         state
             .worktree_locks
             .acquire(&effective_slug, &req.run_id, req.parent_run_id.as_deref())
             .await
     } else {
+        let kind = if req.read_only {
+            crate::state::WorktreeLeaseKind::ReadOnly
+        } else {
+            crate::state::WorktreeLeaseKind::ExclusiveWrite {
+                carved_to_children: Vec::new(),
+            }
+        };
         state
             .worktree_locks
-            .acquire_shared(&effective_slug, &req.run_id)
+            .acquire_lease(
+                &effective_slug,
+                &req.run_id,
+                req.parent_run_id.as_deref(),
+                &req.role.name,
+                false,
+                0,
+                kind,
+                None,
+                None,
+                |_| {},
+            )
             .await
+            .map_err(|e| anyhow::anyhow!("remote worktree lease failed: {e}"))?
     });
 
     let binding_id = req
@@ -509,13 +542,16 @@ where
         }
     }
 
-    let expanded_env = args0_core::config::expand_worktree_env(
+    let mut expanded_env = args0_core::config::expand_worktree_env(
         &state.config.worktree.env,
         &state.project_root,
         &state.data_dir,
         &wt.path,
         &wt.slug,
     );
+    expanded_env
+        .entry("GIT_OPTIONAL_LOCKS".to_string())
+        .or_insert_with(|| "0".to_string());
     if let Some(target_dir) = expanded_env.get("CARGO_TARGET_DIR") {
         let p = std::path::Path::new(target_dir);
         if p.starts_with(&state.data_dir) {
@@ -881,6 +917,9 @@ where
         }
     };
 
+    if let Some(ref mut g) = _wt_lock {
+        g.mark_finalized();
+    }
     let turn_diff = if wt.is_git {
         if let Some(ref from_tree) = before_tree {
             match state.worktrees.snapshot_tree(&wt.path).await {

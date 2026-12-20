@@ -51,6 +51,25 @@ impl Default for PacketAssembleOptions<'_> {
         }
     }
 }
+/// Describes the active worktree lease boundary rendered into the agent's prompt packet.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum WorktreeLeasePromptMode {
+    #[default]
+    Default,
+    ReadOnly,
+    ScopedWrite {
+        #[serde(default)]
+        write_paths: Vec<String>,
+        #[serde(default)]
+        sibling_scopes: Vec<String>,
+    },
+    ExclusiveCarved {
+        #[serde(default)]
+        carved_paths: Vec<String>,
+    },
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorktreeContext {
     pub slug: String,
@@ -60,6 +79,8 @@ pub struct WorktreeContext {
     pub repo_branch: Option<String>,
     #[serde(default)]
     pub snapshot_from_worktree: Option<String>,
+    #[serde(default)]
+    pub lease_mode: WorktreeLeasePromptMode,
 }
 
 /// A self-contained, minimal packet sent to an ACP agent for a single invocation.
@@ -90,7 +111,7 @@ const DEV_RECORD_INSTRUCTION: &str = "\n\nOptional engineering ledger recording:
 
 const QUESTION_BLOCK_INSTRUCTION: &str = "\nInteractive user choices: when asking the user to pick between options mid-turn, call MCP `ask_user`; for turn-end follow-up choices, emit a fenced `args0-question` JSON block (`{\"question\": \"...\", \"options\": [{\"id\": \"...\", \"label\": \"...\", \"recommended\": true}], \"multi_select\": false}`). Do not repeat the same question or option list in plain text when using `ask_user` or `args0-question`, because the workbench renders them interactively.";
 
-const DELEGATION_INSTRUCTION: &str = "\nRole delegation: to hand off work to another `@Role`, call MCP `delegate_to_role` or emit a fenced `args0-delegate` JSON block (`{\"target_role\": \"...\", \"instruction\": \"...\", \"refs\": [...]}`). Cold reviewer roles only receive explicitly cited `#ID` references. Delegate only when it gains something (a cheaper tier for a mechanical slice, a stronger tier, or an isolated review); a same-tier worker handoff is rejected, so implement in-thread instead.";
+const DELEGATION_INSTRUCTION: &str = "\nRole delegation: to hand off work to another `@Role`, call MCP `delegate_to_role` or emit a fenced `args0-delegate` JSON block (`{\"target_role\": \"...\", \"instruction\": \"...\", \"refs\": [...], \"write_paths\": [...]}`). Cold reviewer roles only receive explicitly cited `#ID` references. Delegate only when it gains something (a cheaper tier for a mechanical slice, a stronger tier, parallel disjoint `write_paths` slices, or an isolated review); a same-tier worker handoff is rejected, so implement in-thread instead.";
 
 fn build_mcp_workbench_instruction(role: &Role, opts: PacketAssembleOptions<'_>) -> String {
     let mut tools = Vec::new();
@@ -170,7 +191,56 @@ fn build_worktree_workflow_instruction(wt: &WorktreeContext, is_reviewer: bool) 
             wt.slug
         ),
     };
-    format!("\n\n## Workspace & Git Workflow\n{detail}")
+    let lease_note = match &wt.lease_mode {
+        WorktreeLeasePromptMode::Default => String::new(),
+        WorktreeLeasePromptMode::ReadOnly => {
+            if is_reviewer || wt.git_policy == GitPolicy::Scratch {
+                String::new()
+            } else {
+                "\nLease boundary: You hold a **READ-ONLY** lease on this shared worktree. Inspect files and run read-only commands freely, but do NOT edit, create, delete, or stage files in the working tree.".to_string()
+            }
+        }
+        WorktreeLeasePromptMode::ScopedWrite {
+            write_paths,
+            sibling_scopes,
+        } => {
+            let owned = write_paths
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sibs = if sibling_scopes.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " Concurrent sibling runs hold leases on: {}.",
+                    sibling_scopes
+                        .iter()
+                        .map(|p| format!("`{p}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            format!(
+                "\nLease boundary: You hold a **SCOPED WRITE LEASE** restricted strictly to [{owned}].{sibs} Do NOT modify, format, or delete any file outside your leased paths, and do NOT run mutating `git` commands (`git add`, `git checkout`, `git reset`, `git clean`, `git stash`)."
+            )
+        }
+        WorktreeLeasePromptMode::ExclusiveCarved { carved_paths } => {
+            if carved_paths.is_empty() {
+                String::new()
+            } else {
+                let carved = carved_paths
+                    .iter()
+                    .map(|p| format!("`{p}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "\nLease boundary: Background child slices currently own [{carved}]; do NOT modify files matching those paths while children are active."
+                )
+            }
+        }
+    };
+    format!("\n\n## Workspace & Git Workflow\n{detail}{lease_note}")
 }
 
 impl ContextPacket {
@@ -696,6 +766,7 @@ mod tests {
             default_mode: SessionMode::Fresh,
             git_policy: GitPolicy::Scratch,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: true,
             want_verdict: true,
             verdict_schema: None,
@@ -945,6 +1016,7 @@ mod tests {
             git_policy: GitPolicy::ReviewGated,
             repo_branch: Some("main".into()),
             snapshot_from_worktree: None,
+            ..Default::default()
         };
         let pkt = assemble_packet_with_context(
             &role,
@@ -969,6 +1041,7 @@ mod tests {
             git_policy: GitPolicy::ReviewGated,
             repo_branch: Some("develop".into()),
             snapshot_from_worktree: None,
+            ..Default::default()
         };
         let role_pkt = assemble_packet_with_context(
             &role,
@@ -990,6 +1063,7 @@ mod tests {
             git_policy: GitPolicy::BranchAuto,
             repo_branch: Some("main".into()),
             snapshot_from_worktree: None,
+            ..Default::default()
         };
         let branch_pkt = assemble_packet_with_context(
             &role,
@@ -1010,6 +1084,7 @@ mod tests {
             git_policy: GitPolicy::Scratch,
             repo_branch: Some("main".into()),
             snapshot_from_worktree: Some("thread-main".into()),
+            ..Default::default()
         };
         let scratch_pkt = assemble_packet_with_context(
             &role,
@@ -1030,6 +1105,7 @@ mod tests {
             git_policy: GitPolicy::WorkspaceRepo,
             repo_branch: Some("main".into()),
             snapshot_from_worktree: None,
+            ..Default::default()
         };
         let ws_pkt = assemble_packet_with_context(
             &role,
@@ -1226,6 +1302,7 @@ mod tests {
             git_policy,
             repo_branch: Some("main".into()),
             snapshot_from_worktree: None,
+            ..Default::default()
         };
         for scope in [WorktreeScope::Thread, WorktreeScope::Role] {
             let gated =

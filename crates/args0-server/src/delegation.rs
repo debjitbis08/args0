@@ -65,6 +65,10 @@ pub struct DelegationProposalPatch {
     pub await_result: Option<bool>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub write_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub read_only: Option<bool>,
 }
 
 impl DelegationProposalPatch {
@@ -109,6 +113,11 @@ impl DelegationProposalPatch {
             },
             await_result: self.await_result.unwrap_or(orig.await_result),
             reason: self.reason.clone().or_else(|| orig.reason.clone()),
+            write_paths: self
+                .write_paths
+                .clone()
+                .unwrap_or_else(|| orig.write_paths.clone()),
+            read_only: self.read_only.unwrap_or(orig.read_only),
         }
     }
 }
@@ -286,16 +295,18 @@ pub fn validate_delegation(
             .unwrap_or_else(|| target_role.default_mode.clone())
     };
 
-    // Both modes contend for the ancestor's session slots: Continue reuses the slot the
-    // awaiting ancestor holds, and Fresh resets every (conversation, role) slot before
-    // starting. Awaiting either would deadlock.
+    // Synchronous ancestor-await guard (`#895 Minor`):
+    // - Warm `Continue` sessions hold `SessionPool::slot(conv, role, binding)` and would
+    //   self-deadlock on reentrant await;
+    // - Ephemeral `Fresh` sessions are separately rejected here as an intentional acyclic
+    //   synchronous call-stack policy (`await_result = false` background queueing remains allowed).
     if is_awaiting
         && ancestors
             .iter()
             .any(|r| r.eq_ignore_ascii_case(&target_role.name))
     {
         bail!(
-            "Cannot await delegation to ancestor @{} (would deadlock on its session); delegate with await_result=false",
+            "Cannot await delegation to ancestor @{} (would deadlock on its warm session or violate acyclic synchronous call policy); delegate with await_result=false",
             target_role.name
         );
     }
@@ -332,6 +343,43 @@ pub fn validate_delegation(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
+    if raw_proposal.read_only && !raw_proposal.write_paths.is_empty() {
+        bail!("Delegation cannot combine `read_only = true` with non-empty `write_paths`");
+    }
+    let mut normalized_write_paths: Vec<String> = Vec::new();
+    for raw_glob in &raw_proposal.write_paths {
+        let norm = args0_core::policy::normalize_lease_glob(raw_glob)
+            .map_err(|e| anyhow::anyhow!("Invalid write_paths glob `{raw_glob}`: {e}"))?;
+        if !normalized_write_paths
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&norm))
+        {
+            normalized_write_paths.push(norm);
+        }
+    }
+    let effective_node = runner_override
+        .as_deref()
+        .or(target_role.runner_node.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+    if effective_node.is_some() && !normalized_write_paths.is_empty() {
+        bail!(
+            "Scoped `write_paths` leases are only supported on local shared worktrees in v1 (target runner node `{}`)",
+            effective_node.unwrap_or("remote")
+        );
+    }
+
+    // If the parent itself holds a `ScopedWrite` lease, any child `write_paths` on an awaited
+    // delegation must stay within (or not overlap an unyielded sibling of) the parent's lease.
+    if !parent_provenance.write_paths.is_empty() && !raw_proposal.read_only {
+        if is_awaiting && normalized_write_paths.is_empty() {
+            bail!(
+                "A scoped writer ({:?}) cannot await an unscoped exclusive writer child; pass explicit `write_paths` or `read_only = true`",
+                parent_provenance.write_paths
+            );
+        }
+    }
+
     let effective_tier = effective_delegated_tier(&target_role, raw_proposal);
     if effective_tier == args0_core::models::ModelTier::Light
         && cfg.delegation.max_light_cycles > 0
@@ -365,6 +413,7 @@ pub fn validate_delegation(
     proposal.refs = refs.clone();
     proposal.mode = Some(effective_mode.clone());
     proposal.runner_node = runner_override.clone();
+    proposal.write_paths = normalized_write_paths.clone();
 
     Ok(ValidatedDelegation {
         target_role,
@@ -382,6 +431,8 @@ pub fn validate_delegation(
             requested_tier: proposal.tier,
             explicit_binding_id: proposal.binding_id.clone(),
             excluded_peer_tier,
+            write_paths: normalized_write_paths,
+            read_only: proposal.read_only,
             ..Default::default()
         },
         proposal,
@@ -578,6 +629,100 @@ pub async fn execute_validated_delegation(
     if let Some(ref reason) = validated.proposal.reason {
         inv_meta.insert("delegation_reason".into(), Value::String(reason.clone()));
     }
+    if !validated.child_provenance.write_paths.is_empty() {
+        inv_meta.insert(
+            "write_paths".into(),
+            serde_json::to_value(&validated.child_provenance.write_paths).unwrap_or(Value::Null),
+        );
+    }
+    if validated.child_provenance.read_only {
+        inv_meta.insert("read_only".into(), Value::Bool(true));
+    }
+
+    // For background writer delegations (`ScopedWrite` or unscoped `ExclusiveWrite`) from a
+    // live local parent sharing the same worktree, flush pre-transfer parent edits into
+    // `canonical_tree` and either carve `write_paths` or downgrade the parent's remaining turn
+    // to `ReadOnly` BEFORE inserting `child_inv` so parallel background children start
+    // immediately while same-parent sibling overlaps fail fast (`#887`, `#895 B1`).
+    let child_run_id = Uuid::new_v4().to_string();
+    let mut exclusive_undo = None;
+    let mut carve_guard = None;
+    if !validated.proposal.await_result
+        && validated.target_role.git_policy != args0_core::models::GitPolicy::Scratch
+    {
+        if let Some(ref pid) = validated.child_provenance.parent_run_id {
+            let cfg_snap = state.config_snapshot();
+            let child_scope = validated
+                .target_role
+                .effective_worktree_scope(cfg_snap.worktree_scope);
+            let child_shared_slug = match validated.target_role.git_policy {
+                args0_core::models::GitPolicy::WorkspaceRepo => Some("workspace-repo".to_string()),
+                args0_core::models::GitPolicy::ReviewGated
+                | args0_core::models::GitPolicy::BranchAuto
+                    if child_scope == args0_core::models::WorktreeScope::Thread =>
+                {
+                    Some(args0_acp::worktree::thread_worktree_slug(conversation_id))
+                }
+                _ => None,
+            };
+            let child_lease = crate::dispatch::classify_worktree_lease(
+                &validated.target_role,
+                child_scope,
+                &validated.proposal.instruction,
+                true,
+                &validated.child_provenance,
+            );
+            let parent_local_wt = {
+                let runs = state.active_runs.lock().unwrap();
+                runs.get(pid)
+                    .filter(|r| r.view.runner_node == "local")
+                    .map(|r| r.view.worktree.clone())
+            };
+            if let Some(slug) = parent_local_wt
+                .filter(|s| child_shared_slug.as_deref() == Some(s.as_str()))
+            {
+                match child_lease {
+                    crate::state::WorktreeLeaseKind::ScopedWrite { globs } => {
+                        crate::dispatch::flush_owned_baseline_transfer(state, &slug, pid, &globs)
+                            .await;
+                        state
+                            .worktree_locks
+                            .carve_for_background_child_run(
+                                &slug,
+                                pid,
+                                Some(&child_run_id),
+                                &globs,
+                            )
+                            .map_err(|e| {
+                                anyhow::anyhow!("Cannot delegate overlapping parallel slice: {e}")
+                            })?;
+                        carve_guard = Some(crate::state::ChildCarveGuard {
+                            pool: state.worktree_locks.clone(),
+                            child_run_id: child_run_id.clone(),
+                            slug,
+                        });
+                    }
+                    crate::state::WorktreeLeaseKind::ExclusiveWrite { .. } => {
+                        crate::dispatch::flush_owned_baseline_transfer(state, &slug, pid, &[])
+                            .await;
+                        let downgraded = state
+                            .worktree_locks
+                            .handoff_exclusive_to_background_writer(&slug, pid)
+                            .map_err(|e| {
+                                anyhow::anyhow!("Cannot delegate overlapping parallel slice: {e}")
+                            })?;
+                        if downgraded {
+                            if let Some(run) = state.active_runs.lock().unwrap().get_mut(pid) {
+                                run.view.lease_mode = Some("read-only".to_string());
+                            }
+                            exclusive_undo = Some((slug, pid.clone()));
+                        }
+                    }
+                    crate::state::WorktreeLeaseKind::ReadOnly => {}
+                }
+            }
+        }
+    }
 
     let Some((child_inv, child_incarnation)) = state.store.insert_message_with_incarnation(
         conversation_id,
@@ -591,6 +736,14 @@ pub async fn execute_validated_delegation(
         &inv_meta,
     )?
     else {
+        if let Some((slug, pid)) = exclusive_undo {
+            state
+                .worktree_locks
+                .undo_handoff_exclusive_to_background_writer(&slug, &pid);
+            if let Some(run) = state.active_runs.lock().unwrap().get_mut(&pid) {
+                run.view.lease_mode = Some("exclusive".to_string());
+            }
+        }
         return Err(anyhow::anyhow!("conversation `{conversation_id}` no longer exists"));
     };
     state.broadcast_json(&json!({
@@ -606,7 +759,6 @@ pub async fn execute_validated_delegation(
         }
     }
 
-    let child_run_id = Uuid::new_v4().to_string();
     let requester = RequesterTarget::capture(
         state,
         conversation_id,
@@ -615,47 +767,64 @@ pub async fn execute_validated_delegation(
     );
 
     if validated.proposal.await_result {
-        let (parent_wt_slug, parent_before_tree, parent_is_local) =
+        let (parent_wt_slug, parent_is_local) =
             if let Some(ref pid) = validated.child_provenance.parent_run_id {
                 let runs = state.active_runs.lock().unwrap();
                 if let Some(run) = runs.get(pid) {
                     (
                         Some(run.view.worktree.clone()),
-                        run.before_tree.clone(),
                         run.view.runner_node == "local",
                     )
                 } else {
-                    (None, None, false)
+                    (None, false)
                 }
             } else {
-                (None, None, false)
+                (None, false)
             };
 
-        let pre_child_tree = if parent_is_local {
-            if let Some(ref slug) = parent_wt_slug {
-                if let Ok(wt_path) = state.worktrees.resolve_worktree_path(slug) {
-                    state.worktrees.snapshot_tree(&wt_path).await.ok()
-                } else {
-                    None
-                }
-            } else {
-                None
+        // Pre-transfer flush (`#895 B1`): record any dirty parent edits in `canonical_tree`
+        // before yielding ownership so child rollback restores the parent's pre-yield bytes.
+        if parent_is_local {
+            if let (Some(ref pid), Some(ref slug)) =
+                (&validated.child_provenance.parent_run_id, &parent_wt_slug)
+            {
+                crate::dispatch::flush_owned_baseline_transfer(
+                    state,
+                    slug,
+                    pid,
+                    &validated.child_provenance.write_paths,
+                )
+                .await;
             }
-        } else {
-            None
-        };
+        }
 
         let yield_guard = if parent_is_local {
             if let (Some(ref pid), Some(ref slug)) =
                 (&validated.child_provenance.parent_run_id, &parent_wt_slug)
             {
-                state.worktree_locks.yield_for_child(slug, pid)
+                state
+                    .worktree_locks
+                    .yield_for_child_target(slug, pid, &child_run_id)
             } else {
                 None
             }
         } else {
             None
         };
+
+        let slice_cap = state
+            .config_snapshot()
+            .workflow
+            .max_parallel_slices_per_thread;
+        let slice_permit_yield = validated
+            .child_provenance
+            .parent_run_id
+            .as_deref()
+            .and_then(|pid| {
+                state
+                    .slice_permits
+                    .yield_for_awaited_child(conversation_id, pid, slice_cap)
+            });
 
         let child_fut = crate::dispatch::run_role_dispatch_with_incarnation(
             state.clone(),
@@ -672,8 +841,8 @@ pub async fn execute_validated_delegation(
         );
 
         // The child runs on its own task so that dropping this future (e.g. the MCP HTTP
-        // client timing out and disconnecting) never aborts it mid-turn. Cancel forwarding
-        // and the worktree-lock resume live in that task too, so they still happen.
+        // client timing out and disconnecting) never aborts it mid-turn. Cancel forwarding,
+        // worktree-lock resume, and slice-permit resume live in that task too.
         let (result_tx, result_rx) = oneshot::channel();
         let cancel_state = state.clone();
         let cancel_run_id = child_run_id.clone();
@@ -688,6 +857,9 @@ pub async fn execute_validated_delegation(
             .await;
             if let Some(yg) = yield_guard {
                 yg.resume().await;
+            }
+            if let Some(spy) = slice_permit_yield {
+                spy.resume().await;
             }
             if let Err(Some(msg)) = result_tx.send(msg) {
                 // Nobody is awaiting any more: link the result like a queued delegation.
@@ -706,28 +878,6 @@ pub async fn execute_validated_delegation(
                 validated.target_role.name
             )
         })?;
-
-        let child_wt_matches = child_msg
-            .as_ref()
-            .and_then(|m| m.meta.get("worktree").and_then(Value::as_str))
-            .is_some_and(|w| parent_wt_slug.as_deref() == Some(w));
-        if parent_is_local
-            && child_wt_matches
-            && pre_child_tree.is_some()
-            && pre_child_tree == parent_before_tree
-        {
-            if let (Some(ref pid), Some(ref slug)) =
-                (&validated.child_provenance.parent_run_id, &parent_wt_slug)
-            {
-                if let Ok(wt_path) = state.worktrees.resolve_worktree_path(slug) {
-                    if let Ok(post_child_tree) = state.worktrees.snapshot_tree(&wt_path).await {
-                        if let Some(run) = state.active_runs.lock().unwrap().get_mut(pid) {
-                            run.before_tree = Some(post_child_tree);
-                        }
-                    }
-                }
-            }
-        }
 
         let Some(msg) = child_msg else {
             bail!(
@@ -824,6 +974,7 @@ pub async fn execute_validated_delegation(
                 "additions": msg.meta.get("diff_additions"),
                 "deletions": msg.meta.get("diff_deletions"),
             })),
+            "lease_violations": msg.meta.get("lease_violations"),
             "checks_summary": checks_summary,
             "resolved_binding": resolved_binding,
             "cycle_count": cycle_count,
@@ -875,6 +1026,7 @@ pub async fn execute_validated_delegation(
     );
     tokio::spawn(async move {
         let child_res = child_fut.await;
+        drop(carve_guard);
 
         if let (Some(child_msg), Some(parent_rid)) = (child_res.as_ref(), parent_run_for_patch) {
             link_detached_child_result(&st, child_msg, &parent_rid, inv_id);
@@ -1003,6 +1155,20 @@ pub(crate) fn format_delegation_followup(child_msg: &Message, invocation_id: i64
             .unwrap_or_else(|| format!("{:?}", v.verdict));
         out.push_str(&format!(" Verdict: **{kind}**."));
     }
+    if let Some(lv) = child_msg
+        .meta
+        .get("lease_violations")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        let items: Vec<&str> = lv.iter().filter_map(Value::as_str).collect();
+        if !items.is_empty() {
+            out.push_str(&format!(
+                " Lease warnings: `{}`.",
+                items.join("`, `")
+            ));
+        }
+    }
     out.push_str(&format!(
         " Call `ledger_get` with id {} for full details. Act on the result as appropriate.\n",
         child_msg.id
@@ -1089,6 +1255,7 @@ pub fn handle_turn_end_delegations(
 
     let mut errors: Vec<Value> = Vec::new();
     let mut auto_to_spawn: Vec<ValidatedDelegation> = Vec::new();
+    let mut batch_scoped_globs: Vec<String> = Vec::new();
 
     for raw in proposals {
         let caller_tier = caller_binding_tier(state, parent_run_id, Some(parent_msg));
@@ -1105,6 +1272,21 @@ pub fn handle_turn_end_delegations(
         )
         .and_then(|v| {
             check_role_pair_cycles(state, cfg, conversation_id, &from_role.name, &v.target_role.name)?;
+            if !v.child_provenance.write_paths.is_empty()
+                && v.target_role.git_policy != args0_core::models::GitPolicy::Scratch
+            {
+                if args0_core::policy::lease_sets_overlap(
+                    &batch_scoped_globs,
+                    &v.child_provenance.write_paths,
+                ) {
+                    bail!(
+                        "Overlapping write_paths {:?} with an earlier sibling delegation in the same turn ({:?}); slice into disjoint paths",
+                        v.child_provenance.write_paths,
+                        batch_scoped_globs
+                    );
+                }
+                batch_scoped_globs.extend(v.child_provenance.write_paths.iter().cloned());
+            }
             Ok(v)
         }) {
             Ok(mut validated) => {
@@ -1548,6 +1730,8 @@ mod tests {
             binding_id: None,
             await_result: false,
             reason: None,
+            write_paths: Vec::new(),
+            read_only: false,
         };
         let err = validate_delegation(&state, &cfg, &planner, &parent_prov, "run-p", None, &prop, false, None)
             .err()
@@ -1584,6 +1768,8 @@ mod tests {
             binding_id: None,
             await_result: true,
             reason: None,
+            write_paths: Vec::new(),
+            read_only: false,
         };
         let run = |cfg: &ProjectConfig, prop: &DelegationProposal, caller: Option<ModelTier>| {
             validate_delegation(&state, cfg, &planner, &prov, "run-p", None, prop, false, caller)

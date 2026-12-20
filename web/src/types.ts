@@ -2,6 +2,8 @@ export type SessionMode = "fresh" | "continue";
 
 export type WorktreeScope = "thread" | "role";
 
+export type DefaultLeaseMode = "auto" | "read-only";
+
 export type AcpProvider = string | Record<string, string>;
 
 export type WorkspaceProfile = "research" | "dev";
@@ -101,6 +103,7 @@ export interface Role {
   default_mode: SessionMode;
   git_policy: string;
   worktree_scope?: WorktreeScope | null;
+  default_lease?: DefaultLeaseMode | null;
   kernel_access: boolean;
   want_verdict: boolean;
   verdict_schema?: VerdictSchema | null;
@@ -402,6 +405,10 @@ export interface ActiveRunView {
   /** Provider prompt-cache lifetime in ms (0/absent = unknown). */
   cache_ttl_ms?: number;
   started_at: number;
+  lease_mode?: "read-only" | "scoped" | "exclusive" | string | null;
+  write_paths?: string[];
+  waiting_on_runs?: string[];
+  ephemeral_session?: boolean;
 }
 
 export interface PermissionOption {
@@ -1442,6 +1449,8 @@ export interface DelegationProposalPatch {
   binding_id?: string;
   await_result?: boolean;
   reason?: string;
+  write_paths?: string[];
+  read_only?: boolean;
 }
 
 export interface PendingDelegationView {

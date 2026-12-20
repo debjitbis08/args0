@@ -560,6 +560,7 @@ pub fn claim_mid_turn_messages(
     let run = runs.get(run_id)?;
     if *run.cancel_tx.borrow()
         || run.view.cold_reviewer_enforced
+        || run.view.ephemeral_session
         || run.view.conversation_id != conversation_id
     {
         return None;
@@ -567,7 +568,9 @@ pub fn claim_mid_turn_messages(
     let same_role_runs = runs
         .values()
         .filter(|r| {
-            r.view.conversation_id == conversation_id && r.view.role.eq_ignore_ascii_case(&role.name)
+            r.view.conversation_id == conversation_id
+                && !r.view.ephemeral_session
+                && r.view.role.eq_ignore_ascii_case(&role.name)
         })
         .count();
     if same_role_runs != 1 {
@@ -1210,33 +1213,128 @@ fn dispatch_single_role(
         },
     };
 
+    let fresh = effective_mode == SessionMode::Fresh;
+    let scratch = role.git_policy == GitPolicy::Scratch;
+    let is_ephemeral_session = is_delegated
+        && !scratch
+        && (fresh
+            || !effective_provenance.write_paths.is_empty()
+            || effective_provenance.read_only);
+    let lease_kind = classify_worktree_lease(
+        &role,
+        effective_scope,
+        &content,
+        is_delegated,
+        &effective_provenance,
+    );
+    let lease_mode_label = if scratch {
+        None
+    } else {
+        Some(lease_kind.mode_label().to_string())
+    };
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let cancel_rx_mcp = cancel_tx.subscribe();
+    let cancel_rx_q = cancel_tx.subscribe();
+
     // Scratch dispatch holds an exclusive hub lock (including through remote turns) so
-    // rotations and cleanups cannot race. Non-scratch thread worktrees use a shared lock so
-    // a delegating role and its background child (or another unblocked role) can run
-    // concurrently in the same worktree while still tracking active use for cleanup guards.
-    let _wt_lock = match scratch_guard {
+    // rotations and cleanups cannot race. Non-scratch runs (both local and remote) acquire
+    // a typed FIFO worktree lease (`ReadOnly`, `ScopedWrite`, or `ExclusiveWrite`).
+    let mut _wt_lock = match scratch_guard {
         Some(guard) => Some(guard),
-        None if role.git_policy == GitPolicy::Scratch => Some(
+        None if scratch => Some(
             state
                 .worktree_locks
                 .acquire(&wt_slug, &run_id, effective_provenance.parent_run_id.as_deref())
                 .await,
         ),
-        None if target_node == "local" => {
-            Some(state.worktree_locks.acquire_shared(&wt_slug, &run_id).await)
+        None => {
+            if state
+                .pending_cancels
+                .lock()
+                .unwrap()
+                .contains(run_id.as_str())
+            {
+                let _ = cancel_tx.send(true);
+            }
+            let wait_timeout = (cfg.workflow.lease_wait_timeout_secs > 0)
+                .then(|| std::time::Duration::from_secs(cfg.workflow.lease_wait_timeout_secs));
+            let remote_fence_ms =
+                (cfg.workflow.remote_fence_timeout_secs.saturating_mul(1000)) as i64;
+            let state_wait = state.clone();
+            let run_id_wait = run_id.clone();
+            match state
+                .worktree_locks
+                .acquire_lease(
+                    &wt_slug,
+                    &run_id,
+                    effective_provenance.parent_run_id.as_deref(),
+                    &role.name,
+                    target_node != "local",
+                    remote_fence_ms,
+                    lease_kind.clone(),
+                    wait_timeout,
+                    Some(cancel_rx.clone()),
+                    move |blockers| {
+                        state_wait.broadcast_json(&serde_json::json!({
+                            "type": "run_waiting_for_lease",
+                            "run_id": run_id_wait,
+                            "waiting_on_runs": blockers,
+                        }));
+                    },
+                )
+                .await
+            {
+                Ok(guard) => {
+                    if target_node != "local" {
+                        guard.set_remote_runner_node(&target_node);
+                    }
+                    Some(guard)
+                }
+                Err(err) => {
+                    state.forget_pending_cancel(&run_id);
+                    let err_msg = match err {
+                        crate::state::LeaseAcquireError::Cancelled => {
+                            CANCELLED_BEFORE_START.to_string()
+                        }
+                        other => format!("Could not acquire worktree lease on `{wt_slug}`: {other}"),
+                    };
+                    let msg = persist_failure_message(
+                        &state,
+                        &conversation_id,
+                        Some(&conversation_incarnation),
+                        invocation_id,
+                        &role,
+                        &effective_mode,
+                        &run_id,
+                        &wt_slug,
+                        &target_node,
+                        &refs,
+                        &effective_provenance,
+                        cold_reviewer_enforced,
+                        err_msg,
+                    );
+                    state.broadcast_json(&serde_json::json!({
+                        "type": "run_finished",
+                        "run_id": run_id,
+                        "message_id": msg.as_ref().map(|m| m.id),
+                        "status": "cancelled",
+                    }));
+                    return msg;
+                }
+            }
         }
-        None => None,
     };
     if !state
         .store
         .conversation_matches_incarnation(&conversation_id, &conversation_incarnation)
         .unwrap_or(false)
     {
+        if let Some(ref mut g) = _wt_lock {
+            g.mark_finalized();
+        }
         return None;
     }
-    let fresh = effective_mode == SessionMode::Fresh;
-    let scratch = role.git_policy == GitPolicy::Scratch;
-    if fresh {
+    if fresh && !is_ephemeral_session {
         state.sessions.reset_session(&conversation_id, &role.name, None).await;
         let _ = state.store.delete_agent_session_for_incarnation(
             &conversation_id, &conversation_incarnation, &role.name, None,
@@ -1296,6 +1394,8 @@ fn dispatch_single_role(
             &target_node,
             &effective_provenance,
             cold_reviewer_enforced,
+            &lease_kind,
+            &mut _wt_lock,
         )
         .await;
     }
@@ -1345,8 +1445,58 @@ fn dispatch_single_role(
         }
     }
 
-    // Serialize turns targeting the same (conversation, role, binding) session.
-    let mut slot_guard = {
+    // Ephemeral parallel slices acquire a bounded per-thread slice permit (`max_parallel_slices_per_thread`)
+    // and bypass `SessionPool::slot` so N disjoint slices run simultaneously without wiping or
+    // serializing on the warm `Continue` session.
+    let _slice_permit = if is_ephemeral_session {
+        match state
+            .slice_permits
+            .acquire(
+                &conversation_id,
+                &run_id,
+                cfg.workflow.max_parallel_slices_per_thread,
+                Some(cancel_rx.clone()),
+            )
+            .await
+        {
+            Some(p) => Some(p),
+            None => {
+                if let Some(ref mut g) = _wt_lock {
+                    g.mark_finalized();
+                }
+                state.forget_pending_cancel(&run_id);
+                let msg = persist_failure_message(
+                    &state,
+                    &conversation_id,
+                    Some(&conversation_incarnation),
+                    invocation_id,
+                    &role,
+                    &effective_mode,
+                    &run_id,
+                    &wt_slug,
+                    "local",
+                    &refs,
+                    &effective_provenance,
+                    cold_reviewer_enforced,
+                    CANCELLED_BEFORE_START.to_string(),
+                );
+                state.broadcast_json(&serde_json::json!({
+                    "type": "run_finished",
+                    "run_id": run_id,
+                    "message_id": msg.as_ref().map(|m| m.id),
+                    "status": "cancelled",
+                }));
+                return msg;
+            }
+        }
+    } else {
+        None
+    };
+
+    // Serialize turns targeting the same (conversation, role, binding) warm session.
+    let mut slot_guard = if is_ephemeral_session {
+        None
+    } else {
         let slot = state
             .sessions
             .slot(&conversation_id, &role.name, &active_binding.id);
@@ -1373,10 +1523,13 @@ fn dispatch_single_role(
         if let Some(existing) = reused {
             Ok(existing)
         } else if let Some(src_slug) = resolve_scratch_source_worktree(&state, &conversation_id, &refs) {
-            state
-                .worktrees
-                .prepare_scratch_from_worktree(&wt_slug, &src_slug)
-                .await
+            prepare_scratch_with_requester_overlay(
+                &state,
+                &wt_slug,
+                &src_slug,
+                effective_provenance.parent_run_id.as_deref(),
+            )
+            .await
         } else {
             state
                 .worktrees
@@ -1426,59 +1579,157 @@ fn dispatch_single_role(
         }
     };
 
-    let expanded_env = expand_worktree_env(
+    let mut expanded_env = expand_worktree_env(
         &cfg.worktree.env,
         &state.project_root,
         &state.data_dir,
         &wt.path,
         &wt.slug,
     );
+    expanded_env
+        .entry("GIT_OPTIONAL_LOCKS".to_string())
+        .or_insert_with(|| "0".to_string());
     if let Some(target_dir) = expanded_env.get("CARGO_TARGET_DIR") {
         let p = Path::new(target_dir);
         if p.starts_with(&state.data_dir) {
             let _ = std::fs::create_dir_all(p);
         }
     }
-    if let Err(err) = state
-        .worktrees
-        .hydrate_worktree(&wt, &cfg.worktree, &expanded_env)
-        .await
-    {
-        if wt.ephemeral && wt.freshly_created {
-            let closing = crate::services::close_worktree(&state, &wt.slug).await;
-            if closing.ready_for_removal(&wt.slug) {
-                let _ = state.worktrees.cleanup_worktree(&wt.path).await;
+    if wt.freshly_created && !scratch {
+        state.worktree_locks.bump_checkout_generation(&wt.slug);
+    }
+    let (checkout_gen, already_prepared) = state.worktree_locks.preparation_status(&wt.slug);
+    if scratch || wt.freshly_created || !already_prepared {
+        if let Err(err) = state
+            .worktrees
+            .hydrate_worktree(&wt, &cfg.worktree, &expanded_env)
+            .await
+        {
+            if let Some(ref mut g) = _wt_lock {
+                g.mark_finalized();
+            }
+            if wt.ephemeral && wt.freshly_created {
+                let closing = crate::services::close_worktree(&state, &wt.slug).await;
+                if closing.ready_for_removal(&wt.slug) {
+                    let _ = state.worktrees.cleanup_worktree(&wt.path).await;
+                }
+            }
+            return persist_failure_message(
+                &state,
+                &conversation_id,
+                Some(&conversation_incarnation),
+                invocation_id,
+                &role,
+                &effective_mode,
+                &run_id,
+                &wt.slug,
+                "local",
+                &refs,
+                &effective_provenance,
+                cold_reviewer_enforced,
+                format!("Failed hydrating worktree `{}`: {err}", wt.slug),
+            );
+        }
+    }
+
+    // Seed `canonical_tree` AFTER hydration under `finalize_lock`, strictly before starting
+    // the ACP session (`#887 B4`, `#895 Major 4`, `#906`).
+    let (before_tree, turn_start_disk_tree) = if wt.is_git && !scratch {
+        let mut canon = state.worktree_locks.finalize_lock(&wt.slug).await;
+        let (cur_checkout_gen, cur_epoch) = state.worktree_locks.baseline_epoch_status(&wt.slug);
+        let siblings = state.worktree_locks.sibling_writer_leases(&wt.slug, &run_id);
+        let needs_seed = canon.canonical_tree.is_none()
+            || canon.seeded_checkout_generation != cur_checkout_gen
+            || canon.seeded_baseline_epoch != cur_epoch
+            || (lease_kind.is_writer() && !canon.seeded_by_active_writer);
+        let mut freshly_snapshotted = None;
+        if needs_seed {
+            if siblings.is_empty() {
+                match state
+                    .worktrees
+                    .snapshot_tree_with_shadow(&wt.slug, &wt.path, cur_checkout_gen)
+                    .await
+                {
+                    Ok(tree) => {
+                        freshly_snapshotted = Some(tree.clone());
+                        canon.canonical_tree = Some(tree);
+                        canon.seeded_checkout_generation = cur_checkout_gen;
+                        canon.seeded_baseline_epoch = cur_epoch;
+                        canon.seeded_by_active_writer = lease_kind.is_writer();
+                    }
+                    Err(err) => {
+                        tracing::warn!(worktree = %wt.slug, error = %err, "Failed seeding canonical_tree");
+                    }
+                }
+            } else if canon.canonical_tree.is_none() {
+                state.worktree_locks.request_resync_when_writers_drain(&wt.slug);
             }
         }
-        return persist_failure_message(
-            &state,
-            &conversation_id,
-            Some(&conversation_incarnation),
-            invocation_id,
-            &role,
-            &effective_mode,
-            &run_id,
-            &wt.slug,
-            "local",
-            &refs,
-            &effective_provenance,
-            cold_reviewer_enforced,
-            format!("Failed hydrating worktree `{}`: {err}", wt.slug),
-        );
-    }
-    drop(_prepare_lock);
-
-    let before_tree = if wt.is_git {
+        let start_disk = if matches!(
+            lease_kind,
+            crate::state::WorktreeLeaseKind::ReadOnly
+                | crate::state::WorktreeLeaseKind::ScopedWrite { .. }
+        ) {
+            match freshly_snapshotted {
+                Some(t) => Some(t),
+                None => state
+                    .worktrees
+                    .snapshot_tree_with_shadow(&wt.slug, &wt.path, cur_checkout_gen)
+                    .await
+                    .ok(),
+            }
+        } else {
+            freshly_snapshotted
+        };
+        if !already_prepared {
+            state.worktree_locks.mark_prepared(&wt.slug, checkout_gen);
+        }
+        (canon.canonical_tree.clone(), start_disk)
+    } else if wt.is_git {
         match state.worktrees.snapshot_tree(&wt.path).await {
-            Ok(tree) => Some(tree),
+            Ok(tree) => (Some(tree.clone()), Some(tree)),
             Err(err) => {
-                tracing::warn!(worktree = %wt.slug, error = %err, "Failed snapshotting pre-turn worktree");
-                None
+                tracing::warn!(worktree = %wt.slug, error = %err, "Failed snapshotting pre-turn scratch worktree");
+                (None, None)
             }
         }
     } else {
-        None
+        if !already_prepared {
+            state.worktree_locks.mark_prepared(&wt.slug, checkout_gen);
+        }
+        (None, None)
     };
+    drop(_prepare_lock);
+
+    // Register drop-safe unfinalized reconciler on `_wt_lock` (`#887 M2`, `#895 Major 2`):
+    // if this future is cancelled/dropped mid-turn, `session` (inner local, `.kill_on_drop(true)`)
+    // terminates FIRST, then `_wt_lock::drop` synchronously builds `FinalizingCleanupGuard` and
+    // spawns async `canonical_tree` reconciliation before releasing the lease!
+    if !scratch && wt.is_git && lease_kind.is_writer() {
+        if let Some(ref mut guard) = _wt_lock {
+            let st_drop = state.clone();
+            let slug_drop = wt.slug.clone();
+            let path_drop = wt.path.clone();
+            let run_drop = run_id.clone();
+            guard.set_unfinalized_reconciler(move |mut cleanup_guard| {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        if reconcile_aborted_writer_lease(
+                            &st_drop,
+                            &slug_drop,
+                            &path_drop,
+                            &run_drop,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            cleanup_guard.mark_reconciled();
+                        }
+                    });
+                }
+            });
+        }
+    }
 
     let Some(mut spec) = resolve_effective_command(&cfg.acp, &role.provider) else {
         if wt.ephemeral && wt.freshly_created {
@@ -1540,9 +1791,7 @@ fn dispatch_single_role(
         );
     }
 
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    let cancel_rx_mcp = cancel_tx.subscribe();
-    let cancel_rx_q = cancel_tx.subscribe();
+    let cb_cancel_tx = cancel_tx.clone();
     let initial_view = ActiveRunView {
         run_id: run_id.clone(),
         conversation_id: conversation_id.clone(),
@@ -1577,9 +1826,12 @@ fn dispatch_single_role(
         cache_ttl_ms: cfg.optimizer.session.cache_ttl_ms(role.provider.as_str()),
         prior_input_tokens: 0,
         started_at: Utc::now().timestamp(),
+        lease_mode: lease_mode_label,
+        write_paths: effective_provenance.write_paths.clone(),
+        waiting_on_runs: Vec::new(),
+        ephemeral_session: is_ephemeral_session,
     };
 
-    let cb_cancel_tx = cancel_tx.clone();
     let cancelled_before_start = state.register_active_run(
         &run_id,
         ActiveRunState {
@@ -1588,8 +1840,12 @@ fn dispatch_single_role(
             delegations: Vec::new(),
             child_message_ids: Vec::new(),
             before_tree: before_tree.clone(),
+            turn_start_disk_tree,
             git_commits: Vec::new(),
             escalation_request: None,
+            evidenced_write_paths: HashMap::new(),
+            pre_transfer_diffs: Vec::new(),
+            lease_violations: Vec::new(),
         },
     );
     state.broadcast_json(&serde_json::json!({
@@ -1655,6 +1911,11 @@ fn dispatch_single_role(
         let is_automated = effective_provenance.delegation_depth > 0
             || effective_provenance.parent_run_id.is_some();
         // Acquire live session (Continue) or spawn fresh session (with role-gated MCP servers).
+        let spawn_mode = if is_ephemeral_session || (scratch && wt.freshly_created) {
+            &SessionMode::Fresh
+        } else {
+            &effective_mode
+        };
         let session_setup = acquire_or_spawn_session(
             &state,
             &cfg,
@@ -1664,7 +1925,7 @@ fn dispatch_single_role(
             &active_binding.id,
             &binding_config_sig,
             &content,
-            if scratch && wt.freshly_created { &SessionMode::Fresh } else { &effective_mode },
+            spawn_mode,
             &spec,
             &wt.path,
             slot_guard.as_mut(),
@@ -1725,6 +1986,10 @@ fn dispatch_single_role(
             }
         };
 
+        if let Some(ref mut guard) = _wt_lock {
+            guard.set_kill_handle(session.kill_handle());
+        }
+
         if let Some(ref tok) = mcp_token {
             state.mcp.update_turn_context(
                 tok,
@@ -1767,6 +2032,7 @@ fn dispatch_single_role(
             git_policy: role.git_policy.clone(),
             repo_branch,
             snapshot_from_worktree: wt.snapshot_from_worktree.clone(),
+            lease_mode: build_prompt_lease_mode(&state, &wt.slug, &run_id, scratch),
         };
 
         // Assemble & optimize minimal #ID packet (including bounded referenced diffs & stepped window).
@@ -2233,7 +2499,7 @@ fn dispatch_single_role(
                                         role = orig_role.materialize(&active_binding);
                                         resolved = next_resolved;
                                         spec = next_spec;
-                                        if effective_mode == SessionMode::Continue {
+                                        if effective_mode == SessionMode::Continue && !is_ephemeral_session {
                                             let slot = state.sessions.slot(
                                                 &conversation_id,
                                                 &role.name,
@@ -2314,11 +2580,12 @@ fn dispatch_single_role(
             Err(_) => false,
         };
 
-    // Session lifecycle cleanup.
+    // Session lifecycle cleanup (isolated ephemeral parallel slices never touch the warm
+    // `Continue` slot or `agent_sessions` table, and always unregister MCP + shut down).
     let (final_text, stop_reason, usage, error_str) = match prompt_result {
         Ok(outcome) => {
             let cancelled = outcome.stop_reason == "cancelled";
-            if !cancelled && !evict_stale && session.is_alive() {
+            if !is_ephemeral_session && !cancelled && !evict_stale && session.is_alive() {
                 let finished_at_ms = Utc::now().timestamp_millis();
                 let last_input_tokens = outcome.usage.as_ref().map(|u| u.input_tokens).unwrap_or(0);
                 let last_cached_tokens = outcome.usage.as_ref().map(|u| u.cached_tokens).unwrap_or(0);
@@ -2367,6 +2634,9 @@ fn dispatch_single_role(
                         .unwrap_or(false)
                 };
                 if let Some(guard) = slot_guard.as_mut().filter(|_| still_owned) {
+                    if let Some(ref mut wg) = _wt_lock {
+                        wg.clear_kill_handle();
+                    }
                     let current_thinking_level = session.current_thinking_level();
                     **guard = Some(LiveSessionEntry {
                         conversation_incarnation: conversation_incarnation.clone(),
@@ -2405,6 +2675,7 @@ fn dispatch_single_role(
                     });
                 } else {
                     if let Some(ref tok) = mcp_token {
+                        state.mcp.clear_turn_context(tok);
                         state.mcp.unregister_session(tok);
                     }
                     session.close_session().await;
@@ -2412,16 +2683,19 @@ fn dispatch_single_role(
                 }
             } else {
                 if let Some(ref tok) = mcp_token {
+                    state.mcp.clear_turn_context(tok);
                     state.mcp.unregister_session(tok);
                 }
                 session.close_session().await;
                 let _ = session.shutdown().await;
-                let _ = state.store.delete_agent_session_for_incarnation(
-                    &conversation_id,
-                    &conversation_incarnation,
-                    &role.name,
-                    Some(&active_binding.id),
-                );
+                if !is_ephemeral_session {
+                    let _ = state.store.delete_agent_session_for_incarnation(
+                        &conversation_id,
+                        &conversation_incarnation,
+                        &role.name,
+                        Some(&active_binding.id),
+                    );
+                }
             }
             let text = if cancelled {
                 if outcome.full_text.trim().is_empty() {
@@ -2436,16 +2710,19 @@ fn dispatch_single_role(
         }
         Err(err) => {
             if let Some(ref tok) = mcp_token {
+                state.mcp.clear_turn_context(tok);
                 state.mcp.unregister_session(tok);
             }
             session.close_session().await;
             let _ = session.shutdown().await;
-            let _ = state.store.delete_agent_session_for_incarnation(
-                &conversation_id,
-                &conversation_incarnation,
-                &role.name,
-                Some(&active_binding.id),
-            );
+            if !is_ephemeral_session {
+                let _ = state.store.delete_agent_session_for_incarnation(
+                    &conversation_id,
+                    &conversation_incarnation,
+                    &role.name,
+                    Some(&active_binding.id),
+                );
+            }
             let partial = {
                 let runs = state.active_runs.lock().unwrap();
                 runs.get(&run_id)
@@ -2461,7 +2738,7 @@ fn dispatch_single_role(
         }
     };
 
-    let final_text = match (&stale_hint, &circuit_breaker_reason) {
+    let mut final_text = match (&stale_hint, &circuit_breaker_reason) {
         (Some(hint), _) => format!("{}\n\n{hint}", final_text.trim_end()),
         (None, Some(cb)) => format!(
             "{}\n\n[args0 circuit breaker: {cb}]",
@@ -2470,20 +2747,67 @@ fn dispatch_single_role(
         (None, None) => final_text,
     };
 
-    let finished_state = remove_active_run(&state, &run_id);
+    let mut finished_state = remove_active_run(&state, &run_id);
     let effective_before_tree = finished_state
         .as_ref()
         .and_then(|fs| fs.before_tree.clone())
         .or(before_tree);
 
-    // Capture per-turn git diff.
-    let mut evidence_tree = None;
-    let turn_diff = if wt.is_git {
-        if let Some(ref from_tree) = effective_before_tree {
+    let wants_light_rollback = active_binding.tier == args0_core::models::ModelTier::Light
+        && cfg.workflow.auto_rollback_on_light_escalation
+        && wt.is_git
+        && !wt.ephemeral
+        && finished_state
+            .as_ref()
+            .and_then(|s| s.escalation_request.as_ref())
+            .is_some_and(|e| e.revert_worktree);
+
+    let (turn_diff, evidence_tree, worktree_rolled_back) = if wt.is_git && !scratch {
+        let out = reconcile_turn_tree(
+            &state,
+            &cfg,
+            &wt.slug,
+            &wt.path,
+            wt.base_commit.clone(),
+            &run_id,
+            effective_before_tree.as_deref(),
+            wants_light_rollback,
+            finished_state.as_mut(),
+        )
+        .await;
+        if let Some(ref mut g) = _wt_lock {
+            g.mark_finalized();
+        }
+        if matches!(
+            lease_kind,
+            crate::state::WorktreeLeaseKind::ReadOnly
+                | crate::state::WorktreeLeaseKind::ScopedWrite { .. }
+        ) {
+            if let Some(violations) = finished_state
+                .as_ref()
+                .map(|fs| &fs.lease_violations)
+                .filter(|v| !v.is_empty())
+            {
+                let note = format!(
+                    "[args0 lease warning: out-of-lease or unattributed changes detected during turn: {}]",
+                    violations.join(", ")
+                );
+                if final_text.trim().is_empty() {
+                    final_text = note;
+                } else {
+                    final_text = format!("{}\n\n{note}", final_text.trim_end());
+                }
+            }
+        }
+        out
+    } else if wt.is_git {
+        let mut ev = None;
+        let diff = if let Some(ref from_tree) = effective_before_tree {
             match state.worktrees.snapshot_tree(&wt.path).await {
                 Ok(to_tree) => {
-                    evidence_tree = Some(to_tree.clone());
-                    state.worktrees
+                    ev = Some(to_tree.clone());
+                    state
+                        .worktrees
                         .diff_trees_filtered(
                             &wt.path,
                             from_tree,
@@ -2495,44 +2819,23 @@ fn dispatch_single_role(
                         .ok()
                 }
                 Err(err) => {
-                    tracing::warn!(worktree = %wt.slug, error = %err, "Failed snapshotting post-turn worktree");
+                    tracing::warn!(worktree = %wt.slug, error = %err, "Failed snapshotting post-turn scratch worktree");
                     None
                 }
             }
         } else {
             None
+        };
+        if let Some(ref mut g) = _wt_lock {
+            g.mark_finalized();
         }
+        (diff, ev, false)
     } else {
-        None
-    };
-
-    let mut worktree_rolled_back = false;
-    if active_binding.tier == args0_core::models::ModelTier::Light
-        && cfg.workflow.auto_rollback_on_light_escalation
-        && wt.is_git
-        && !wt.ephemeral
-        && finished_state
-            .as_ref()
-            .and_then(|s| s.escalation_request.as_ref())
-            .is_some_and(|e| e.revert_worktree)
-    {
-        if state.worktree_locks.active_holder_count(&wt.slug) > 1 {
-            tracing::warn!(
-                worktree = %wt.slug,
-                run_id = %run_id,
-                "Skipping light-escalation worktree rollback because another run is concurrently active in the shared worktree"
-            );
-        } else if let Some(ref tree_sha) = effective_before_tree {
-            match state.worktrees.restore_tree(&wt.path, tree_sha).await {
-                Ok(()) => {
-                    worktree_rolled_back = true;
-                }
-                Err(err) => {
-                    tracing::warn!(worktree = %wt.slug, error = %err, "Failed rolling back worktree on light escalation");
-                }
-            }
+        if let Some(ref mut g) = _wt_lock {
+            g.mark_finalized();
         }
-    }
+        (None, None, false)
+    };
 
     finalize_turn_output(
         &state,
@@ -2591,6 +2894,8 @@ async fn run_remote_dispatch(
     target_node: &str,
     provenance: &DelegationProvenance,
     cold_reviewer_enforced: bool,
+    lease_kind: &crate::state::WorktreeLeaseKind,
+    wt_lock: &mut Option<crate::state::WorktreeLockGuard>,
 ) -> Option<Message> {
     let Some(runner) = state.runners.get_remote(target_node) else {
         return persist_failure_message(
@@ -2666,6 +2971,11 @@ async fn run_remote_dispatch(
         git_policy: role.git_policy.clone(),
         repo_branch,
         snapshot_from_worktree: None,
+        lease_mode: if matches!(lease_kind, crate::state::WorktreeLeaseKind::ReadOnly) {
+            args0_core::packet::WorktreeLeasePromptMode::ReadOnly
+        } else {
+            args0_core::packet::WorktreeLeasePromptMode::Default
+        },
     };
 
     let (opt_packet, opt_report, entry_point_observation) = match assemble_and_optimize_packet(
@@ -2746,6 +3056,11 @@ async fn run_remote_dispatch(
         cache_ttl_ms: cfg.optimizer.session.cache_ttl_ms(role.provider.as_str()),
         prior_input_tokens: 0,
         started_at: Utc::now().timestamp(),
+        lease_mode: (role.git_policy != GitPolicy::Scratch)
+            .then(|| lease_kind.mode_label().to_string()),
+        write_paths: provenance.write_paths.clone(),
+        waiting_on_runs: Vec::new(),
+        ephemeral_session: false,
     };
 
     let cancelled_before_start = state.register_active_run(
@@ -2756,8 +3071,12 @@ async fn run_remote_dispatch(
             delegations: Vec::new(),
             child_message_ids: Vec::new(),
             before_tree: None,
+            turn_start_disk_tree: None,
             git_commits: Vec::new(),
             escalation_request: None,
+            evidenced_write_paths: HashMap::new(),
+            pre_transfer_diffs: Vec::new(),
+            lease_violations: Vec::new(),
         },
     );
     state.broadcast_json(&serde_json::json!({
@@ -2910,6 +3229,7 @@ async fn run_remote_dispatch(
         parent_run_id: provenance.parent_run_id.clone(),
         scratch_source_worktree: remote_scratch_src,
         tool_isolation: role.effective_tool_isolation(&cfg.acp.tool_isolation),
+        read_only: matches!(lease_kind, crate::state::WorktreeLeaseKind::ReadOnly),
     };
 
     let remote_res = runner
@@ -2927,16 +3247,64 @@ async fn run_remote_dispatch(
 
     let (final_text, stop_reason, usage, turn_diff, base_commit, effective_wt, error_str) =
         match remote_res {
-            Ok(outcome) => (
-                outcome.full_text,
-                outcome.stop_reason,
-                outcome.usage,
-                outcome.turn_diff,
-                outcome.base_commit,
-                outcome.worktree_slug,
-                outcome.error,
-            ),
+            Ok(outcome) => {
+                // Terminal response confirmed by remote runner -> release hub lease immediately.
+                // On transport error (`Err`), leave unfinalized so `Drop` enters `RemoteFencing` (`#895 Major 5`).
+                if let Some(ref mut g) = wt_lock {
+                    g.mark_finalized();
+                }
+                (
+                    outcome.full_text,
+                    outcome.stop_reason,
+                    outcome.usage,
+                    outcome.turn_diff,
+                    outcome.base_commit,
+                    outcome.worktree_slug,
+                    outcome.error,
+                )
+            }
             Err(err) => {
+                if wt_lock.is_some()
+                    && lease_kind.is_writer()
+                    && role.git_policy != GitPolicy::Scratch
+                    && cfg.workflow.remote_fence_timeout_secs > 0
+                {
+                    let st_probe = state.clone();
+                    let node_probe = target_node.to_string();
+                    let slug_probe = wt_slug.to_string();
+                    let run_probe = run_id.to_string();
+                    let max_secs = cfg.workflow.remote_fence_timeout_secs;
+                    tokio::spawn(async move {
+                        let started = tokio::time::Instant::now();
+                        let mut delay_secs = 1_u64;
+                        while started.elapsed().as_secs() < max_secs {
+                            tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                            if st_probe
+                                .worktree_locks
+                                .lease_for_run(&slug_probe, &run_probe)
+                                .is_none()
+                            {
+                                break;
+                            }
+                            if let Ok(st) = st_probe.runners.probe_one(&st_probe, &node_probe).await
+                            {
+                                let confirmed_gone = st.online
+                                    && (st.active_runs == 0
+                                        || st
+                                            .active_run_ids
+                                            .as_ref()
+                                            .is_some_and(|ids| !ids.iter().any(|r| r == &run_probe)));
+                                if confirmed_gone {
+                                    st_probe
+                                        .worktree_locks
+                                        .clear_remote_fence(&slug_probe, &run_probe);
+                                    break;
+                                }
+                            }
+                            delay_secs = (delay_secs.saturating_mul(2)).min(8);
+                        }
+                    });
+                }
                 let partial = finished_state
                     .as_ref()
                     .map(|s| s.view.text.clone())
@@ -4165,6 +4533,19 @@ fn finalize_turn_output(
                 meta.insert("escalation_request".into(), val);
             }
         }
+        if let Some(ref lm) = fs.view.lease_mode {
+            meta.insert("lease_mode".into(), Value::String(lm.clone()));
+        }
+        if !fs.view.write_paths.is_empty() {
+            if let Ok(wp) = serde_json::to_value(&fs.view.write_paths) {
+                meta.insert("write_paths".into(), wp);
+            }
+        }
+        if !fs.lease_violations.is_empty() {
+            if let Ok(lv) = serde_json::to_value(&fs.lease_violations) {
+                meta.insert("lease_violations".into(), lv);
+            }
+        }
         child_message_ids = fs.child_message_ids;
     }
 
@@ -5353,16 +5734,21 @@ fn handle_acp_event(state: &AppState, run_id: &str, evt: AcpEvent) {
                 text_offset: None,
             };
             let now = now_ms();
-            let tc = {
+            let (tc, needs_evidence) = {
                 let mut runs = state.active_runs.lock().unwrap();
                 match runs.get_mut(run_id) {
                     Some(run) => {
                         let offset = utf16_len(&run.view.text);
-                        upsert_tool_call(&mut run.view.tool_calls, tc, now, offset)
+                        let out = upsert_tool_call(&mut run.view.tool_calls, tc, now, offset);
+                        let record = out.finished_at_ms.is_some() && run.view.runner_node == "local";
+                        (out, record)
                     }
-                    None => stamp_new_tool_call(tc, now),
+                    None => (stamp_new_tool_call(tc, now), false),
                 }
             };
+            if needs_evidence {
+                record_tool_call_write_evidence(state, run_id, &tc);
+            }
             state.broadcast_json(&serde_json::json!({
                 "type": "run_tool_call",
                 "run_id": run_id,
@@ -5377,7 +5763,7 @@ fn handle_acp_event(state: &AppState, run_id: &str, evt: AcpEvent) {
             output,
         } => {
             let now = now_ms();
-            let (snapshot, cold_resume) = {
+            let (snapshot, cold_resume, needs_evidence) = {
                 let mut runs = state.active_runs.lock().unwrap();
                 match runs.get_mut(run_id) {
                     Some(run) => {
@@ -5416,11 +5802,17 @@ fn handle_acp_event(state: &AppState, run_id: &str, evt: AcpEvent) {
                         if let Some(ref c) = cold {
                             run.view.cold_resumes.push(c.clone());
                         }
-                        (Some(tc), cold)
+                        let record = tc.finished_at_ms.is_some() && run.view.runner_node == "local";
+                        (Some(tc), cold, record)
                     }
-                    None => (None, None),
+                    None => (None, None, false),
                 }
             };
+            if needs_evidence {
+                if let Some(ref tc) = snapshot {
+                    record_tool_call_write_evidence(state, run_id, tc);
+                }
+            }
             if let Some(c) = cold_resume {
                 state.broadcast_json(&serde_json::json!({
                     "type": "run_cold_resume",
@@ -5521,6 +5913,22 @@ async fn resolve_permission(
     auto_approve: bool,
     req: PermissionRequest,
 ) -> PermissionDecision {
+    // Advisory shared-worktree lease & mutating-git guard (`#887 M1`, `#895 B3`):
+    // evaluated BEFORE `auto_approve` so auto-approving roles still cannot run out-of-lease
+    // file edits or concurrent mutating `git` commands via permission-gated tool calls.
+    if check_lease_permission_violation(state, run_id, &req.tool_call).is_some() {
+        if let Some(rej) = req
+            .options
+            .iter()
+            .find(|o| o.kind.starts_with("reject"))
+        {
+            return PermissionDecision::Selected {
+                option_id: rej.option_id.clone(),
+            };
+        }
+        return PermissionDecision::Cancelled;
+    }
+
     // args0's own tools are enforced by args0 policy, and read-only git commands cannot
     // change state; the CLI-side prompt is redundant for both. Prefer a one-time allow so
     // no persistent CLI-side rule is created.
@@ -6209,6 +6617,1037 @@ pub(crate) fn load_project_memory(
         end -= 1;
     }
     Some(combined[..end].to_string())
+}
+
+fn is_slash_plan_prompt(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    let Some(rest) = trimmed.strip_prefix("/plan") else {
+        return false;
+    };
+    rest.chars().next().is_none_or(char::is_whitespace)
+}
+
+pub(crate) fn classify_worktree_lease(
+    role: &Role,
+    effective_scope: WorktreeScope,
+    content: &str,
+    is_delegated: bool,
+    provenance: &DelegationProvenance,
+) -> crate::state::WorktreeLeaseKind {
+    if !provenance.write_paths.is_empty() {
+        return crate::state::WorktreeLeaseKind::ScopedWrite {
+            globs: provenance.write_paths.clone(),
+        };
+    }
+    let reviewer_shared = role.role_class == RoleClass::Reviewer
+        && effective_scope == WorktreeScope::Thread
+        && role.git_policy != GitPolicy::Scratch;
+    let role_defaults_ro =
+        role.default_lease == Some(args0_core::models::DefaultLeaseMode::ReadOnly);
+    if provenance.read_only
+        || reviewer_shared
+        || role_defaults_ro
+        || (!is_delegated && is_slash_plan_prompt(content))
+    {
+        return crate::state::WorktreeLeaseKind::ReadOnly;
+    }
+    crate::state::WorktreeLeaseKind::ExclusiveWrite {
+        carved_to_children: Vec::new(),
+    }
+}
+
+fn build_prompt_lease_mode(
+    state: &AppState,
+    wt_slug: &str,
+    run_id: &str,
+    scratch: bool,
+) -> args0_core::packet::WorktreeLeasePromptMode {
+    if scratch {
+        return args0_core::packet::WorktreeLeasePromptMode::Default;
+    }
+    let Some(kind) = state.worktree_locks.lease_for_run(wt_slug, run_id) else {
+        return args0_core::packet::WorktreeLeasePromptMode::Default;
+    };
+    match kind {
+        crate::state::WorktreeLeaseKind::ReadOnly => {
+            args0_core::packet::WorktreeLeasePromptMode::ReadOnly
+        }
+        crate::state::WorktreeLeaseKind::ScopedWrite { globs } => {
+            let mut sibling_scopes = Vec::new();
+            for (_sid, skind) in state.worktree_locks.sibling_writer_leases(wt_slug, run_id) {
+                match skind {
+                    crate::state::WorktreeLeaseKind::ScopedWrite { globs: sg } => {
+                        for g in sg {
+                            if !sibling_scopes.contains(&g) {
+                                sibling_scopes.push(g);
+                            }
+                        }
+                    }
+                    crate::state::WorktreeLeaseKind::ExclusiveWrite { .. } => {
+                        let label = "(all remaining paths)".to_string();
+                        if !sibling_scopes.contains(&label) {
+                            sibling_scopes.push(label);
+                        }
+                    }
+                    crate::state::WorktreeLeaseKind::ReadOnly => {}
+                }
+            }
+            args0_core::packet::WorktreeLeasePromptMode::ScopedWrite {
+                write_paths: globs,
+                sibling_scopes,
+            }
+        }
+        crate::state::WorktreeLeaseKind::ExclusiveWrite { carved_to_children } => {
+            if carved_to_children.is_empty() {
+                args0_core::packet::WorktreeLeasePromptMode::Default
+            } else {
+                args0_core::packet::WorktreeLeasePromptMode::ExclusiveCarved {
+                    carved_paths: carved_to_children,
+                }
+            }
+        }
+    }
+}
+
+fn path_is_owned_by_lease(
+    rel_path: &str,
+    lease: &crate::state::WorktreeLeaseKind,
+    sibling_writers: &[(String, crate::state::WorktreeLeaseKind)],
+) -> bool {
+    match lease {
+        crate::state::WorktreeLeaseKind::ReadOnly => false,
+        crate::state::WorktreeLeaseKind::ScopedWrite { globs } => {
+            args0_core::policy::path_matches_lease(rel_path, globs)
+        }
+        crate::state::WorktreeLeaseKind::ExclusiveWrite { carved_to_children } => {
+            if !carved_to_children.is_empty()
+                && args0_core::policy::path_matches_lease(rel_path, carved_to_children)
+            {
+                return false;
+            }
+            !sibling_writers.iter().any(|(_, sk)| match sk {
+                crate::state::WorktreeLeaseKind::ScopedWrite { globs } => {
+                    args0_core::policy::path_matches_lease(rel_path, globs)
+                }
+                _ => false,
+            })
+        }
+    }
+}
+
+/// Prepares a `.scratch-*` checkout from `src_slug`: when active writers hold leases on
+/// `src_slug`, materializes `canonical_tree` overlaid with **only** `requester_run_id`'s
+/// authorized dirty paths so cold reviewers see the requester's changes without capturing
+/// half-written files from concurrent sibling slices (`#895 Major 6`).
+async fn prepare_scratch_with_requester_overlay(
+    state: &AppState,
+    scratch_slug: &str,
+    src_slug: &str,
+    requester_run_id: Option<&str>,
+) -> anyhow::Result<args0_acp::worktree::WorktreeHandle> {
+    if !state.worktree_locks.has_active_writers(src_slug) {
+        return state
+            .worktrees
+            .prepare_scratch_from_worktree(scratch_slug, src_slug)
+            .await;
+    }
+    let Ok(src_path) = state.worktrees.resolve_worktree_path(src_slug) else {
+        return state
+            .worktrees
+            .prepare_scratch_from_worktree(scratch_slug, src_slug)
+            .await;
+    };
+
+    let overlay_tree = {
+        let mut canon = state.worktree_locks.finalize_lock(src_slug).await;
+        let (cur_gen, cur_epoch) = state.worktree_locks.baseline_epoch_status(src_slug);
+        let gen = cur_gen.max(1);
+        let disk_tree = state
+            .worktrees
+            .snapshot_tree_with_shadow(src_slug, &src_path, gen)
+            .await?;
+        let any_active_writers = state.worktree_locks.has_active_writers(src_slug);
+        let needs_seed = canon.canonical_tree.is_none()
+            || canon.seeded_checkout_generation != cur_gen
+            || canon.seeded_baseline_epoch != cur_epoch;
+        let base_canon = match canon.canonical_tree.clone() {
+            Some(t) if !needs_seed || any_active_writers => t,
+            _ if !any_active_writers => {
+                canon.canonical_tree = Some(disk_tree.clone());
+                canon.seeded_checkout_generation = cur_gen;
+                canon.seeded_baseline_epoch = cur_epoch;
+                canon.seeded_by_active_writer = false;
+                disk_tree.clone()
+            }
+            _ => {
+                state.worktree_locks.request_resync_when_writers_drain(src_slug);
+                disk_tree.clone()
+            }
+        };
+        if let Some(req_id) = requester_run_id {
+            if let Some(req_lease) = state.worktree_locks.lease_for_run(src_slug, req_id) {
+                if req_lease.is_writer() && base_canon != disk_tree {
+                    let siblings = state.worktree_locks.sibling_writer_leases(src_slug, req_id);
+                    let changed = state
+                        .worktrees
+                        .changed_paths_between_trees(&src_path, &base_canon, &disk_tree)
+                        .await
+                        .unwrap_or_default();
+                    let owned: Vec<String> = changed
+                        .into_iter()
+                        .map(|(_, p)| p)
+                        .filter(|p| path_is_owned_by_lease(p, &req_lease, &siblings))
+                        .collect();
+                    if !owned.is_empty() {
+                        if let Ok(adv) = state
+                            .worktrees
+                            .advance_canonical_tree(&src_path, &base_canon, &disk_tree, &owned)
+                            .await
+                        {
+                            adv.new_tree
+                        } else {
+                            base_canon
+                        }
+                    } else {
+                        base_canon
+                    }
+                } else {
+                    base_canon
+                }
+            } else {
+                base_canon
+            }
+        } else {
+            base_canon
+        }
+    };
+
+    state
+        .worktrees
+        .prepare_scratch_from_tree(scratch_slug, src_slug, &overlay_tree)
+        .await
+}
+
+/// Flushes dirty paths owned by `parent_run_id` (optionally intersected with `transfer_globs`
+/// when non-empty) into `canonical_tree` and records their `TurnDiff` on the parent's
+/// `ActiveRunState.pre_transfer_diffs` (`#895 B1`).
+///
+/// Called before EVERY overlapping ownership transfer (`carve_for_background_child`,
+/// synchronous `yield_for_child_target` on `await_result = true`, and mid-turn `git_commit`).
+pub(crate) async fn flush_owned_baseline_transfer(
+    state: &AppState,
+    wt_slug: &str,
+    parent_run_id: &str,
+    transfer_globs: &[String],
+) {
+    let Ok(wt_path) = state.worktrees.resolve_worktree_path(wt_slug) else {
+        return;
+    };
+    let Some(parent_lease) = state.worktree_locks.lease_for_run(wt_slug, parent_run_id) else {
+        return;
+    };
+    if !parent_lease.is_writer() {
+        return;
+    }
+
+    let cfg = state.config_snapshot();
+    let mut canon = state.worktree_locks.finalize_lock(wt_slug).await;
+    let (cur_gen, cur_epoch) = state.worktree_locks.baseline_epoch_status(wt_slug);
+    let gen = cur_gen.max(1);
+    let Ok(disk_tree) = state
+        .worktrees
+        .snapshot_tree_with_shadow(wt_slug, &wt_path, gen)
+        .await
+    else {
+        return;
+    };
+
+    let siblings = state
+        .worktree_locks
+        .sibling_writer_leases(wt_slug, parent_run_id);
+    let Some(base_canon) = canon.canonical_tree.clone() else {
+        if siblings.is_empty() {
+            canon.canonical_tree = Some(disk_tree);
+            canon.seeded_checkout_generation = cur_gen;
+            canon.seeded_baseline_epoch = cur_epoch;
+            canon.seeded_by_active_writer = true;
+        } else {
+            state.worktree_locks.request_resync_when_writers_drain(wt_slug);
+        }
+        return;
+    };
+    if base_canon == disk_tree {
+        return;
+    }
+
+    let Ok(changed) = state
+        .worktrees
+        .changed_paths_between_trees(&wt_path, &base_canon, &disk_tree)
+        .await
+    else {
+        return;
+    };
+    let to_flush: Vec<String> = changed
+        .into_iter()
+        .map(|(_, p)| p)
+        .filter(|p| {
+            path_is_owned_by_lease(p, &parent_lease, &siblings)
+                && (transfer_globs.is_empty()
+                    || args0_core::policy::path_matches_lease(p, transfer_globs))
+        })
+        .collect();
+    if to_flush.is_empty() {
+        return;
+    }
+
+    let base_commit = state.worktrees.repo_status().await.ok().and_then(|s| s.head);
+    if let Ok(sub_diff) = state
+        .worktrees
+        .diff_trees_for_paths(
+            &wt_path,
+            &base_canon,
+            &disk_tree,
+            base_commit,
+            &to_flush,
+            &cfg.ignore_paths,
+        )
+        .await
+    {
+        if !sub_diff.files.is_empty() {
+            if let Some(run) = state.active_runs.lock().unwrap().get_mut(parent_run_id) {
+                run.pre_transfer_diffs.push(sub_diff);
+            }
+        }
+    }
+    if let Ok(adv) = state
+        .worktrees
+        .advance_canonical_tree(&wt_path, &base_canon, &disk_tree, &to_flush)
+        .await
+    {
+        canon.canonical_tree = Some(adv.new_tree);
+    }
+}
+
+/// Async cleanup invoked via `FinalizingCleanupGuard` when a writer lease drops without
+/// normal turn-end finalization (`#887 M2`, `#895 Major 2`). Folds any partial edits inside
+/// the run's owned scope into `canonical_tree` before the `Finalizing` lease releases.
+async fn reconcile_aborted_writer_lease(
+    state: &AppState,
+    wt_slug: &str,
+    wt_path: &Path,
+    run_id: &str,
+) -> anyhow::Result<()> {
+    let Some(my_lease) = state.worktree_locks.lease_for_run(wt_slug, run_id) else {
+        return Ok(());
+    };
+    if !my_lease.is_writer() {
+        return Ok(());
+    }
+    let mut canon = state.worktree_locks.finalize_lock(wt_slug).await;
+    let (cur_gen, cur_epoch) = state.worktree_locks.baseline_epoch_status(wt_slug);
+    let gen = cur_gen.max(1);
+    let disk_tree = state
+        .worktrees
+        .snapshot_tree_with_shadow(wt_slug, wt_path, gen)
+        .await?;
+    let siblings = state.worktree_locks.sibling_writer_leases(wt_slug, run_id);
+    let Some(base_canon) = canon.canonical_tree.clone() else {
+        if siblings.is_empty() {
+            canon.canonical_tree = Some(disk_tree);
+            canon.seeded_checkout_generation = cur_gen;
+            canon.seeded_baseline_epoch = cur_epoch;
+            canon.seeded_by_active_writer = true;
+        } else {
+            state.worktree_locks.request_resync_when_writers_drain(wt_slug);
+        }
+        return Ok(());
+    };
+    if base_canon == disk_tree {
+        return Ok(());
+    }
+    let changed = state
+        .worktrees
+        .changed_paths_between_trees(wt_path, &base_canon, &disk_tree)
+        .await?;
+    let to_accept: Vec<String> = changed
+        .into_iter()
+        .map(|(_, p)| p)
+        .filter(|p| {
+            let owned = path_is_owned_by_lease(p, &my_lease, &siblings);
+            let sib_owned = siblings
+                .iter()
+                .any(|(_, sl)| path_is_owned_by_lease(p, sl, &[]));
+            owned || !sib_owned
+        })
+        .collect();
+    if !to_accept.is_empty() {
+        let adv = state
+            .worktrees
+            .advance_canonical_tree(wt_path, &base_canon, &disk_tree, &to_accept)
+            .await?;
+        canon.canonical_tree = Some(adv.new_tree);
+    }
+    Ok(())
+}
+
+fn merge_turn_diffs(
+    pre: Vec<TurnDiff>,
+    post: Option<TurnDiff>,
+    wt_path: &Path,
+    base_commit: Option<String>,
+) -> Option<TurnDiff> {
+    let mut all = pre;
+    if let Some(p) = post {
+        if !p.files.is_empty() || !p.unified_diff.is_empty() {
+            all.push(p);
+        }
+    }
+    all.retain(|d| !d.files.is_empty() || !d.unified_diff.is_empty());
+    if all.is_empty() {
+        return None;
+    }
+    if all.len() == 1 {
+        return all.into_iter().next();
+    }
+    let mut unified = String::new();
+    let mut by_path: BTreeMap<String, args0_acp::worktree::DiffFileStat> = BTreeMap::new();
+    for d in all {
+        if !d.unified_diff.is_empty() {
+            if !unified.is_empty() && !unified.ends_with('\n') {
+                unified.push('\n');
+            }
+            unified.push_str(&d.unified_diff);
+        }
+        for f in d.files {
+            let entry = by_path.entry(f.path.clone()).or_insert(args0_acp::worktree::DiffFileStat {
+                path: f.path,
+                additions: 0,
+                deletions: 0,
+                binary: f.binary,
+            });
+            entry.additions = entry.additions.saturating_add(f.additions);
+            entry.deletions = entry.deletions.saturating_add(f.deletions);
+            entry.binary |= f.binary;
+        }
+    }
+    let files: Vec<args0_acp::worktree::DiffFileStat> = by_path.into_values().collect();
+    let total_additions = files.iter().map(|f| f.additions).sum();
+    let total_deletions = files.iter().map(|f| f.deletions).sum();
+    Some(TurnDiff {
+        unified_diff: unified,
+        files,
+        total_additions,
+        total_deletions,
+        worktree_path: wt_path.to_path_buf(),
+        base_commit,
+    })
+}
+
+/// Universal turn-end reconciliation through `canonical_tree` (`#887 B1`, `#895 B1/B3/B4`):
+/// - Every lease (`ReadOnly`, `ScopedWrite`, `ExclusiveWrite`) finishes here under `finalize_lock`;
+/// - Computes pure unblended `turn_diff` over owned paths + any `pre_transfer_diffs`;
+/// - Folds unowned outside/human IDE edits into `canonical_tree` (never clobbered);
+/// - Flags out-of-lease tool-evidenced writes + backs up bytes to `BlobStore`;
+/// - Runs attributed + SHA-256-revalidated `restore_attributed_paths` on `light` escalation.
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_turn_tree(
+    state: &AppState,
+    cfg: &ProjectConfig,
+    wt_slug: &str,
+    wt_path: &Path,
+    base_commit: Option<String>,
+    run_id: &str,
+    fallback_before_tree: Option<&str>,
+    wants_light_rollback: bool,
+    mut finished_state: Option<&mut ActiveRunState>,
+) -> (Option<TurnDiff>, Option<String>, bool) {
+    let pre_diffs = finished_state
+        .as_deref_mut()
+        .map(|fs| std::mem::take(&mut fs.pre_transfer_diffs))
+        .unwrap_or_default();
+    let evidenced = finished_state
+        .as_deref()
+        .map(|fs| fs.evidenced_write_paths.clone())
+        .unwrap_or_default();
+    let turn_start_disk_tree = finished_state
+        .as_deref()
+        .and_then(|fs| fs.turn_start_disk_tree.clone());
+
+    let my_lease = state
+        .worktree_locks
+        .lease_for_run(wt_slug, run_id)
+        .unwrap_or(crate::state::WorktreeLeaseKind::ExclusiveWrite {
+            carved_to_children: Vec::new(),
+        });
+    let siblings = state.worktree_locks.sibling_writer_leases(wt_slug, run_id);
+
+    let mut canon = state.worktree_locks.finalize_lock(wt_slug).await;
+    let (cur_gen, cur_epoch) = state.worktree_locks.baseline_epoch_status(wt_slug);
+    let gen = cur_gen.max(1);
+    let disk_tree = match state
+        .worktrees
+        .snapshot_tree_with_shadow(wt_slug, wt_path, gen)
+        .await
+    {
+        Ok(t) => t,
+        Err(err) => {
+            tracing::warn!(worktree = %wt_slug, error = %err, "Failed snapshotting post-turn worktree");
+            return (
+                merge_turn_diffs(pre_diffs, None, wt_path, base_commit),
+                canon.canonical_tree.clone(),
+                false,
+            );
+        }
+    };
+
+    let base_canon = match canon.canonical_tree.clone() {
+        Some(t) => t,
+        None => match fallback_before_tree {
+            Some(fb) => {
+                if siblings.is_empty() {
+                    canon.canonical_tree = Some(fb.to_string());
+                    canon.seeded_checkout_generation = cur_gen;
+                    canon.seeded_baseline_epoch = cur_epoch;
+                    canon.seeded_by_active_writer = my_lease.is_writer();
+                } else {
+                    state.worktree_locks.request_resync_when_writers_drain(wt_slug);
+                }
+                fb.to_string()
+            }
+            None => {
+                if siblings.is_empty() {
+                    canon.canonical_tree = Some(disk_tree.clone());
+                    canon.seeded_checkout_generation = cur_gen;
+                    canon.seeded_baseline_epoch = cur_epoch;
+                    canon.seeded_by_active_writer = my_lease.is_writer();
+                } else {
+                    state.worktree_locks.request_resync_when_writers_drain(wt_slug);
+                }
+                return (
+                    merge_turn_diffs(pre_diffs, None, wt_path, base_commit),
+                    Some(disk_tree),
+                    false,
+                );
+            }
+        },
+    };
+
+    if base_canon == disk_tree {
+        return (
+            merge_turn_diffs(pre_diffs, None, wt_path, base_commit),
+            Some(base_canon),
+            false,
+        );
+    }
+
+    let changed = state
+        .worktrees
+        .changed_paths_between_trees(wt_path, &base_canon, &disk_tree)
+        .await
+        .unwrap_or_default();
+
+    let mut owned_changed = Vec::new();
+    let mut sibling_owned_changed = Vec::new();
+    let mut unowned_changed = Vec::new();
+
+    for (_kind, path) in changed {
+        if args0_core::policy::classify_path(&path, &[], &cfg.ignore_paths)
+            == args0_core::policy::PathPolicyStatus::Ignored
+        {
+            continue;
+        }
+        if path_is_owned_by_lease(&path, &my_lease, &siblings) {
+            owned_changed.push(path);
+        } else if siblings
+            .iter()
+            .any(|(_, sl)| path_is_owned_by_lease(&path, sl, &[]))
+        {
+            sibling_owned_changed.push(path);
+        } else {
+            unowned_changed.push(path);
+        }
+    }
+
+    let mut violations: Vec<String> = Vec::new();
+    let is_restricted_lease = matches!(
+        my_lease,
+        crate::state::WorktreeLeaseKind::ReadOnly
+            | crate::state::WorktreeLeaseKind::ScopedWrite { .. }
+    );
+    for p in sibling_owned_changed.iter().chain(unowned_changed.iter()) {
+        if evidenced.contains_key(p) {
+            if let Ok(bytes) = std::fs::read(wt_path.join(p)) {
+                let _ = state.blobs.put(&bytes);
+            }
+            if !violations.contains(p) {
+                violations.push(p.clone());
+            }
+        }
+    }
+    if is_restricted_lease {
+        let active_non_paused_siblings = state
+            .worktree_locks
+            .active_non_paused_sibling_writer_leases(wt_slug, run_id);
+        let dirty_outside_my_lease: std::collections::HashSet<&str> = sibling_owned_changed
+            .iter()
+            .chain(unowned_changed.iter())
+            .map(String::as_str)
+            .collect();
+        let window_paths: Vec<String> = match turn_start_disk_tree {
+            Some(ref start_disk) if start_disk != &disk_tree => state
+                .worktrees
+                .changed_paths_between_trees(wt_path, start_disk, &disk_tree)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, p)| p)
+                .filter(|p| dirty_outside_my_lease.contains(p.as_str()))
+                .collect(),
+            Some(_) => Vec::new(),
+            None => unowned_changed.clone(),
+        };
+        for p in window_paths {
+            if args0_core::policy::classify_path(&p, &[], &cfg.ignore_paths)
+                == args0_core::policy::PathPolicyStatus::Ignored
+            {
+                continue;
+            }
+            if path_is_owned_by_lease(&p, &my_lease, &siblings) || evidenced.contains_key(&p) {
+                continue;
+            }
+            let active_sibling_owns = active_non_paused_siblings
+                .iter()
+                .any(|(_, sl)| path_is_owned_by_lease(&p, sl, &[]));
+            if !active_sibling_owns {
+                if let Ok(bytes) = std::fs::read(wt_path.join(&p)) {
+                    let _ = state.blobs.put(&bytes);
+                }
+                let tag = format!("unattributed:{p}");
+                if !violations.contains(&tag) {
+                    violations.push(tag);
+                }
+            }
+        }
+    }
+
+    let post_diff = if !owned_changed.is_empty() {
+        state
+            .worktrees
+            .diff_trees_for_paths(
+                wt_path,
+                &base_canon,
+                &disk_tree,
+                base_commit.clone(),
+                &owned_changed,
+                &cfg.ignore_paths,
+            )
+            .await
+            .ok()
+    } else {
+        None
+    };
+
+    let mut rolled_back = false;
+    if wants_light_rollback && !owned_changed.is_empty() && my_lease.is_writer() {
+        // Strict positive tool-call attribution (`#895 B3/B4`): only restore paths evidenced
+        // in this run's mutating tool calls whose current disk SHA-256 still matches the run's
+        // post-edit state, backing up current bytes to `BlobStore` first so human IDE edits
+        // inside the lease can never be silently erased.
+        let candidates: Vec<String> = owned_changed
+            .iter()
+            .filter(|p| evidenced.contains_key(*p))
+            .cloned()
+            .collect();
+        if !candidates.is_empty() {
+            match state
+                .worktrees
+                .restore_attributed_paths(wt_path, &base_canon, &candidates, &evidenced, |_, b| {
+                    state.blobs.put(b).ok()
+                })
+                .await
+            {
+                Ok(rb) => {
+                    rolled_back = !rb.restored_paths.is_empty();
+                    let mut fold_paths = unowned_changed;
+                    for kept in &owned_changed {
+                        if !rb.restored_paths.contains(kept) {
+                            fold_paths.push(kept.clone());
+                        }
+                    }
+                    if !fold_paths.is_empty() {
+                        if let Ok(after_rb_tree) = state
+                            .worktrees
+                            .snapshot_tree_with_shadow(wt_slug, wt_path, gen)
+                            .await
+                        {
+                            if let Ok(adv) = state
+                                .worktrees
+                                .advance_canonical_tree(wt_path, &base_canon, &after_rb_tree, &fold_paths)
+                                .await
+                            {
+                                canon.canonical_tree = Some(adv.new_tree);
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(worktree = %wt_slug, error = %err, "Failed attributed light rollback");
+                }
+            }
+        }
+    } else {
+        let mut to_advance = owned_changed;
+        to_advance.extend(unowned_changed);
+        if !to_advance.is_empty() {
+            match state
+                .worktrees
+                .advance_canonical_tree(wt_path, &base_canon, &disk_tree, &to_advance)
+                .await
+            {
+                Ok(adv) => {
+                    for df in adv.df_conflicts {
+                        let tag = format!("df_conflict:{df}");
+                        if !violations.contains(&tag) {
+                            violations.push(tag);
+                        }
+                    }
+                    canon.canonical_tree = Some(adv.new_tree);
+                }
+                Err(err) => {
+                    tracing::warn!(worktree = %wt_slug, error = %err, "Failed advancing canonical_tree");
+                }
+            }
+        }
+    }
+
+    if let Some(fs) = finished_state {
+        for v in violations {
+            if !fs.lease_violations.contains(&v) {
+                fs.lease_violations.push(v);
+            }
+        }
+    }
+
+    let evidence_tree = canon.canonical_tree.clone();
+    let merged_diff = merge_turn_diffs(pre_diffs, post_diff, wt_path, base_commit);
+    (merged_diff, evidence_tree, rolled_back)
+}
+
+#[derive(Default)]
+struct ToolMutationInfo {
+    is_file_mutation: bool,
+    invokes_git: bool,
+    candidate_paths: Vec<String>,
+}
+
+fn extract_raw_input_obj(tc: &Value) -> Option<&serde_json::Map<String, Value>> {
+    tc.get("rawInput")
+        .and_then(Value::as_object)
+        .or_else(|| tc.get("input").and_then(Value::as_object))
+        .or_else(|| tc.get("arguments").and_then(Value::as_object))
+}
+
+#[test]
+fn mixed_patch_headers_include_unprefixed_targets() {
+    let info = inspect_tool_call_mutation(&serde_json::json!({
+        "rawInput": {"patch": "--- a/src/ok\n+++ b/src/ok\n--- /dev/null\n+++ outside\tdate\n"}
+    }));
+    assert_eq!(info.candidate_paths, ["src/ok", "src/ok", "outside"]);
+}
+
+fn inspect_tool_call_mutation(tc: &Value) -> ToolMutationInfo {
+    let mut info = ToolMutationInfo::default();
+    let title = tc
+        .get("title")
+        .or_else(|| tc.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let kind = tc
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let is_known_edit_kind = matches!(kind.as_str(), "edit" | "write" | "delete" | "move");
+    let is_known_edit_title = [
+        "edit_file",
+        "write_file",
+        "delete_file",
+        "multiedit",
+        "notebookedit",
+        "apply_patch",
+        "str_replace",
+        "create_file",
+    ]
+    .iter()
+    .any(|k| title.contains(k))
+        || matches!(title.as_str(), "edit" | "write");
+
+    info.is_file_mutation = is_known_edit_kind || is_known_edit_title;
+
+    if let Some(arr) = tc.get("locations").and_then(Value::as_array) {
+        for loc in arr {
+            if let Some(p) = loc
+                .get("path")
+                .and_then(Value::as_str)
+                .or_else(|| loc.as_str())
+            {
+                let trimmed = p.trim();
+                if !trimmed.is_empty() {
+                    info.candidate_paths.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    if let Some(map) = extract_raw_input_obj(tc) {
+        for key in [
+            "path",
+            "Path",
+            "file_path",
+            "filePath",
+            "TargetFile",
+            "target_file",
+            "notebook_path",
+            "destination",
+        ] {
+            if let Some(p) = map.get(key).and_then(Value::as_str) {
+                let trimmed = p.trim();
+                if !trimmed.is_empty() {
+                    info.candidate_paths.push(trimmed.to_string());
+                }
+            }
+        }
+        for array_key in ["paths", "files", "edits", "Edits", "changes"] {
+            if let Some(arr) = map.get(array_key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(p) = item.as_str() {
+                        let trimmed = p.trim();
+                        if !trimmed.is_empty() {
+                            info.candidate_paths.push(trimmed.to_string());
+                        }
+                    } else if let Some(obj) = item.as_object() {
+                        for key in [
+                            "path",
+                            "Path",
+                            "file_path",
+                            "filePath",
+                            "TargetFile",
+                            "target_file",
+                        ] {
+                            if let Some(p) = obj.get(key).and_then(Value::as_str) {
+                                let trimmed = p.trim();
+                                if !trimmed.is_empty() {
+                                    info.candidate_paths.push(trimmed.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for patch_key in ["patch", "diff", "Patch"] {
+            if let Some(patch_str) = map.get(patch_key).and_then(Value::as_str) {
+                info.is_file_mutation = true;
+                for line in patch_str.lines() {
+                    for prefix in [
+                        "*** Update File: ",
+                        "*** Add File: ",
+                        "*** Delete File: ",
+                        "*** Move to: ",
+                    ] {
+                        if let Some(rest) = line.strip_prefix(prefix) {
+                            let trimmed = rest.trim();
+                            if !trimmed.is_empty() {
+                                info.candidate_paths.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                    for (unified_prefix, side) in [("+++ ", "b/"), ("--- ", "a/")] {
+                        if let Some(rest) = line.strip_prefix(unified_prefix) {
+                            let path = rest.split('\t').next().unwrap_or(rest).trim();
+                            let trimmed = path.strip_prefix(side).unwrap_or(path);
+                            if !trimmed.is_empty() && trimmed != "/dev/null" {
+                                info.candidate_paths.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for cmd_key in ["command", "CommandLine", "commandLine", "cmd", "Command"] {
+            if let Some(val) = map.get(cmd_key) {
+                let cmd_text = match val {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Array(arr) => Some(
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ),
+                    _ => None,
+                };
+                if let Some(text) = cmd_text {
+                    let tokens_have_git = text
+                        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '('))
+                        .any(|tok| tok == "git" || tok.ends_with("/git") || tok.ends_with("\\git.exe"));
+                    if tokens_have_git {
+                        info.invokes_git = true;
+                    }
+                }
+            }
+        }
+    }
+
+    info
+}
+
+fn record_tool_call_write_evidence(state: &AppState, run_id: &str, tc: &ToolCallState) {
+    let synthetic = serde_json::json!({
+        "title": tc.title,
+        "kind": tc.kind,
+        "rawInput": tc.input,
+    });
+    let info = inspect_tool_call_mutation(&synthetic);
+    if !info.is_file_mutation {
+        return;
+    }
+    let wt_slug = {
+        let runs = state.active_runs.lock().unwrap();
+        let Some(run) = runs.get(run_id) else {
+            return;
+        };
+        if run.view.runner_node != "local" {
+            return;
+        }
+        run.view.worktree.clone()
+    };
+    let Ok(wt_path) = state.worktrees.resolve_worktree_path(&wt_slug) else {
+        return;
+    };
+
+    // Resolve containment and hash files WITHOUT holding the global `active_runs` std Mutex (`#906`).
+    let lease = state.worktree_locks.lease_for_run(&wt_slug, run_id);
+    let siblings = state.worktree_locks.sibling_writer_leases(&wt_slug, run_id);
+    let mut digests: Vec<(String, Option<String>)> = Vec::new();
+    let mut violations: Vec<String> = Vec::new();
+
+    if info.candidate_paths.is_empty() {
+        if matches!(
+            lease,
+            Some(
+                crate::state::WorktreeLeaseKind::ReadOnly
+                    | crate::state::WorktreeLeaseKind::ScopedWrite { .. }
+            )
+        ) {
+            violations.push(format!("unparsed_mutation:{}", tc.title));
+        }
+    } else {
+        for raw in info.candidate_paths {
+            match args0_core::policy::resolve_contained_rel_path(&wt_path, Path::new(&raw)) {
+                Ok(rel) => {
+                    let digest =
+                        args0_acp::worktree::WorktreeManager::sha256_worktree_file(&wt_path, &rel);
+                    if let Some(ref l) = lease {
+                        if !path_is_owned_by_lease(&rel, l, &siblings) {
+                            violations.push(rel.clone());
+                        }
+                    }
+                    digests.push((rel, digest));
+                }
+                Err(_) => {
+                    if matches!(
+                        lease,
+                        Some(
+                            crate::state::WorktreeLeaseKind::ReadOnly
+                                | crate::state::WorktreeLeaseKind::ScopedWrite { .. }
+                        )
+                    ) {
+                        violations.push(format!("unsafe_path:{raw}"));
+                    }
+                }
+            }
+        }
+    }
+
+    if digests.is_empty() && violations.is_empty() {
+        return;
+    }
+    let mut runs = state.active_runs.lock().unwrap();
+    if let Some(run) = runs.get_mut(run_id) {
+        for (rel, digest) in digests {
+            run.evidenced_write_paths.insert(rel, digest);
+        }
+        for v in violations {
+            if !run.lease_violations.contains(&v) {
+                run.lease_violations.push(v);
+            }
+        }
+    }
+}
+
+fn check_lease_permission_violation(
+    state: &AppState,
+    run_id: &str,
+    tool_call: &Value,
+) -> Option<String> {
+    if crate::mcp::is_self_gated_args0_tool_call(tool_call) {
+        return None;
+    }
+    let (wt_slug, is_local) = {
+        let runs = state.active_runs.lock().unwrap();
+        let r = runs.get(run_id)?;
+        (r.view.worktree.clone(), r.view.runner_node == "local")
+    };
+    if !is_local {
+        return None;
+    }
+    let lease = state.worktree_locks.lease_for_run(&wt_slug, run_id)?;
+    let info = inspect_tool_call_mutation(tool_call);
+
+    if info.invokes_git && !crate::git_readonly::is_readonly_git_tool_call(tool_call) {
+        let sibling_writers = state
+            .worktree_locks
+            .active_non_paused_writers_other_than(&wt_slug, Some(run_id));
+        if matches!(lease, crate::state::WorktreeLeaseKind::ReadOnly) || sibling_writers > 0 {
+            return Some("mutating git command blocked under shared worktree lease".into());
+        }
+    }
+
+    if !info.is_file_mutation {
+        return None;
+    }
+    if matches!(lease, crate::state::WorktreeLeaseKind::ReadOnly) {
+        return Some("file mutation blocked under read-only worktree lease".into());
+    }
+    if matches!(lease, crate::state::WorktreeLeaseKind::ScopedWrite { .. })
+        && info.candidate_paths.is_empty()
+    {
+        return Some(
+            "file mutation with unparseable target path blocked under scoped write lease".into(),
+        );
+    }
+
+    let Ok(wt_path) = state.worktrees.resolve_worktree_path(&wt_slug) else {
+        return None;
+    };
+    let siblings = state.worktree_locks.sibling_writer_leases(&wt_slug, run_id);
+    for raw in &info.candidate_paths {
+        match args0_core::policy::resolve_contained_rel_path(&wt_path, Path::new(raw)) {
+            Ok(rel) => {
+                if !path_is_owned_by_lease(&rel, &lease, &siblings) {
+                    return Some(format!(
+                        "file `{rel}` is outside this run's worktree write lease"
+                    ));
+                }
+            }
+            Err(err) => {
+                return Some(format!("unsafe target path `{raw}`: {err}"));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -7108,6 +8547,7 @@ mod entry_point_tests {
                 git_policy: GitPolicy::ReviewGated,
                 repo_branch: None,
                 snapshot_from_worktree: None,
+                ..Default::default()
             };
             Self {
                 temp,

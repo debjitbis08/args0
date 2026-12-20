@@ -79,6 +79,12 @@ pub struct DelegationProposal {
     pub await_result: bool,
     #[serde(default)]
     pub reason: Option<String>,
+    /// Optional repo-relative glob paths this delegated slice is authorized to modify concurrently in a shared thread worktree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_paths: Vec<String>,
+    /// Run in read-only mode without modifying worktree files.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -182,6 +188,12 @@ pub struct DelegationProvenance {
     /// Declared position among reviewers dispatched by the same invocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_slot: Option<crate::models::ReviewSlot>,
+    /// Optional repo-relative glob paths leased to this run in a shared thread worktree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_paths: Vec<String>,
+    /// Whether this run executes under a read-only worktree lease.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 pub fn format_question_response_summary(
@@ -713,6 +725,26 @@ pub fn delegation_proposal_from_object(
         .map(json_value_to_text)
         .filter(|s| !s.is_empty());
 
+    let mut write_paths = Vec::new();
+    if let Some(Value::Array(arr)) = map
+        .get("write_paths")
+        .or_else(|| map.get("writePaths"))
+    {
+        for item in arr {
+            let p = json_value_to_text(item);
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !write_paths.iter().any(|e| e == trimmed) {
+                write_paths.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let read_only = map
+        .get("read_only")
+        .or_else(|| map.get("readOnly"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     Some(DelegationProposal {
         target_role,
         instruction,
@@ -723,6 +755,8 @@ pub fn delegation_proposal_from_object(
         binding_id,
         await_result,
         reason,
+        write_paths,
+        read_only,
     })
 }
 

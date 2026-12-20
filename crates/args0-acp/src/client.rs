@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -680,6 +681,8 @@ pub struct PromptOutcome {
 /// (`agy acp`, `claude-acp`, `codex-acp`), using the user's own CLI subscription.
 pub struct AcpSession {
     child: Child,
+    pgid: Option<u32>,
+    tree_killed: Arc<AtomicBool>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
@@ -690,6 +693,42 @@ pub struct AcpSession {
     pub init_info: Option<SessionInitInfo>,
     pub cwd: PathBuf,
     recent_stderr: Arc<Mutex<VecDeque<String>>>,
+}
+
+fn kill_acp_process_tree_once(pgid: Option<u32>, tree_killed: &AtomicBool) {
+    if tree_killed
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let Some(pid) = pgid else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+impl Drop for AcpSession {
+    fn drop(&mut self) {
+        if self.child.id().is_some() {
+            kill_acp_process_tree_once(self.pgid, &self.tree_killed);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1398,10 +1437,14 @@ impl AcpSession {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed spawning ACP agent `{}`", spec.program))?;
+        let pgid = child.id();
+        let tree_killed = Arc::new(AtomicBool::new(false));
         let stdin = child.stdin.take().context("missing ACP stdin")?;
         let stdout = BufReader::new(child.stdout.take().context("missing ACP stdout")?);
         let stderr = child.stderr.take().context("missing ACP stderr")?;
@@ -1433,6 +1476,8 @@ impl AcpSession {
 
         Ok(Self {
             child,
+            pgid,
+            tree_killed,
             stdin,
             stdout,
             next_id: 1,
@@ -2298,8 +2343,27 @@ impl AcpSession {
         q.iter().cloned().collect::<Vec<_>>().join(" | ")
     }
 
+    /// Synchronous process-tree kill callback safe to register on `WorktreeLockGuard` so an
+    /// aborted turn kills the ACP agent and its entire grandchild process group BEFORE any
+    /// unfinalized drop snapshot runs (and strictly before `Child::wait()` can release the PID).
+    pub fn kill_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let pgid = if self.child.id().is_some() {
+            self.pgid
+        } else {
+            None
+        };
+        let flag = Arc::clone(&self.tree_killed);
+        Arc::new(move || {
+            kill_acp_process_tree_once(pgid, &flag);
+        })
+    }
+
     pub async fn shutdown(mut self) -> Result<()> {
+        if self.child.id().is_some() {
+            kill_acp_process_tree_once(self.pgid, &self.tree_killed);
+        }
         let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
         Ok(())
     }
 }
@@ -4204,6 +4268,7 @@ for raw in sys.stdin:
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: true,
             want_verdict: false,
             verdict_schema: None,

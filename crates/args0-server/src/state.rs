@@ -125,6 +125,18 @@ pub struct ActiveRunView {
     #[serde(default, skip_serializing)]
     pub prior_input_tokens: u64,
     pub started_at: i64,
+    /// Shared-worktree lease mode held by this run (`"read-only"`, `"scoped"`, `"exclusive"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_mode: Option<String>,
+    /// Leased `write_paths` globs when `lease_mode == Some("scoped")`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_paths: Vec<String>,
+    /// Active run IDs this turn is currently waiting on in the FIFO worktree lease queue.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_on_runs: Vec<String>,
+    /// True when executing in an isolated one-shot parallel ACP session (skips warm-session mid-turn injection).
+    #[serde(default)]
+    pub ephemeral_session: bool,
 }
 
 pub struct ActiveRunState {
@@ -133,9 +145,20 @@ pub struct ActiveRunState {
     pub delegations: Vec<Value>,
     pub child_message_ids: Vec<i64>,
     pub before_tree: Option<String>,
+    /// Disk tree captured right before this turn's ACP session started (for restricted leases),
+    /// enabling accurate detection of out-of-lease shell writes even while a parent writer is `Paused`.
+    pub turn_start_disk_tree: Option<String>,
     /// Commits made during this turn via the MCP `git_commit` tool.
     pub git_commits: Vec<Value>,
     pub escalation_request: Option<args0_core::interaction::EscalationRequest>,
+    /// Normalized relative paths evidenced in this run's mutating tool calls mapped to
+    /// the post-tool-call raw-bytes SHA-256 (`None` if deleted on disk).
+    pub evidenced_write_paths: HashMap<String, Option<String>>,
+    /// Unified diffs flushed into `canonical_tree` prior to mid-turn ownership transfers
+    /// (`carve_for_background_child`, `yield_for_child`, or `git_commit`).
+    pub pre_transfer_diffs: Vec<args0_acp::worktree::TurnDiff>,
+    /// Out-of-lease paths flagged during this run.
+    pub lease_violations: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -668,13 +691,144 @@ impl SessionPool {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum WorktreeLeaseKind {
+    ReadOnly,
+    ScopedWrite {
+        #[serde(default)]
+        globs: Vec<String>,
+    },
+    ExclusiveWrite {
+        #[serde(default)]
+        carved_to_children: Vec<String>,
+    },
+}
+
+impl WorktreeLeaseKind {
+    pub fn is_writer(&self) -> bool {
+        !matches!(self, Self::ReadOnly)
+    }
+
+    pub fn mode_label(&self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::ScopedWrite { .. } => "scoped",
+            Self::ExclusiveWrite { .. } => "exclusive",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaseLifecycle {
+    Active,
+    Paused { yielded_to_run_id: String },
+    Finalizing,
+    RemoteFencing { until_ms: i64 },
+}
+
+#[derive(Clone, Debug)]
+struct ActiveLease {
+    run_id: String,
+    parent_run_id: Option<String>,
+    #[allow(dead_code)]
+    role: String,
+    #[allow(dead_code)]
+    is_remote: bool,
+    runner_node: Option<String>,
+    kind: WorktreeLeaseKind,
+    lifecycle: LeaseLifecycle,
+}
+
+#[derive(Clone, Debug)]
+struct LeaseWaiter {
+    ticket: u64,
+    run_id: String,
+    kind: WorktreeLeaseKind,
+}
+
+#[derive(Debug, Default)]
+pub struct CanonicalTreeState {
+    pub canonical_tree: Option<String>,
+    pub seeded_checkout_generation: u64,
+    pub seeded_baseline_epoch: u64,
+    pub seeded_by_active_writer: bool,
+}
+
 struct WorktreeLockSlot {
-    /// Exclusive holders (reentrant parent -> child stack).
+    /// Exclusive holders (reentrant parent -> child stack for scratch / destructive ops).
     stack: Vec<String>,
     top_paused: bool,
-    /// Concurrent shared holders (non-scratch runs sharing a thread worktree).
-    shared: Vec<String>,
+    /// Typed leases on shared / role worktrees.
+    leases: Vec<ActiveLease>,
+    /// Ticketed FIFO wait queue preventing writer starvation.
+    waiters: std::collections::VecDeque<LeaseWaiter>,
+    next_ticket: u64,
+    /// Bumped on checkout creation/reset/cleanup so hydration readiness never aliases stale dirs.
+    checkout_generation: u64,
+    /// Monotonic baseline epoch bumped synchronously under `inner` whenever all holders drain,
+    /// `checkout_generation` bumps, or a deferred resync completes once active writers drain.
+    baseline_epoch: u64,
+    /// Deferred resync requested when an aborted writer could not reconcile while siblings were active.
+    needs_resync_when_writers_drain: bool,
+    /// Active background carves keyed by `child_run_id -> (parent_run_id, carved_globs)`.
+    carved_by_child: HashMap<String, (String, Vec<String>)>,
+    /// Set under `prepare` mutex once `prepare_worktree` + `hydrate_worktree` + baseline init complete.
+    prepared_generation: Option<u64>,
+    /// Active bounded wave check IDs holding new FIFO writer admission until completion.
+    active_wave_checks: std::collections::HashSet<String>,
+    /// Quiescence wave checks currently parked waiting for active writers to finish; holds
+    /// new external FIFO writer tickets (while allowing yielded/carved children of live writers)
+    /// so a queued outsider writer cannot beat the waiting wave check on wakeup ordering.
+    waiting_wave_checks: std::collections::HashSet<String>,
+}
+
+impl Default for WorktreeLockSlot {
+    fn default() -> Self {
+        Self {
+            stack: Vec::new(),
+            top_paused: false,
+            leases: Vec::new(),
+            waiters: std::collections::VecDeque::new(),
+            next_ticket: 0,
+            checkout_generation: 1,
+            baseline_epoch: 1,
+            needs_resync_when_writers_drain: false,
+            carved_by_child: HashMap::new(),
+            prepared_generation: None,
+            active_wave_checks: std::collections::HashSet::new(),
+            waiting_wave_checks: std::collections::HashSet::new(),
+        }
+    }
+}
+
+fn release_child_carve_locked(slot: &mut WorktreeLockSlot, child_run_id: &str) {
+    let Some((parent_id, released_globs)) = slot.carved_by_child.remove(child_run_id) else {
+        return;
+    };
+    if let Some(parent) = slot.leases.iter_mut().find(|l| l.run_id == parent_id) {
+        if let WorktreeLeaseKind::ExclusiveWrite {
+            ref mut carved_to_children,
+        } = parent.kind
+        {
+            carved_to_children.retain(|c| {
+                !released_globs.iter().any(|g| g.eq_ignore_ascii_case(c))
+                    || slot.carved_by_child.values().any(|(pid, gs)| {
+                        pid == &parent_id && gs.iter().any(|g| g.eq_ignore_ascii_case(c))
+                    })
+            });
+        }
+    }
+}
+
+fn on_slot_holders_drained_check(slot: &mut WorktreeLockSlot) {
+    let has_any_holders = !slot.leases.is_empty() || !slot.stack.is_empty();
+    let has_any_writers =
+        !slot.stack.is_empty() || slot.leases.iter().any(|l| l.kind.is_writer());
+    if !has_any_holders || !has_any_writers {
+        slot.baseline_epoch += 1;
+        slot.needs_resync_when_writers_drain = false;
+    }
 }
 
 #[derive(Default)]
@@ -683,11 +837,88 @@ struct WorktreeLockEntry {
     notify: Notify,
     /// Serializes worktree creation/hydration without blocking concurrent turns.
     prepare: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes `canonical_tree` baseline initialization, transfers, and turn-end reconciliation.
+    finalize: Arc<tokio::sync::Mutex<CanonicalTreeState>>,
 }
 
-/// Per-worktree lock pool supporting both exclusive (reentrant-to-child) locks for
-/// scratch/destructive operations and shared locks for concurrent roles in a thread
-/// worktree.
+impl WorktreeLockEntry {
+    fn lock_slot(&self) -> std::sync::MutexGuard<'_, WorktreeLockSlot> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseAcquireError {
+    Cancelled,
+    TimedOut { blocking_run_ids: Vec<String> },
+}
+
+impl std::fmt::Display for LeaseAcquireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => write!(f, "cancelled while waiting for worktree lease"),
+            Self::TimedOut { blocking_run_ids } => write!(
+                f,
+                "timed out waiting for worktree lease held by [{}]",
+                blocking_run_ids.join(", ")
+            ),
+        }
+    }
+}
+
+/// Synchronous pre-spawn guard constructed *before* `tokio::spawn` when an unfinalized
+/// writer lease drops (`#895 Major 2`). If Tokio drops the reconciliation future before
+/// its first poll, or no runtime exists, or reconciliation fails without calling
+/// `mark_reconciled()`, `Drop` marks `needs_resync = true`, removes the `Finalizing`
+/// lease entry, and wakes queued waiters.
+pub struct FinalizingCleanupGuard {
+    entry: Arc<WorktreeLockEntry>,
+    run_id: String,
+    reconciled: bool,
+}
+
+impl FinalizingCleanupGuard {
+    pub fn mark_reconciled(&mut self) {
+        self.reconciled = true;
+    }
+}
+
+impl Drop for FinalizingCleanupGuard {
+    fn drop(&mut self) {
+        {
+            let mut slot = self.entry.lock_slot();
+            if let Some(pos) = slot.leases.iter().rposition(|l| l.run_id == self.run_id) {
+                slot.leases.remove(pos);
+            }
+            release_child_carve_locked(&mut slot, &self.run_id);
+            if !self.reconciled {
+                slot.needs_resync_when_writers_drain = true;
+            }
+            on_slot_holders_drained_check(&mut slot);
+        }
+        self.entry.notify.notify_waiters();
+    }
+}
+
+/// RAII guard for a bounded wave check holding new FIFO writer admission until dropped.
+pub struct WaveCheckHoldGuard {
+    entry: Arc<WorktreeLockEntry>,
+    check_run_id: String,
+}
+
+impl Drop for WaveCheckHoldGuard {
+    fn drop(&mut self) {
+        let mut slot = self.entry.lock_slot();
+        if slot.active_wave_checks.remove(&self.check_run_id) {
+            drop(slot);
+            self.entry.notify.notify_waiters();
+        }
+    }
+}
+
+/// Per-worktree lock pool supporting exclusive (reentrant-to-child) locks for scratch /
+/// destructive operations and typed FIFO leases (`ReadOnly`, `ScopedWrite`, `ExclusiveWrite`)
+/// for concurrent roles sharing a thread worktree.
 #[derive(Default)]
 pub struct WorktreeLockPool {
     entries: Mutex<HashMap<String, Arc<WorktreeLockEntry>>>,
@@ -696,22 +927,108 @@ pub struct WorktreeLockPool {
 pub struct WorktreeLockGuard {
     entry: Arc<WorktreeLockEntry>,
     run_id: String,
-    shared: bool,
+    is_lease: bool,
+    is_writer: bool,
+    is_remote: bool,
+    remote_fence_ms: i64,
+    finalized: bool,
+    kill_on_unfinalized_drop: Option<Arc<dyn Fn() + Send + Sync>>,
+    unfinalized_reconciler: Option<Box<dyn FnOnce(FinalizingCleanupGuard) + Send>>,
+}
+
+impl WorktreeLockGuard {
+    pub fn mark_finalized(&mut self) {
+        self.finalized = true;
+    }
+
+    pub fn set_kill_handle(&mut self, f: Arc<dyn Fn() + Send + Sync>) {
+        self.kill_on_unfinalized_drop = Some(f);
+    }
+
+    pub fn clear_kill_handle(&mut self) {
+        self.kill_on_unfinalized_drop = None;
+    }
+
+    pub fn set_remote_runner_node(&self, runner_node: &str) {
+        if !self.is_lease {
+            return;
+        }
+        let mut slot = self.entry.lock_slot();
+        if let Some(l) = slot.leases.iter_mut().find(|l| l.run_id == self.run_id) {
+            l.runner_node = Some(runner_node.to_string());
+        }
+    }
+
+    pub fn set_unfinalized_reconciler<F>(&mut self, f: F)
+    where
+        F: FnOnce(FinalizingCleanupGuard) + Send + 'static,
+    {
+        self.unfinalized_reconciler = Some(Box::new(f));
+    }
 }
 
 impl Drop for WorktreeLockGuard {
     fn drop(&mut self) {
-        let mut slot = self.entry.inner.lock().unwrap();
-        if self.shared {
-            if let Some(pos) = slot.shared.iter().rposition(|id| id == &self.run_id) {
-                slot.shared.remove(pos);
+        if self.is_lease {
+            let still_writer = self.is_writer && {
+                let slot = self.entry.lock_slot();
+                slot.leases
+                    .iter()
+                    .find(|l| l.run_id == self.run_id)
+                    .is_some_and(|l| l.kind.is_writer())
+            };
+            if !self.finalized && still_writer {
+                if let Some(ref kill) = self.kill_on_unfinalized_drop {
+                    kill();
+                }
+                if self.is_remote && self.remote_fence_ms > 0 {
+                    let until_ms = unix_now_ms() + self.remote_fence_ms;
+                    let mut slot = self.entry.lock_slot();
+                    if let Some(l) = slot.leases.iter_mut().find(|l| l.run_id == self.run_id) {
+                        l.lifecycle = LeaseLifecycle::RemoteFencing { until_ms };
+                    }
+                    drop(slot);
+                    self.entry.notify.notify_waiters();
+                    return;
+                }
+                if let Some(reconciler) = self.unfinalized_reconciler.take() {
+                    // Transition to `Finalizing` and construct `FinalizingCleanupGuard`
+                    // synchronously BEFORE spawning so an unpolled future still cleans up!
+                    {
+                        let mut slot = self.entry.lock_slot();
+                        if let Some(l) = slot.leases.iter_mut().find(|l| l.run_id == self.run_id) {
+                            l.lifecycle = LeaseLifecycle::Finalizing;
+                        }
+                    }
+                    let cleanup_guard = FinalizingCleanupGuard {
+                        entry: Arc::clone(&self.entry),
+                        run_id: self.run_id.clone(),
+                        reconciled: false,
+                    };
+                    reconciler(cleanup_guard);
+                    return;
+                }
             }
-        } else if slot.stack.last().map(String::as_str) == Some(self.run_id.as_str()) {
+            let mut slot = self.entry.lock_slot();
+            if let Some(pos) = slot.leases.iter().rposition(|l| l.run_id == self.run_id) {
+                slot.leases.remove(pos);
+            }
+            release_child_carve_locked(&mut slot, &self.run_id);
+            on_slot_holders_drained_check(&mut slot);
+            drop(slot);
+            self.entry.notify.notify_waiters();
+            return;
+        }
+
+        let mut slot = self.entry.lock_slot();
+        if slot.stack.last().map(String::as_str) == Some(self.run_id.as_str()) {
             slot.stack.pop();
             slot.top_paused = !slot.stack.is_empty();
         } else if let Some(pos) = slot.stack.iter().rposition(|id| id == &self.run_id) {
             slot.stack.remove(pos);
         }
+        on_slot_holders_drained_check(&mut slot);
+        drop(slot);
         self.entry.notify.notify_waiters();
     }
 }
@@ -719,17 +1036,72 @@ impl Drop for WorktreeLockGuard {
 pub struct WorktreeYieldGuard {
     entry: Arc<WorktreeLockEntry>,
     parent_run_id: String,
+    yielded_to_run_id: Option<String>,
+    is_lease: bool,
     resumed: bool,
 }
 
 impl WorktreeYieldGuard {
     pub async fn resume(mut self) {
+        if self.is_lease {
+            loop {
+                let notified = self.entry.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let mut slot = self.entry.lock_slot();
+                    prune_expired_fences(&mut slot, unix_now_ms());
+                    let parent_exists = slot.leases.iter().any(|l| l.run_id == self.parent_run_id);
+                    if !parent_exists {
+                        self.resumed = true;
+                        return;
+                    }
+                    let descendant_still_live = self.yielded_to_run_id.as_deref().is_some_and(|cid| {
+                        slot.leases.iter().any(|l| {
+                            l.run_id != self.parent_run_id
+                                && is_descendant_of_yielded(
+                                    &slot.leases,
+                                    &l.run_id,
+                                    l.parent_run_id.as_deref(),
+                                    cid,
+                                )
+                        })
+                    });
+                    if !descendant_still_live {
+                        let parent_is_writer = slot
+                            .leases
+                            .iter()
+                            .find(|l| l.run_id == self.parent_run_id)
+                            .is_some_and(|l| l.kind.is_writer());
+                        if parent_is_writer && !slot.active_wave_checks.is_empty() {
+                            // Do not unpause a writer parent in the middle of an active wave check.
+                        } else {
+                            if let Some(p) = slot
+                                .leases
+                                .iter_mut()
+                                .find(|l| l.run_id == self.parent_run_id)
+                            {
+                                if matches!(p.lifecycle, LeaseLifecycle::Paused { .. }) {
+                                    p.lifecycle = LeaseLifecycle::Active;
+                                }
+                            }
+                            self.resumed = true;
+                            drop(slot);
+                            self.entry.notify.notify_waiters();
+                            return;
+                        }
+                    }
+                }
+                notified.await;
+            }
+        }
+
         loop {
             let notified = self.entry.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let mut slot = self.entry.inner.lock().unwrap();
+                let mut slot = self.entry.lock_slot();
                 if slot.stack.last().map(String::as_str) == Some(self.parent_run_id.as_str()) {
                     slot.top_paused = false;
                     self.resumed = true;
@@ -750,17 +1122,233 @@ impl Drop for WorktreeYieldGuard {
         if self.resumed {
             return;
         }
-        let mut slot = self.entry.inner.lock().unwrap();
+        let mut slot = self.entry.lock_slot();
+        if self.is_lease {
+            if let Some(p) = slot
+                .leases
+                .iter_mut()
+                .find(|l| l.run_id == self.parent_run_id)
+            {
+                if matches!(p.lifecycle, LeaseLifecycle::Paused { .. }) {
+                    p.lifecycle = LeaseLifecycle::Active;
+                }
+            }
+            drop(slot);
+            self.entry.notify.notify_waiters();
+            return;
+        }
         if slot.stack.last().map(String::as_str) == Some(self.parent_run_id.as_str()) {
             slot.top_paused = false;
+            drop(slot);
             self.entry.notify.notify_waiters();
         }
     }
 }
 
+fn prune_expired_fences(slot: &mut WorktreeLockSlot, now_ms: i64) {
+    let mut expired_ids = Vec::new();
+    slot.leases.retain(|l| {
+        let expired =
+            matches!(l.lifecycle, LeaseLifecycle::RemoteFencing { until_ms } if now_ms >= until_ms);
+        if expired {
+            expired_ids.push(l.run_id.clone());
+        }
+        !expired
+    });
+    if !expired_ids.is_empty() {
+        for id in expired_ids {
+            release_child_carve_locked(slot, &id);
+        }
+        on_slot_holders_drained_check(slot);
+    }
+}
+
+fn parent_glob_covers_child_glob(parent_glob: &str, child_glob: &str) -> bool {
+    let Ok(pg) = args0_core::policy::normalize_lease_glob(parent_glob) else {
+        return false;
+    };
+    let Ok(cg) = args0_core::policy::normalize_lease_glob(child_glob) else {
+        return false;
+    };
+    if pg.eq_ignore_ascii_case(&cg) {
+        return true;
+    }
+    if !cg.contains(['*', '?']) {
+        return args0_core::policy::path_matches_lease(&cg, std::slice::from_ref(&pg));
+    }
+    if let Some(prefix) = pg.strip_suffix("/**") {
+        let p_low = format!("{}/", prefix.to_ascii_lowercase());
+        return cg.to_ascii_lowercase().starts_with(&p_low);
+    }
+    false
+}
+
+fn parent_lease_covers_child(parent_kind: &WorktreeLeaseKind, child_kind: &WorktreeLeaseKind) -> bool {
+    match (parent_kind, child_kind) {
+        (WorktreeLeaseKind::ReadOnly, _) => false,
+        (_, WorktreeLeaseKind::ReadOnly) => true,
+        (
+            WorktreeLeaseKind::ExclusiveWrite {
+                carved_to_children,
+            },
+            WorktreeLeaseKind::ExclusiveWrite { .. },
+        ) => carved_to_children.is_empty(),
+        (
+            WorktreeLeaseKind::ExclusiveWrite {
+                carved_to_children,
+            },
+            WorktreeLeaseKind::ScopedWrite { globs },
+        ) => !globs.is_empty() && !args0_core::policy::lease_sets_overlap(carved_to_children, globs),
+        (WorktreeLeaseKind::ScopedWrite { .. }, WorktreeLeaseKind::ExclusiveWrite { .. }) => false,
+        (
+            WorktreeLeaseKind::ScopedWrite { globs: p_globs },
+            WorktreeLeaseKind::ScopedWrite { globs: c_globs },
+        ) => {
+            !c_globs.is_empty()
+                && c_globs
+                    .iter()
+                    .all(|cg| p_globs.iter().any(|pg| parent_glob_covers_child_glob(pg, cg)))
+        }
+    }
+}
+
+fn is_descendant_of_yielded(
+    leases: &[ActiveLease],
+    candidate_run_id: &str,
+    candidate_parent: Option<&str>,
+    yielded_to_run_id: &str,
+) -> bool {
+    if candidate_run_id == yielded_to_run_id {
+        return true;
+    }
+    let mut cur = candidate_parent;
+    let mut steps = 0;
+    while let Some(pid) = cur {
+        if pid == yielded_to_run_id {
+            return true;
+        }
+        steps += 1;
+        if steps > leases.len() + 2 {
+            break;
+        }
+        cur = leases
+            .iter()
+            .find(|l| l.run_id == pid)
+            .and_then(|l| l.parent_run_id.as_deref());
+    }
+    false
+}
+
+fn kinds_conflict_raw(a: &WorktreeLeaseKind, b: &WorktreeLeaseKind) -> bool {
+    match (a, b) {
+        (WorktreeLeaseKind::ReadOnly, _) | (_, WorktreeLeaseKind::ReadOnly) => false,
+        (
+            WorktreeLeaseKind::ScopedWrite { globs: ga },
+            WorktreeLeaseKind::ScopedWrite { globs: gb },
+        ) => args0_core::policy::lease_sets_overlap(ga, gb),
+        (
+            WorktreeLeaseKind::ExclusiveWrite {
+                carved_to_children: carved,
+            },
+            WorktreeLeaseKind::ScopedWrite { globs },
+        )
+        | (
+            WorktreeLeaseKind::ScopedWrite { globs },
+            WorktreeLeaseKind::ExclusiveWrite {
+                carved_to_children: carved,
+            },
+        ) => {
+            // Compatible iff every glob requested by the scoped child was explicitly carved out.
+            !globs.is_empty()
+                && !globs
+                    .iter()
+                    .all(|g| carved.iter().any(|c| c.eq_ignore_ascii_case(g)))
+                || globs.is_empty()
+        }
+        (WorktreeLeaseKind::ExclusiveWrite { .. }, WorktreeLeaseKind::ExclusiveWrite { .. }) => {
+            true
+        }
+    }
+}
+
+fn lease_blocks_candidate(
+    existing: &ActiveLease,
+    all_leases: &[ActiveLease],
+    candidate_run_id: &str,
+    candidate_parent: Option<&str>,
+    candidate_kind: &WorktreeLeaseKind,
+) -> bool {
+    if !candidate_kind.is_writer() || !existing.kind.is_writer() {
+        return false;
+    }
+    if let LeaseLifecycle::Paused {
+        ref yielded_to_run_id,
+    } = existing.lifecycle
+    {
+        if is_descendant_of_yielded(
+            all_leases,
+            candidate_run_id,
+            candidate_parent,
+            yielded_to_run_id,
+        ) {
+            return false;
+        }
+    }
+    // Check background-carved child compatibility when `candidate_parent` is `existing.run_id`.
+    if let (
+        WorktreeLeaseKind::ExclusiveWrite {
+            ref carved_to_children,
+        },
+        WorktreeLeaseKind::ScopedWrite { ref globs },
+    ) = (&existing.kind, candidate_kind)
+    {
+        if candidate_parent == Some(existing.run_id.as_str())
+            && !globs.is_empty()
+            && globs
+                .iter()
+                .all(|g| carved_to_children.iter().any(|c| c.eq_ignore_ascii_case(g)))
+        {
+            return false;
+        }
+        return true;
+    }
+    kinds_conflict_raw(&existing.kind, candidate_kind)
+}
+
+struct WaiterCleanupGuard {
+    entry: Arc<WorktreeLockEntry>,
+    ticket: Option<u64>,
+}
+
+impl Drop for WaiterCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(t) = self.ticket.take() {
+            let mut slot = self.entry.lock_slot();
+            if let Some(pos) = slot.waiters.iter().position(|w| w.ticket == t) {
+                slot.waiters.remove(pos);
+                drop(slot);
+                self.entry.notify.notify_waiters();
+            }
+        }
+    }
+}
+
+/// Armed immediately after carving, including while the child future is still unpolled.
+pub(crate) struct ChildCarveGuard {
+    pub pool: Arc<WorktreeLockPool>,
+    pub slug: String,
+    pub child_run_id: String,
+}
+
+impl Drop for ChildCarveGuard {
+    fn drop(&mut self) {
+        self.pool.release_child_carve_if_unheld(&self.slug, &self.child_run_id);
+    }
+}
+
 impl WorktreeLockPool {
     fn entry(&self, slug: &str) -> Arc<WorktreeLockEntry> {
-        let mut map = self.entries.lock().unwrap();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(slug.to_string())
             .or_insert_with(|| Arc::new(WorktreeLockEntry::default()))
             .clone()
@@ -778,8 +1366,9 @@ impl WorktreeLockPool {
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let mut slot = entry.inner.lock().unwrap();
-                let eligible = if !slot.shared.is_empty() {
+                let mut slot = entry.lock_slot();
+                prune_expired_fences(&mut slot, unix_now_ms());
+                let eligible = if !slot.leases.is_empty() {
                     false
                 } else if slot.stack.is_empty() {
                     true
@@ -795,7 +1384,13 @@ impl WorktreeLockPool {
                     return WorktreeLockGuard {
                         entry: Arc::clone(&entry),
                         run_id: run_id.to_string(),
-                        shared: false,
+                        is_lease: false,
+                        is_writer: true,
+                        is_remote: false,
+                        remote_fence_ms: 0,
+                        finalized: true,
+                        kill_on_unfinalized_drop: None,
+                        unfinalized_reconciler: None,
                     };
                 }
             }
@@ -803,28 +1398,216 @@ impl WorktreeLockPool {
         }
     }
 
-    /// Acquires shared access to `slug` so multiple roles (e.g. a delegating Planner and
-    /// its background Coder child) can run concurrently in the same thread worktree without
-    /// blocking each other, while still tracking active use for cleanup/promotion guards.
-    pub async fn acquire_shared(&self, slug: &str, run_id: &str) -> WorktreeLockGuard {
+    /// Acquires a typed shared-worktree lease with ticketed FIFO fairness, lineage-scoped
+    /// paused-parent exemption, wave-check writer barrier, cancellation, and timeout.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn acquire_lease<F>(
+        &self,
+        slug: &str,
+        run_id: &str,
+        parent_run_id: Option<&str>,
+        role: &str,
+        is_remote: bool,
+        remote_fence_ms: i64,
+        kind: WorktreeLeaseKind,
+        timeout: Option<std::time::Duration>,
+        mut cancel_rx: Option<watch::Receiver<bool>>,
+        mut on_waiting: F,
+    ) -> Result<WorktreeLockGuard, LeaseAcquireError>
+    where
+        F: FnMut(Vec<String>),
+    {
         let entry = self.entry(slug);
+        let mut waiter_guard = WaiterCleanupGuard {
+            entry: Arc::clone(&entry),
+            ticket: None,
+        };
+        let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+        let mut last_reported_blockers: Vec<String> = Vec::new();
+
         loop {
+            if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return Err(LeaseAcquireError::Cancelled);
+            }
             let notified = entry.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            {
-                let mut slot = entry.inner.lock().unwrap();
-                if slot.stack.is_empty() {
-                    slot.shared.push(run_id.to_string());
-                    return WorktreeLockGuard {
+
+            let blockers = {
+                let mut slot = entry.lock_slot();
+                prune_expired_fences(&mut slot, unix_now_ms());
+
+                let is_yielded_descendant = kind.is_writer()
+                    && slot.leases.iter().any(|l| {
+                        parent_lease_covers_child(&l.kind, &kind)
+                            && matches!(
+                                l.lifecycle,
+                                LeaseLifecycle::Paused {
+                                    ref yielded_to_run_id
+                                } if is_descendant_of_yielded(
+                                    &slot.leases,
+                                    run_id,
+                                    parent_run_id,
+                                    yielded_to_run_id,
+                                )
+                            )
+                    });
+                let is_carved_child = match &kind {
+                    WorktreeLeaseKind::ScopedWrite { globs } if !globs.is_empty() => {
+                        parent_run_id.is_some_and(|pid| {
+                            slot.carved_by_child
+                                .get(run_id)
+                                .is_some_and(|(carve_pid, _)| carve_pid == pid)
+                                || slot.leases.iter().any(|l| {
+                                    l.run_id == pid
+                                        && matches!(
+                                            l.kind,
+                                            WorktreeLeaseKind::ExclusiveWrite {
+                                                ref carved_to_children
+                                            } if globs.iter().all(|g| {
+                                                carved_to_children
+                                                    .iter()
+                                                    .any(|c| c.eq_ignore_ascii_case(g))
+                                            })
+                                        )
+                                })
+                        })
+                    }
+                    _ => false,
+                };
+                let exempt_from_fifo =
+                    !kind.is_writer() || is_yielded_descendant || is_carved_child;
+
+                if !exempt_from_fifo && waiter_guard.ticket.is_none() {
+                    slot.next_ticket += 1;
+                    let t = slot.next_ticket;
+                    slot.waiters.push_back(LeaseWaiter {
+                        ticket: t,
+                        run_id: run_id.to_string(),
+                        kind: kind.clone(),
+                    });
+                    waiter_guard.ticket = Some(t);
+                }
+
+                let mut blocking_ids: Vec<String> = Vec::new();
+                if !slot.stack.is_empty() {
+                    blocking_ids.extend(slot.stack.iter().cloned());
+                }
+                if kind.is_writer()
+                    && (!slot.active_wave_checks.is_empty()
+                        || (!exempt_from_fifo && !slot.waiting_wave_checks.is_empty()))
+                {
+                    blocking_ids.push("wave-checks".to_string());
+                }
+                for l in &slot.leases {
+                    if lease_blocks_candidate(l, &slot.leases, run_id, parent_run_id, &kind) {
+                        blocking_ids.push(l.run_id.clone());
+                    }
+                }
+                if let Some(my_ticket) = waiter_guard.ticket {
+                    for w in &slot.waiters {
+                        if w.ticket < my_ticket && kinds_conflict_raw(&w.kind, &kind) {
+                            blocking_ids.push(w.run_id.clone());
+                        }
+                    }
+                }
+
+                if blocking_ids.is_empty() {
+                    if let Some(t) = waiter_guard.ticket.take() {
+                        if let Some(pos) = slot.waiters.iter().position(|w| w.ticket == t) {
+                            slot.waiters.remove(pos);
+                        }
+                    }
+                    if is_carved_child {
+                        if let (
+                            Some(pid),
+                            WorktreeLeaseKind::ScopedWrite { ref globs },
+                        ) = (parent_run_id, &kind)
+                        {
+                            slot.carved_by_child
+                                .entry(run_id.to_string())
+                                .or_insert_with(|| (pid.to_string(), globs.clone()));
+                        }
+                    }
+                    let is_writer = kind.is_writer();
+                    slot.leases.push(ActiveLease {
+                        run_id: run_id.to_string(),
+                        parent_run_id: parent_run_id.map(ToString::to_string),
+                        role: role.to_string(),
+                        is_remote,
+                        runner_node: None,
+                        kind,
+                        lifecycle: LeaseLifecycle::Active,
+                    });
+                    return Ok(WorktreeLockGuard {
                         entry: Arc::clone(&entry),
                         run_id: run_id.to_string(),
-                        shared: true,
-                    };
+                        is_lease: true,
+                        is_writer,
+                        is_remote,
+                        remote_fence_ms,
+                        finalized: !is_writer,
+                        kill_on_unfinalized_drop: None,
+                        unfinalized_reconciler: None,
+                    });
                 }
+                blocking_ids
+            };
+
+            if blockers != last_reported_blockers {
+                last_reported_blockers = blockers.clone();
+                on_waiting(blockers.clone());
             }
-            notified.await;
+
+            let sleep_fut = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let cancel_fut = async {
+                match cancel_rx.as_mut() {
+                    Some(rx) => {
+                        while !*rx.borrow_and_update() {
+                            if rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+
+            tokio::select! {
+                biased;
+                _ = cancel_fut => return Err(LeaseAcquireError::Cancelled),
+                _ = sleep_fut => {
+                    return Err(LeaseAcquireError::TimedOut {
+                        blocking_run_ids: last_reported_blockers,
+                    });
+                }
+                _ = notified => {}
+            }
         }
+    }
+
+    /// Acquires shared read-only access (backward-compatible helper).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn acquire_shared(&self, slug: &str, run_id: &str) -> WorktreeLockGuard {
+        self.acquire_lease(
+            slug,
+            run_id,
+            None,
+            "shared",
+            false,
+            0,
+            WorktreeLeaseKind::ReadOnly,
+            None,
+            None,
+            |_| {},
+        )
+        .await
+        .expect("unbounded ReadOnly acquire cannot fail")
     }
 
     /// Serializes worktree directory creation and hydration for `slug` without blocking
@@ -834,15 +1617,95 @@ impl WorktreeLockPool {
         Arc::clone(&entry.prepare).lock_owned().await
     }
 
-    pub fn yield_for_child(&self, slug: &str, parent_run_id: &str) -> Option<WorktreeYieldGuard> {
+    /// Serializes `canonical_tree` baseline seeding, pre-transfer flushes, and turn-end reconciliation.
+    pub async fn finalize_lock(
+        &self,
+        slug: &str,
+    ) -> tokio::sync::OwnedMutexGuard<CanonicalTreeState> {
         let entry = self.entry(slug);
-        let mut slot = entry.inner.lock().unwrap();
+        Arc::clone(&entry.finalize).lock_owned().await
+    }
+
+    /// Current `(checkout_generation, is_prepared)` pair under `prepare_lock`.
+    pub fn preparation_status(&self, slug: &str) -> (u64, bool) {
+        let entry = self.entry(slug);
+        let slot = entry.lock_slot();
+        (
+            slot.checkout_generation,
+            slot.prepared_generation == Some(slot.checkout_generation),
+        )
+    }
+
+    pub fn mark_prepared(&self, slug: &str, generation: u64) {
+        let entry = self.entry(slug);
+        let mut slot = entry.lock_slot();
+        if slot.checkout_generation == generation {
+            slot.prepared_generation = Some(generation);
+        }
+    }
+
+    pub fn bump_checkout_generation(&self, slug: &str) -> u64 {
+        let entry = self.entry(slug);
+        let mut slot = entry.lock_slot();
+        slot.checkout_generation += 1;
+        slot.prepared_generation = None;
+        slot.baseline_epoch += 1;
+        slot.needs_resync_when_writers_drain = false;
+        slot.checkout_generation
+    }
+
+    /// Returns `(checkout_generation, baseline_epoch)` synchronously under `inner` lock.
+    pub fn baseline_epoch_status(&self, slug: &str) -> (u64, u64) {
+        let entry = self.entry(slug);
+        let slot = entry.lock_slot();
+        (slot.checkout_generation, slot.baseline_epoch)
+    }
+
+    /// Schedules a `baseline_epoch` bump as soon as all active writers on `slug` drain
+    /// (or bumps immediately if no writers are currently active).
+    pub fn request_resync_when_writers_drain(&self, slug: &str) {
+        let entry = self.entry(slug);
+        let mut slot = entry.lock_slot();
+        slot.needs_resync_when_writers_drain = true;
+        on_slot_holders_drained_check(&mut slot);
+    }
+
+    /// Yields an exclusive stack lock or active writer lease exclusively to `child_run_id`
+    /// (and its causal descendants) while continuing to block all unrelated external writers.
+    pub fn yield_for_child_target(
+        &self,
+        slug: &str,
+        parent_run_id: &str,
+        child_run_id: &str,
+    ) -> Option<WorktreeYieldGuard> {
+        let entry = self.entry(slug);
+        let mut slot = entry.lock_slot();
+        if let Some(lease) = slot.leases.iter_mut().find(|l| l.run_id == parent_run_id) {
+            if lease.kind.is_writer() && matches!(lease.lifecycle, LeaseLifecycle::Active) {
+                lease.lifecycle = LeaseLifecycle::Paused {
+                    yielded_to_run_id: child_run_id.to_string(),
+                };
+                drop(slot);
+                entry.notify.notify_waiters();
+                return Some(WorktreeYieldGuard {
+                    entry: Arc::clone(&entry),
+                    parent_run_id: parent_run_id.to_string(),
+                    yielded_to_run_id: Some(child_run_id.to_string()),
+                    is_lease: true,
+                    resumed: false,
+                });
+            }
+            return None;
+        }
         if slot.stack.last().map(String::as_str) == Some(parent_run_id) {
             slot.top_paused = true;
+            drop(slot);
             entry.notify.notify_waiters();
             Some(WorktreeYieldGuard {
                 entry: Arc::clone(&entry),
                 parent_run_id: parent_run_id.to_string(),
+                yielded_to_run_id: Some(child_run_id.to_string()),
+                is_lease: false,
                 resumed: false,
             })
         } else {
@@ -850,19 +1713,623 @@ impl WorktreeLockPool {
         }
     }
 
+    pub fn yield_for_child(&self, slug: &str, parent_run_id: &str) -> Option<WorktreeYieldGuard> {
+        let entry = self.entry(slug);
+        let mut slot = entry.lock_slot();
+        if slot.stack.last().map(String::as_str) == Some(parent_run_id) {
+            slot.top_paused = true;
+            drop(slot);
+            entry.notify.notify_waiters();
+            Some(WorktreeYieldGuard {
+                entry: Arc::clone(&entry),
+                parent_run_id: parent_run_id.to_string(),
+                yielded_to_run_id: None,
+                is_lease: false,
+                resumed: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Dynamically carves `child_globs` out of an active `ExclusiveWrite` parent's lease so a
+    /// background `ScopedWrite(child_globs)` child can start immediately while the parent finishes.
+    /// Rejects if `child_globs` overlaps an already-carved sibling from the same parent.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn carve_for_background_child(
+        &self,
+        slug: &str,
+        parent_run_id: &str,
+        child_globs: &[String],
+    ) -> Result<(), String> {
+        self.carve_for_background_child_run(slug, parent_run_id, None, child_globs)
+    }
+
+    pub fn carve_for_background_child_run(
+        &self,
+        slug: &str,
+        parent_run_id: &str,
+        child_run_id: Option<&str>,
+        child_globs: &[String],
+    ) -> Result<(), String> {
+        if child_globs.is_empty() {
+            return Ok(());
+        }
+        let entry = self.entry(slug);
+        let mut slot = entry.lock_slot();
+        let Some(parent) = slot.leases.iter_mut().find(|l| l.run_id == parent_run_id) else {
+            return Ok(());
+        };
+        match parent.kind {
+            WorktreeLeaseKind::ReadOnly => Ok(()),
+            WorktreeLeaseKind::ScopedWrite { ref globs } => {
+                if args0_core::policy::lease_sets_overlap(globs, child_globs) {
+                    Err(format!(
+                        "background child write_paths {:?} overlaps parent ScopedWrite lease {:?}; use await_result=true or disjoint paths",
+                        child_globs, globs
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            WorktreeLeaseKind::ExclusiveWrite {
+                ref mut carved_to_children,
+            } => {
+                if args0_core::policy::lease_sets_overlap(carved_to_children, child_globs) {
+                    return Err(format!(
+                        "overlapping write_paths {:?} with an already-delegated sibling slice in {:?}",
+                        child_globs, carved_to_children
+                    ));
+                }
+                for g in child_globs {
+                    carved_to_children.push(g.clone());
+                }
+                if let Some(cid) = child_run_id {
+                    slot.carved_by_child.insert(
+                        cid.to_string(),
+                        (parent_run_id.to_string(), child_globs.to_vec()),
+                    );
+                }
+                drop(slot);
+                entry.notify.notify_waiters();
+                Ok(())
+            }
+        }
+    }
+
+    /// Ensures a pre-registered background carve for `child_run_id` is released if the child
+    /// task exited before ever entering `acquire_lease` (ignored while `child_run_id` is still
+    /// present in `slot.leases` as `Finalizing` or `RemoteFencing`, whose own cleanup releases it).
+    pub fn release_child_carve_if_unheld(&self, slug: &str, child_run_id: &str) {
+        let entry = self.entry(slug);
+        let mut slot = entry.lock_slot();
+        if slot.leases.iter().any(|l| l.run_id == child_run_id) {
+            return;
+        }
+        if slot.carved_by_child.contains_key(child_run_id) {
+            release_child_carve_locked(&mut slot, child_run_id);
+            drop(slot);
+            entry.notify.notify_waiters();
+        }
+    }
+
+    /// Transfers write ownership from an active `ExclusiveWrite` parent to an unscoped
+    /// background writer child (`await_result = false`, `write_paths = []`) on the same
+    /// worktree by downgrading the parent's remaining turn to `ReadOnly` (after the caller
+    /// flushes any pre-handoff parent edits into `canonical_tree`).
+    /// Rejects if the parent already carved scoped parallel slices in the same turn.
+    pub fn handoff_exclusive_to_background_writer(
+        &self,
+        slug: &str,
+        parent_run_id: &str,
+    ) -> Result<bool, String> {
+        let entry = self.entry(slug);
+        let mut slot = entry.lock_slot();
+        let Some(parent) = slot.leases.iter_mut().find(|l| l.run_id == parent_run_id) else {
+            return Ok(false);
+        };
+        match parent.kind {
+            WorktreeLeaseKind::ReadOnly => Ok(false),
+            WorktreeLeaseKind::ScopedWrite { ref globs } => Err(format!(
+                "ScopedWrite parent {:?} cannot delegate an unscoped background writer; specify subset/disjoint write_paths or await_result=true",
+                globs
+            )),
+            WorktreeLeaseKind::ExclusiveWrite {
+                ref carved_to_children,
+            } => {
+                if !carved_to_children.is_empty() {
+                    return Err(format!(
+                        "parent already carved scoped parallel slices {:?}; specify disjoint write_paths for this slice too",
+                        carved_to_children
+                    ));
+                }
+                parent.kind = WorktreeLeaseKind::ReadOnly;
+                drop(slot);
+                entry.notify.notify_waiters();
+                Ok(true)
+            }
+        }
+    }
+
+    /// Restores `ExclusiveWrite` on `parent_run_id` if child invocation persistence fails
+    /// immediately after `handoff_exclusive_to_background_writer` and no other writer entered.
+    pub fn undo_handoff_exclusive_to_background_writer(&self, slug: &str, parent_run_id: &str) {
+        let entry = self.entry(slug);
+        let mut slot = entry.lock_slot();
+        let any_other_writer = slot
+            .leases
+            .iter()
+            .any(|l| l.run_id != parent_run_id && l.kind.is_writer());
+        if !any_other_writer {
+            if let Some(parent) = slot.leases.iter_mut().find(|l| l.run_id == parent_run_id) {
+                if matches!(parent.kind, WorktreeLeaseKind::ReadOnly) {
+                    parent.kind = WorktreeLeaseKind::ExclusiveWrite {
+                        carved_to_children: Vec::new(),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Clears a remote fence early once the remote runner confirms `run_id` terminated.
+    pub fn clear_remote_fence(&self, slug: &str, run_id: &str) {
+        let entry = self.entry(slug);
+        let mut slot = entry.lock_slot();
+        let before = slot.leases.len();
+        slot.leases.retain(|l| {
+            !(l.run_id == run_id && matches!(l.lifecycle, LeaseLifecycle::RemoteFencing { .. }))
+        });
+        if slot.leases.len() != before {
+            release_child_carve_locked(&mut slot, run_id);
+            on_slot_holders_drained_check(&mut slot);
+            drop(slot);
+            entry.notify.notify_waiters();
+        }
+    }
+
+    /// Clears `RemoteFencing` leases on all worktrees for `runner_node` whose `run_id` is
+    /// confirmed no longer running (`still_active_run_ids` comes from a live runner status probe).
+    pub fn clear_confirmed_remote_fences(
+        &self,
+        runner_node: &str,
+        still_active_run_ids: &[String],
+    ) {
+        let entries: Vec<Arc<WorktreeLockEntry>> = {
+            let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            map.values().cloned().collect()
+        };
+        for entry in entries {
+            let mut slot = entry.lock_slot();
+            let mut cleared = Vec::new();
+            slot.leases.retain(|l| {
+                let is_confirmed_done = matches!(l.lifecycle, LeaseLifecycle::RemoteFencing { .. })
+                    && l.runner_node.as_deref() == Some(runner_node)
+                    && !still_active_run_ids.iter().any(|active| active == &l.run_id);
+                if is_confirmed_done {
+                    cleared.push(l.run_id.clone());
+                }
+                !is_confirmed_done
+            });
+            if !cleared.is_empty() {
+                for id in cleared {
+                    release_child_carve_locked(&mut slot, &id);
+                }
+                on_slot_holders_drained_check(&mut slot);
+                drop(slot);
+                entry.notify.notify_waiters();
+            }
+        }
+    }
+
+    pub fn lease_for_run(&self, slug: &str, run_id: &str) -> Option<WorktreeLeaseKind> {
+        let entry = {
+            let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(slug).cloned()
+        }?;
+        let mut slot = entry.lock_slot();
+        prune_expired_fences(&mut slot, unix_now_ms());
+        slot.leases
+            .iter()
+            .find(|l| l.run_id == run_id)
+            .map(|l| l.kind.clone())
+    }
+
+    /// Snapshot of all active/paused/finalizing sibling writer leases excluding `exclude_run_id`.
+    pub fn sibling_writer_leases(
+        &self,
+        slug: &str,
+        exclude_run_id: &str,
+    ) -> Vec<(String, WorktreeLeaseKind)> {
+        let Some(entry) = ({
+            let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(slug).cloned()
+        }) else {
+            return Vec::new();
+        };
+        let mut slot = entry.lock_slot();
+        prune_expired_fences(&mut slot, unix_now_ms());
+        slot.leases
+            .iter()
+            .filter(|l| l.run_id != exclude_run_id && l.kind.is_writer())
+            .map(|l| (l.run_id.clone(), l.kind.clone()))
+            .collect()
+    }
+
+    /// Snapshot of active/finalizing (non-`Paused`) sibling writer leases excluding `exclude_run_id`.
+    pub fn active_non_paused_sibling_writer_leases(
+        &self,
+        slug: &str,
+        exclude_run_id: &str,
+    ) -> Vec<(String, WorktreeLeaseKind)> {
+        let Some(entry) = ({
+            let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(slug).cloned()
+        }) else {
+            return Vec::new();
+        };
+        let mut slot = entry.lock_slot();
+        prune_expired_fences(&mut slot, unix_now_ms());
+        slot.leases
+            .iter()
+            .filter(|l| {
+                l.run_id != exclude_run_id
+                    && l.kind.is_writer()
+                    && !matches!(l.lifecycle, LeaseLifecycle::Paused { .. })
+            })
+            .map(|l| (l.run_id.clone(), l.kind.clone()))
+            .collect()
+    }
+
+    /// Count of non-paused active/finalizing writer leases excluding `exclude_run_id`.
+    pub fn active_non_paused_writers_other_than(
+        &self,
+        slug: &str,
+        exclude_run_id: Option<&str>,
+    ) -> usize {
+        let Some(entry) = ({
+            let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(slug).cloned()
+        }) else {
+            return 0;
+        };
+        let mut slot = entry.lock_slot();
+        prune_expired_fences(&mut slot, unix_now_ms());
+        let stack_writers = if slot.stack.is_empty() || slot.top_paused {
+            0
+        } else {
+            slot.stack
+                .iter()
+                .filter(|id| exclude_run_id != Some(id.as_str()))
+                .count()
+        };
+        let lease_writers = slot
+            .leases
+            .iter()
+            .filter(|l| {
+                exclude_run_id != Some(l.run_id.as_str())
+                    && l.kind.is_writer()
+                    && !matches!(l.lifecycle, LeaseLifecycle::Paused { .. })
+            })
+            .count();
+        stack_writers + lease_writers
+    }
+
+    /// Waits until all non-paused writers on `slug` finish, then registers `check_run_id`
+    /// as an active wave check holding new FIFO writer admission until the returned guard drops.
+    pub async fn wait_for_writers_idle_and_hold_wave(
+        &self,
+        slug: &str,
+        check_run_id: &str,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> Option<WaveCheckHoldGuard> {
+        struct WaitingWaveCleanup {
+            entry: Arc<WorktreeLockEntry>,
+            check_run_id: String,
+            armed: bool,
+        }
+        impl Drop for WaitingWaveCleanup {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let mut slot = self.entry.lock_slot();
+                if slot.waiting_wave_checks.remove(&self.check_run_id) {
+                    drop(slot);
+                    self.entry.notify.notify_waiters();
+                }
+            }
+        }
+
+        let entry = self.entry(slug);
+        let mut waiting_guard = WaitingWaveCleanup {
+            entry: Arc::clone(&entry),
+            check_run_id: check_run_id.to_string(),
+            armed: false,
+        };
+        loop {
+            if *cancel_rx.borrow() {
+                return None;
+            }
+            let notified = entry.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut slot = entry.lock_slot();
+                prune_expired_fences(&mut slot, unix_now_ms());
+                let non_paused_writers = slot
+                    .leases
+                    .iter()
+                    .filter(|l| {
+                        l.kind.is_writer()
+                            && !matches!(l.lifecycle, LeaseLifecycle::Paused { .. })
+                    })
+                    .count()
+                    + usize::from(!slot.stack.is_empty() && !slot.top_paused);
+                if non_paused_writers == 0 {
+                    slot.waiting_wave_checks.remove(check_run_id);
+                    waiting_guard.armed = false;
+                    slot.active_wave_checks.insert(check_run_id.to_string());
+                    return Some(WaveCheckHoldGuard {
+                        entry: Arc::clone(&entry),
+                        check_run_id: check_run_id.to_string(),
+                    });
+                }
+                if slot.waiting_wave_checks.insert(check_run_id.to_string()) {
+                    waiting_guard.armed = true;
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = async {
+                    while !*cancel_rx.borrow_and_update() {
+                        if cancel_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => return None,
+                _ = notified => {}
+            }
+        }
+    }
+
     pub fn is_locked(&self, slug: &str) -> bool {
         self.active_holder_count(slug) > 0
     }
 
+    pub fn has_active_writers(&self, slug: &str) -> bool {
+        let Some(entry) = ({
+            let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(slug).cloned()
+        }) else {
+            return false;
+        };
+        let mut slot = entry.lock_slot();
+        prune_expired_fences(&mut slot, unix_now_ms());
+        !slot.stack.is_empty() || slot.leases.iter().any(|l| l.kind.is_writer())
+    }
+
     pub fn active_holder_count(&self, slug: &str) -> usize {
         let entry = {
-            let map = self.entries.lock().unwrap();
+            let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             map.get(slug).cloned()
         };
         entry.map_or(0, |e| {
-            let slot = e.inner.lock().unwrap();
-            slot.stack.len() + slot.shared.len()
+            let mut slot = e.lock_slot();
+            prune_expired_fences(&mut slot, unix_now_ms());
+            slot.stack.len() + slot.leases.len()
         })
+    }
+}
+
+#[derive(Default)]
+struct SlicePermitEntry {
+    inner: Mutex<SlicePermitState>,
+    notify: Notify,
+}
+
+#[derive(Default)]
+struct SlicePermitState {
+    holders: std::collections::HashSet<String>,
+    paused_holders: std::collections::HashSet<String>,
+    resume_waiters: usize,
+    fresh_waiters: std::collections::VecDeque<u64>,
+    next_ticket: u64,
+}
+
+/// Per-thread concurrency cap for ephemeral parallel ACP sessions (`max_parallel_slices_per_thread`)
+/// supporting deadlock-free permit release and priority re-acquisition across `await_result = true`.
+#[derive(Default)]
+pub struct SlicePermitPool {
+    entries: Mutex<HashMap<String, Arc<SlicePermitEntry>>>,
+}
+
+pub struct SlicePermitGuard {
+    entry: Arc<SlicePermitEntry>,
+    run_id: String,
+}
+
+pub struct OwnedSlicePermitYield {
+    entry: Arc<SlicePermitEntry>,
+    parent_run_id: String,
+    cap: usize,
+    resumed: bool,
+}
+
+impl OwnedSlicePermitYield {
+    pub async fn resume(mut self) {
+        let cap = self.cap.max(1);
+        {
+            let mut st = self.entry.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.paused_holders.contains(&self.parent_run_id) {
+                self.resumed = true;
+                return;
+            }
+            st.resume_waiters += 1;
+        }
+        loop {
+            let notified = self.entry.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut st = self.entry.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.paused_holders.contains(&self.parent_run_id) {
+                    st.resume_waiters = st.resume_waiters.saturating_sub(1);
+                    self.resumed = true;
+                    drop(st);
+                    self.entry.notify.notify_waiters();
+                    return;
+                }
+                if st.holders.len() < cap {
+                    st.resume_waiters = st.resume_waiters.saturating_sub(1);
+                    st.paused_holders.remove(&self.parent_run_id);
+                    st.holders.insert(self.parent_run_id.clone());
+                    self.resumed = true;
+                    drop(st);
+                    self.entry.notify.notify_waiters();
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for OwnedSlicePermitYield {
+    fn drop(&mut self) {
+        if !self.resumed {
+            let mut st = self.entry.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.paused_holders.remove(&self.parent_run_id);
+            drop(st);
+            self.entry.notify.notify_waiters();
+        }
+    }
+}
+
+impl Drop for SlicePermitGuard {
+    fn drop(&mut self) {
+        let mut st = self.entry.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let removed_active = st.holders.remove(&self.run_id);
+        let removed_paused = st.paused_holders.remove(&self.run_id);
+        if removed_active || removed_paused {
+            drop(st);
+            self.entry.notify.notify_waiters();
+        }
+    }
+}
+
+impl SlicePermitPool {
+    fn entry(&self, conversation_id: &str) -> Arc<SlicePermitEntry> {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(conversation_id.to_string())
+            .or_insert_with(|| Arc::new(SlicePermitEntry::default()))
+            .clone()
+    }
+
+    /// Releases `parent_run_id`'s slice concurrency permit while parked awaiting a child run
+    /// so $N$ paused parents at `cap = N` can never deadlock their children (`#895 Major 3`).
+    pub fn yield_for_awaited_child(
+        &self,
+        conversation_id: &str,
+        parent_run_id: &str,
+        cap: usize,
+    ) -> Option<OwnedSlicePermitYield> {
+        let entry = {
+            let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(conversation_id).cloned()
+        }?;
+        let mut st = entry.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.holders.remove(parent_run_id) {
+            st.paused_holders.insert(parent_run_id.to_string());
+            drop(st);
+            entry.notify.notify_waiters();
+            Some(OwnedSlicePermitYield {
+                entry,
+                parent_run_id: parent_run_id.to_string(),
+                cap: cap.max(1),
+                resumed: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub async fn acquire(
+        &self,
+        conversation_id: &str,
+        run_id: &str,
+        cap: usize,
+        mut cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> Option<SlicePermitGuard> {
+        let effective_cap = cap.max(1);
+        let entry = self.entry(conversation_id);
+        let mut my_ticket: Option<u64> = None;
+
+        struct FreshCleanup {
+            entry: Arc<SlicePermitEntry>,
+            ticket: Option<u64>,
+        }
+        impl Drop for FreshCleanup {
+            fn drop(&mut self) {
+                if let Some(t) = self.ticket.take() {
+                    let mut st = self.entry.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pos) = st.fresh_waiters.iter().position(|x| *x == t) {
+                        st.fresh_waiters.remove(pos);
+                        drop(st);
+                        self.entry.notify.notify_waiters();
+                    }
+                }
+            }
+        }
+        let mut cleanup = FreshCleanup {
+            entry: Arc::clone(&entry),
+            ticket: None,
+        };
+
+        loop {
+            if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return None;
+            }
+            let notified = entry.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut st = entry.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if my_ticket.is_none() {
+                    st.next_ticket += 1;
+                    let t = st.next_ticket;
+                    st.fresh_waiters.push_back(t);
+                    my_ticket = Some(t);
+                    cleanup.ticket = Some(t);
+                }
+                let is_front = st.fresh_waiters.front().copied() == my_ticket;
+                if is_front && st.resume_waiters == 0 && st.holders.len() < effective_cap {
+                    st.fresh_waiters.pop_front();
+                    cleanup.ticket = None;
+                    st.holders.insert(run_id.to_string());
+                    return Some(SlicePermitGuard {
+                        entry: Arc::clone(&entry),
+                        run_id: run_id.to_string(),
+                    });
+                }
+            }
+            let cancel_fut = async {
+                match cancel_rx.as_mut() {
+                    Some(rx) => {
+                        while !*rx.borrow_and_update() {
+                            if rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = cancel_fut => return None,
+                _ = notified => {}
+            }
+        }
     }
 }
 
@@ -883,6 +2350,7 @@ pub struct HubServices {
     pub tx: broadcast::Sender<String>,
     pub sessions: Arc<SessionPool>,
     pub worktree_locks: Arc<WorktreeLockPool>,
+    pub slice_permits: Arc<SlicePermitPool>,
     pub active_runs: Arc<Mutex<HashMap<String, ActiveRunState>>>,
     pub pending_permissions: Arc<Mutex<HashMap<String, PendingPermissionEntry>>>,
     pub pending_questions: Arc<Mutex<HashMap<String, PendingQuestionEntry>>>,
@@ -920,6 +2388,7 @@ impl HubServices {
             tx: self.tx.clone(),
             sessions: Arc::clone(&self.sessions),
             worktree_locks: Arc::clone(&self.worktree_locks),
+            slice_permits: Arc::clone(&self.slice_permits),
             active_runs: Arc::clone(&self.active_runs),
             pending_permissions: Arc::clone(&self.pending_permissions),
             pending_questions: Arc::clone(&self.pending_questions),
@@ -965,6 +2434,7 @@ pub struct AppState {
     pub tx: broadcast::Sender<String>,
     pub sessions: Arc<SessionPool>,
     pub worktree_locks: Arc<WorktreeLockPool>,
+    pub slice_permits: Arc<SlicePermitPool>,
     pub active_runs: Arc<Mutex<HashMap<String, ActiveRunState>>>,
     pub pending_permissions: Arc<Mutex<HashMap<String, PendingPermissionEntry>>>,
     pub pending_questions: Arc<Mutex<HashMap<String, PendingQuestionEntry>>>,
@@ -1070,6 +2540,7 @@ impl AppState {
         let mcp = McpBridgeHub::new_hub();
         let sessions = Arc::new(SessionPool::with_mcp(Arc::downgrade(&mcp)));
         let worktree_locks = Arc::new(WorktreeLockPool::default());
+        let slice_permits = Arc::new(SlicePermitPool::default());
         let api_token = Arc::new(api_token);
         let allowed_origins = Arc::new(allowed_origins);
         let services = Arc::new(ServiceManager::new(project_id(&project_root)));
@@ -1090,6 +2561,7 @@ impl AppState {
             tx,
             sessions,
             worktree_locks,
+            slice_permits,
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
             pending_questions: Arc::new(Mutex::new(HashMap::new())),
@@ -1122,6 +2594,7 @@ impl AppState {
             tx: state.tx.clone(),
             sessions: Arc::clone(&state.sessions),
             worktree_locks: Arc::clone(&state.worktree_locks),
+            slice_permits: Arc::clone(&state.slice_permits),
             active_runs: Arc::clone(&state.active_runs),
             pending_permissions: Arc::clone(&state.pending_permissions),
             pending_questions: Arc::clone(&state.pending_questions),
@@ -1417,6 +2890,20 @@ impl AppState {
         runs.values()
             .any(|r| r.view.worktree == slug && r.view.runner_node == "local")
     }
+
+    /// True when any writer lease (`ScopedWrite` / `ExclusiveWrite`), `Finalizing` cleanup,
+    /// remote fence, or exclusive scratch/admin lock is active on `slug`. Pure `ReadOnly`
+    /// runs (e.g. `/plan @Planner`) do not block promoting/committing already-finished edits.
+    pub fn has_active_writer_in_worktree(&self, slug: &str) -> bool {
+        if self.worktree_locks.has_active_writers(slug) {
+            return true;
+        }
+        let runs = self.active_runs.lock().unwrap();
+        runs.values().any(|r| {
+            r.view.worktree == slug
+                && r.view.lease_mode.as_deref() != Some("read-only")
+        })
+    }
 }
 
 /// Every project config open in this process (with its session pool), so a change to the
@@ -1612,5 +3099,417 @@ mod tests {
         pool.reset_all_sessions_for_role_binding("Coder", "hydrogen")
             .await;
         pool.reset_session("main", "Coder", Some("hydrogen")).await;
+    }
+
+    #[tokio::test]
+    async fn worktree_lease_pool_enforces_disjoint_scopes_paused_lineage_carving_fifo_and_drop_recovery() {
+        let pool = Arc::new(WorktreeLockPool::default());
+
+        // 1. ExclusiveWrite parent + concurrent ReadOnly Planner run simultaneously.
+        let mut parent = pool
+            .acquire_lease(
+                "thread-t1",
+                "run-parent",
+                None,
+                "Planner",
+                false,
+                0,
+                WorktreeLeaseKind::ExclusiveWrite {
+                    carved_to_children: Vec::new(),
+                },
+                None,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let ro = pool
+            .acquire_lease(
+                "thread-t1",
+                "run-readonly",
+                None,
+                "Planner",
+                false,
+                0,
+                WorktreeLeaseKind::ReadOnly,
+                None,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(pool.has_active_writers("thread-t1"));
+        drop(ro);
+
+        // 2. Dynamic background carving lets two disjoint ScopedWrite children start immediately,
+        //    while rejecting an overlapping 3rd sibling carve from the same parent.
+        pool.carve_for_background_child(
+            "thread-t1",
+            "run-parent",
+            &["crates/args0-core/**".to_string()],
+        )
+        .unwrap();
+        pool.carve_for_background_child("thread-t1", "run-parent", &["web/**".to_string()])
+            .unwrap();
+        assert!(pool
+            .carve_for_background_child(
+                "thread-t1",
+                "run-parent",
+                &["WEB/src/**".to_string()]
+            )
+            .is_err());
+
+        let mut slice_a = pool
+            .acquire_lease(
+                "thread-t1",
+                "run-slice-a",
+                Some("run-parent"),
+                "Coder",
+                false,
+                0,
+                WorktreeLeaseKind::ScopedWrite {
+                    globs: vec!["crates/args0-core/**".to_string()],
+                },
+                None,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let mut slice_b = pool
+            .acquire_lease(
+                "thread-t1",
+                "run-slice-b",
+                Some("run-parent"),
+                "Coder",
+                false,
+                0,
+                WorktreeLeaseKind::ScopedWrite {
+                    globs: vec!["web/**".to_string()],
+                },
+                None,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+
+        // 3. Paused parent yielding to awaited child blocks an outsider writer while admitting child + grandchild.
+        parent.mark_finalized();
+        drop(parent);
+        slice_b.mark_finalized();
+        drop(slice_b);
+
+        let outsider_entered = Arc::new(AtomicBool::new(false));
+        let outsider_flag = Arc::clone(&outsider_entered);
+        let pool_out = Arc::clone(&pool);
+        let outsider_task = tokio::spawn(async move {
+            let mut g = pool_out
+                .acquire_lease(
+                    "thread-t1",
+                    "run-outsider",
+                    None,
+                    "Coder",
+                    false,
+                    0,
+                    WorktreeLeaseKind::ScopedWrite {
+                        globs: vec!["crates/args0-core/src/lib.rs".to_string()],
+                    },
+                    None,
+                    None,
+                    |_| {},
+                )
+                .await
+                .unwrap();
+            outsider_flag.store(true, Ordering::SeqCst);
+            g.mark_finalized();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(!outsider_entered.load(Ordering::SeqCst));
+
+        // Slice A pauses for awaited child -> outsider STILL blocked, child & grandchild admitted!
+        let yield_a = pool
+            .yield_for_child_target("thread-t1", "run-slice-a", "run-child")
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(!outsider_entered.load(Ordering::SeqCst));
+
+        let mut child_g = pool
+            .acquire_lease(
+                "thread-t1",
+                "run-child",
+                Some("run-slice-a"),
+                "Coder",
+                false,
+                0,
+                WorktreeLeaseKind::ScopedWrite {
+                    globs: vec!["crates/args0-core/src/lib.rs".to_string()],
+                },
+                None,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        child_g.mark_finalized();
+        drop(child_g);
+        yield_a.resume().await;
+        assert!(!outsider_entered.load(Ordering::SeqCst));
+
+        // 4. Unpolled FinalizingCleanupGuard dropped immediately (simulating runtime shutdown / cancelled spawn)
+        //    sets `needs_resync = true`, removes the lease, and wakes FIFO outsider without hanging!
+        slice_a.set_unfinalized_reconciler(|cleanup_guard| {
+            // Drop `cleanup_guard` without polling or calling `mark_reconciled()`!
+            drop(cleanup_guard);
+        });
+        drop(slice_a);
+
+        outsider_task.await.unwrap();
+        assert!(outsider_entered.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn review_906_uncarve_fifo_non_carved_deferred_resync_and_remote_fence_clear() {
+        let pool = Arc::new(WorktreeLockPool::default());
+
+        // 1. Minor #6: background carve is automatically released when child completes,
+        //    allowing parent to re-delegate the same `write_paths` slice.
+        let mut parent = pool
+            .acquire_lease(
+                "thread-906",
+                "parent-1",
+                None,
+                "Planner",
+                false,
+                0,
+                WorktreeLeaseKind::ExclusiveWrite {
+                    carved_to_children: Vec::new(),
+                },
+                None,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        pool.carve_for_background_child_run(
+            "thread-906",
+            "parent-1",
+            Some("child-1"),
+            &["web/**".to_string()],
+        )
+        .unwrap();
+        let mut child1 = pool
+            .acquire_lease(
+                "thread-906",
+                "child-1",
+                Some("parent-1"),
+                "Coder",
+                false,
+                0,
+                WorktreeLeaseKind::ScopedWrite {
+                    globs: vec!["web/**".to_string()],
+                },
+                None,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        child1.mark_finalized();
+        drop(child1);
+
+        // Re-carving `web/**` now succeeds because `child-1` completion released the carve!
+        pool.carve_for_background_child_run(
+            "thread-906",
+            "parent-1",
+            Some("child-2"),
+            &["web/**".to_string()],
+        )
+        .unwrap();
+        let guard = ChildCarveGuard {
+            pool: Arc::clone(&pool),
+            slug: "thread-906".into(),
+            child_run_id: "child-2".into(),
+        };
+        // Cancellation before the child even polls its lease acquisition.
+        drop(async move { drop(guard) });
+        assert_eq!(
+            pool.lease_for_run("thread-906", "parent-1"),
+            Some(WorktreeLeaseKind::ExclusiveWrite {
+                carved_to_children: Vec::new()
+            })
+        );
+        parent.mark_finalized();
+        drop(parent);
+
+        // 2. Minor #8: a writer child of a ReadOnly parent does NOT bypass queued FIFO writers
+        //    or active wave checks.
+        let ro_parent = pool
+            .acquire_lease(
+                "thread-906",
+                "ro-parent",
+                None,
+                "Planner",
+                false,
+                0,
+                WorktreeLeaseKind::ReadOnly,
+                None,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let (_c_tx, c_rx) = watch::channel(false);
+        let wave_hold = pool
+            .wait_for_writers_idle_and_hold_wave("thread-906", "chk-wave-1", c_rx)
+            .await
+            .unwrap();
+        let child_entered = Arc::new(AtomicBool::new(false));
+        let child_flag = Arc::clone(&child_entered);
+        let pool_c = Arc::clone(&pool);
+        let child_task = tokio::spawn(async move {
+            let mut g = pool_c
+                .acquire_lease(
+                    "thread-906",
+                    "ro-writer-child",
+                    Some("ro-parent"),
+                    "Coder",
+                    false,
+                    0,
+                    WorktreeLeaseKind::ScopedWrite {
+                        globs: vec!["src/**".to_string()],
+                    },
+                    None,
+                    None,
+                    |_| {},
+                )
+                .await
+                .unwrap();
+            child_flag.store(true, Ordering::SeqCst);
+            g.mark_finalized();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(
+            !child_entered.load(Ordering::SeqCst),
+            "writer child of ReadOnly parent must wait for active wave checks"
+        );
+        drop(wave_hold);
+        child_task.await.unwrap();
+        assert!(child_entered.load(Ordering::SeqCst));
+        drop(ro_parent);
+
+        // 3. Major #3 & #4: `bump_checkout_generation` advances epoch even while `finalize_lock`
+        //    is held, and an un-reconciled `FinalizingCleanupGuard` defers `baseline_epoch` bump
+        //    until sibling writers drain.
+        let (_, epoch0) = pool.baseline_epoch_status("thread-906");
+        {
+            let _held_finalize = pool.finalize_lock("thread-906").await;
+            let new_gen = pool.bump_checkout_generation("thread-906");
+            let (g_after, epoch1) = pool.baseline_epoch_status("thread-906");
+            assert_eq!(g_after, new_gen);
+            assert!(epoch1 > epoch0, "bump_checkout_generation must not lose reset when finalize_lock is busy");
+        }
+        let mut sib1 = pool
+            .acquire_lease(
+                "thread-906",
+                "sib-1",
+                None,
+                "Coder",
+                false,
+                0,
+                WorktreeLeaseKind::ScopedWrite {
+                    globs: vec!["a/**".to_string()],
+                },
+                None,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let mut sib2 = pool
+            .acquire_lease(
+                "thread-906",
+                "sib-2",
+                None,
+                "Coder",
+                false,
+                0,
+                WorktreeLeaseKind::ScopedWrite {
+                    globs: vec!["b/**".to_string()],
+                },
+                None,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let (_, epoch_active) = pool.baseline_epoch_status("thread-906");
+        sib2.set_unfinalized_reconciler(|cleanup_guard| drop(cleanup_guard));
+        drop(sib2);
+        let (_, epoch_while_sib1_alive) = pool.baseline_epoch_status("thread-906");
+        assert_eq!(
+            epoch_while_sib1_alive, epoch_active,
+            "baseline_epoch must NOT advance while sibling writer sib-1 is still active"
+        );
+        sib1.mark_finalized();
+        drop(sib1);
+        let (_, epoch_after_drain) = pool.baseline_epoch_status("thread-906");
+        assert!(
+            epoch_after_drain > epoch_while_sib1_alive,
+            "baseline_epoch must advance once active writers drain"
+        );
+
+        // 4. Minor #9: `clear_confirmed_remote_fences` releases `RemoteFencing` early.
+        let remote_w = pool
+            .acquire_lease(
+                "thread-906",
+                "remote-run-1",
+                None,
+                "Coder",
+                true,
+                60_000,
+                WorktreeLeaseKind::ExclusiveWrite {
+                    carved_to_children: Vec::new(),
+                },
+                None,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        remote_w.set_remote_runner_node("gpu-box");
+        drop(remote_w); // unfinalized -> enters RemoteFencing for 60s
+        assert!(pool.has_active_writers("thread-906"));
+        pool.clear_confirmed_remote_fences("gpu-box", &[]);
+        assert!(!pool.has_active_writers("thread-906"));
+    }
+
+    #[tokio::test]
+    async fn slice_permit_pool_releases_and_resumes_across_four_nested_awaited_parents() {
+        let permits = Arc::new(SlicePermitPool::default());
+        let cap = 4;
+        let mut parent_guards = Vec::new();
+        for i in 0..cap {
+            let pid = format!("parent-{i}");
+            parent_guards.push((pid.clone(), permits.acquire("conv-1", &pid, cap, None).await.unwrap()));
+        }
+
+        // All 4 parents yield for awaited children simultaneously -> all 4 children acquire permits without deadlock!
+        let mut tasks = Vec::new();
+        for (i, (pid, pg)) in parent_guards.into_iter().enumerate() {
+            let p_pool = Arc::clone(&permits);
+            tasks.push(tokio::spawn(async move {
+                let y = p_pool.yield_for_awaited_child("conv-1", &pid, cap).unwrap();
+                let cid = format!("child-{i}");
+                let child = p_pool.acquire("conv-1", &cid, cap, None).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                drop(child);
+                y.resume().await;
+                drop(pg);
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
     }
 }

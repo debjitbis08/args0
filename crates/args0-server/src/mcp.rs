@@ -817,7 +817,16 @@ pub fn list_tools_for_role(
                     "tier": { "type": "string", "enum": ["light", "standard", "heavy"] },
                     "binding_id": { "type": "string", "description": "Optional explicit model binding ID within target_role" },
                     "await_result": { "type": "boolean", "description": "Block until the child run finishes and return its result (default false)." },
-                    "reason": { "type": "string" }
+                    "reason": { "type": "string" },
+                    "write_paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional repo-relative glob paths this delegated slice is authorized to modify concurrently in a shared thread worktree (e.g. ['crates/args0-core/**', 'web/src/**']). Sibling slices with disjoint write_paths run in parallel."
+                    },
+                    "read_only": {
+                        "type": "boolean",
+                        "description": "Run in read-only mode without modifying worktree files (runs concurrently alongside active writers)."
+                    }
                 },
                 "required": ["target_role", "instruction"]
             }
@@ -1282,6 +1291,54 @@ pub(crate) async fn execute_git_commit(
         .ensure_agent_commit_target(&turn.worktree_slug)
         .await
         .map_err(|e| e.to_string())?;
+
+    // Shared-worktree lease barriers (`#887 M1`, `#895 B1`):
+    // - ReadOnly turns may never commit;
+    // - No commit may sweep a sibling writer's half-saved files;
+    // - ScopedWrite commits must explicitly specify paths inside their lease;
+    // - Flush pre-commit baseline attribution and refresh `canonical_tree` post-commit.
+    if let Some(lease) = state
+        .worktree_locks
+        .lease_for_run(&turn.worktree_slug, &turn.run_id)
+    {
+        if matches!(lease, crate::state::WorktreeLeaseKind::ReadOnly) {
+            return Err("git_commit is not permitted under a read-only worktree lease".into());
+        }
+        if let crate::state::WorktreeLeaseKind::ScopedWrite { ref globs } = lease {
+            if paths.is_empty() {
+                return Err(format!(
+                    "git_commit under a scoped write lease ({:?}) requires explicit `paths` within your lease",
+                    globs
+                ));
+            }
+            for p in &paths {
+                if !args0_core::policy::path_matches_lease(p, globs) {
+                    return Err(format!(
+                        "git_commit path `{p}` is outside your leased write_paths {:?}",
+                        globs
+                    ));
+                }
+            }
+        }
+    }
+    if state
+        .worktree_locks
+        .active_non_paused_writers_other_than(&turn.worktree_slug, Some(&turn.run_id))
+        > 0
+    {
+        return Err(
+            "git_commit cannot run while sibling writers are active in this shared worktree; wait for sibling slices to finish or let the human commit via Review Console"
+                .into(),
+        );
+    }
+    crate::dispatch::flush_owned_baseline_transfer(
+        state,
+        &turn.worktree_slug,
+        &turn.run_id,
+        &[],
+    )
+    .await;
+
     let cfg = state.config_snapshot();
     let committed = state
         .worktrees
@@ -1296,6 +1353,16 @@ pub(crate) async fn execute_git_commit(
         )
         .await
         .map_err(|e| format!("git_commit failed: {e}"))?;
+
+    // Invalidate the shadow index after `HEAD` moved (`#895 B1 / Major 1`, `#906`).
+    // Crucially, do NOT re-snapshot full disk into `canonical_tree`: `git commit` does not
+    // alter working-tree file bytes, `flush_owned_baseline_transfer` above already advanced
+    // `canonical_tree` for this caller's owned paths, and a full-disk snapshot here would
+    // swallow a paused parent's unflushed dirty edits outside a scoped child's `write_paths`.
+    {
+        let _canon = state.worktree_locks.finalize_lock(&turn.worktree_slug).await;
+        state.worktrees.invalidate_shadow_index(&turn.worktree_slug);
+    }
 
     let result = json!({
         "worktree": committed.worktree,
@@ -2060,6 +2127,7 @@ pub fn execute_hub_tool<'a>(
                 Some(turn.run_id.clone()),
             )
             .map_err(|e| e.to_string())?;
+            let force_quiescence_detach = enqueued.iter().any(|e| e.force_detach);
             // Turn cancellation cancels only runs this call created (never runs reused from
             // another caller), and applies whether or not we wait for results.
             let owned: Vec<String> = enqueued
@@ -2072,7 +2140,8 @@ pub fn execute_hub_tool<'a>(
                 enqueued.into_iter().map(|e| e.run).collect();
             let session_cfg = state.config_snapshot().optimizer.session;
             let distill = session_cfg.distill_check_failures;
-            // `check_detach_after_secs = 0` disables detaching and follow-up delivery.
+            // `check_detach_after_secs = 0` disables detaching and follow-up delivery, EXCEPT
+            // when a writer must detach for multi-writer quiescence (`#895 B2`) to prevent deadlock.
             let detach_after = session_cfg.check_detach_after_secs;
             let followup_target = || crate::checks::FollowupTarget {
                 conversation_id: conversation_id.to_string(),
@@ -2084,6 +2153,27 @@ pub fn execute_hub_tool<'a>(
                 distill_failures: distill,
             };
             let run_ids: Vec<String> = runs.iter().map(|r| r.id.clone()).collect();
+            if force_quiescence_detach {
+                crate::checks::watch_for_followup(state, followup_target(), run_ids);
+                let snapshot: Vec<Value> = runs
+                    .iter()
+                    .map(|r| {
+                        let cur = crate::checks::get_run(state, &r.id).unwrap_or_else(|| r.clone());
+                        let cur = if cur.status.is_terminal() {
+                            cur
+                        } else {
+                            cur.without_output()
+                        };
+                        compact_check_run_with_log(state, &cur, distill)
+                    })
+                    .collect();
+                return Ok(json!({
+                    "detached": true,
+                    "reason": "writer_quiescence",
+                    "runs": snapshot,
+                    "note": "Sibling writer(s) share this worktree; checks are queued until active writers finish and results will arrive as a follow-up message. End your turn now instead of polling.",
+                }));
+            }
             if !wait {
                 if detach_after > 0 {
                     crate::checks::watch_for_followup(state, followup_target(), run_ids);
@@ -2100,6 +2190,10 @@ pub fn execute_hub_tool<'a>(
                     .map_or(detach_after, |m| m.min(detach_after));
                 tokio::time::Instant::now() + std::time::Duration::from_secs(secs)
             });
+            let caller_is_writer = state
+                .worktree_locks
+                .lease_for_run(&turn.worktree_slug, &turn.run_id)
+                .is_some_and(|k| k.is_writer());
             // Claim these runs from earlier follow-up watchers of this role before waiting
             // (claiming after would race the watcher on the same completion): this call
             // either returns the results itself or, on detach, registers its own watcher.
@@ -2113,6 +2207,18 @@ pub fn execute_hub_tool<'a>(
                         None => std::future::pending().await,
                     }
                 };
+                let late_quiescence = async {
+                    if caller_is_writer {
+                        crate::checks::wait_for_writer_quiescence_detach(
+                            state,
+                            &turn.worktree_slug,
+                            &run_ids,
+                        )
+                        .await;
+                    } else {
+                        std::future::pending().await
+                    }
+                };
                 tokio::select! {
                     biased;
                     done = crate::checks::await_run(state, &run.id) => {
@@ -2120,6 +2226,23 @@ pub fn execute_hub_tool<'a>(
                     }
                     _ = crate::checks::wait_for_cancel(&mut cancel_rx) => {
                         return Err("turn cancelled; checks started by this call were cancelled".into());
+                    }
+                    _ = late_quiescence => {
+                        crate::checks::watch_for_followup(state, followup_target(), run_ids);
+                        let snapshot: Vec<Value> = runs
+                            .iter()
+                            .map(|r| {
+                                let cur = crate::checks::get_run(state, &r.id).unwrap_or_else(|| r.clone());
+                                let cur = if cur.status.is_terminal() { cur } else { cur.without_output() };
+                                compact_check_run_with_log(state, &cur, distill)
+                            })
+                            .collect();
+                        return Ok(json!({
+                            "detached": true,
+                            "reason": "writer_quiescence",
+                            "runs": snapshot,
+                            "note": "Sibling writer(s) joined this check queue; checks are gated until active writers finish and results will arrive as a follow-up message. End your turn now instead of polling.",
+                        }));
                     }
                     _ = detach => {
                         // Leave the runs going (turn cancellation still cancels the ones this

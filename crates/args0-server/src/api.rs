@@ -3329,6 +3329,13 @@ async fn commit_worktree_api(
     Path(slug): Path<String>,
     Json(req): Json<CommitWorktreeRequest>,
 ) -> impl IntoResponse {
+    if state.has_active_writer_in_worktree(&slug) {
+        return (
+            StatusCode::CONFLICT,
+            format!("CONFLICT: worktree `{slug}` has an active writer run in progress"),
+        )
+            .into_response();
+    }
     let cfg = state.config_snapshot();
     let res = state
         .worktrees
@@ -3348,6 +3355,8 @@ async fn commit_worktree_api(
         Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
     };
 
+    state.worktrees.invalidate_shadow_index(&slug);
+    state.worktree_locks.bump_checkout_generation(&slug);
     record_worktree_commit(&state, &slug, &committed, req.source_message_ids);
 
     Json::<CommitResult>(committed).into_response()
@@ -3386,10 +3395,10 @@ async fn promote_worktree_api(
     Path(slug): Path<String>,
     Json(req): Json<PromoteWorktreeRequest>,
 ) -> impl IntoResponse {
-    if req.mode == PromoteMode::Head && state.has_active_run_in_worktree(&slug) {
+    if state.has_active_writer_in_worktree(&slug) {
         return (
             StatusCode::CONFLICT,
-            format!("CONFLICT: worktree `{slug}` has an active agent run in progress"),
+            format!("CONFLICT: worktree `{slug}` has an active writer run in progress"),
         )
             .into_response();
     }
@@ -3423,6 +3432,8 @@ async fn promote_worktree_api(
         }
     };
 
+    state.worktrees.invalidate_shadow_index(&slug);
+    state.worktree_locks.bump_checkout_generation(&slug);
     if req.mode == PromoteMode::Head {
         state.repo_analysis.wake();
     }
@@ -3568,6 +3579,8 @@ async fn sync_worktree_api(
     let strategy = body.map(|b| b.0.strategy).unwrap_or_default();
     match state.worktrees.sync_worktree(&slug, strategy).await {
         Ok(synced) => {
+            state.worktrees.invalidate_shadow_index(&slug);
+            state.worktree_locks.bump_checkout_generation(&slug);
             state.broadcast_json(&serde_json::json!({
                 "type": "worktrees_updated",
             }));
@@ -3606,6 +3619,8 @@ async fn discard_worktree_api(
         .await
     {
         Ok(()) => {
+            state.worktrees.invalidate_shadow_index(&slug);
+            state.worktree_locks.bump_checkout_generation(&slug);
             if reset_to_repo_head {
                 state.repo_analysis.wake();
             }

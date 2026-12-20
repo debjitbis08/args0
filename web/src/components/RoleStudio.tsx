@@ -630,6 +630,7 @@ export default function RoleStudio(props: {
         default_mode: "continue",
         git_policy: "review-gated",
         worktree_scope: null,
+        default_lease: null,
         kernel_access: Boolean(props.kernelEnabled ?? (props.profile !== "dev")),
         want_verdict: false,
         verdict_schema: null,
@@ -1451,6 +1452,34 @@ export default function RoleStudio(props: {
                           Not used by {role().git_policy} policy
                         </span>
                       </Show>
+                    </label>
+
+                    <label class="field">
+                      <span>Shared Worktree Lease</span>
+                      <select
+                        disabled={
+                          role().git_policy === "scratch" ||
+                          role().git_policy === "workspace-repo"
+                        }
+                        value={
+                          role().default_lease === "read-only"
+                            ? "read-only"
+                            : "auto"
+                        }
+                        onChange={(e) => {
+                          const v = e.currentTarget.value;
+                          updateRole(idx, {
+                            default_lease: v === "read-only" ? "read-only" : null,
+                          });
+                        }}
+                      >
+                        <option value="auto">
+                          Auto (read-only on /plan, writer otherwise)
+                        </option>
+                        <option value="read-only">
+                          Read-only by default (concurrent with writers)
+                        </option>
+                      </select>
                     </label>
 
                     <label class="field">

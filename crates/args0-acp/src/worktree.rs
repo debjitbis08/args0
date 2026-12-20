@@ -3,8 +3,11 @@ use args0_core::config::WorktreeHydrationConfig;
 pub use args0_core::git_diff::extract_section_path;
 use args0_core::git_diff::split_unified_diff_sections;
 use args0_core::models::GitPolicy;
-use args0_core::policy::{classify_path, normalize_rel_path, PathPolicyStatus};
+use args0_core::policy::{
+    classify_path, normalize_rel_path, resolve_contained_rel_path, PathPolicyStatus,
+};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
@@ -46,6 +49,29 @@ pub struct DiffFileStat {
     pub additions: u64,
     pub deletions: u64,
     pub binary: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TreeChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CanonicalAdvanceOutcome {
+    pub new_tree: String,
+    /// Paths skipped because advancing them would create a file<->directory (`D/F`) conflict
+    /// against an entry owned outside `owned_paths`.
+    pub df_conflicts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AttributedRestoreOutcome {
+    pub restored_paths: Vec<String>,
+    pub skipped_external_edits: Vec<String>,
+    pub backed_up_blobs: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -714,15 +740,80 @@ impl WorktreeManager {
             }
         };
 
+        self.materialize_scratch_tree(&wt_path, safe_slug, source_head, source_slug, &tree_sha)
+            .await
+    }
+
+    /// Creates an ephemeral detached scratch worktree initialized to an explicit `tree_sha`
+    /// (for example, `canonical_tree` overlaid with the requesting run's authorized dirty paths
+    /// while excluding live sibling writers' unfinished edits).
+    pub async fn prepare_scratch_from_tree(
+        &self,
+        scratch_slug: &str,
+        source_slug: &str,
+        tree_sha: &str,
+    ) -> Result<WorktreeHandle> {
+        if !self.has_valid_head().await || source_slug == "workspace-repo" {
+            return self
+                .prepare_worktree(scratch_slug, &GitPolicy::Scratch)
+                .await;
+        }
+        let Ok(source_path) = self.resolve_worktree_path(source_slug) else {
+            return self
+                .prepare_worktree(scratch_slug, &GitPolicy::Scratch)
+                .await;
+        };
+        if !source_path.join(".git").exists() {
+            return self
+                .prepare_worktree(scratch_slug, &GitPolicy::Scratch)
+                .await;
+        }
+        let Some(source_head) = head_commit_in(&source_path).await else {
+            return self
+                .prepare_worktree(scratch_slug, &GitPolicy::Scratch)
+                .await;
+        };
+
+        let safe_slug = scratch_path_component(scratch_slug);
+        std::fs::create_dir_all(&self.worktrees_dir)?;
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo_root)
+            .args(["worktree", "prune"])
+            .output()
+            .await;
+
+        let wt_path = self.worktrees_dir.join(&safe_slug);
+        if wt_path.symlink_metadata().is_ok() {
+            bail!(
+                "refusing to overwrite existing scratch path {}",
+                wt_path.display()
+            );
+        }
+        self.git_worktree_add_detached_at(&wt_path, &source_head)
+            .await?;
+
+        self.materialize_scratch_tree(&wt_path, safe_slug, source_head, source_slug, tree_sha)
+            .await
+    }
+
+    async fn materialize_scratch_tree(
+        &self,
+        wt_path: &Path,
+        safe_slug: String,
+        source_head: String,
+        source_slug: &str,
+        tree_sha: &str,
+    ) -> Result<WorktreeHandle> {
         let read_out = Command::new("git")
             .arg("-C")
-            .arg(&wt_path)
-            .args(["read-tree", "--reset", "-u", &tree_sha])
+            .arg(wt_path)
+            .args(["read-tree", "--reset", "-u", tree_sha])
             .output()
             .await
             .context("failed materializing scratch snapshot tree")?;
         if !read_out.status.success() {
-            let _ = self.cleanup_worktree(&wt_path).await;
+            let _ = self.cleanup_worktree(wt_path).await;
             bail!(
                 "git read-tree --reset -u failed: {}",
                 String::from_utf8_lossy(&read_out.stderr).trim()
@@ -731,13 +822,13 @@ impl WorktreeManager {
 
         let reset_out = Command::new("git")
             .arg("-C")
-            .arg(&wt_path)
+            .arg(wt_path)
             .args(["reset", "--mixed", "HEAD"])
             .output()
             .await
             .context("failed resetting scratch snapshot index")?;
         if !reset_out.status.success() {
-            let _ = self.cleanup_worktree(&wt_path).await;
+            let _ = self.cleanup_worktree(wt_path).await;
             bail!(
                 "git reset --mixed HEAD failed: {}",
                 String::from_utf8_lossy(&reset_out.stderr).trim()
@@ -746,7 +837,7 @@ impl WorktreeManager {
 
         Ok(WorktreeHandle {
             slug: safe_slug,
-            path: wt_path,
+            path: wt_path.to_path_buf(),
             base_commit: Some(source_head),
             is_git: true,
             ephemeral: true,
@@ -1073,6 +1164,747 @@ impl WorktreeManager {
         Ok(String::from_utf8_lossy(&write_tree.stdout).trim().to_string())
     }
 
+    fn shadow_index_paths(&self, slug: &str) -> Result<(PathBuf, PathBuf)> {
+        let dir = self.abs_worktrees_dir()?.join(".shadow-indexes");
+        std::fs::create_dir_all(&dir)?;
+        let safe = sanitize_slug(slug);
+        Ok((
+            dir.join(format!("{safe}.index")),
+            dir.join(format!("{safe}.meta")),
+        ))
+    }
+
+    /// Removes a worktree's persistent shadow index (called on reset/cleanup/failure).
+    pub fn invalidate_shadow_index(&self, slug: &str) {
+        if let Ok((idx, meta)) = self.shadow_index_paths(slug) {
+            let _ = std::fs::remove_file(&idx);
+            let _ = std::fs::remove_file(idx.with_extension("index.lock"));
+            let _ = std::fs::remove_file(&meta);
+        }
+    }
+
+    /// Snapshots `worktree_path` using a persistent external shadow index that retains Git's
+    /// `lstat` cache across turns while pruning newly-ignored formerly-untracked entries so
+    /// tree SHAs match a fresh `HEAD` index bit-for-bit.
+    ///
+    /// Callers must serialize calls for the same `slug` (e.g. under `WorktreeLockEntry::finalize`).
+    pub async fn snapshot_tree_with_shadow(
+        &self,
+        slug: &str,
+        worktree_path: &Path,
+        checkout_gen: u64,
+    ) -> Result<String> {
+        match self
+            .snapshot_tree_with_shadow_once(slug, worktree_path, checkout_gen)
+            .await
+        {
+            Ok(tree) => Ok(tree),
+            Err(err) => {
+                tracing::debug!(
+                    worktree = %slug,
+                    error = %err,
+                    "Shadow index snapshot failed; rebuilding via fresh temporary index"
+                );
+                self.invalidate_shadow_index(slug);
+                self.snapshot_tree(worktree_path).await
+            }
+        }
+    }
+
+    async fn snapshot_tree_with_shadow_once(
+        &self,
+        slug: &str,
+        worktree_path: &Path,
+        checkout_gen: u64,
+    ) -> Result<String> {
+        let (shadow_idx, shadow_meta) = self.shadow_index_paths(slug)?;
+        let _ = std::fs::remove_file(shadow_idx.with_extension("index.lock"));
+
+        let excludes = self.extra_excludes_file(worktree_path).await;
+        let head_oid = head_commit_in(worktree_path).await.unwrap_or_default();
+
+        let mut sig_hasher = Sha256::new();
+        if let Ok(bytes) = std::fs::read(worktree_path.join(".gitignore")) {
+            sig_hasher.update(&bytes);
+        }
+        sig_hasher.update(b"\0");
+        if let Some(ref ex) = excludes {
+            if let Ok(bytes) = std::fs::read(ex.path()) {
+                sig_hasher.update(&bytes);
+            }
+        }
+        let excludes_sig = hex::encode(sig_hasher.finalize());
+        let expected_meta = format!("{head_oid}\n{checkout_gen}\n{excludes_sig}\n");
+
+        let meta_matches = shadow_idx.is_file()
+            && std::fs::read_to_string(&shadow_meta)
+                .ok()
+                .is_some_and(|m| m == expected_meta);
+
+        if !meta_matches {
+            let _ = std::fs::remove_file(&shadow_idx);
+            if !head_oid.is_empty() {
+                let rt = Command::new("git")
+                    .arg("-C")
+                    .arg(worktree_path)
+                    .env("GIT_INDEX_FILE", &shadow_idx)
+                    .env("GIT_OPTIONAL_LOCKS", "0")
+                    .args(["read-tree", "HEAD"])
+                    .output()
+                    .await
+                    .context("shadow read-tree HEAD failed")?;
+                if !rt.status.success() {
+                    bail!(
+                        "shadow read-tree HEAD failed: {}",
+                        String::from_utf8_lossy(&rt.stderr)
+                    );
+                }
+                let _ = Command::new("git")
+                    .arg("-C")
+                    .arg(worktree_path)
+                    .env("GIT_INDEX_FILE", &shadow_idx)
+                    .env("GIT_OPTIONAL_LOCKS", "0")
+                    .args(["update-index", "-q", "--refresh"])
+                    .output()
+                    .await;
+            }
+            std::fs::write(&shadow_meta, &expected_meta)?;
+        }
+
+        // Reconcile newly-ignored formerly-untracked files (`#895 Major 1`): any entry cached in
+        // `shadow_idx` that now matches `.gitignore` / excludes AND is not tracked in `HEAD`
+        // must be force-removed before `git add -A`.
+        if shadow_idx.is_file() {
+            let mut ls_ign = Command::new("git");
+            ls_ign.arg("-C").arg(worktree_path);
+            apply_excludes_arg(&mut ls_ign, excludes.as_ref().map(|e| e.path()));
+            let ign_out = ls_ign
+                .env("GIT_INDEX_FILE", &shadow_idx)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .args(["ls-files", "-i", "-c", "--exclude-standard", "-z"])
+                .output()
+                .await
+                .context("shadow ls-files -i failed")?;
+            if ign_out.status.success() && !ign_out.stdout.is_empty() {
+                let ignored_cached: Vec<Vec<u8>> = ign_out
+                    .stdout
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_vec())
+                    .collect();
+                if !ignored_cached.is_empty() {
+                    let head_tracked: HashSet<Vec<u8>> = if !head_oid.is_empty() {
+                        let ht = Command::new("git")
+                            .arg("-C")
+                            .arg(worktree_path)
+                            .env("GIT_OPTIONAL_LOCKS", "0")
+                            .args(["ls-tree", "-r", "--name-only", "-z", "HEAD"])
+                            .output()
+                            .await
+                            .context("ls-tree HEAD failed")?;
+                        if ht.status.success() {
+                            ht.stdout
+                                .split(|&b| b == 0)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_vec())
+                                .collect()
+                        } else {
+                            HashSet::new()
+                        }
+                    } else {
+                        HashSet::new()
+                    };
+                    let mut remove_payload = Vec::new();
+                    for entry in ignored_cached {
+                        if !head_tracked.contains(&entry) {
+                            remove_payload.extend_from_slice(&entry);
+                            remove_payload.push(0);
+                        }
+                    }
+                    if !remove_payload.is_empty() {
+                        run_git_stdin_z(
+                            worktree_path,
+                            Some(&shadow_idx),
+                            &["update-index", "--force-remove", "-z", "--stdin"],
+                            &remove_payload,
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+
+        // Retry `git add -A` with backoff to ride out transient Windows sharing violations.
+        let mut last_err = String::new();
+        let mut added_ok = false;
+        for (attempt, backoff_ms) in [0_u64, 25, 50, 100, 200, 400].into_iter().enumerate() {
+            if backoff_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            }
+            let _ = std::fs::remove_file(shadow_idx.with_extension("index.lock"));
+            let mut add_cmd = Command::new("git");
+            add_cmd.arg("-C").arg(worktree_path);
+            apply_excludes_arg(&mut add_cmd, excludes.as_ref().map(|e| e.path()));
+            let add_out = add_cmd
+                .env("GIT_INDEX_FILE", &shadow_idx)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .args(["add", "-A"])
+                .output()
+                .await
+                .context("shadow git add -A failed")?;
+            if add_out.status.success() {
+                added_ok = true;
+                break;
+            }
+            last_err = format!(
+                "attempt {}: {}",
+                attempt + 1,
+                String::from_utf8_lossy(&add_out.stderr).trim()
+            );
+        }
+        if !added_ok {
+            bail!("shadow git add -A failed after retries: {last_err}");
+        }
+
+        let write_tree = Command::new("git")
+            .arg("-C")
+            .arg(worktree_path)
+            .env("GIT_INDEX_FILE", &shadow_idx)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .arg("write-tree")
+            .output()
+            .await
+            .context("shadow git write-tree failed")?;
+        if !write_tree.status.success() {
+            bail!(
+                "shadow git write-tree failed: {}",
+                String::from_utf8_lossy(&write_tree.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&write_tree.stdout).trim().to_string())
+    }
+
+    /// Lists all added, modified, and deleted paths between `from_tree` and `to_tree`
+    /// without argv pathspecs (`GIT_LITERAL_PATHSPECS=1`).
+    pub async fn changed_paths_between_trees(
+        &self,
+        worktree_path: &Path,
+        from_tree: &str,
+        to_tree: &str,
+    ) -> Result<Vec<(TreeChangeKind, String)>> {
+        if from_tree == to_tree {
+            return Ok(Vec::new());
+        }
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(worktree_path)
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args([
+                "diff-tree",
+                "-r",
+                "--name-status",
+                "--no-renames",
+                "-z",
+                from_tree,
+                to_tree,
+            ])
+            .output()
+            .await
+            .context("failed running git diff-tree")?;
+        if !out.status.success() {
+            bail!(
+                "git diff-tree failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let mut changes = Vec::new();
+        let mut iter = out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
+        while let Some(status_bytes) = iter.next() {
+            let Some(path_bytes) = iter.next() else {
+                break;
+            };
+            let status = String::from_utf8_lossy(status_bytes);
+            let path = normalize_rel_path(&String::from_utf8_lossy(path_bytes));
+            if path.is_empty() {
+                continue;
+            }
+            let kind = match status.chars().next() {
+                Some('A') => TreeChangeKind::Added,
+                Some('D') => TreeChangeKind::Deleted,
+                _ => TreeChangeKind::Modified,
+            };
+            changes.push((kind, path));
+        }
+        Ok(changes)
+    }
+
+    /// Computes a per-turn diff restricted strictly to `owned_paths` (and excluding
+    /// `ignore_paths` / `.gitignore`), without passing unbounded path lists on argv.
+    pub async fn diff_trees_for_paths(
+        &self,
+        worktree_path: &Path,
+        from_tree: &str,
+        to_tree: &str,
+        base_commit: Option<String>,
+        owned_paths: &[String],
+        ignore_paths: &[String],
+    ) -> Result<TurnDiff> {
+        if from_tree == to_tree || owned_paths.is_empty() {
+            return Ok(TurnDiff {
+                unified_diff: String::new(),
+                files: Vec::new(),
+                total_additions: 0,
+                total_deletions: 0,
+                worktree_path: worktree_path.to_path_buf(),
+                base_commit,
+            });
+        }
+
+        let owned_set: HashSet<String> = owned_paths
+            .iter()
+            .map(|p| normalize_rel_path(p))
+            .filter(|p| !p.is_empty())
+            .collect();
+
+        let (all_files, _, _) = self
+            .diff_numstat_trees(worktree_path, from_tree, to_tree)
+            .await?;
+        if all_files.is_empty() {
+            return Ok(TurnDiff {
+                unified_diff: String::new(),
+                files: Vec::new(),
+                total_additions: 0,
+                total_deletions: 0,
+                worktree_path: worktree_path.to_path_buf(),
+                base_commit,
+            });
+        }
+
+        let all_paths: Vec<String> = all_files.iter().map(|f| f.path.clone()).collect();
+        let mut excluded = self.check_ignored_paths(&all_paths).await;
+        for p in &all_paths {
+            let norm = normalize_rel_path(p);
+            if !owned_set.contains(&norm)
+                || classify_path(&norm, &[], ignore_paths) == PathPolicyStatus::Ignored
+            {
+                excluded.insert(p.clone());
+            }
+        }
+
+        let kept_files: Vec<DiffFileStat> = all_files
+            .into_iter()
+            .filter(|f| !excluded.contains(&f.path))
+            .collect();
+        if kept_files.is_empty() {
+            return Ok(TurnDiff {
+                unified_diff: String::new(),
+                files: Vec::new(),
+                total_additions: 0,
+                total_deletions: 0,
+                worktree_path: worktree_path.to_path_buf(),
+                base_commit,
+            });
+        }
+
+        let total_additions: u64 = kept_files.iter().map(|f| f.additions).sum();
+        let total_deletions: u64 = kept_files.iter().map(|f| f.deletions).sum();
+
+        let raw = self
+            .diff_patch_trees(worktree_path, from_tree, to_tree, None)
+            .await?;
+        let unified_diff = if excluded.is_empty() {
+            raw
+        } else {
+            filter_unified_diff(&raw, &excluded)
+        };
+
+        Ok(TurnDiff {
+            unified_diff,
+            files: kept_files,
+            total_additions,
+            total_deletions,
+            worktree_path: worktree_path.to_path_buf(),
+            base_commit,
+        })
+    }
+
+    /// Advances `canonical_tree` strictly for `owned_paths` from `disk_tree` using an isolated
+    /// temporary index (`.tmp-canon-{uuid}`, never touching `.git/index` or the shadow index).
+    ///
+    /// Emits mode-0 removals before additions to handle file<->directory (`D/F`) transitions
+    /// within `owned_paths`, and isolates cross-lease `D/F` collisions into `df_conflicts`.
+    pub async fn advance_canonical_tree(
+        &self,
+        worktree_path: &Path,
+        canonical_tree: &str,
+        disk_tree: &str,
+        owned_paths: &[String],
+    ) -> Result<CanonicalAdvanceOutcome> {
+        if canonical_tree == disk_tree || owned_paths.is_empty() {
+            return Ok(CanonicalAdvanceOutcome {
+                new_tree: canonical_tree.to_string(),
+                df_conflicts: Vec::new(),
+            });
+        }
+
+        let canon_entries = ls_tree_map(worktree_path, canonical_tree).await?;
+        let disk_entries = ls_tree_map(worktree_path, disk_tree).await?;
+
+        let owned_norm: Vec<String> = owned_paths
+            .iter()
+            .map(|p| normalize_rel_path(p))
+            .filter(|p| !p.is_empty())
+            .collect();
+        let owned_set: HashSet<String> = owned_norm.iter().cloned().collect();
+
+        let mut removals: HashSet<String> = HashSet::new();
+        let mut additions: Vec<(String, String, String)> = Vec::new(); // (mode, oid, path)
+        let mut df_conflicts: Vec<String> = Vec::new();
+
+        for path in &owned_norm {
+            if let Some((mode, oid)) = disk_entries.get(path) {
+                // Check for file<->directory conflicts against existing entries in `canon_entries`.
+                let prefix_slash = format!("{path}/");
+                let mut cross_conflict = false;
+                let mut same_lease_df_removals = Vec::new();
+
+                for canon_path in canon_entries.keys() {
+                    if canon_path == path {
+                        continue;
+                    }
+                    let is_ancestor = path
+                        .strip_prefix(canon_path.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'));
+                    let is_descendant = canon_path.starts_with(&prefix_slash);
+                    if is_ancestor || is_descendant {
+                        if owned_set.contains(canon_path) {
+                            same_lease_df_removals.push(canon_path.clone());
+                        } else {
+                            cross_conflict = true;
+                            break;
+                        }
+                    }
+                }
+
+                if cross_conflict {
+                    df_conflicts.push(path.clone());
+                    continue;
+                }
+                for rem in same_lease_df_removals {
+                    removals.insert(rem);
+                }
+                additions.push((mode.clone(), oid.clone(), path.clone()));
+            } else if canon_entries.contains_key(path) {
+                removals.insert(path.clone());
+            }
+        }
+
+        if removals.is_empty() && additions.is_empty() {
+            return Ok(CanonicalAdvanceOutcome {
+                new_tree: canonical_tree.to_string(),
+                df_conflicts,
+            });
+        }
+
+        let abs_wt_dir = self.abs_worktrees_dir()?;
+        std::fs::create_dir_all(&abs_wt_dir)?;
+        let tmp_idx = abs_wt_dir.join(format!(".tmp-canon-{}", Uuid::new_v4()));
+        let res = async {
+            let rt = Command::new("git")
+                .arg("-C")
+                .arg(worktree_path)
+                .env("GIT_INDEX_FILE", &tmp_idx)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .args(["read-tree", canonical_tree])
+                .output()
+                .await
+                .context("failed reading canonical_tree into temp index")?;
+            if !rt.status.success() {
+                bail!(
+                    "git read-tree canonical_tree failed: {}",
+                    String::from_utf8_lossy(&rt.stderr).trim()
+                );
+            }
+
+            let mut index_info = Vec::new();
+            let mut sorted_removals: Vec<String> = removals.into_iter().collect();
+            sorted_removals.sort();
+            for rem in sorted_removals {
+                index_info.extend_from_slice(
+                    format!("0 0000000000000000000000000000000000000000\t{rem}\0").as_bytes(),
+                );
+            }
+            for (mode, oid, path) in additions {
+                index_info.extend_from_slice(format!("{mode} {oid}\t{path}\0").as_bytes());
+            }
+
+            run_git_stdin_z(
+                worktree_path,
+                Some(&tmp_idx),
+                &["update-index", "-z", "--index-info"],
+                &index_info,
+            )
+            .await?;
+
+            let wt_out = Command::new("git")
+                .arg("-C")
+                .arg(worktree_path)
+                .env("GIT_INDEX_FILE", &tmp_idx)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .arg("write-tree")
+                .output()
+                .await
+                .context("failed writing updated canonical_tree")?;
+            if !wt_out.status.success() {
+                bail!(
+                    "git write-tree canonical_tree failed: {}",
+                    String::from_utf8_lossy(&wt_out.stderr).trim()
+                );
+            }
+            Ok(String::from_utf8_lossy(&wt_out.stdout).trim().to_string())
+        }
+        .await;
+        let _ = std::fs::remove_file(&tmp_idx);
+        Ok(CanonicalAdvanceOutcome {
+            new_tree: res?,
+            df_conflicts,
+        })
+    }
+
+    /// Computes the raw-bytes SHA-256 hex digest of a worktree-contained regular file
+    /// (`None` if absent or not a regular non-symlink file).
+    pub fn sha256_worktree_file(worktree_path: &Path, rel_path: &str) -> Option<String> {
+        let clean = resolve_contained_rel_path(worktree_path, Path::new(rel_path)).ok()?;
+        let full = worktree_path.join(clean);
+        let meta = std::fs::symlink_metadata(&full).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        let bytes = std::fs::read(&full).ok()?;
+        let mut h = Sha256::new();
+        h.update(&bytes);
+        Some(hex::encode(h.finalize()))
+    }
+
+    /// Surgically restores positively attributed `paths` back to `target_tree` while:
+    /// 1. Enforcing `SEC-6` managed-worktree & component-by-component non-symlink containment;
+    /// 2. Failing closed (`skipped_external_edits`) when any path lacks a recorded post-edit entry
+    ///    in `expected_sha256` or has been replaced on disk by a directory / symlink;
+    /// 3. Pre-fetching target git blobs first and performing the SHA-256 revalidation immediately
+    ///    before backing up bytes via `backup_blob` and atomically renaming (or deleting) the file.
+    pub async fn restore_attributed_paths<F>(
+        &self,
+        worktree_path: &Path,
+        target_tree: &str,
+        paths: &[String],
+        expected_sha256: &HashMap<String, Option<String>>,
+        mut backup_blob: F,
+    ) -> Result<AttributedRestoreOutcome>
+    where
+        F: FnMut(&str, &[u8]) -> Option<String>,
+    {
+        let sha = target_tree.trim();
+        if sha.len() < 7 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("invalid git tree SHA `{target_tree}`");
+        }
+        let abs_wt_dir = self.abs_worktrees_dir()?.canonicalize()?;
+        let canon_wt = worktree_path.canonicalize()?;
+        if !canon_wt.starts_with(&abs_wt_dir) || canon_wt == abs_wt_dir {
+            bail!(
+                "refusing restore_attributed_paths outside managed worktrees directory: {}",
+                canon_wt.display()
+            );
+        }
+        if paths.is_empty() {
+            return Ok(AttributedRestoreOutcome::default());
+        }
+
+        let target_entries = ls_tree_map(&canon_wt, sha).await?;
+        let mut outcome = AttributedRestoreOutcome::default();
+        let mut to_checkout: Vec<(String, String, String, Option<String>)> = Vec::new();
+        let mut to_delete: Vec<(String, Option<String>)> = Vec::new();
+
+        for raw in paths {
+            let Ok(clean_rel) = resolve_contained_rel_path(&canon_wt, Path::new(raw)) else {
+                outcome.skipped_external_edits.push(raw.clone());
+                continue;
+            };
+            let Some(expected) = expected_sha256.get(&clean_rel) else {
+                // Fail-closed (`#906`): never restore a path without recorded attribution state.
+                outcome.skipped_external_edits.push(clean_rel);
+                continue;
+            };
+            if let Some((mode, oid)) = target_entries.get(&clean_rel) {
+                if mode == "120000" || mode == "160000" {
+                    outcome.skipped_external_edits.push(clean_rel);
+                    continue;
+                }
+                to_checkout.push((clean_rel, mode.clone(), oid.clone(), expected.clone()));
+            } else {
+                to_delete.push((clean_rel, expected.clone()));
+            }
+        }
+
+        let inspect_disk_entry = |full: &Path| -> std::result::Result<Option<(Vec<u8>, String)>, ()> {
+            match std::fs::symlink_metadata(full) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err(()),
+                Ok(meta) => {
+                    if !meta.file_type().is_file() {
+                        return Err(());
+                    }
+                    let bytes = std::fs::read(full).map_err(|_| ())?;
+                    let mut h = Sha256::new();
+                    h.update(&bytes);
+                    let digest = hex::encode(h.finalize());
+                    Ok(Some((bytes, digest)))
+                }
+            }
+        };
+
+        for (clean_rel, mode, oid, expected) in to_checkout {
+            let blob_out = Command::new("git")
+                .arg("-C")
+                .arg(&canon_wt)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .args(["cat-file", "blob", &oid])
+                .output()
+                .await
+                .with_context(|| format!("failed reading target blob {oid} for `{clean_rel}`"))?;
+            if !blob_out.status.success() {
+                bail!(
+                    "git cat-file blob {oid} failed: {}",
+                    String::from_utf8_lossy(&blob_out.stderr).trim()
+                );
+            }
+            if resolve_contained_rel_path(&canon_wt, Path::new(&clean_rel)).is_err() {
+                outcome.skipped_external_edits.push(clean_rel);
+                continue;
+            }
+            let full = canon_wt.join(&clean_rel);
+            let Ok(disk_state) = inspect_disk_entry(&full) else {
+                outcome.skipped_external_edits.push(clean_rel);
+                continue;
+            };
+            let current_digest = disk_state.as_ref().map(|(_, d)| d.clone());
+            if current_digest != expected {
+                outcome.skipped_external_edits.push(clean_rel);
+                continue;
+            }
+            if let Some((ref bytes, _)) = disk_state {
+                if let Some(blob_id) = backup_blob(&clean_rel, bytes) {
+                    outcome.backed_up_blobs.insert(clean_rel.clone(), blob_id);
+                }
+            }
+            let Some(parent) = full.parent() else {
+                outcome.skipped_external_edits.push(clean_rel);
+                continue;
+            };
+            if !parent.exists() {
+                std::fs::create_dir_all(parent)?;
+                if resolve_contained_rel_path(&canon_wt, Path::new(&clean_rel)).is_err() {
+                    outcome.skipped_external_edits.push(clean_rel);
+                    continue;
+                }
+            }
+            let tmp_file = parent.join(format!(".args0-restore-{}.tmp", Uuid::new_v4()));
+            std::fs::write(&tmp_file, &blob_out.stdout)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perm_mode = if mode == "100755" { 0o755 } else { 0o644 };
+                let _ = std::fs::set_permissions(
+                    &tmp_file,
+                    std::fs::Permissions::from_mode(perm_mode),
+                );
+            }
+            let mut renamed = false;
+            for backoff_ms in [0_u64, 25, 50, 100, 200] {
+                if backoff_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    if resolve_contained_rel_path(&canon_wt, Path::new(&clean_rel)).is_err() {
+                        break;
+                    }
+                    let Ok(recheck) = inspect_disk_entry(&full) else {
+                        break;
+                    };
+                    if recheck.as_ref().map(|(_, d)| d.clone()) != expected {
+                        break;
+                    }
+                }
+                if std::fs::rename(&tmp_file, &full).is_ok() {
+                    renamed = true;
+                    break;
+                }
+            }
+            let _ = std::fs::remove_file(&tmp_file);
+            if renamed {
+                outcome.restored_paths.push(clean_rel);
+            } else {
+                outcome.skipped_external_edits.push(clean_rel);
+            }
+        }
+
+        for (rel, expected) in to_delete {
+            if resolve_contained_rel_path(&canon_wt, Path::new(&rel)).is_err() {
+                outcome.skipped_external_edits.push(rel);
+                continue;
+            }
+            let full = canon_wt.join(&rel);
+            let Ok(disk_state) = inspect_disk_entry(&full) else {
+                // Directories, symlinks, or unreadable entries are explicitly skipped rather than dropped (`#906`).
+                outcome.skipped_external_edits.push(rel);
+                continue;
+            };
+            let current_digest = disk_state.as_ref().map(|(_, d)| d.clone());
+            if current_digest != expected {
+                outcome.skipped_external_edits.push(rel);
+                continue;
+            }
+            if let Some((bytes, _)) = disk_state {
+                if let Some(blob_id) = backup_blob(&rel, &bytes) {
+                    outcome.backed_up_blobs.insert(rel.clone(), blob_id);
+                }
+                let mut removed = false;
+                for backoff_ms in [0_u64, 25, 50, 100, 200] {
+                    if backoff_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        let Ok(recheck) = inspect_disk_entry(&full) else {
+                            break;
+                        };
+                        if recheck.as_ref().map(|(_, d)| d.clone()) != expected {
+                            break;
+                        }
+                    }
+                    if std::fs::remove_file(&full).is_ok() || !full.exists() {
+                        removed = true;
+                        break;
+                    }
+                }
+                if removed {
+                    let mut cur_parent = full.parent();
+                    while let Some(dir) = cur_parent {
+                        if dir == canon_wt || !dir.starts_with(&canon_wt) {
+                            break;
+                        }
+                        if std::fs::remove_dir(dir).is_err() {
+                            break;
+                        }
+                        cur_parent = dir.parent();
+                    }
+                    outcome.restored_paths.push(rel);
+                } else {
+                    outcome.skipped_external_edits.push(rel);
+                }
+            } else {
+                outcome.restored_paths.push(rel);
+            }
+        }
+
+        Ok(outcome)
+    }
+
     /// Safely restores a managed worktree back to a previously snapshotted `tree_sha`
     /// while preserving gitignored caches and enforcing `SEC-6` worktree-dir containment.
     pub async fn restore_tree(&self, worktree_path: &Path, tree_sha: &str) -> Result<()> {
@@ -1329,6 +2161,9 @@ impl WorktreeManager {
     pub async fn cleanup_worktree(&self, worktree_path: &Path) -> Result<()> {
         if worktree_path == self.repo_root {
             return Ok(());
+        }
+        if let Some(slug) = worktree_path.file_name().and_then(|s| s.to_str()) {
+            self.invalidate_shadow_index(slug);
         }
         let _ = Command::new("git")
             .arg("-C")
@@ -4458,6 +5293,335 @@ mod tests {
         mgr.remove_worktree("thread-main", false).await.unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn shadow_index_prunes_newly_ignored_untracked_files_matching_fresh_tree() {
+        let root = std::env::temp_dir().join(format!("args0-wt-shadow-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let worktrees_dir = root.join("worktrees");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join(".gitignore"), "tracked_ignored.txt\n").unwrap();
+        std::fs::write(repo.join("tracked_ignored.txt"), "keep_tracked\n").unwrap();
+        std::fs::write(repo.join("lib.rs"), "pub fn a() {}\n").unwrap();
+        run_git(&repo, &["add", "-f", "tracked_ignored.txt", ".gitignore", "lib.rs"]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let mgr = WorktreeManager::new(&repo, &worktrees_dir);
+        let wt = mgr
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+
+        // Step 1: untracked `generated.out` exists and is snapshotted into persistent shadow index.
+        std::fs::write(wt.path.join("generated.out"), "v1\n").unwrap();
+        let t1_shadow = mgr
+            .snapshot_tree_with_shadow("thread-main", &wt.path, 1)
+            .await
+            .unwrap();
+        let t1_fresh = mgr.snapshot_tree(&wt.path).await.unwrap();
+        assert_eq!(t1_shadow, t1_fresh);
+
+        // Step 2: `generated.out` becomes gitignored and modified (#895 Major 1 reproduction).
+        std::fs::write(
+            wt.path.join(".gitignore"),
+            "tracked_ignored.txt\ngenerated.out\n",
+        )
+        .unwrap();
+        std::fs::write(wt.path.join("generated.out"), "v2\n").unwrap();
+
+        let t2_shadow = mgr
+            .snapshot_tree_with_shadow("thread-main", &wt.path, 1)
+            .await
+            .unwrap();
+        let t2_fresh = mgr.snapshot_tree(&wt.path).await.unwrap();
+        assert_eq!(
+            t2_shadow, t2_fresh,
+            "persistent shadow index must prune newly-ignored formerly-untracked files"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn canonical_tree_reconciles_parallel_slices_df_transitions_and_revalidated_rollback() {
+        let root = std::env::temp_dir().join(format!("args0-wt-canon-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let worktrees_dir = root.join("worktrees");
+        std::fs::create_dir_all(repo.join("crates")).unwrap();
+        std::fs::create_dir_all(repo.join("web")).unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["checkout", "-B", "main"]);
+        std::fs::write(repo.join("crates/core.rs"), "pub fn v() -> i32 { 0 }\n").unwrap();
+        std::fs::write(repo.join("web/app.ts"), "export const v = 0;\n").unwrap();
+        std::fs::write(repo.join("foo"), "file-at-foo\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let mgr = WorktreeManager::new(&repo, &worktrees_dir);
+        let wt = mgr
+            .prepare_worktree("thread-main", &GitPolicy::ReviewGated)
+            .await
+            .unwrap();
+
+        let base_tree = mgr
+            .snapshot_tree_with_shadow("thread-main", &wt.path, 1)
+            .await
+            .unwrap();
+
+        // Both Slice A (crates/**) and Slice B (web/**) edit concurrently in-place.
+        std::fs::write(wt.path.join("crates/core.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        std::fs::write(wt.path.join("web/app.ts"), "export const v = 1;\n").unwrap();
+        let disk_both = mgr
+            .snapshot_tree_with_shadow("thread-main", &wt.path, 1)
+            .await
+            .unwrap();
+
+        // Slice A finishes first: gets pure crates/** diff and advances canonical_tree for crates/** only.
+        let owned_a = vec!["crates/core.rs".to_string()];
+        let diff_a = mgr
+            .diff_trees_for_paths(&wt.path, &base_tree, &disk_both, None, &owned_a, &[])
+            .await
+            .unwrap();
+        assert_eq!(diff_a.files.len(), 1);
+        assert_eq!(diff_a.files[0].path, "crates/core.rs");
+        assert!(!diff_a.unified_diff.contains("web/app.ts"));
+
+        let adv_a = mgr
+            .advance_canonical_tree(&wt.path, &base_tree, &disk_both, &owned_a)
+            .await
+            .unwrap();
+        assert!(adv_a.df_conflicts.is_empty());
+
+        // Scratch overlay for Slice B overlays ONLY web/app.ts onto adv_a.new_tree (or excludes another live writer).
+        let scratch = mgr
+            .prepare_scratch_from_tree(".scratch-1122334455667788", "thread-main", &adv_a.new_tree)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(scratch.path.join("crates/core.rs")).unwrap(),
+            "pub fn v() -> i32 { 1 }\n"
+        );
+        // Uncommitted Slice B edit is excluded from adv_a.new_tree until Slice B commits or overlays it:
+        assert_eq!(
+            std::fs::read_to_string(scratch.path.join("web/app.ts")).unwrap(),
+            "export const v = 0;\n"
+        );
+        mgr.cleanup_worktree(&scratch.path).await.unwrap();
+
+        // Cross-lease D/F conflict: trying to add `foo/bar.txt` when `foo` is NOT in `owned_paths`
+        std::fs::remove_file(wt.path.join("foo")).unwrap();
+        std::fs::create_dir_all(wt.path.join("foo")).unwrap();
+        std::fs::write(wt.path.join("foo/bar.txt"), "nested\n").unwrap();
+        let disk_df = mgr
+            .snapshot_tree_with_shadow("thread-main", &wt.path, 1)
+            .await
+            .unwrap();
+        let cross_df = mgr
+            .advance_canonical_tree(
+                &wt.path,
+                &adv_a.new_tree,
+                &disk_df,
+                &["foo/bar.txt".to_string()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_df.df_conflicts, vec!["foo/bar.txt".to_string()]);
+
+        // Same-lease D/F transition (`foo` AND `foo/bar.txt` both owned) succeeds cleanly!
+        let same_df = mgr
+            .advance_canonical_tree(
+                &wt.path,
+                &adv_a.new_tree,
+                &disk_df,
+                &["foo".to_string(), "foo/bar.txt".to_string()],
+            )
+            .await
+            .unwrap();
+        assert!(same_df.df_conflicts.is_empty());
+
+        // Revalidated rollback: if human edits `web/app.ts` after Slice B's recorded SHA-256, rollback skips clobbering it!
+        let agent_sha = WorktreeManager::sha256_worktree_file(&wt.path, "web/app.ts");
+        std::fs::write(wt.path.join("web/app.ts"), "export const v = 999; // human IDE edit\n")
+            .unwrap();
+        let mut expected = HashMap::new();
+        expected.insert("web/app.ts".to_string(), agent_sha);
+        let skipped = mgr
+            .restore_attributed_paths(
+                &wt.path,
+                &adv_a.new_tree,
+                &["web/app.ts".to_string()],
+                &expected,
+                |_path, _bytes| Some("blob-1".to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(skipped.skipped_external_edits, vec!["web/app.ts".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("web/app.ts")).unwrap(),
+            "export const v = 999; // human IDE edit\n"
+        );
+
+        // Fail-closed when a path has no recorded entry in `expected_sha256`, and never silently
+        // drop a directory in `to_delete`!
+        let empty_expected: HashMap<String, Option<String>> = HashMap::new();
+        let unattributed = mgr
+            .restore_attributed_paths(
+                &wt.path,
+                &adv_a.new_tree,
+                &["web/app.ts".to_string()],
+                &empty_expected,
+                |_path, _bytes| None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            unattributed.skipped_external_edits,
+            vec!["web/app.ts".to_string()]
+        );
+        std::fs::create_dir_all(wt.path.join("web/new_dir")).unwrap();
+        let mut dir_expected = HashMap::new();
+        dir_expected.insert("web/new_dir".to_string(), None);
+        let dir_skip = mgr
+            .restore_attributed_paths(
+                &wt.path,
+                &adv_a.new_tree,
+                &["web/new_dir".to_string()],
+                &dir_expected,
+                |_path, _bytes| None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            dir_skip.skipped_external_edits,
+            vec!["web/new_dir".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(wt.path.join("web/new_dir"));
+
+        // Matching SHA-256 restores cleanly while recording backup blob!
+        let current_sha = WorktreeManager::sha256_worktree_file(&wt.path, "web/app.ts");
+        expected.insert("web/app.ts".to_string(), current_sha);
+        let restored = mgr
+            .restore_attributed_paths(
+                &wt.path,
+                &adv_a.new_tree,
+                &["web/app.ts".to_string()],
+                &expected,
+                |_path, _bytes| Some("blob-2".to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored.restored_paths, vec!["web/app.ts".to_string()]);
+        assert_eq!(
+            restored.backed_up_blobs.get("web/app.ts").map(String::as_str),
+            Some("blob-2")
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("web/app.ts")).unwrap(),
+            "export const v = 0;\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+async fn ls_tree_map(
+    worktree_path: &Path,
+    tree_sha: &str,
+) -> Result<HashMap<String, (String, String)>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(worktree_path)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["ls-tree", "-r", "-z", tree_sha])
+        .output()
+        .await
+        .context("failed running git ls-tree")?;
+    if !out.status.success() {
+        bail!(
+            "git ls-tree failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let mut map = HashMap::new();
+    for entry in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let raw = String::from_utf8_lossy(entry);
+        let Some((meta, path)) = raw.split_once('\t') else {
+            continue;
+        };
+        let mut parts = meta.split_whitespace();
+        let Some(mode) = parts.next() else {
+            continue;
+        };
+        let _kind = parts.next();
+        let Some(oid) = parts.next() else {
+            continue;
+        };
+        let norm = normalize_rel_path(path);
+        if !norm.is_empty() {
+            map.insert(norm, (mode.to_string(), oid.to_string()));
+        }
+    }
+    Ok(map)
+}
+
+async fn run_git_stdin_z(
+    worktree_path: &Path,
+    index_file: Option<&Path>,
+    args: &[&str],
+    payload: &[u8],
+) -> Result<()> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(worktree_path)
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(idx) = index_file {
+        cmd.env("GIT_INDEX_FILE", idx);
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed spawning git {}", args.join(" ")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(payload).await?;
+        stdin.shutdown().await?;
+    }
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 fn copy_path_recursive(src: &Path, dest: &Path) -> Result<()> {

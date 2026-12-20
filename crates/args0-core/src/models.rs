@@ -46,6 +46,18 @@ pub enum WorktreeScope {
     Role,
 }
 
+/// Optional per-role default lease mode in a shared `WorktreeScope::Thread` worktree.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DefaultLeaseMode {
+    /// Infer from turn context (`ReadOnly` for `/plan` or reviewers, `ScopedWrite` when
+    /// `write_paths` is set, `ExclusiveWrite` otherwise).
+    #[default]
+    Auto,
+    /// Runs under a shared `ReadOnly` lease unless `write_paths` is explicitly provided.
+    ReadOnly,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum GitPolicy {
@@ -611,6 +623,9 @@ pub struct Role {
     /// Optional per-role override of project `worktree_scope` (`thread` vs `role`).
     #[serde(default)]
     pub worktree_scope: Option<WorktreeScope>,
+    /// Optional per-role default lease mode when operating in a shared thread worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_lease: Option<DefaultLeaseMode>,
     #[serde(default = "default_true")]
     pub kernel_access: bool,
     #[serde(default)]
@@ -822,6 +837,7 @@ impl Role {
             && self.default_mode == other.default_mode
             && self.git_policy == other.git_policy
             && self.worktree_scope == other.worktree_scope
+            && self.default_lease == other.default_lease
             && self.kernel_access == other.kernel_access
             && self.want_verdict == other.want_verdict
             && self.verdict_schema == other.verdict_schema
@@ -1114,6 +1130,7 @@ mod tests {
             default_mode: SessionMode::Fresh,
             git_policy: GitPolicy::Scratch,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: false,
             want_verdict: true,
             verdict_schema: Some(VerdictSchema::CodeReview),
@@ -1172,6 +1189,7 @@ mod tests {
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: false,
             want_verdict: false,
             verdict_schema: None,
@@ -1263,6 +1281,7 @@ mod tests {
             default_mode: SessionMode::Continue,
             git_policy: GitPolicy::ReviewGated,
             worktree_scope: None,
+            default_lease: None,
             kernel_access: false,
             want_verdict: false,
             verdict_schema: None,

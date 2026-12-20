@@ -136,6 +136,38 @@ export default function RunCard(props: {
           </Show>
           <span class="pill muted">{props.run.session_mode}</span>
           <span class="pill muted">{props.run.worktree}</span>
+          <Show when={props.run.lease_mode === "read-only"}>
+            <span
+              class="pill muted"
+              title="Shared read-only worktree lease (runs concurrently alongside active writers)"
+            >
+              lease:read-only
+            </span>
+          </Show>
+          <Show
+            when={
+              props.run.lease_mode === "scoped" &&
+              (props.run.write_paths?.length ?? 0) > 0
+            }
+          >
+            <span
+              class="pill ok-pill"
+              title={`Scoped write lease: ${(props.run.write_paths ?? []).join(", ")}`}
+            >
+              scope:{(props.run.write_paths ?? []).slice(0, 2).join(", ")}
+              {(props.run.write_paths?.length ?? 0) > 2
+                ? ` +${(props.run.write_paths?.length ?? 0) - 2}`
+                : ""}
+            </span>
+          </Show>
+          <Show when={(props.run.waiting_on_runs?.length ?? 0) > 0}>
+            <span
+              class="pill warn-pill"
+              title={`Queued on worktree lease held by: ${(props.run.waiting_on_runs ?? []).join(", ")}`}
+            >
+              waiting on lease ({props.run.waiting_on_runs?.length})
+            </span>
+          </Show>
           <Show when={props.run.runner_node && props.run.runner_node !== "local"}>
             {(rn) => <span class="pill model-pill">node:{rn()}</span>}
           </Show>
