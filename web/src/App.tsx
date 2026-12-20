@@ -26,6 +26,7 @@ import RunCard from "./components/RunCard";
 import TurnTimeline from "./components/TurnTimeline";
 import SettingsPanel, { type SettingsSection } from "./components/SettingsPanel";
 import ScratchpadDropdown from "./components/ScratchpadDropdown";
+import ComposerMobileMenus from "./components/ComposerMobileMenus";
 import UsageDropdown from "./components/UsageDropdown";
 import VaultPanel from "./components/VaultPanel";
 import VerdictCard from "./components/VerdictCard";
@@ -4063,6 +4064,23 @@ export default function App() {
                   }}
                 />
                 <div class="composer-footer">
+                  <ComposerMobileMenus
+                    roles={roles()}
+                    activeRole={activeRoleSegmentValue()}
+                    onSelectRole={selectComposerRole}
+                    warmth={composerWarmth()}
+                    mode={modeOverride()}
+                    onModeChange={setModeOverride}
+                    route={composerRoute()}
+                    onRouteChange={setComposerRoute}
+                    modelPool={composerModelPool()}
+                    node={nodeOverride()}
+                    onNodeChange={setNodeOverride}
+                    remoteRunners={runners().filter(
+                      (r) => !r.is_local && r.enabled
+                    )}
+                    conversationId={activeConversationId()}
+                  />
                   <span class="composer-hint">
                     <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Enter</kbd> to{" "}
                     {activeThreadBusy() ? "queue" : "dispatch"}
@@ -4070,15 +4088,39 @@ export default function App() {
                   <div class="composer-actions">
                     <button
                       type="button"
-                      class="secondary"
+                      class="secondary composer-note-btn"
+                      aria-label="Post note"
+                      title="Post note without dispatching to an agent"
                       disabled={!hasDraft()}
                       onClick={() => sendEvent("post_note")}
                     >
-                      Note
+                      <svg
+                        class="composer-action-icon"
+                        width="15"
+                        height="15"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.6"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M3.5 2.5h9a1 1 0 0 1 1 1v6.2l-3.8 3.8H3.5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z" />
+                        <path d="M9.5 13.5V10a.5.5 0 0 1 .5-.5h3.5" />
+                        <path d="M5.5 6h5M5.5 8.5h3" />
+                      </svg>
+                      <span class="composer-action-label">Note</span>
                     </button>
                     <button
                       type="submit"
-                      class="primary"
+                      class="primary composer-send-btn"
+                      classList={{ "is-busy": activeThreadBusy() }}
+                      aria-label={
+                        activeThreadBusy()
+                          ? "Queue message"
+                          : "Dispatch message"
+                      }
                       disabled={!hasDraft()}
                       title={
                         activeThreadBusy()
@@ -4086,7 +4128,23 @@ export default function App() {
                           : undefined
                       }
                     >
-                      {activeThreadBusy() ? "Queue" : "Dispatch"}
+                      <svg
+                        class="composer-action-icon"
+                        width="16"
+                        height="16"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M8 12.5V3.5M4 7.5l4-4 4 4" />
+                      </svg>
+                      <span class="composer-action-label">
+                        {activeThreadBusy() ? "Queue" : "Dispatch"}
+                      </span>
                     </button>
                   </div>
                 </div>

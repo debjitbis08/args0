@@ -1047,3 +1047,112 @@
     inset 1px 1px 0 color-mix(in srgb, white 26%, transparent),
     inset -1px -1px 0 color-mix(in srgb, black 26%, transparent);
 }
+
+/* Mobile composer popovers and compact circular action buttons */
+:root[data-ui-style="tactile"] .composer-popover {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--surface) 92%, var(--bg)) 0%,
+    var(--surface) 100%
+  );
+  border: 1px solid var(--tac-shadow-strong);
+  box-shadow:
+    inset 1px 1px 0 var(--tac-highlight-soft),
+    0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+@media (max-width: 720px) {
+  :root[data-ui-style="tactile"] .composer-input-box {
+    border-radius: 14px;
+  }
+
+  :root[data-ui-style="tactile"] .composer-footer .composer-actions button.composer-note-btn,
+  :root[data-ui-style="tactile"] .composer-footer .composer-actions button.composer-note-btn:disabled {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    transform: none;
+    color: var(--muted);
+    border-radius: 999px;
+    padding: 0;
+  }
+
+  :root[data-ui-style="tactile"] .composer-footer .composer-actions button.composer-note-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--surface) 80%, transparent);
+    border-color: transparent;
+    box-shadow: none;
+    color: var(--text);
+  }
+
+  :root[data-ui-style="tactile"] .composer-footer .composer-actions button.composer-note-btn:active:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-color: transparent;
+    box-shadow: none;
+    transform: none;
+    color: var(--text);
+  }
+
+  :root[data-ui-style="tactile"] .composer-footer .composer-actions button.composer-note-btn:disabled {
+    opacity: 0.36;
+  }
+
+  :root[data-ui-style="tactile"] .composer-footer .composer-actions button.composer-send-btn {
+    border-radius: 999px;
+    padding: 0;
+  }
+
+  :root[data-ui-style="tactile"] .composer-footer .composer-actions button.composer-send-btn.is-busy {
+    padding: 0 10px;
+  }
+
+  :root[data-ui-style="tactile"] .composer-footer .composer-actions button.composer-send-btn:not(:disabled) {
+    background: linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--accent) 88%, white) 0%,
+      var(--accent) 56%,
+      color-mix(in srgb, var(--purple) 26%, var(--accent)) 100%
+    );
+    color: var(--on-accent);
+    border-color: color-mix(in srgb, var(--accent) 56%, black);
+    box-shadow:
+      inset 0 1px 0 color-mix(in srgb, white 34%, transparent),
+      inset 0 -1px 0 color-mix(in srgb, black 22%, transparent),
+      0 2px 0 color-mix(in srgb, var(--accent) 44%, black),
+      0 3px 5px -1px var(--tac-key-shadow);
+  }
+
+  :root[data-ui-style="tactile"] .composer-footer .composer-actions button.composer-send-btn:hover:not(:disabled) {
+    background: linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--accent) 78%, white) 0%,
+      color-mix(in srgb, var(--accent) 94%, white) 58%,
+      color-mix(in srgb, var(--purple) 20%, var(--accent)) 100%
+    );
+    box-shadow:
+      inset 0 1px 0 color-mix(in srgb, white 42%, transparent),
+      inset 0 -1px 0 color-mix(in srgb, black 20%, transparent),
+      0 2px 0 color-mix(in srgb, var(--accent) 44%, black),
+      0 4px 7px -1px var(--tac-key-shadow);
+  }
+
+  :root[data-ui-style="tactile"] .composer-footer .composer-actions button.composer-send-btn:active:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 82%, black);
+    box-shadow:
+      inset 0 2px 3px color-mix(in srgb, black 42%, transparent),
+      inset 0 -1px 0 color-mix(in srgb, white 14%, transparent),
+      0 0 0 color-mix(in srgb, var(--accent) 44%, black),
+      0 1px 1px var(--tac-key-shadow);
+    transform: translateY(2px);
+  }
+
+  :root[data-ui-style="tactile"] .composer-footer .composer-actions button.composer-send-btn:disabled {
+    background: color-mix(in srgb, var(--tac-key-bot) 80%, var(--surface-alt));
+    border-color: color-mix(in srgb, var(--tac-key-border) 55%, transparent);
+    color: var(--muted);
+    opacity: 0.55;
+    box-shadow:
+      inset 0 1px 0 color-mix(in srgb, var(--tac-key-rim-top) 35%, transparent),
+      0 1px 0 color-mix(in srgb, var(--tac-key-skirt) 45%, transparent);
+    transform: none;
+  }
+}

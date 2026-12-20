@@ -171,6 +171,79 @@ button.danger-btn {
   .settings-section .opt-section {
     padding: 12px;
   }
+
+  .composer {
+    padding: 6px 8px 8px;
+    gap: 0;
+  }
+
+  .composer-input-box {
+    border-radius: 14px;
+  }
+
+  .composer-textarea {
+    padding: 10px 12px 4px;
+  }
+
+  .composer-footer {
+    padding: 4px 6px 6px 8px;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .composer-footer .composer-actions {
+    gap: 6px;
+    flex-shrink: 0;
+    align-items: center;
+  }
+
+  .composer-footer .composer-actions .composer-note-btn {
+    width: 30px;
+    height: 30px;
+    min-height: 30px;
+    padding: 0;
+    border-radius: 999px;
+    border-color: transparent;
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .composer-footer .composer-actions .composer-note-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--surface) 80%, transparent);
+    color: var(--text);
+  }
+
+  .composer-footer .composer-actions .composer-note-btn:active:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--text);
+  }
+
+  .composer-footer .composer-actions .composer-note-btn:disabled {
+    opacity: 0.36;
+    cursor: not-allowed;
+  }
+
+  .composer-footer .composer-actions .composer-send-btn {
+    width: 32px;
+    height: 32px;
+    min-height: 32px;
+    padding: 0;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .composer-footer .composer-actions .composer-send-btn.is-busy {
+    width: auto;
+    padding: 0 10px;
+    gap: 4px;
+    font-size: 12px;
+    font-weight: 600;
+  }
 }
 
 .theme-card {
