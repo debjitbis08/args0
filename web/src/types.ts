@@ -113,6 +113,8 @@ export interface Role {
   auto_approve_permissions?: boolean | null;
   runner_node?: string | null;
   standing_discipline: string;
+  /** Instruction packs (by name) appended after the discipline. */
+  packs?: string[];
   models?: RoleModelBinding[];
   routing?: RoleRoutingPolicy;
   /** Explicit reviewer hint strategy; overrides group allocation. */
@@ -1024,6 +1026,8 @@ export interface TokenLedgerEntry {
   delegated_by_message_id?: number | null;
   delegation_depth?: number;
   chain_id?: string | null;
+  /** Instruction packs active for the role, as `name@rev7` labels. */
+  packs?: string[];
   created_at: number;
 }
 
@@ -1118,12 +1122,24 @@ export interface BindingTokenStats {
   cold_resume_est_prefill_tokens?: number;
 }
 
+/** Per-role usage split by active instruction packs (`packs` empty = none). */
+export interface PackTokenStats {
+  role: string;
+  packs: string;
+  runs: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  cost_equivalent_usd: number;
+}
+
 export interface TokenMetricsDashboard {
   days: number;
   conversation_id?: string | null;
   totals: TokenMetricsTotals;
   by_role: RoleTokenStats[];
   by_binding?: BindingTokenStats[];
+  by_pack?: PackTokenStats[];
   by_day: DailyTokenStats[];
   by_stage: StageTokenStats[];
   recent_runs: TokenLedgerEntry[];

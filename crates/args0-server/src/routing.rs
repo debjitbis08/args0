@@ -1348,6 +1348,7 @@ mod tests {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: String::new(),
+            packs: Vec::new(),
             tool_isolation: None,
             models: bindings,
             routing,

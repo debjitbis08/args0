@@ -3987,6 +3987,22 @@ fn remove_duplicate_ref_sections(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Loads the role's instruction packs (project `.args0/packs`, then user packs). A pack that
+/// fails to load or verify is skipped so it never blocks a turn.
+fn resolve_role_packs(project_root: &Path, role: &Role, warn: bool) -> Vec<args0_core::packs::LoadedPack> {
+    if role.packs.is_empty() {
+        return Vec::new();
+    }
+    let dirs = args0_core::packs::search_dirs(project_root);
+    let (packs, errors) = args0_core::packs::resolve_packs(&dirs, &role.packs);
+    if warn {
+        for error in errors {
+            tracing::warn!(role = %role.name, "skipping instruction pack: {error}");
+        }
+    }
+    packs
+}
+
 async fn assemble_and_optimize_packet(
     state: &AppState,
     cfg: &ProjectConfig,
@@ -4236,6 +4252,7 @@ async fn assemble_and_optimize_packet(
     } else {
         cfg.optimizer.max_tool_output_chars
     };
+    let packs = resolve_role_packs(&state.project_root, role, true);
     let mut packet = assemble_packet_with_options(
         role,
         project_memory.as_deref(),
@@ -4250,6 +4267,7 @@ async fn assemble_and_optimize_packet(
             artifacts_enabled: cfg.artifacts.enabled,
             include_system,
             repo_orientation,
+            packs: &packs,
         },
     );
     packet.history_turns = if isolated_review && include_system {
@@ -4732,6 +4750,10 @@ fn finalize_turn_output(
             selection_reason: resolved_binding.map(|r| r.selection_reason.as_str().to_string()),
             cold_resume_count: cold_resume_totals(&msg.meta).0,
             cold_resume_est_prefill_tokens: cold_resume_totals(&msg.meta).1,
+            packs: resolve_role_packs(&state.project_root, role, false)
+                .iter()
+                .map(|p| p.label())
+                .collect(),
             created_at: msg.created_at,
         };
         if let Ok(Some(_)) = state.store.insert_token_ledger_for_incarnation(&ledger_entry, conversation_incarnation) {

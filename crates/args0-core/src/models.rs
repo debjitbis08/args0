@@ -646,6 +646,9 @@ pub struct Role {
     pub runner_node: Option<String>,
     #[serde(default)]
     pub standing_discipline: String,
+    /// Instruction packs (by name) appended after the discipline; see `crate::packs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packs: Vec<String>,
     /// Optional per-role override of `AcpConfig::tool_isolation`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_isolation: Option<ToolIsolationConfig>,
@@ -847,6 +850,7 @@ impl Role {
             && self.auto_approve_permissions == other.auto_approve_permissions
             && self.runner_node == other.runner_node
             && self.standing_discipline == other.standing_discipline
+            && self.packs == other.packs
             && self
                 .tool_isolation
                 .as_ref()
@@ -1140,6 +1144,7 @@ mod tests {
             auto_approve_permissions: None,
             runner_node: Some("hub".into()),
             standing_discipline: "Review cold.".into(),
+            packs: Vec::new(),
             tool_isolation: None,
             models: Vec::new(),
             review_strategy: None,
@@ -1199,6 +1204,7 @@ mod tests {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: String::new(),
+            packs: Vec::new(),
             tool_isolation: None,
             models: Vec::new(),
             review_strategy: None,
@@ -1291,6 +1297,7 @@ mod tests {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: String::new(),
+            packs: Vec::new(),
             tool_isolation: None,
             models: Vec::new(),
             review_strategy: None,

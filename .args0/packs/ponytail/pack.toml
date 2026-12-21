@@ -1,0 +1,6 @@
+name = "ponytail"
+source = "https://github.com/DietrichGebert/ponytail"
+path = "AGENTS.md"
+rev = "2a1fe842d078cf66ec7f3e6096a8ca4279c2cad7"
+license = "MIT"
+sha256 = "b98b15e1d683ee205e124b52b8d330128593f4a87b545cf8185e2712cd1bb25f"

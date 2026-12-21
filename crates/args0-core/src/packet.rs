@@ -38,6 +38,8 @@ pub struct PacketAssembleOptions<'a> {
     pub include_system: bool,
     /// Snapshot orientation selected using the project entry-point settings.
     pub repo_orientation: Option<&'a str>,
+    /// Resolved instruction packs for this role, rendered after the role discipline.
+    pub packs: &'a [crate::packs::LoadedPack],
 }
 
 impl Default for PacketAssembleOptions<'_> {
@@ -48,6 +50,7 @@ impl Default for PacketAssembleOptions<'_> {
             artifacts_enabled: true,
             include_system: true,
             repo_orientation: None,
+            packs: &[],
         }
     }
 }
@@ -402,6 +405,7 @@ pub fn assemble_packet_with_options(
         sys.push_str(")\n");
         sys.push_str(role.standing_discipline.trim());
     }
+    sys.push_str(&crate::packs::render_packs(opts.packs));
     if role.want_verdict {
         match role.effective_verdict_schema(opts.profile) {
             VerdictSchema::CodeReview => sys.push_str(CODE_REVIEW_VERDICT_INSTRUCTION),
@@ -776,6 +780,7 @@ mod tests {
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: "Verify independently.".into(),
+            packs: Vec::new(),
             tool_isolation: None,
             models: Vec::new(),
             review_strategy: None,
@@ -837,6 +842,37 @@ mod tests {
         assert!(!warm.system_prompt.contains("Repo layout"));
         cfg.include_repo_orientation = false;
         assert!(snapshot.orientation(&cfg).is_none());
+    }
+
+    #[test]
+    fn packs_follow_role_discipline() {
+        let role = test_role();
+        let packs = vec![crate::packs::LoadedPack {
+            manifest: crate::packs::PackManifest {
+                name: "ponytail".into(),
+                rev: Some("2a1fe842d078".into()),
+                ..Default::default()
+            },
+            body: "Write the least code.".into(),
+        }];
+        let pkt = assemble_packet_with_options(
+            &role,
+            None,
+            "Do it",
+            &[],
+            &HashMap::new(),
+            0,
+            None,
+            PacketAssembleOptions {
+                packs: &packs,
+                ..Default::default()
+            },
+        );
+        let discipline = pkt.system_prompt.find("Verify independently.").unwrap();
+        let pack = pkt.system_prompt.find("### Pack: ponytail@2a1fe84\nWrite the least code.").unwrap();
+        assert!(discipline < pack);
+        let plain = assemble_packet(&role, None, "Do it", &[]);
+        assert!(!plain.system_prompt.contains("Instruction Packs"));
     }
 
     #[test]

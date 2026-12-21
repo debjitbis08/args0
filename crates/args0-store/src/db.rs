@@ -128,6 +128,9 @@ pub struct TokenLedgerEntry {
     /// Estimated prefill tokens re-sent across those cold resumes.
     #[serde(default)]
     pub cold_resume_est_prefill_tokens: u64,
+    /// Instruction packs active for the role, as `name@rev7` labels.
+    #[serde(default)]
+    pub packs: Vec<String>,
     pub created_at: i64,
 }
 
@@ -196,6 +199,19 @@ pub struct SessionHygieneSummary {
     pub estimated_uncached_prefill_avoided: u64,
     pub circuit_breaker_hits: u64,
     pub thinking_step_downs: u64,
+}
+
+/// Per-role usage split by the instruction packs that were active, for pack A/B comparison.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PackTokenStats {
+    pub role: String,
+    /// Comma-joined pack labels, or empty when no pack was active.
+    pub packs: String,
+    pub runs: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub cost_equivalent_usd: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -312,6 +328,8 @@ pub struct TokenMetricsDashboard {
     pub by_role: Vec<RoleTokenStats>,
     #[serde(default)]
     pub by_binding: Vec<BindingTokenStats>,
+    #[serde(default)]
+    pub by_pack: Vec<PackTokenStats>,
     pub by_day: Vec<DailyTokenStats>,
     pub by_stage: Vec<StageTokenStats>,
     pub recent_runs: Vec<TokenLedgerEntry>,
@@ -777,6 +795,9 @@ impl Store {
                 "ALTER TABLE token_ledger ADD COLUMN cold_resume_count INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        if !tl_cols.iter().any(|c| c == "packs") {
+            conn.execute("ALTER TABLE token_ledger ADD COLUMN packs TEXT", [])?;
         }
         if !tl_cols.iter().any(|c| c == "cold_resume_est_prefill_tokens") {
             conn.execute(
@@ -2505,8 +2526,8 @@ impl Store {
                 cost_equivalent_usd, saved_cost_equivalent_usd,
                 parent_run_id, delegated_by_message_id, delegation_depth, chain_id,
                 binding_id, tier, family, selection_reason,
-                cold_resume_count, cold_resume_est_prefill_tokens, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)",
+                cold_resume_count, cold_resume_est_prefill_tokens, created_at, packs
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)",
             params![
                 entry.message_id,
                 entry.conversation_id,
@@ -2541,6 +2562,7 @@ impl Store {
                 entry.cold_resume_count as i64,
                 entry.cold_resume_est_prefill_tokens as i64,
                 created_at,
+                (!entry.packs.is_empty()).then(|| entry.packs.join(",")),
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -2948,7 +2970,7 @@ impl Store {
                     saved_cost_equivalent_usd,
                     parent_run_id, delegated_by_message_id, delegation_depth, chain_id,
                     binding_id, tier, family, selection_reason,
-                    created_at, cold_resume_count, cold_resume_est_prefill_tokens
+                    created_at, cold_resume_count, cold_resume_est_prefill_tokens, packs
              FROM token_ledger
              WHERE 1=1",
         );
@@ -2979,6 +3001,7 @@ impl Store {
         let mut role_map: HashMap<String, RoleTokenStats> = HashMap::new();
         let mut binding_map: HashMap<(String, String, Option<String>, String, Option<String>), BindingTokenStats> = HashMap::new();
         let mut day_map: BTreeMap<String, DailyTokenStats> = BTreeMap::new();
+        let mut pack_map: BTreeMap<(String, String), PackTokenStats> = BTreeMap::new();
         let mut stage_map: HashMap<String, (StageTokenStats, u64)> = HashMap::new();
 
         for entry in &entries {
@@ -3049,6 +3072,18 @@ impl Store {
             b_entry.saved_cost_equivalent_usd += entry.saved_cost_equivalent_usd;
             b_entry.cold_resume_count += entry.cold_resume_count;
             b_entry.cold_resume_est_prefill_tokens += entry.cold_resume_est_prefill_tokens;
+
+            let pack_key = (entry.role.clone(), entry.packs.join(","));
+            let p_entry = pack_map.entry(pack_key.clone()).or_insert_with(|| PackTokenStats {
+                role: pack_key.0,
+                packs: pack_key.1,
+                ..Default::default()
+            });
+            p_entry.runs += 1;
+            p_entry.input_tokens += entry.input_tokens;
+            p_entry.output_tokens += entry.output_tokens;
+            p_entry.cached_tokens += entry.cached_tokens;
+            p_entry.cost_equivalent_usd += entry.cost_equivalent_usd;
 
             let date_key = Utc
                 .timestamp_opt(entry.created_at, 0)
@@ -3217,6 +3252,7 @@ impl Store {
             totals,
             by_role,
             by_binding,
+            by_pack: pack_map.into_values().collect(),
             by_day,
             by_stage,
             recent_runs,
@@ -3331,6 +3367,10 @@ fn row_to_token_ledger_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<TokenLed
         created_at: r.get(31)?,
         cold_resume_count: r.get::<_, i64>(32)?.max(0) as u64,
         cold_resume_est_prefill_tokens: r.get::<_, i64>(33)?.max(0) as u64,
+        packs: r
+            .get::<_, Option<String>>(34)?
+            .map(|s| s.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default(),
     })
 }
 
@@ -5371,6 +5411,36 @@ mod tests {
         assert_eq!(a.cold_resume_est_prefill_tokens, 140_000);
         let b = dash.by_binding.iter().find(|b| b.binding_id == "b").unwrap();
         assert_eq!(b.cold_resume_count, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_ledger_records_packs_and_splits_usage_by_pack() {
+        let dir = std::env::temp_dir().join(format!(
+            "args0-store-packs-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("state.db")).unwrap();
+        for (packs, output) in [(vec![], 100u64), (vec!["ponytail@2a1fe84".to_string()], 60), (vec![], 50)] {
+            store
+                .insert_token_ledger(&TokenLedgerEntry {
+                    conversation_id: "main".into(),
+                    role: "Coder".into(),
+                    provider: "agy".into(),
+                    output_tokens: output,
+                    packs,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let dash = store.query_token_metrics(0, None, None, 80).unwrap();
+        assert_eq!(dash.recent_runs.iter().filter(|r| r.packs == ["ponytail@2a1fe84"]).count(), 1);
+        let none = dash.by_pack.iter().find(|p| p.packs.is_empty()).unwrap();
+        assert_eq!((none.role.as_str(), none.runs, none.output_tokens), ("Coder", 2, 150));
+        let pony = dash.by_pack.iter().find(|p| p.packs == "ponytail@2a1fe84").unwrap();
+        assert_eq!((pony.runs, pony.output_tokens), (1, 60));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

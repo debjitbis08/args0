@@ -185,6 +185,11 @@ enum Commands {
         #[command(subcommand)]
         action: OptimizerCommands,
     },
+    /// Install, list, or re-pin text-only instruction packs that roles opt into via `packs = [...]`.
+    Pack {
+        #[command(subcommand)]
+        action: PackCommands,
+    },
     /// Relay stdio MCP JSON-RPC requests to a local authenticated args0 HTTP MCP bridge.
     McpBridge {
         #[arg(long)]
@@ -208,6 +213,46 @@ enum DeviceCommands {
         id: String,
         #[arg(long)]
         url: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PackCommands {
+    /// Install a pack from a git repo at a pinned commit (`--git URL --rev SHA --path FILE`)
+    /// or from a local file (`--file PATH`). Text only; nothing is executed.
+    Add {
+        name: String,
+        #[arg(long, conflicts_with = "file", requires_all = ["rev", "path"])]
+        git: Option<String>,
+        /// Full 40-hex commit SHA to pin (required with `--git`).
+        #[arg(long)]
+        rev: Option<String>,
+        /// File inside the repo, e.g. `AGENTS.md`.
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long, required_unless_present = "git")]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        license: Option<String>,
+        /// Install into `~/.config/args0/packs` (all projects) instead of `.args0/packs`.
+        #[arg(long)]
+        user: bool,
+        /// Replace an existing pack with the same name.
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+    /// List installed packs and whether they verify.
+    List {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+    /// Re-pin a pack's checksum after reviewing a local edit to its `PACK.md`.
+    Accept {
+        name: String,
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
     },
 }
 
@@ -387,6 +432,9 @@ async fn main() -> Result<()> {
         }
         Commands::Optimizer { action } => {
             handle_optimizer_cli(action).await?;
+        }
+        Commands::Pack { action } => {
+            handle_pack_cli(action)?;
         }
         Commands::McpBridge {
             endpoint,
@@ -1508,6 +1556,134 @@ async fn handle_runner_cli(
     }
 }
 
+fn handle_pack_cli(action: PackCommands) -> Result<()> {
+    use args0_core::packs;
+    match action {
+        PackCommands::Add {
+            name,
+            git,
+            rev,
+            path,
+            file,
+            license,
+            user,
+            force,
+            project,
+        } => {
+            packs::validate_name(&name)?;
+            let base = if user {
+                packs::user_packs_dir()
+            } else {
+                packs::project_packs_dir(&project)
+            };
+            if base.join(&name).exists() && !force {
+                anyhow::bail!("pack {name:?} already exists in {}; pass --force to replace it", base.display());
+            }
+            let (source, body) = match (git, file) {
+                (Some(url), _) => {
+                    let body = fetch_git_file(
+                        &url,
+                        rev.as_deref().unwrap_or_default(),
+                        path.as_deref().unwrap_or_default(),
+                    )?;
+                    (url, body)
+                }
+                (None, Some(file)) => {
+                    let body = std::fs::read_to_string(&file)
+                        .with_context(|| format!("failed reading {}", file.display()))?;
+                    (file.display().to_string(), body)
+                }
+                (None, None) => anyhow::bail!("pass --git URL --rev SHA --path FILE, or --file PATH"),
+            };
+            let manifest = packs::PackManifest {
+                name: name.clone(),
+                source,
+                path,
+                rev,
+                license,
+                sha256: String::new(),
+            };
+            let dir = packs::install_pack(&base, manifest, &body)?;
+            println!(
+                "Installed pack {name:?} into {} ({} bytes, sha256 {}).",
+                dir.display(),
+                body.len(),
+                packs::sha256_hex(body.as_bytes())
+            );
+            println!("Review {}/{} before enabling it, then add `packs = [\"{name}\"]` to a [[roles]] entry.", dir.display(), packs::BODY_FILE);
+        }
+        PackCommands::List { project } => {
+            let found = packs::list_packs(&packs::search_dirs(&project));
+            if found.is_empty() {
+                println!("No packs installed.");
+            }
+            for (dir, loaded) in found {
+                match loaded {
+                    Ok(pack) => println!(
+                        "{:<24} ok   {} bytes  {}  {}",
+                        pack.label(),
+                        pack.body.len(),
+                        pack.manifest.license.as_deref().unwrap_or("-"),
+                        dir.display()
+                    ),
+                    Err(err) => println!("{:<24} FAIL {err:#}", dir.display()),
+                }
+            }
+        }
+        PackCommands::Accept { name, project } => {
+            packs::validate_name(&name)?;
+            let dir = packs::search_dirs(&project)
+                .into_iter()
+                .map(|base| base.join(&name))
+                .find(|dir| dir.join(packs::MANIFEST_FILE).is_file())
+                .ok_or_else(|| anyhow::anyhow!("pack {name:?} is not installed"))?;
+            let manifest = packs::accept_pack(&dir)?;
+            println!("Re-pinned {name:?} at sha256 {}.", manifest.sha256);
+        }
+    }
+    Ok(())
+}
+
+/// Fetches one file from `url` at exactly `rev` with plain git (no checkout, nothing executed).
+fn fetch_git_file(url: &str, rev: &str, path: &str) -> Result<String> {
+    if rev.len() != 40 || !rev.chars().all(|c| c.is_ascii_hexdigit()) {
+        anyhow::bail!("--rev must be a full 40-hex commit SHA so the pack stays pinned");
+    }
+    if path.is_empty() || path.starts_with('-') || path.contains("..") {
+        anyhow::bail!("invalid --path {path:?}");
+    }
+    // Only plain transports: no `ext::`/`fd::` helpers, which could run commands.
+    if !(url.starts_with("https://") || url.starts_with("file://")) {
+        anyhow::bail!("--git must be an https:// (or file://) URL, got {url:?}");
+    }
+    let tmp = std::env::temp_dir().join(format!("args0-pack-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp)?;
+    let git = |args: &[&str]| -> Result<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&tmp)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .context("failed to run git")?;
+        if !out.status.success() {
+            anyhow::bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let result = (|| {
+        git(&["init", "-q"])?;
+        git(&["fetch", "-q", "--depth", "1", "--", url, rev])?;
+        let fetched = git(&["rev-parse", "FETCH_HEAD"])?;
+        if !fetched.trim().eq_ignore_ascii_case(rev) {
+            anyhow::bail!("fetched {} instead of pinned {rev}", fetched.trim());
+        }
+        git(&["show", &format!("{rev}:{path}")])
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
 async fn handle_optimizer_cli(action: OptimizerCommands) -> Result<()> {
     match action {
         OptimizerCommands::Analyze {
@@ -1603,6 +1779,21 @@ async fn handle_optimizer_cli(action: OptimizerCommands) -> Result<()> {
                         .map(|b| format!("{}/{} ({})", dash.totals.today_tokens, b, dash.totals.budget_status))
                         .unwrap_or_else(|| "unconfigured".into())
                 );
+                if dash.by_pack.iter().any(|p| !p.packs.is_empty()) {
+                    println!("  By instruction pack (per run averages):");
+                    for p in &dash.by_pack {
+                        let runs = p.runs.max(1) as f64;
+                        println!(
+                            "    {:<12} {:<28} runs {:>4} | out/run {:>8.0} | in/run {:>9.0} | $/run {:.4}",
+                            p.role,
+                            if p.packs.is_empty() { "(none)" } else { p.packs.as_str() },
+                            p.runs,
+                            p.output_tokens as f64 / runs,
+                            p.input_tokens as f64 / runs,
+                            p.cost_equivalent_usd / runs
+                        );
+                    }
+                }
                 if let Some(ref cmd) = cfg.optimizer.external_plugin_cmd {
                     println!("  External plugin: {}", cmd.join(" "));
                 } else {
@@ -2131,6 +2322,7 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(false),
             runner_node: None,
             standing_discipline: "Be concise.".into(),
+            packs: Vec::new(),
             tool_isolation: None,
             models: Vec::new(),
             review_strategy: None,
@@ -6988,6 +7180,7 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(true),
             runner_node: None,
             standing_discipline: "Be concise.".into(),
+            packs: Vec::new(),
             tool_isolation: None,
             models: Vec::new(),
             review_strategy: None,
@@ -10139,6 +10332,7 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(true),
             runner_node: None,
             standing_discipline: "Be concise.".into(),
+            packs: Vec::new(),
             tool_isolation: None,
             models: Vec::new(),
             review_strategy: None,
@@ -10308,6 +10502,7 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(true),
             runner_node: None,
             standing_discipline: "Be concise.".into(),
+            packs: Vec::new(),
             tool_isolation: None,
             models: Vec::new(),
             review_strategy: None,
@@ -10604,6 +10799,7 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(true),
             runner_node: None,
             standing_discipline: "Be concise.".into(),
+            packs: Vec::new(),
             tool_isolation: None,
             models: Vec::new(),
             review_strategy: None,
@@ -12000,6 +12196,7 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(true),
             runner_node: None,
             standing_discipline: "REVIEWER_DISCIPLINE_SENTINEL".into(),
+            packs: Vec::new(),
             tool_isolation: None,
             models: vec![
                 make_binding("opus", AcpProvider::ClaudeCode, "opus", "claude", 0),
@@ -12596,6 +12793,7 @@ for raw in sys.stdin:
             auto_approve_permissions: Some(true),
             runner_node: None,
             standing_discipline: "REVIEWER_CHECK_SENTINEL".into(),
+            packs: Vec::new(),
             tool_isolation: None,
             models: vec![
                 make_binding("opus", AcpProvider::ClaudeCode, "opus", "claude", 0),

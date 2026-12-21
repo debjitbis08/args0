@@ -4278,6 +4278,7 @@ for raw in sys.stdin:
             auto_approve_permissions: None,
             runner_node: None,
             standing_discipline: String::new(),
+            packs: Vec::new(),
             tool_isolation: None,
             models: Vec::new(),
             review_strategy: None,

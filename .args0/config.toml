@@ -182,6 +182,7 @@ can_record = false
 can_search_records = true
 can_delegate = true
 standing_discipline = "Implement clean, idiomatic changes in the shared thread worktree. Write or update tests, run build/test checks before finishing (use the `check_run` tool when [[checks]] are configured), never relax tests or assertions, never commit or push directly to main, and call `request_escalation` if the spec contradicts code or invariants are unclear. Never run commands likely to take more than a few minutes in your own shell: use `check_run` for configured [[checks]] and `job_run` for anything else, then end your turn and wait for the follow-up result message."
+packs = ["ponytail"]
 
 [roles.acp_config]
 
