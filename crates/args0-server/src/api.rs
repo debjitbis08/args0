@@ -283,6 +283,8 @@ pub(crate) fn broadcast_conversation_upsert(state: &AppState, conversation: &Con
 struct MessagesQuery {
     conversation_id: Option<String>,
     limit: Option<usize>,
+    #[serde(default)]
+    pinned: Option<bool>,
 }
 
 fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
@@ -389,6 +391,11 @@ struct UpdateLedgerRequest {
 #[derive(Deserialize)]
 struct UpdateVerdictRequest {
     verdict: Option<Verdict>,
+}
+
+#[derive(Deserialize)]
+struct UpdateMessagePinRequest {
+    pinned: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -1002,6 +1009,13 @@ pub fn project_router(state: AppState) -> Router {
             require_api_auth,
         ));
 
+    let message_pin_router = Router::new()
+        .route("/api/messages/{id}/pin", put(update_message_pin))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_api_auth,
+        ));
+
     Router::new()
         .route("/api/health", get(health))
         .route(
@@ -1153,6 +1167,7 @@ pub fn project_router(state: AppState) -> Router {
         .merge(services_router)
         .merge(repo_analysis_router)
         .merge(scratchpad_router)
+        .merge(message_pin_router)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             enforce_trusted_origin,
@@ -2705,10 +2720,17 @@ async fn list_messages_api(
     Query(query): Query<MessagesQuery>,
 ) -> Json<Vec<Message>> {
     let limit = query.limit.unwrap_or(200).clamp(1, 500);
-    let msgs = state
-        .store
-        .list_messages(query.conversation_id.as_deref(), limit)
-        .unwrap_or_default();
+    let msgs = if query.pinned == Some(true) {
+        state
+            .store
+            .list_pinned_messages(query.conversation_id.as_deref(), limit)
+            .unwrap_or_default()
+    } else {
+        state
+            .store
+            .list_messages(query.conversation_id.as_deref(), limit)
+            .unwrap_or_default()
+    };
     Json(msgs)
 }
 
@@ -2846,7 +2868,11 @@ async fn update_ledger_entry(
         return (StatusCode::BAD_REQUEST, "content cannot be empty").into_response();
     }
 
+    let prev_pinned_at = existing.meta.get("pinned_at").cloned();
     let mut meta = req.meta.unwrap_or(existing.meta);
+    if let Some(pinned_at) = prev_pinned_at {
+        meta.entry("pinned_at".into()).or_insert(pinned_at);
+    }
     if let Some(raw_title) = req.title {
         let trimmed = raw_title.trim();
         if trimmed.is_empty() {
@@ -2938,6 +2964,24 @@ async fn update_message_verdict(
         true,
         &meta,
     ) {
+        Ok(Some(updated)) => {
+            state.broadcast_json(&serde_json::json!({
+                "type": "message_updated",
+                "message": updated,
+            }));
+            Json(updated).into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, "message not found").into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn update_message_pin(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<UpdateMessagePinRequest>,
+) -> impl IntoResponse {
+    match state.store.set_message_pinned(id, req.pinned) {
         Ok(Some(updated)) => {
             state.broadcast_json(&serde_json::json!({
                 "type": "message_updated",
@@ -7760,5 +7804,116 @@ mod tests {
         assert_eq!(del.status(), StatusCode::NO_CONTENT);
         let del_again = delete_scratchpad_item_api(State(state), Path(item1.id)).await;
         assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn message_pin_api_roundtrip() {
+        let dir = ApiTestDir::new("message-pin-api");
+        let state = optimizer_test_state(&dir.0, EntryPointsConfig::default());
+
+        let msg = state
+            .store
+            .insert_message(
+                "main",
+                MessageKind::Record,
+                Some("Coder"),
+                "important note",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        let missing = update_message_pin(
+            State(state.clone()),
+            Path(999_999),
+            Json(UpdateMessagePinRequest { pinned: true }),
+        )
+        .await
+        .into_response();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let pin_resp = update_message_pin(
+            State(state.clone()),
+            Path(msg.id),
+            Json(UpdateMessagePinRequest { pinned: true }),
+        )
+        .await
+        .into_response();
+        assert_eq!(pin_resp.status(), StatusCode::OK);
+        let pbytes = axum::body::to_bytes(pin_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let pinned_msg: Message = serde_json::from_slice(&pbytes).unwrap();
+        let pinned_at = pinned_msg
+            .meta
+            .get("pinned_at")
+            .and_then(Value::as_i64)
+            .expect("pinned_at should be an integer");
+
+        let Json(listed) = list_messages_api(
+            State(state.clone()),
+            Query(MessagesQuery {
+                conversation_id: Some("main".into()),
+                limit: Some(50),
+                pinned: Some(true),
+            }),
+        )
+        .await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, msg.id);
+
+        let upd = update_ledger_entry(
+            State(state.clone()),
+            Path(msg.id),
+            Json(UpdateLedgerRequest {
+                kind: None,
+                title: None,
+                content: "updated note".into(),
+                tags: None,
+                refs: None,
+                verdict: None,
+                clear_verdict: false,
+                meta: Some(HashMap::new()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(upd.status(), StatusCode::OK);
+        let ubytes = axum::body::to_bytes(upd.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let edited_msg: Message = serde_json::from_slice(&ubytes).unwrap();
+        assert_eq!(
+            edited_msg.meta.get("pinned_at").and_then(Value::as_i64),
+            Some(pinned_at)
+        );
+
+        let unpin_resp = update_message_pin(
+            State(state.clone()),
+            Path(msg.id),
+            Json(UpdateMessagePinRequest { pinned: false }),
+        )
+        .await
+        .into_response();
+        assert_eq!(unpin_resp.status(), StatusCode::OK);
+        let unbytes = axum::body::to_bytes(unpin_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let unpinned_msg: Message = serde_json::from_slice(&unbytes).unwrap();
+        assert!(!unpinned_msg.meta.contains_key("pinned_at"));
+
+        let Json(listed_after) = list_messages_api(
+            State(state),
+            Query(MessagesQuery {
+                conversation_id: Some("main".into()),
+                limit: Some(50),
+                pinned: Some(true),
+            }),
+        )
+        .await;
+        assert!(listed_after.is_empty());
     }
 }

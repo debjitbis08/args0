@@ -140,6 +140,13 @@ import {
   type VirtualStreamCache,
 } from "./utils/virtualStream";
 import { deriveMessageSteps } from "./utils/stepsTracker";
+import PinnedMessagesPanel from "./components/PinnedMessagesPanel";
+import {
+  applyPinnedMessageUpdate,
+  isMessagePinned,
+  sortPinnedMessages,
+  withMessagePinned,
+} from "./utils/pinnedMessages";
 import ArchiveOutlineIcon from "@iconify-solid/mdi/archive-outline";
 import BookmarkPlusOutlineIcon from "@iconify-solid/mdi/bookmark-plus-outline";
 import CogOutlineIcon from "@iconify-solid/mdi/cog-outline";
@@ -149,6 +156,8 @@ import DockRightIcon from "@iconify-solid/mdi/dock-right";
 import FileCompareIcon from "@iconify-solid/mdi/file-compare";
 import FolderOpenOutlineIcon from "@iconify-solid/mdi/folder-open-outline";
 import ForumOutlineIcon from "@iconify-solid/mdi/forum-outline";
+import PinIcon from "@iconify-solid/mdi/pin";
+import PinOutlineIcon from "@iconify-solid/mdi/pin-outline";
 import PoundIcon from "@iconify-solid/mdi/pound";
 import RateReviewIcon from '@iconify-solid/mdi/rate-review';
 import ReceiptTextOutlineIcon from '@iconify-solid/mdi/receipt-text-outline';
@@ -261,7 +270,12 @@ export default function App() {
   const [editingConvTitle, setEditingConvTitle] = createSignal("");
   const [editingConvGroup, setEditingConvGroup] = createSignal("");
   const [mobileEditConvOpen, setMobileEditConvOpen] = createSignal(false);
-  const [drawerTab, setDrawerTab] = createSignal<"diff" | "merge" | "notes">("diff");
+  const [drawerTab, setDrawerTab] = createSignal<"diff" | "merge" | "notes" | "pinned">("diff");
+  const [pinnedMessages, setPinnedMessages] = createSignal<Message[]>([]);
+  const [pinningIds, setPinningIds] = createSignal<Set<number>>(new Set());
+  const loadedMessageIds = createMemo(
+    () => new Set(messages().map((m) => m.id))
+  );
   const [scratchpadCount, setScratchpadCount] = createSignal(0);
   const [collapsedGroups, setCollapsedGroups] = createSignal<
     Record<string, boolean>
@@ -625,6 +639,20 @@ export default function App() {
     selectWorkspaceTab("kernel");
   };
 
+  const fetchPinnedMessages = async (cid: string) => {
+    try {
+      const res = await fetch(
+        `/api/messages?conversation_id=${encodeURIComponent(cid)}&pinned=true&limit=200`
+      );
+      if (!res.ok) return;
+      const loaded: Message[] = await res.json();
+      if (activeConversationId() !== cid) return;
+      setPinnedMessages(sortPinnedMessages(loaded));
+    } catch {
+      // keep existing pinned list on transient fetch error
+    }
+  };
+
   const fetchConversationMessages = async (cid: string, forceScroll = true) => {
     try {
       const res = await fetch(
@@ -792,6 +820,7 @@ export default function App() {
     batch(() => {
       setActiveConversationId(cid);
       setMessages([]);
+      setPinnedMessages([]);
       setLoadingMessages(true);
       setPinnedToBottom(true);
       setHasUnreadBelow(false);
@@ -802,7 +831,10 @@ export default function App() {
       setDiffList([]);
     });
     setMobileEditConvOpen(false);
-    await fetchConversationMessages(cid, true);
+    await Promise.all([
+      fetchConversationMessages(cid, true),
+      fetchPinnedMessages(cid),
+    ]);
     await refreshReviewData(true);
   };
 
@@ -1158,6 +1190,7 @@ export default function App() {
               !initialSnapshotLoaded
             );
           }
+          void fetchPinnedMessages(activeConversationId());
           initialSnapshotLoaded = true;
           setActiveRuns(data.active_runs ?? []);
           setPendingPermissions(data.pending_permissions ?? []);
@@ -1352,6 +1385,9 @@ export default function App() {
             setMessages((prev) =>
               prev.map((m) => (m.id === updated.id ? updated : m))
             );
+            setPinnedMessages((prev) =>
+              applyPinnedMessageUpdate(prev, updated, activeConversationId())
+            );
             if (updated.diff_blob || updated.verdict) {
               void refreshReviewData(false);
             }
@@ -1364,6 +1400,7 @@ export default function App() {
               applyTurnEndQuestionEvent(prev, "deleted", { id })
             );
             setMessages((prev) => prev.filter((m) => m.id !== id));
+            setPinnedMessages((prev) => prev.filter((m) => m.id !== id));
             void refreshReviewData(false);
           }
           break;
@@ -2335,6 +2372,76 @@ export default function App() {
     setReviewNavToken((n) => n + 1);
     selectWorkspaceTab("review");
     void refreshReviewData(false).then(() => openDiff(messageId));
+  };
+
+  const openPinnedInspector = () => {
+    setDrawerTab("pinned");
+    if (isWideDesktop()) {
+      if (!inspectorOpen()) setInspectorOpenPersisted(true);
+    } else {
+      setInspectorExpanded(true);
+    }
+  };
+
+  const togglePinMessage = async (msg: Message) => {
+    if (pinningIds().has(msg.id)) return;
+    const nextPinned = !isMessagePinned(msg);
+    const optimistic = withMessagePinned(msg, nextPinned);
+    const prevMessages = messages();
+    const prevPinned = pinnedMessages();
+    const cid = msg.conversation_id;
+
+    setPinningIds((prev) => {
+      const next = new Set(prev);
+      next.add(msg.id);
+      return next;
+    });
+    setMessages((prev) =>
+      prev.map((m) => (m.id === msg.id ? optimistic : m))
+    );
+    setPinnedMessages((prev) =>
+      applyPinnedMessageUpdate(prev, optimistic, activeConversationId())
+    );
+
+    try {
+      const res = await fetch(
+        `/api/messages/${encodeURIComponent(msg.id)}/pin`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pinned: nextPinned }),
+        }
+      );
+      if (!res.ok) {
+        if (activeConversationId() === cid) {
+          setMessages(prevMessages);
+          setPinnedMessages(prevPinned);
+        }
+        showNotice((await res.text()) || "Failed to update pin");
+        return;
+      }
+      const updated: Message = await res.json();
+      if (activeConversationId() === updated.conversation_id) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === updated.id ? updated : m))
+        );
+        setPinnedMessages((prev) =>
+          applyPinnedMessageUpdate(prev, updated, activeConversationId())
+        );
+      }
+    } catch {
+      if (activeConversationId() === cid) {
+        setMessages(prevMessages);
+        setPinnedMessages(prevPinned);
+      }
+      showNotice("Failed to update pin");
+    } finally {
+      setPinningIds((prev) => {
+        const next = new Set(prev);
+        next.delete(msg.id);
+        return next;
+      });
+    }
   };
 
   const openFileInWorkspace = (path: string, worktree?: string | null) => {
@@ -3380,6 +3487,7 @@ export default function App() {
                       m.meta?.external_plugin_fallback
                     );
                     const verdictMissing = Boolean(m.meta?.verdict_missing);
+                    const isPinned = isMessagePinned(m);
                     const hasError =
                       Boolean(m.meta?.error) || stopReason === "error";
                     const toolCalls = messageToolCalls(m);
@@ -3530,6 +3638,16 @@ export default function App() {
                                 </Show>
                               </span>
                             )}
+                          </Show>
+                          <Show when={isPinned}>
+                            <button
+                              type="button"
+                              class="pill pinned-pill"
+                              title="Show in Inspector › Pinned"
+                              onClick={openPinnedInspector}
+                            >
+                              pinned
+                            </button>
                           </Show>
                           <Show when={m.diff_blob}>
                             <button
@@ -3737,6 +3855,22 @@ export default function App() {
                             onClick={() => promoteMessageToLedger(m)}
                           >
                             <BookmarkPlusOutlineIcon aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            class={`card-action-icon-btn ${isPinned ? "is-active" : ""}`}
+                            title={isPinned ? "Unpin message" : "Pin message"}
+                            aria-label={isPinned ? "Unpin message" : "Pin message"}
+                            aria-pressed={isPinned}
+                            disabled={pinningIds().has(m.id)}
+                            onClick={() => void togglePinMessage(m)}
+                          >
+                            <Show
+                              when={isPinned}
+                              fallback={<PinOutlineIcon aria-hidden="true" />}
+                            >
+                              <PinIcon aria-hidden="true" />
+                            </Show>
                           </button>
                           <Show when={m.kind === "artifact" && artifactsEnabled()}>
                             <button
@@ -4545,6 +4679,34 @@ export default function App() {
                         onStartThread={(text) => createThread(null, text)}
                         onAfterStartThread={() => setInspectorExpanded(false)}
                         creatingThread={creatingThread()}
+                      />
+                    </div>
+                  ),
+                },
+                {
+                  value: "pinned",
+                  label: (
+                    <span class="inspector-tab-label">
+                      <span>Pinned</span>
+                      <Show when={pinnedMessages().length > 0}>
+                        <span class="inspector-tab-count">
+                          {pinnedMessages().length}
+                        </span>
+                      </Show>
+                    </span>
+                  ),
+                  content: (
+                    <div class="inspector-tab-pane inspector-pinned-pane">
+                      <PinnedMessagesPanel
+                        messages={pinnedMessages()}
+                        loadedMessageIds={loadedMessageIds()}
+                        pinningIds={pinningIds()}
+                        onJump={(id) => {
+                          if (showExpandedInspector()) setInspectorExpanded(false);
+                          jumpToMessage(id);
+                        }}
+                        onCite={(id) => insertToken(`#${id}`)}
+                        onUnpin={(m) => void togglePinMessage(m)}
                       />
                     </div>
                   ),

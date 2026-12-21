@@ -2205,6 +2205,71 @@ impl Store {
         Ok(Some(msg))
     }
 
+    pub fn set_message_pinned(&self, id: i64, pinned: bool) -> Result<Option<Message>> {
+        let conn = self.conn.lock().unwrap();
+        let mut msg = {
+            let mut stmt = conn.prepare(
+                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
+                 FROM messages WHERE id = ?1",
+            )?;
+            match stmt.query_row(params![id], row_to_message) {
+                Ok(m) => m,
+                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        if pinned {
+            if msg.meta.get("pinned_at").and_then(Value::as_i64).is_none() {
+                msg.meta
+                    .insert("pinned_at".into(), Value::from(Utc::now().timestamp_millis()));
+            }
+        } else {
+            msg.meta.remove("pinned_at");
+        }
+        let meta_json = serde_json::to_string(&msg.meta)?;
+        conn.execute(
+            "UPDATE messages SET meta_json = ?1 WHERE id = ?2",
+            params![meta_json, id],
+        )?;
+        Ok(Some(msg))
+    }
+
+    pub fn list_pinned_messages(
+        &self,
+        conversation_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(cid) = conversation_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
+                 FROM messages
+                 WHERE conversation_id = ?1
+                   AND json_valid(meta_json)
+                   AND json_extract(meta_json, '$.pinned_at') IS NOT NULL
+                 ORDER BY CAST(json_extract(meta_json, '$.pinned_at') AS INTEGER) DESC, id DESC
+                 LIMIT ?2",
+            )?;
+            let items: Vec<Message> = stmt
+                .query_map(params![cid, limit as i64], row_to_message)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(items)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, conversation_id, kind, role, content, refs_json, verdict_json, diff_blob, usage_json, meta_json, created_at, parent_run_id, delegated_by_message_id, delegation_depth
+                 FROM messages
+                 WHERE json_valid(meta_json)
+                   AND json_extract(meta_json, '$.pinned_at') IS NOT NULL
+                 ORDER BY CAST(json_extract(meta_json, '$.pinned_at') AS INTEGER) DESC, id DESC
+                 LIMIT ?1",
+            )?;
+            let items: Vec<Message> = stmt
+                .query_map(params![limit as i64], row_to_message)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(items)
+        }
+    }
+
     /// Ids of messages in a conversation produced under `parent_run_id` (a delegated child's
     /// invocation or result) that aren't linked to a parent message yet.
     pub fn list_unlinked_child_ids(
@@ -6619,6 +6684,88 @@ mod check_run_migration_tests {
         assert!(store.delete_scratchpad_item(&first.id).unwrap());
         assert!(!store.delete_scratchpad_item(&first.id).unwrap());
         assert!(store.list_scratchpad_items().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn message_pin_roundtrip_and_ordering() {
+        let dir = std::env::temp_dir().join(format!("args0-store-pin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("test.db")).unwrap();
+
+        let conv1 = store.create_conversation(Some("conv-1"), "One").unwrap();
+        let conv2 = store.create_conversation(Some("conv-2"), "Two").unwrap();
+        let m1 = store
+            .insert_message(
+                &conv1.id,
+                MessageKind::Result,
+                Some("Coder"),
+                "first",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let m2 = store
+            .insert_message(
+                &conv1.id,
+                MessageKind::Result,
+                Some("Coder"),
+                "second",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let m3 = store
+            .insert_message(
+                &conv2.id,
+                MessageKind::Result,
+                Some("Coder"),
+                "other",
+                &[],
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        assert!(store.set_message_pinned(999_999, true).unwrap().is_none());
+
+        let p1 = store.set_message_pinned(m1.id, true).unwrap().unwrap();
+        let p1_ts = p1.meta.get("pinned_at").and_then(Value::as_i64).unwrap();
+        let p2 = store.set_message_pinned(m2.id, true).unwrap().unwrap();
+        let p2_ts = p2.meta.get("pinned_at").and_then(Value::as_i64).unwrap();
+        let _p3 = store.set_message_pinned(m3.id, true).unwrap().unwrap();
+
+        let c1_pinned = store.list_pinned_messages(Some(&conv1.id), 50).unwrap();
+        assert_eq!(c1_pinned.len(), 2);
+        assert_eq!(c1_pinned[0].id, m2.id);
+        assert_eq!(c1_pinned[1].id, m1.id);
+        assert!(p2_ts >= p1_ts);
+
+        let all_pinned = store.list_pinned_messages(None, 50).unwrap();
+        assert_eq!(all_pinned.len(), 3);
+
+        // Re-pinning preserves original pinned_at
+        let p1_again = store.set_message_pinned(m1.id, true).unwrap().unwrap();
+        assert_eq!(
+            p1_again.meta.get("pinned_at").and_then(Value::as_i64),
+            Some(p1_ts)
+        );
+
+        // Unpin removes pinned_at and excludes from list
+        let unpinned = store.set_message_pinned(m2.id, false).unwrap().unwrap();
+        assert!(!unpinned.meta.contains_key("pinned_at"));
+        let c1_after = store.list_pinned_messages(Some(&conv1.id), 50).unwrap();
+        assert_eq!(c1_after.len(), 1);
+        assert_eq!(c1_after[0].id, m1.id);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
