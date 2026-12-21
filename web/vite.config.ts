@@ -1,11 +1,44 @@
-import { resolve } from "node:path";
-import { defineConfig } from "vite";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { defineConfig, type Plugin } from "vite";
 import solid from "vite-plugin-solid";
 import { VitePWA } from "vite-plugin-pwa";
+import {
+  extractIconifyCssImports,
+  inlineIconifyComponent,
+  isIconifySolidComponentId,
+} from "./src/utils/inlineIconify";
 import { NAVIGATE_FALLBACK_DENYLIST } from "./src/utils/pwaNavigation";
+
+function inlineIconifySolid(): Plugin {
+  return {
+    name: "inline-iconify-solid",
+    enforce: "pre",
+    config() {
+      return { optimizeDeps: { exclude: ["@iconify-solid/mdi"] } };
+    },
+    transform(code, id) {
+      if (!isIconifySolidComponentId(id) || !code.includes("@iconify/css-solid")) {
+        return null;
+      }
+      const cleanId = id.split("?", 1)[0];
+      const cssByImport = new Map<string, string>();
+      for (const specifier of extractIconifyCssImports(code)) {
+        const cssPath = resolve(dirname(cleanId), specifier);
+        this.addWatchFile(cssPath);
+        cssByImport.set(specifier, readFileSync(cssPath, "utf8"));
+      }
+      return {
+        code: inlineIconifyComponent(code, cssByImport, cleanId),
+        map: null,
+      };
+    },
+  };
+}
 
 export default defineConfig({
   plugins: [
+    inlineIconifySolid(),
     solid(),
     VitePWA({
       registerType: "autoUpdate",
