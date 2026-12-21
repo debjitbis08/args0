@@ -145,6 +145,19 @@ fn build_mcp_workbench_instruction(role: &Role, opts: PacketAssembleOptions<'_>)
     )
 }
 
+const READ_ONLY_TURN: &str = "\nFor this turn only, you hold a **READ-ONLY** lease on this shared worktree. Inspect files and run read-only commands freely, but do NOT edit, create, delete, or stage files in the working tree.";
+
+fn read_only_turn_note(wt: &WorktreeContext, is_reviewer: bool) -> &'static str {
+    if !is_reviewer
+        && wt.git_policy != GitPolicy::Scratch
+        && matches!(wt.lease_mode, WorktreeLeasePromptMode::ReadOnly)
+    {
+        READ_ONLY_TURN
+    } else {
+        ""
+    }
+}
+
 fn build_worktree_workflow_instruction(wt: &WorktreeContext, is_reviewer: bool) -> String {
     let branch = wt
         .repo_branch
@@ -196,13 +209,7 @@ fn build_worktree_workflow_instruction(wt: &WorktreeContext, is_reviewer: bool) 
     };
     let lease_note = match &wt.lease_mode {
         WorktreeLeasePromptMode::Default => String::new(),
-        WorktreeLeasePromptMode::ReadOnly => {
-            if is_reviewer || wt.git_policy == GitPolicy::Scratch {
-                String::new()
-            } else {
-                "\nLease boundary: You hold a **READ-ONLY** lease on this shared worktree. Inspect files and run read-only commands freely, but do NOT edit, create, delete, or stage files in the working tree.".to_string()
-            }
-        }
+        WorktreeLeasePromptMode::ReadOnly => read_only_turn_note(wt, is_reviewer).to_string(),
         WorktreeLeasePromptMode::ScopedWrite {
             write_paths,
             sibling_scopes,
@@ -442,6 +449,14 @@ pub fn assemble_packet_with_options(
     }
 
     let mut body = String::new();
+    // A reused session skips the system prompt, but its lease can change each turn.
+    if let Some(wt) = worktree.filter(|_| !opts.include_system) {
+        let note = read_only_turn_note(wt, role.role_class == RoleClass::Reviewer);
+        if !note.is_empty() {
+            body.push_str(note.trim());
+            body.push_str("\n\n");
+        }
+    }
     let mut ref_ids = Vec::with_capacity(referenced_messages.len());
     let mut ref_fingerprints = HashMap::new();
     if !referenced_messages.is_empty() {

@@ -1262,6 +1262,17 @@ fn dispatch_single_role(
         && (fresh
             || !effective_provenance.write_paths.is_empty()
             || effective_provenance.read_only);
+    // Queue admission lets Planner respond while a child is working. Asking for the
+    // default exclusive lease here would serialize them again. Keep this turn read-only
+    // through finalization, even if the writer finishes before Planner does.
+    if !is_delegated
+        && role.name.eq_ignore_ascii_case("Planner")
+        && effective_scope == WorktreeScope::Thread
+        && matches!(role.git_policy, GitPolicy::ReviewGated | GitPolicy::BranchAuto)
+        && state.worktree_locks.has_active_writers(&wt_slug)
+    {
+        effective_provenance.read_only = true;
+    }
     let lease_kind = classify_worktree_lease(
         &role,
         effective_scope,

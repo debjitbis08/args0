@@ -13072,6 +13072,8 @@ for raw in sys.stdin:
         elif "/plan READONLY_DURING_EXCL" in prompt_text:
             wait_for(os.path.join(sync_dir, "excl_wrote"))
             reply = "readonly-done"
+        elif "STATUS_DURING_EXCL" in prompt_text:
+            reply = "status-done" if "READ-ONLY" in full_prompt else "missing lease instruction"
         elif "SLICE_CRATES" in prompt_text:
             open(os.path.join(sync_dir, "slice_crates_started"), "w").close()
             wait_for(os.path.join(sync_dir, "slice_web_started"))
@@ -13212,7 +13214,7 @@ for raw in sys.stdin:
         let st_excl = state.clone();
         let coder_excl = coder.clone();
         let excl_task = tokio::spawn(async move {
-            dispatch::run_role_dispatch(
+            dispatch::run_role_dispatch_with_provenance(
                 st_excl,
                 "main".into(),
                 inv_excl.id,
@@ -13220,6 +13222,12 @@ for raw in sys.stdin:
                 inv_excl.content,
                 vec![],
                 Some(SessionMode::Continue),
+                None,
+                args0_core::interaction::DelegationProvenance {
+                    delegation_depth: 1,
+                    delegated_by_role: Some("Planner".into()),
+                    ..Default::default()
+                },
                 None,
             )
             .await
@@ -13240,6 +13248,38 @@ for raw in sys.stdin:
         .unwrap();
         assert_eq!(ro_msg.content, "readonly-done");
         assert_eq!(ro_msg.meta.get("lease_mode").and_then(Value::as_str), Some("read-only"));
+        // A normal message to the requester must also finish before Coder is released.
+        dispatch::submit_user_dispatch(
+            state.clone(),
+            "main".into(),
+            "@Planner STATUS_DURING_EXCL".into(),
+            None,
+            None,
+            None,
+            true,
+        );
+        let status = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(msg) = state
+                    .store
+                    .list_messages(Some("main"), 100)
+                    .unwrap()
+                    .into_iter()
+                    .find(|m| {
+                        m.id > ro_msg.id
+                            && m.kind == MessageKind::Result
+                            && m.role.as_deref() == Some("Planner")
+                    })
+                {
+                    break msg;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Planner waited for delegated Coder");
+        assert_eq!(status.content, "status-done");
+        assert_eq!(status.meta["lease_mode"], "read-only");
         std::fs::write(sync.join("ro_done"), "").unwrap();
         let excl_msg = excl_task.await.unwrap();
         assert_eq!(excl_msg.content, "exclusive-done");
@@ -13247,6 +13287,21 @@ for raw in sys.stdin:
             excl_msg.diff_blob.is_some(),
             "ExclusiveWrite turn must retain its diff after concurrent ReadOnly turn completes"
         );
+
+        let idle = mk_inv("Planner", "IDLE_AFTER_EXCL");
+        let idle_msg = dispatch::run_role_dispatch(
+            state.clone(),
+            "main".into(),
+            idle.id,
+            planner,
+            idle.content,
+            vec![],
+            Some(SessionMode::Continue),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(idle_msg.meta["lease_mode"], "exclusive");
 
         // 3. Fan out TWO parallel `@Coder (tier="light", mode="fresh")` slices with disjoint `write_paths`.
         //    They synchronize on `slice_crates_started` + `slice_web_started` (proving simultaneous execution!).
