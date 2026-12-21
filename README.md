@@ -12,6 +12,7 @@ Right now, **args[0]** is best suited for iterative research, ML/scientific expe
 - **Python COW Kernel & MCP Bridge**: Inspect variables via copy-on-write Python kernel forks and expose role-scoped MCP tools to agents.
 - **Deterministic Checks & Inline Review**: Declare `[[checks]]` (e.g. `cargo test --workspace`) in `.args0/config.toml`; run them per worktree with live log streaming and `tree_sha` freshness tracking from the Review Console or via the `check_list` / `check_run` MCP tools, then leave `file:line` comments in any diff and send them to `@Coder` in one batch.
 - **Integrated Workspace UI**: Browse/edit repository files (Read/Quick mode or CodeMirror 6), render CommonMark + KaTeX math, and switch between coding themes.
+- **Away mode** lets agents make routine, reversible decisions independently. Select **Away** in the top bar to apply this guidance to subsequent turns across the project. Agents can still ask essential questions, and required approvals remain in effect. The setting defaults to off and persists as `away_mode` under `[acp]` in `.args0/config.toml`.
 
 ## Prerequisites
 

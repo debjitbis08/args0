@@ -4382,6 +4382,7 @@ async fn assemble_and_optimize_packet(
         max_diff_inline,
         worktree_ctx,
         PacketAssembleOptions {
+            away_mode: cfg.acp.away_mode,
             profile: cfg.profile,
             kernel_enabled: cfg.kernel.enabled,
             artifacts_enabled: cfg.artifacts.enabled,
@@ -8748,6 +8749,30 @@ mod entry_point_tests {
             )
             .await
             .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn away_mode_follows_project_config_in_dispatched_prompts() {
+        let fx = DispatchFixture::new().await;
+        let mut cfg = fx.cfg.clone();
+        for (include_system, away_mode) in [(true, true), (false, false), (false, true)] {
+            cfg.acp.away_mode = away_mode;
+            let (packet, _, _) = fx
+                .assemble(
+                    &cfg,
+                    &cfg.roles[0],
+                    "main",
+                    "Check active.rs",
+                    include_system,
+                    false,
+                    Vec::new(),
+                    None,
+                )
+                .await;
+            let prompt = packet.render_effective_prompt();
+            assert_eq!(prompt.contains("## Away mode"), away_mode);
+            assert!(prompt.contains("Check active.rs"));
         }
     }
 

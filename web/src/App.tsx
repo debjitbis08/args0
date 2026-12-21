@@ -335,6 +335,9 @@ export default function App() {
       pendingQuestions().length +
       pendingTurnEndQuestions().reduce((n, q) => n + q.question_ids.length, 0)
   );
+  const [awayMode, setAwayMode] = createSignal(false);
+  const [savingAwayMode, setSavingAwayMode] = createSignal(false);
+  let awayModeSocketRevision = 0;
   const [delegationConfig, setDelegationConfig] =
     createSignal<DelegationConfig | null>(null);
   const [mcpConfig, setMcpConfig] = createSignal<McpBridgeConfig | null>(null);
@@ -1164,6 +1167,8 @@ export default function App() {
               ? data.profile
               : null
           );
+          awayModeSocketRevision++;
+          setAwayMode(Boolean(data.away_mode));
           setConfigExists(Boolean(data.config_exists));
           setKernelEnabled(
             typeof data.kernel_enabled === "boolean"
@@ -1244,6 +1249,10 @@ export default function App() {
           } else {
             void refreshRunners();
           }
+          break;
+        case "away_mode_updated":
+          awayModeSocketRevision++;
+          setAwayMode(data.away_mode);
           break;
         case "optimizer_updated":
         case "repo_analysis_updated":
@@ -2311,6 +2320,26 @@ export default function App() {
     }
   };
 
+  const toggleAwayMode = async () => {
+    const requested = !awayMode();
+    const revision = awayModeSocketRevision;
+    setSavingAwayMode(true);
+    try {
+      const res = await fetch("/api/acp/away-mode", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ away_mode: requested }),
+      });
+      if (!res.ok) throw new Error((await res.text()).trim());
+      // A delayed response must not overwrite a newer update from another client.
+      if (revision === awayModeSocketRevision) setAwayMode(requested);
+    } catch (err) {
+      showNotice(err instanceof Error && err.message ? err.message : "Failed to save away mode");
+    } finally {
+      setSavingAwayMode(false);
+    }
+  };
+
   const saveDelegationConfig = async (
     delegation: DelegationConfig,
     mcp: McpBridgeConfig
@@ -3130,6 +3159,18 @@ export default function App() {
           </Show>
         </div>
         <div class="acp-badges">
+          <button
+            type="button"
+            class="pill pill-btn"
+            classList={{ accent: awayMode() }}
+            aria-pressed={awayMode()}
+            aria-label="Away mode"
+            disabled={!connected() || savingAwayMode()}
+            title="Away mode applies to new turns across this project. Agents decide routine questions independently. Required approvals still apply."
+            onClick={() => void toggleAwayMode()}
+          >
+            {awayMode() ? "Away on" : "Away"}
+          </button>
           <UsageDropdown
             quotas={providerQuotas()}
             onRefresh={refreshProviderQuotas}

@@ -1091,6 +1091,7 @@ pub fn project_router(state: AppState) -> Router {
         .route("/api/acp/probe", post(probe_catalogs))
         .route("/api/acp/quota", get(list_quotas))
         .route("/api/acp/quota/refresh", post(refresh_quotas))
+        .route("/api/acp/away-mode", put(update_away_mode))
         .route("/api/acp/agents", get(get_agents).put(update_agent))
         .route("/api/acp/agents/{provider}", delete(delete_agent))
         .route("/api/acp/test", post(test_agent))
@@ -1925,6 +1926,33 @@ pub(crate) async fn sync_quota_after_catalog_probe(
             "quota": q,
         }));
     }
+}
+
+#[derive(Deserialize)]
+struct AwayModeRequest {
+    away_mode: bool,
+}
+
+async fn update_away_mode(
+    State(state): State<AppState>,
+    Json(req): Json<AwayModeRequest>,
+) -> impl IntoResponse {
+    let mut cfg = state.config.write().unwrap();
+    let mut next = cfg.clone();
+    next.acp.away_mode = req.away_mode;
+    if let Err(err) = next.save(&state.project_root) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to save away mode: {err}"),
+        )
+            .into_response();
+    }
+    cfg.acp.away_mode = req.away_mode;
+    state.broadcast_json(&serde_json::json!({
+        "type": "away_mode_updated",
+        "away_mode": req.away_mode,
+    }));
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn get_agents(State(state): State<AppState>) -> Json<AgentsOverviewResponse> {
@@ -4163,6 +4191,7 @@ async fn handle_socket(
         "pending_delegations": state.snapshot_pending_delegations(),
         "queued_messages": queue_snapshot.1,
         "queue_revision": queue_snapshot.0,
+        "away_mode": cfg.acp.away_mode,
         "delegation_config": cfg.delegation,
         "mcp_config": cfg.mcp,
         "kernel_running": kernel_running,
@@ -7565,6 +7594,31 @@ mod tests {
         let blobs = BlobStore::open(data.join("blobs")).unwrap();
         let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
         AppState::new(repo, cfg, store, blobs, worktrees)
+    }
+
+    #[tokio::test]
+    async fn away_mode_persists_and_broadcasts_without_granting_permissions() {
+        let dir = ApiTestDir::new("away-mode");
+        let state = optimizer_test_state(&dir.0, EntryPointsConfig::default());
+        let mut events = state.tx.subscribe();
+        assert!(!state.config_snapshot().acp.away_mode);
+        for away_mode in [true, false] {
+            let response = update_away_mode(
+                State(state.clone()),
+                Json(AwayModeRequest { away_mode }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            assert_eq!(state.config_snapshot().acp.away_mode, away_mode);
+            let saved = args0_core::config::ProjectConfig::load_or_default(&state.project_root)
+                .unwrap();
+            assert_eq!(saved.acp.away_mode, away_mode);
+            assert!(!saved.acp.auto_approve_permissions);
+            let event: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+            assert_eq!(event["type"], "away_mode_updated");
+            assert_eq!(event["away_mode"], away_mode);
+        }
     }
 
     async fn optimizer_get_json(state: &AppState) -> Value {

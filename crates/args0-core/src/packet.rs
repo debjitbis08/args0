@@ -35,6 +35,7 @@ pub struct PacketAssembleOptions<'a> {
     pub profile: Option<WorkspaceProfile>,
     pub kernel_enabled: bool,
     pub artifacts_enabled: bool,
+    pub away_mode: bool,
     pub include_system: bool,
     /// Snapshot orientation selected using the project entry-point settings.
     pub repo_orientation: Option<&'a str>,
@@ -48,6 +49,7 @@ impl Default for PacketAssembleOptions<'_> {
             profile: None,
             kernel_enabled: true,
             artifacts_enabled: true,
+            away_mode: false,
             include_system: true,
             repo_orientation: None,
             packs: &[],
@@ -432,6 +434,15 @@ pub fn assemble_packet_with_options(
             role.role_class == RoleClass::Reviewer,
         ));
     }
+    sys.push_str(
+        "\nPresent plans, walkthroughs, and review material directly in the args0 conversation. \
+         Never require the user to run provider-specific commands or open an external agent interface.",
+    );
+    if role.can_record {
+        sys.push_str(
+            " For longer documents, save the full text in the ledger and include a summary and the resulting #ID in chat.",
+        );
+    }
     sys.push_str(QUESTION_BLOCK_INSTRUCTION);
     if role.can_delegate {
         sys.push_str(DELEGATION_INSTRUCTION);
@@ -449,6 +460,18 @@ pub fn assemble_packet_with_options(
     }
 
     let mut body = String::new();
+    // Keep this in the per-turn body so toggling also works on reused sessions.
+    if opts.away_mode {
+        body.push_str(
+            "## Away mode (this turn only)\n\
+             The user may be unavailable. Decide routine, reversible tradeoffs yourself using \
+             project conventions and safe defaults. Continue through verification without \
+             stopping for preferences or optional follow-up choices. Report significant assumptions \
+             in your summary. Finish independent work before asking. Use ask_user only when \
+             essential information or a consequential decision genuinely requires the user. \
+             Respect all permission and approval requirements.\n\n",
+        );
+    }
     // A reused session skips the system prompt, but its lease can change each turn.
     if let Some(wt) = worktree.filter(|_| !opts.include_system) {
         let note = read_only_turn_note(wt, role.role_class == RoleClass::Reviewer);
@@ -823,6 +846,37 @@ mod tests {
     }
 
     #[test]
+    fn away_mode_applies_to_cold_and_reused_turns_without_changing_system_prompt() {
+        let role = test_role();
+        for include_system in [true, false] {
+            let assemble = |away_mode| {
+                assemble_packet_with_options(
+                    &role,
+                    None,
+                    "Check this",
+                    &[],
+                    &HashMap::new(),
+                    0,
+                    None,
+                    PacketAssembleOptions {
+                        include_system,
+                        away_mode,
+                        ..Default::default()
+                    },
+                )
+            };
+            let normal = assemble(false);
+            let away = assemble(true);
+            assert_eq!(normal.system_prompt, away.system_prompt);
+            assert!(!normal.render_effective_prompt().contains("Away mode"));
+            let prompt = away.render_effective_prompt();
+            assert!(prompt.contains("Away mode (this turn only)"));
+            assert!(prompt.contains("Use ask_user only"));
+            assert!(prompt.ends_with("Check this"));
+        }
+    }
+
+    #[test]
     fn orientation_only_changes_the_cold_system_prompt() {
         let role = test_role();
         let snapshot = crate::entry_points::RepoAnalysisSnapshot {
@@ -1053,6 +1107,14 @@ mod tests {
         assert!(prop_pkt.system_prompt.contains("delegate_to_role"));
         assert!(prop_pkt.system_prompt.contains("args0-question"));
         assert!(prop_pkt.system_prompt.contains("args0-delegate"));
+
+        for packet in [&ref_pkt, &prop_pkt] {
+            assert!(packet.system_prompt.contains("directly in the args0 conversation"));
+            assert!(packet.system_prompt.contains("provider-specific commands"));
+        }
+        let ledger_guidance = "save the full text in the ledger";
+        assert!(!ref_pkt.system_prompt.contains(ledger_guidance));
+        assert!(prop_pkt.system_prompt.contains(ledger_guidance));
     }
 
     #[test]
