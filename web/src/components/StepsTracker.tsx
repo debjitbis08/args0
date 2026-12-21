@@ -67,7 +67,7 @@ export default function StepsTracker(props: StepsTrackerProps) {
                 <ChevronDownIcon height="1em" />
               )}</span>
               <Show
-                when={s().live}
+                when={s().live && collapsed(s())}
                 fallback={
                   <Show
                     when={s().summary.allComplete}
