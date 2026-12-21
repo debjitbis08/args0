@@ -11,8 +11,9 @@ use crate::state::{
     PendingPermissionView, PendingQuestionEntry, PendingQuestionView, ToolCallState,
 };
 use args0_acp::client::{
-    binary_exists, resolve_effective_command, resolve_provider_isolation_for_cwd, AcpEvent,
-    AcpSession, PermissionDecision, PermissionRequest, ProviderCatalog,
+    binary_exists, encode_base64, resolve_effective_command, resolve_provider_isolation_for_cwd,
+    AcpEvent, AcpSession, PermissionDecision, PermissionRequest, PromptContentBlock,
+    ProviderCatalog,
 };
 use args0_acp::worktree::{scratch_worktree_slug, thread_worktree_slug, TurnDiff};
 use args0_core::config::{expand_worktree_env, ProjectConfig};
@@ -28,9 +29,8 @@ use args0_core::interaction::{
     QuestionPrompt, QuestionResponse,
 };
 use args0_core::models::{
-    ReviewSlot, ReviewStrategy,
-    GitPolicy, Message, MessageKind, Role, RoleClass, SessionMode, TokenUsage, Turn, VerdictSchema,
-    WorktreeScope,
+    AttachmentKind, GitPolicy, Message, MessageAttachment, MessageKind, ReviewSlot, ReviewStrategy,
+    Role, RoleClass, SessionMode, TokenUsage, Turn, VerdictSchema, WorktreeScope,
 };
 use args0_core::optimizer::{OptimizationPipeline, OptimizationReport};
 use args0_core::packet::{
@@ -241,6 +241,7 @@ fn dispatch_queued(
         msg.runner_node,
         msg.tier,
         msg.binding_id,
+        msg.attachments,
         msg.scratch,
         Some(reserved),
     );
@@ -283,12 +284,41 @@ pub fn submit_user_dispatch_with_route(
     binding_id: Option<String>,
     deliver_mid_turn: bool,
 ) {
+    submit_user_dispatch_with_attachments(
+        state,
+        conversation_id,
+        content,
+        explicit_roles,
+        mode_override,
+        runner_override,
+        tier,
+        binding_id,
+        Vec::new(),
+        deliver_mid_turn,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn submit_user_dispatch_with_attachments(
+    state: AppState,
+    conversation_id: String,
+    content: String,
+    explicit_roles: Option<Vec<String>>,
+    mode_override: Option<SessionMode>,
+    runner_override: Option<String>,
+    tier: Option<args0_core::models::ModelTier>,
+    binding_id: Option<String>,
+    attachments: Vec<MessageAttachment>,
+    deliver_mid_turn: bool,
+) {
     let conversation_incarnation = state
         .store
         .get_conversation(&conversation_id)
         .ok()
         .flatten()
         .map(|c| c.incarnation);
+    // Messages carrying attachments always run as their own turn (mid-turn steer is text-only).
+    let effective_deliver_mid_turn = deliver_mid_turn && attachments.is_empty();
     let msg = crate::thread_queue::QueuedMessage {
         id: Uuid::new_v4().to_string(),
         conversation_id: conversation_id.clone(),
@@ -298,8 +328,9 @@ pub fn submit_user_dispatch_with_route(
         runner_node: runner_override,
         tier,
         binding_id,
+        attachments,
         queued_at: Utc::now().timestamp_millis(),
-        deliver_mid_turn,
+        deliver_mid_turn: effective_deliver_mid_turn,
         seq: 0, // assigned by `admit`
         scratch: None,
         conversation_incarnation,
@@ -388,7 +419,7 @@ pub(crate) fn mid_turn_injection_for_run(
         || msg.mode.as_ref().is_some_and(|m| *m != SessionMode::Continue)
         || binding_mismatch
         || tier_mismatch;
-    if !msg.deliver_mid_turn || targets.len() > 1 || overrides {
+    if !msg.deliver_mid_turn || !msg.attachments.is_empty() || targets.len() > 1 || overrides {
         return Injection::Block;
     }
     Injection::Deliver
@@ -668,6 +699,7 @@ pub fn spawn_dispatch_with_roles(
         runner_override,
         None,
         None,
+        Vec::new(),
         None,
         None,
     );
@@ -680,7 +712,14 @@ fn persist_invocation(
     primary_role: Option<&str>,
     content: &str,
     refs: &[i64],
+    attachments: &[MessageAttachment],
 ) -> Option<(Message, String)> {
+    let mut meta: HashMap<String, Value> = HashMap::new();
+    if !attachments.is_empty() {
+        if let Ok(val) = serde_json::to_value(attachments) {
+            meta.insert("attachments".to_string(), val);
+        }
+    }
     let (inv_msg, incarnation) = match expected_incarnation {
         Some(inc) => match state.store.insert_message_for_incarnation(
             conversation_id,
@@ -692,7 +731,7 @@ fn persist_invocation(
             None,
             None,
             None,
-            &HashMap::new(),
+            &meta,
         ) {
             Ok(Some(m)) => (m, inc.to_owned()),
             Ok(None) => return None,
@@ -710,7 +749,7 @@ fn persist_invocation(
             None,
             None,
             None,
-            &HashMap::new(),
+            &meta,
         ) {
             Ok(Some((m, inc))) => (m, inc),
             Ok(None) => return None,
@@ -761,6 +800,7 @@ fn spawn_dispatch_inner(
     runner_override: Option<String>,
     requested_tier: Option<args0_core::models::ModelTier>,
     explicit_binding_id: Option<String>,
+    attachments: Vec<MessageAttachment>,
     expected_scratch: Option<(String, u64)>,
     reserved: Option<ThreadBusyGuard>,
 ) {
@@ -793,6 +833,7 @@ fn spawn_dispatch_inner(
                 Some(&role.name),
                 &content,
                 &refs,
+                &attachments,
             ) else {
                 return;
             };
@@ -847,6 +888,7 @@ fn spawn_dispatch_inner(
         primary_role,
         &content,
         &parsed.refs,
+        &attachments,
     ) else {
         return;
     };
@@ -2097,7 +2139,74 @@ fn dispatch_single_role(
         };
 
         let packet_blob = state.blobs.put(opt_packet.user_prompt.as_bytes()).ok();
-        let prompt_text = opt_packet.render_effective_prompt();
+        let mut prompt_text = opt_packet.render_effective_prompt();
+
+        // Re-materialize any previously evicted attachments for this conversation into the
+        // worktree, and prepare multimodal image blocks + staged document references for this turn.
+        let _ = state.rematerialize_conversation_attachments(&wt.path, &conversation_id);
+        let turn_attachments: Vec<MessageAttachment> = state
+            .store
+            .get_message(invocation_id)
+            .ok()
+            .flatten()
+            .map(|m| m.attachments())
+            .unwrap_or_default();
+        let supports_image = session.supports_prompt_image();
+        let mut image_blocks: Vec<PromptContentBlock> = Vec::new();
+        let mut staged_notes: Vec<String> = Vec::new();
+        for att in &turn_attachments {
+            let Ok(bytes) = state.attachment_blobs.get(&att.blob_hash) else {
+                tracing::warn!(
+                    blob_hash = %att.blob_hash,
+                    filename = %att.filename,
+                    "Attachment blob missing during dispatch"
+                );
+                continue;
+            };
+            if att.kind == AttachmentKind::Image && supports_image {
+                image_blocks.push(PromptContentBlock::Image {
+                    data: encode_base64(&bytes),
+                    mime_type: att.media_type.clone(),
+                });
+            } else {
+                let staged_name = att.staged_filename();
+                match state.worktrees.stage_attachment_bytes(
+                    &wt.path,
+                    &conversation_id,
+                    &staged_name,
+                    &bytes,
+                ) {
+                    Ok(path) => {
+                        let rel = path
+                            .strip_prefix(&wt.path)
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+                        staged_notes.push(format!(
+                            "- `{rel}` ({}, {}, {} bytes)",
+                            att.filename, att.media_type, att.size_bytes
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            filename = %att.filename,
+                            "Failed staging attachment into worktree"
+                        );
+                    }
+                }
+            }
+        }
+        if !staged_notes.is_empty() {
+            prompt_text.push_str("\n\n## Attached Files (staged in worktree)\n");
+            prompt_text.push_str(&staged_notes.join("\n"));
+        }
+        let mut prompt_blocks: Vec<PromptContentBlock> =
+            Vec::with_capacity(1 + image_blocks.len());
+        prompt_blocks.push(PromptContentBlock::Text {
+            text: prompt_text.clone(),
+        });
+        prompt_blocks.extend(image_blocks);
+
         let auto_approve = role
             .auto_approve_permissions
             .unwrap_or(cfg.acp.auto_approve_permissions);
@@ -2179,8 +2288,8 @@ fn dispatch_single_role(
         let state_q = state.clone();
 
         let prompt_result = session
-            .prompt_with_callbacks(
-                &prompt_text,
+            .prompt_blocks_with_callbacks(
+                &prompt_blocks,
                 cancel_rx.clone(),
                 move |evt| {
                     let status = match &evt {

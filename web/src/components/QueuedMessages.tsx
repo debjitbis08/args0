@@ -47,7 +47,15 @@ export default function QueuedMessages(props: {
                 when={editingId() === item.id}
                 fallback={
                   <span class="queued-content" title={item.content}>
-                    {item.content}
+                    {item.content || (item.attachments?.length ? "(attachments)" : "")}
+                    <Show when={(item.attachments?.length ?? 0) > 0}>
+                      <span
+                        class="pill muted queued-att-pill"
+                        title={(item.attachments ?? []).map((a) => a.filename).join(", ")}
+                      >
+                        📎 {item.attachments?.length}
+                      </span>
+                    </Show>
                   </span>
                 }
               >
@@ -75,18 +83,23 @@ export default function QueuedMessages(props: {
                     <>
                       <button
                         type="button"
-                        class={`queued-mode ${item.deliver_mid_turn ? "steer" : ""}`}
+                        class={`queued-mode ${item.deliver_mid_turn && !(item.attachments?.length) ? "steer" : ""}`}
+                        disabled={Boolean(item.attachments?.length)}
                         title={
-                          item.deliver_mid_turn
-                            ? "Steer: delivered into the running turn of this role at its next args0 tool call (only if the message targets that one role, with no mode/node override). Click to run it as its own next turn instead."
-                            : "Next turn: runs as its own turn when the thread is idle. Click to allow delivering it into the running turn."
+                          item.attachments?.length
+                            ? "Messages with attachments always run as their own turn so images and staged files are delivered properly."
+                            : item.deliver_mid_turn
+                              ? "Steer: delivered into the running turn of this role at its next args0 tool call (only if the message targets that one role, with no mode/node override). Click to run it as its own next turn instead."
+                              : "Next turn: runs as its own turn when the thread is idle. Click to allow delivering it into the running turn."
                         }
-                        aria-pressed={item.deliver_mid_turn}
-                        onClick={() =>
-                          props.onSetDelivery(item.id, !item.deliver_mid_turn)
-                        }
+                        aria-pressed={item.deliver_mid_turn && !item.attachments?.length}
+                        onClick={() => {
+                          if (!item.attachments?.length) {
+                            props.onSetDelivery(item.id, !item.deliver_mid_turn);
+                          }
+                        }}
                       >
-                        {item.deliver_mid_turn ? "↪ steer" : "⏭ next turn"}
+                        {item.deliver_mid_turn && !item.attachments?.length ? "↪ steer" : "⏭ next turn"}
                       </button>
                       <button
                         type="button"

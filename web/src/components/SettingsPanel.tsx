@@ -17,6 +17,8 @@ import {
   Tabs,
 } from "../ui";
 import type {
+  AttachmentGcReport,
+  AttachmentStats,
   BackupStatusView,
   DelegationConfig,
   McpBridgeConfig,
@@ -38,6 +40,7 @@ import RemoteAccess from "./RemoteAccess";
 import RoleStudio from "./RoleStudio";
 import RunnersPanel from "./RunnersPanel";
 import VaultPanel from "./VaultPanel";
+import { formatAttachmentBytes } from "../utils/attachments";
 
 export type SettingsSection =
   | "appearance"
@@ -132,6 +135,49 @@ export default function SettingsPanel(props: {
   const [wsSaving, setWsSaving] = createSignal(false);
   const [wsErr, setWsErr] = createSignal<string | null>(null);
   const [wsOk, setWsOk] = createSignal<string | null>(null);
+  const [attStats, setAttStats] = createSignal<AttachmentStats | null>(null);
+  const [attGcRunning, setAttGcRunning] = createSignal(false);
+  const [attGcMsg, setAttGcMsg] = createSignal<string | null>(null);
+  const [attGcErr, setAttGcErr] = createSignal<string | null>(null);
+
+  const loadAttachmentStats = async () => {
+    try {
+      const res = await fetch("/api/attachments/stats");
+      if (res.ok) {
+        setAttStats((await res.json()) as AttachmentStats);
+      }
+    } catch {
+      // Non-fatal; leave stats empty if offline.
+    }
+  };
+
+  const handleRunAttachmentGc = async () => {
+    setAttGcRunning(true);
+    setAttGcErr(null);
+    setAttGcMsg(null);
+    try {
+      const res = await fetch("/api/attachments/gc", { method: "POST" });
+      if (!res.ok) {
+        setAttGcErr((await res.text()) || `HTTP ${res.status}`);
+        return;
+      }
+      const report = (await res.json()) as AttachmentGcReport;
+      setAttGcMsg(
+        `Scanned ${report.scanned} blobs: deleted ${report.deleted_blobs} orphaned (${formatAttachmentBytes(report.reclaimed_bytes)} reclaimed), kept ${report.kept_referenced} referenced.`
+      );
+      await loadAttachmentStats();
+    } catch (err) {
+      setAttGcErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAttGcRunning(false);
+    }
+  };
+
+  createEffect(() => {
+    if (props.section === "workspace") {
+      void loadAttachmentStats();
+    }
+  });
 
   createEffect(() => {
     if (props.profile) setWsProfile(props.profile);
@@ -624,6 +670,42 @@ export default function SettingsPanel(props: {
                     <code class="mono-small">{cmd()}</code>
                   </div>
                 )}
+              </Show>
+            </div>
+
+            <div class="card opt-section">
+              <div class="settings-section-hdr" style={{ "margin-bottom": "0.5rem" }}>
+                <div>
+                  <h3>Attachments &amp; Storage</h3>
+                  <p class="muted studio-sub">
+                    Canonical blobs are deduplicated in{" "}
+                    <code>attachments/</code> and staged per thread inside{" "}
+                    <code>.args0/attachments/</code>. Staged files sweep
+                    automatically; orphaned blobs are reclaimed after the grace
+                    window.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  class="secondary"
+                  disabled={attGcRunning()}
+                  onClick={() => void handleRunAttachmentGc()}
+                >
+                  {attGcRunning() ? "Cleaning..." : "Clean Up Now"}
+                </button>
+              </div>
+              <div class="wt-status-bar">
+                <span class="pill mono-small">
+                  {attStats()
+                    ? `${attStats()!.blob_count} blob${attStats()!.blob_count === 1 ? "" : "s"} · ${formatAttachmentBytes(attStats()!.total_bytes)}`
+                    : "Loading storage stats..."}
+                </span>
+              </div>
+              <Show when={attGcErr()}>
+                {(err) => <div class="banner-err">{err()}</div>}
+              </Show>
+              <Show when={attGcMsg()}>
+                {(msg) => <div class="banner-ok">{msg()}</div>}
               </Show>
             </div>
           </section>

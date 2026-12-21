@@ -44,6 +44,8 @@ pub struct ProjectConfig {
     #[serde(default)]
     pub artifacts: ArtifactConfig,
     #[serde(default)]
+    pub attachments: AttachmentsConfig,
+    #[serde(default)]
     pub backup: BackupConfig,
     #[serde(default)]
     pub delegation: DelegationConfig,
@@ -2086,6 +2088,58 @@ impl Default for ArtifactConfig {
     }
 }
 
+fn default_staged_ttl_hours() -> u64 {
+    168 // 7 days
+}
+
+fn default_staged_max_bytes() -> u64 {
+    512 * 1024 * 1024 // 512 MiB
+}
+
+fn default_attachment_sweep_interval_secs() -> u64 {
+    3600 // 1 hour
+}
+
+fn default_attachment_orphan_grace_secs() -> u64 {
+    3600 // 1 hour
+}
+
+fn default_attachment_gc_interval_secs() -> u64 {
+    3600 // 1 hour
+}
+
+/// Lifecycle and filesystem cleanup settings for attached documents.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachmentsConfig {
+    /// TTL in hours for worktree-staged attachments before periodic sweep evicts them.
+    #[serde(default = "default_staged_ttl_hours")]
+    pub staged_ttl_hours: u64,
+    /// Soft byte cap per worktree for staged attachments; oldest files by mtime are evicted first.
+    #[serde(default = "default_staged_max_bytes")]
+    pub staged_max_bytes: u64,
+    /// Interval in seconds between background staged-attachment sweeps (0 disables).
+    #[serde(default = "default_attachment_sweep_interval_secs")]
+    pub sweep_interval_secs: u64,
+    /// Grace window in seconds before unreferenced canonical blobs or `.zst.tmp` files are deleted by GC.
+    #[serde(default = "default_attachment_orphan_grace_secs")]
+    pub orphan_grace_secs: u64,
+    /// Interval in seconds between background canonical blob GC passes (0 disables).
+    #[serde(default = "default_attachment_gc_interval_secs")]
+    pub gc_interval_secs: u64,
+}
+
+impl Default for AttachmentsConfig {
+    fn default() -> Self {
+        Self {
+            staged_ttl_hours: default_staged_ttl_hours(),
+            staged_max_bytes: default_staged_max_bytes(),
+            sweep_interval_secs: default_attachment_sweep_interval_secs(),
+            orphan_grace_secs: default_attachment_orphan_grace_secs(),
+            gc_interval_secs: default_attachment_gc_interval_secs(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupConfig {
     #[serde(default)]
@@ -2488,6 +2542,7 @@ impl ProjectConfig {
             kernel: KernelConfig::default(),
             optimizer: OptimizerConfig::default(),
             artifacts: ArtifactConfig::default(),
+            attachments: AttachmentsConfig::default(),
             backup: BackupConfig::default(),
             delegation: DelegationConfig::default(),
             workflow: WorkflowConfig::default(),

@@ -882,6 +882,115 @@ fn default_true() -> bool {
     true
 }
 
+/// Maximum allowed size for an image attachment (10 MiB).
+pub const MAX_IMAGE_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+/// Maximum allowed size for a document attachment (20 MiB).
+pub const MAX_DOCUMENT_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+/// Maximum number of attachments per message.
+pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    Document,
+}
+
+impl AttachmentKind {
+    /// Classifies a MIME type as a raster `Image` (safe for inline display and native vision
+    /// prompt blocks) or a `Document` (staged into the worktree and downloaded as attachment).
+    pub fn from_media_type(media_type: &str) -> Self {
+        let base = media_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match base.as_str() {
+            "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif" => Self::Image,
+            _ => Self::Document,
+        }
+    }
+
+    pub fn max_bytes(self) -> u64 {
+        match self {
+            Self::Image => MAX_IMAGE_ATTACHMENT_BYTES,
+            Self::Document => MAX_DOCUMENT_ATTACHMENT_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageAttachment {
+    pub id: String,
+    pub blob_hash: String,
+    pub filename: String,
+    pub media_type: String,
+    pub size_bytes: u64,
+    pub kind: AttachmentKind,
+}
+
+impl MessageAttachment {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.id.trim().is_empty() {
+            return Err("attachment id cannot be empty".to_string());
+        }
+        if self.blob_hash.len() != 64 || !self.blob_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid attachment blob_hash: {}", self.blob_hash));
+        }
+        if self.filename.trim().is_empty() {
+            return Err("attachment filename cannot be empty".to_string());
+        }
+        let max = self.kind.max_bytes();
+        if self.size_bytes > max {
+            return Err(format!(
+                "attachment '{}' ({} bytes) exceeds limit of {} bytes",
+                self.filename, self.size_bytes, max
+            ));
+        }
+        Ok(())
+    }
+
+    /// Staged filename inside `<worktree>/.args0/attachments/<conversation_id>/`.
+    pub fn staged_filename(&self) -> String {
+        let safe_name: String = self
+            .filename
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let trimmed = safe_name.trim_matches('.');
+        let leaf = if trimmed.is_empty() { "file" } else { trimmed };
+        let short_id: String = self
+            .id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(16)
+            .collect();
+        let prefix = if short_id.is_empty() { "att" } else { &short_id };
+        format!("{prefix}-{leaf}")
+    }
+}
+
+pub fn validate_attachments(items: &[MessageAttachment]) -> Result<(), String> {
+    if items.len() > MAX_ATTACHMENTS_PER_MESSAGE {
+        return Err(format!(
+            "too many attachments ({}; max {})",
+            items.len(),
+            MAX_ATTACHMENTS_PER_MESSAGE
+        ));
+    }
+    for item in items {
+        item.validate()?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: i64,
@@ -908,6 +1017,15 @@ pub struct Message {
     #[serde(default)]
     pub delegation_depth: usize,
     pub created_at: i64,
+}
+
+impl Message {
+    pub fn attachments(&self) -> Vec<MessageAttachment> {
+        self.meta
+            .get("attachments")
+            .and_then(|v| serde_json::from_value::<Vec<MessageAttachment>>(v.clone()).ok())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

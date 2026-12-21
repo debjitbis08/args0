@@ -10619,6 +10619,7 @@ for raw in sys.stdin:
             runner_node: None,
             tier: None,
             binding_id: None,
+            attachments: Vec::new(),
             queued_at: 0,
             deliver_mid_turn: true,
             seq: 0,

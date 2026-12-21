@@ -12,6 +12,69 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationAttachmentRef {
+    pub blob_hash: String,
+    pub filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+impl ConversationAttachmentRef {
+    /// Returns `<id>-<filename>` when `id` is present, otherwise `<filename>`.
+    pub fn staged_filename(&self) -> String {
+        match self.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => format!("{id}-{}", self.filename),
+            None => self.filename.clone(),
+        }
+    }
+}
+
+pub fn extract_attachment_refs_from_meta(meta_json: &str) -> Vec<ConversationAttachmentRef> {
+    let Ok(val) = serde_json::from_str::<Value>(meta_json) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("attachments").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let hash = obj
+            .get("sha256")
+            .or_else(|| obj.get("blob_hash"))
+            .or_else(|| obj.get("hash"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(blob_hash) = hash else {
+            continue;
+        };
+        let filename = obj
+            .get("name")
+            .or_else(|| obj.get("filename"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(blob_hash)
+            .to_owned();
+        let id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.push(ConversationAttachmentRef {
+            blob_hash: blob_hash.to_owned(),
+            filename,
+            id,
+        });
+    }
+    out
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SearchFilter {
     #[serde(default)]
@@ -1482,6 +1545,48 @@ impl Store {
         tx.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
         tx.commit()?;
         Ok(incarnation)
+    }
+
+    /// Returns all canonical attachment blob hashes referenced by any live message in SQLite.
+    pub fn list_referenced_attachment_blobs(&self) -> Result<std::collections::HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT meta_json FROM messages WHERE meta_json IS NOT NULL AND meta_json != '{}' AND meta_json LIKE '%attachments%'",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut hashes = std::collections::HashSet::new();
+        for row in rows {
+            let meta_json = row?;
+            for att in extract_attachment_refs_from_meta(&meta_json) {
+                hashes.insert(att.blob_hash);
+            }
+        }
+        Ok(hashes)
+    }
+
+    /// Returns all attachment references recorded on messages in a specific conversation
+    /// (deduplicated by `(blob_hash, filename)`), used to re-materialize evicted staged files.
+    pub fn list_conversation_attachment_refs(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<ConversationAttachmentRef>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT meta_json FROM messages WHERE conversation_id = ?1 AND meta_json IS NOT NULL AND meta_json != '{}' AND meta_json LIKE '%attachments%' ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![conversation_id], |row| row.get::<_, String>(0))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for row in rows {
+            let meta_json = row?;
+            for att in extract_attachment_refs_from_meta(&meta_json) {
+                let key = (att.blob_hash.clone(), att.staged_filename());
+                if seen.insert(key) {
+                    out.push(att);
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn insert_message_with_incarnation(

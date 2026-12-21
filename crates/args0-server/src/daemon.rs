@@ -313,6 +313,32 @@ impl DaemonState {
         let backup_scheduler = state.backups.spawn_scheduler(state.clone(), None);
         let analysis_scheduler = state.repo_analysis.spawn_scheduler(state.clone());
         crate::spawn_startup_catalog_probe(state.clone());
+        {
+            let gc_state = state.clone();
+            tokio::spawn(async move {
+                loop {
+                    let cfg = gc_state.config_snapshot().attachments;
+                    let interval_secs = match (cfg.sweep_interval_secs, cfg.gc_interval_secs) {
+                        (0, 0) => 3600,
+                        (0, g) => g,
+                        (s, 0) => s,
+                        (s, g) => s.min(g),
+                    };
+                    tokio::time::sleep(std::time::Duration::from_secs(interval_secs.max(60))).await;
+                    if cfg.sweep_interval_secs > 0 {
+                        if let Err(err) = gc_state.sweep_staged_attachments() {
+                            warn!(error = %err, "background staged attachment sweep failed");
+                        }
+                    }
+                    if cfg.gc_interval_secs > 0 {
+                        let empty = std::collections::HashSet::new();
+                        if let Err(err) = gc_state.run_attachment_gc(&empty) {
+                            warn!(error = %err, "background attachment blob GC failed");
+                        }
+                    }
+                }
+            });
+        }
         let router = api::project_router(state.clone());
         Ok(ProjectEntry {
             id,

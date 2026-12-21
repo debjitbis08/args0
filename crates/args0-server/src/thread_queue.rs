@@ -24,9 +24,9 @@
 //!
 //! Every mutation bumps a global revision so clients can drop out-of-order updates.
 
-use args0_core::models::{ModelTier, SessionMode};
+use args0_core::models::{MessageAttachment, ModelTier, SessionMode};
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -43,6 +43,8 @@ pub struct QueuedMessage {
     pub tier: Option<ModelTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MessageAttachment>,
     pub queued_at: i64,
     /// May be delivered into a running turn of its target role at that turn's next args0
     /// tool call, instead of waiting to run as its own turn.
@@ -401,9 +403,39 @@ impl ThreadQueue {
         Some((conv, dispatch_now))
     }
 
-    /// Turns mid-turn delivery on or off for a queued message. Returns its conversation id.
+    /// Turns mid-turn delivery on or off for a queued message. Messages with attachments
+    /// cannot be delivered mid-turn (steer is text-only) and stay `deliver_mid_turn = false`.
+    /// Returns its conversation id.
     pub fn set_deliver_mid_turn(&self, id: &str, deliver: bool) -> Option<String> {
-        self.mutate_queued(id, |m| m.deliver_mid_turn = deliver)
+        self.mutate_queued(id, |m| {
+            m.deliver_mid_turn = if m.attachments.is_empty() {
+                deliver
+            } else {
+                false
+            };
+        })
+    }
+
+    /// Collects all canonical attachment blob hashes referenced by currently queued or
+    /// in-flight claimed messages so attachment GC never reclaims them before persistence.
+    pub fn referenced_attachment_blobs(&self) -> HashSet<String> {
+        let inner = self.inner.lock().unwrap();
+        let mut out = HashSet::new();
+        for q in inner.queues.values() {
+            for m in q {
+                for att in &m.attachments {
+                    out.insert(att.blob_hash.clone());
+                }
+            }
+        }
+        for claim in inner.claims.values() {
+            for m in &claim.messages {
+                for att in &m.attachments {
+                    out.insert(att.blob_hash.clone());
+                }
+            }
+        }
+        out
     }
 
     fn mutate_queued(&self, id: &str, f: impl FnOnce(&mut QueuedMessage)) -> Option<String> {
@@ -736,6 +768,7 @@ mod tests {
             runner_node: None,
             tier: None,
             binding_id: None,
+            attachments: Vec::new(),
             queued_at: 0,
             deliver_mid_turn: true,
             seq: 0,

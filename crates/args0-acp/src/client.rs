@@ -22,6 +22,45 @@ use tokio::sync::watch;
 
 const MAX_STDERR_LINES: usize = 50;
 
+/// Content block sent inside an ACP `session/prompt` `prompt` array.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PromptContentBlock {
+    Text {
+        text: String,
+    },
+    Image {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+}
+
+/// Standard RFC 4648 base64 encoder (used for ACP `image` content blocks).
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpAvailability {
     pub agy: bool,
@@ -1958,12 +1997,46 @@ impl AcpSession {
         .await
     }
 
+    /// Whether the initialized ACP agent advertises native image prompt support
+    /// (`agentCapabilities.promptCapabilities.image == true`).
+    pub fn supports_prompt_image(&self) -> bool {
+        self.agent_capabilities
+            .pointer("/promptCapabilities/image")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     /// Sends a prompt turn, streams `AcpEvent` updates, handles agent-to-client
     /// `session/request_permission` and interactive question/elicitation calls,
     /// and honors `cancel_rx`.
     pub async fn prompt_with_callbacks<F, P, PFut, Q, QFut>(
         &mut self,
         text: &str,
+        cancel_rx: watch::Receiver<bool>,
+        on_event: F,
+        on_permission: P,
+        on_question: Q,
+    ) -> Result<PromptOutcome>
+    where
+        F: FnMut(AcpEvent),
+        P: FnMut(PermissionRequest) -> PFut,
+        PFut: Future<Output = PermissionDecision>,
+        Q: FnMut(QuestionPrompt) -> QFut,
+        QFut: Future<Output = QuestionResponse>,
+    {
+        let blocks = [PromptContentBlock::Text {
+            text: text.to_string(),
+        }];
+        self.prompt_blocks_with_callbacks(&blocks, cancel_rx, on_event, on_permission, on_question)
+            .await
+    }
+
+    /// Sends a multimodal prompt turn (`text` and optional `image` blocks), streams `AcpEvent`
+    /// updates, handles agent-to-client `session/request_permission` and interactive
+    /// question/elicitation calls, and honors `cancel_rx`.
+    pub async fn prompt_blocks_with_callbacks<F, P, PFut, Q, QFut>(
+        &mut self,
+        blocks: &[PromptContentBlock],
         mut cancel_rx: watch::Receiver<bool>,
         mut on_event: F,
         mut on_permission: P,
@@ -1989,7 +2062,7 @@ impl AcpSession {
             "method": "session/prompt",
             "params": {
                 "sessionId": sid,
-                "prompt": [{ "type": "text", "text": text }]
+                "prompt": blocks
             }
         });
         self.write_json(&req).await?;

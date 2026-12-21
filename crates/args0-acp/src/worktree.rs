@@ -19,6 +19,18 @@ use uuid::Uuid;
 const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 pub const DEFAULT_MAX_DIFF_BYTES: usize = 512 * 1024;
 pub const DEFAULT_MAX_SINGLE_FILE_DIFF_BYTES: usize = 128 * 1024;
+pub const STAGED_ATTACHMENTS_REL_DIR: &str = ".args0/attachments";
+
+/// Summary of a staged-attachment TTL/LRU sweep pass across worktrees.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StagedSweepReport {
+    pub scanned_files: usize,
+    pub deleted_ttl_files: usize,
+    pub deleted_lru_files: usize,
+    pub reclaimed_bytes: u64,
+    pub skipped_active_worktrees: usize,
+    pub pruned_dirs: usize,
+}
 
 /// RAII guard for a temporary `core.excludesFile` created outside the worktree.
 pub struct TempExcludesFile(PathBuf);
@@ -3373,7 +3385,273 @@ impl WorktreeManager {
                 String::from_utf8_lossy(&clean.stderr)
             );
         }
+        // `git clean -fd` skips git-excluded paths such as `.args0/attachments/`.
+        let _ = self.cleanup_all_staged_attachments_in_worktree(&wt_path);
         Ok(())
+    }
+
+    /// Root directory for worktree-staged attachments (`<wt>/.args0/attachments`).
+    pub fn staged_attachments_dir(&self, worktree_path: &Path) -> PathBuf {
+        worktree_path.join(STAGED_ATTACHMENTS_REL_DIR)
+    }
+
+    /// Conversation-scoped staged attachment directory (`<wt>/.args0/attachments/<conversation_id>`).
+    pub fn staged_attachments_for_conversation(
+        &self,
+        worktree_path: &Path,
+        conversation_id: &str,
+    ) -> Result<PathBuf> {
+        let conv = sanitize_single_path_component(conversation_id)?;
+        Ok(self.staged_attachments_dir(worktree_path).join(conv))
+    }
+
+    /// Stages attachment bytes into `<wt>/.args0/attachments/<conversation_id>/<filename>`.
+    /// If the file already exists, updates its mtime (by rewriting/touching) and returns its path.
+    pub fn stage_attachment_bytes(
+        &self,
+        worktree_path: &Path,
+        conversation_id: &str,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<PathBuf> {
+        let root = self.staged_attachments_dir(worktree_path);
+        if root.exists() && std::fs::symlink_metadata(&root)?.file_type().is_symlink() {
+            bail!("refusing to stage attachment through symlinked root: {}", root.display());
+        }
+        let conv_dir = self.staged_attachments_for_conversation(worktree_path, conversation_id)?;
+        if conv_dir.exists() && std::fs::symlink_metadata(&conv_dir)?.file_type().is_symlink() {
+            bail!(
+                "refusing to stage attachment through symlinked conversation dir: {}",
+                conv_dir.display()
+            );
+        }
+        std::fs::create_dir_all(&conv_dir)?;
+        let safe_name = sanitize_single_path_component(filename)?;
+        let dest = conv_dir.join(safe_name);
+        if dest.exists() && std::fs::symlink_metadata(&dest)?.file_type().is_symlink() {
+            bail!("refusing to overwrite symlinked attachment: {}", dest.display());
+        }
+        let tmp = conv_dir.join(format!(".{}.tmp", Uuid::new_v4()));
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, &dest)?;
+        Ok(dest)
+    }
+
+    /// Removes all staged attachments for `conversation_id` inside a single worktree.
+    /// Returns the number of files removed.
+    pub fn cleanup_staged_attachments_for_conversation(
+        &self,
+        worktree_path: &Path,
+        conversation_id: &str,
+    ) -> Result<usize> {
+        let root = self.staged_attachments_dir(worktree_path);
+        if !root.exists() {
+            return Ok(0);
+        }
+        if std::fs::symlink_metadata(&root)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Ok(0);
+        }
+        let conv_dir = self.staged_attachments_for_conversation(worktree_path, conversation_id)?;
+        if !conv_dir.exists() {
+            return Ok(0);
+        }
+        let meta = std::fs::symlink_metadata(&conv_dir)?;
+        if meta.file_type().is_symlink() {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(&conv_dir)?.flatten() {
+                let p = entry.path();
+                if let Ok(m) = std::fs::symlink_metadata(&p) {
+                    if m.file_type().is_symlink() {
+                        continue;
+                    }
+                    if m.is_file() && std::fs::remove_file(&p).is_ok() {
+                        removed += 1;
+                    } else if m.is_dir() && std::fs::remove_dir_all(&p).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir(&conv_dir);
+        }
+        if std::fs::read_dir(&root)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_dir(&root);
+        }
+        Ok(removed)
+    }
+
+    /// Removes `<wt>/.args0/attachments/` wholesale (used by `discard_worktree`).
+    fn cleanup_all_staged_attachments_in_worktree(&self, worktree_path: &Path) -> Result<()> {
+        let root = self.staged_attachments_dir(worktree_path);
+        if !root.exists() {
+            return Ok(());
+        }
+        let meta = std::fs::symlink_metadata(&root)?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        if meta.is_dir() {
+            std::fs::remove_dir_all(&root)?;
+        }
+        Ok(())
+    }
+
+    /// Cleans up staged attachments for `conversation_id` across `workspace-repo` and every
+    /// managed worktree directory under `worktrees_dir`.
+    pub fn cleanup_staged_attachments_all_worktrees(&self, conversation_id: &str) -> usize {
+        let mut removed = 0usize;
+        if let Ok(n) = self.cleanup_staged_attachments_for_conversation(&self.repo_root, conversation_id) {
+            removed += n;
+        }
+        if let Ok(entries) = std::fs::read_dir(&self.worktrees_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Ok(n) = self.cleanup_staged_attachments_for_conversation(&path, conversation_id) {
+                        removed += n;
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    /// Sweeps staged attachments across `workspace-repo` and all managed worktrees:
+    /// - Skips any worktree whose slug is in `active_worktree_slugs`.
+    /// - Never follows symlinks.
+    /// - Evicts files older than `ttl` first, then enforces `max_bytes` per worktree via LRU (`mtime`).
+    /// - Prunes empty conversation and `.args0/attachments` directories.
+    pub fn sweep_staged_attachments(
+        &self,
+        ttl: std::time::Duration,
+        max_bytes: u64,
+        active_worktree_slugs: &HashSet<String>,
+    ) -> Result<StagedSweepReport> {
+        self.sweep_staged_attachments_at(ttl, max_bytes, active_worktree_slugs, std::time::SystemTime::now())
+    }
+
+    fn sweep_staged_attachments_at(
+        &self,
+        ttl: std::time::Duration,
+        max_bytes: u64,
+        active_worktree_slugs: &HashSet<String>,
+        now: std::time::SystemTime,
+    ) -> Result<StagedSweepReport> {
+        let mut report = StagedSweepReport::default();
+        let mut targets: Vec<(String, PathBuf)> = vec![("workspace-repo".into(), self.repo_root.clone())];
+        if let Ok(entries) = std::fs::read_dir(&self.worktrees_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                if path.is_dir() {
+                    targets.push((name.to_owned(), path));
+                }
+            }
+        }
+
+        for (slug, wt_path) in targets {
+            if active_worktree_slugs.contains(&slug) {
+                report.skipped_active_worktrees += 1;
+                continue;
+            }
+            let root = self.staged_attachments_dir(&wt_path);
+            let Ok(root_meta) = std::fs::symlink_metadata(&root) else {
+                continue;
+            };
+            if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+                continue;
+            }
+
+            let mut survivors: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+            let Ok(conv_dirs) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            let mut conv_dir_paths = Vec::new();
+            for conv_entry in conv_dirs.flatten() {
+                let conv_path = conv_entry.path();
+                let Ok(conv_meta) = std::fs::symlink_metadata(&conv_path) else {
+                    continue;
+                };
+                if !conv_meta.is_dir() || conv_meta.file_type().is_symlink() {
+                    continue;
+                }
+                conv_dir_paths.push(conv_path.clone());
+                let Ok(files) = std::fs::read_dir(&conv_path) else {
+                    continue;
+                };
+                for file_entry in files.flatten() {
+                    let file_path = file_entry.path();
+                    let Ok(meta) = std::fs::symlink_metadata(&file_path) else {
+                        continue;
+                    };
+                    if !meta.is_file() || meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    report.scanned_files += 1;
+                    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    let size = meta.len();
+                    let age = now.duration_since(mtime).unwrap_or(std::time::Duration::ZERO);
+                    if !ttl.is_zero() && age >= ttl {
+                        if std::fs::remove_file(&file_path).is_ok() {
+                            report.deleted_ttl_files += 1;
+                            report.reclaimed_bytes += size;
+                        }
+                    } else {
+                        survivors.push((file_path, size, mtime));
+                    }
+                }
+            }
+
+            // Enforce per-worktree soft byte cap via LRU (oldest mtime first).
+            if max_bytes > 0 {
+                let mut total_bytes: u64 = survivors.iter().map(|(_, sz, _)| *sz).sum();
+                if total_bytes > max_bytes {
+                    survivors.sort_by_key(|(_, _, mtime)| *mtime);
+                    for (file_path, size, _) in survivors {
+                        if total_bytes <= max_bytes {
+                            break;
+                        }
+                        if std::fs::remove_file(&file_path).is_ok() {
+                            total_bytes = total_bytes.saturating_sub(size);
+                            report.deleted_lru_files += 1;
+                            report.reclaimed_bytes += size;
+                        }
+                    }
+                }
+            }
+
+            // Prune empty conversation dirs and empty `.args0/attachments` root.
+            for conv_path in conv_dir_paths {
+                if std::fs::read_dir(&conv_path)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false)
+                    && std::fs::remove_dir(&conv_path).is_ok()
+                {
+                    report.pruned_dirs += 1;
+                }
+            }
+            if std::fs::read_dir(&root)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false)
+                && std::fs::remove_dir(&root).is_ok()
+            {
+                report.pruned_dirs += 1;
+            }
+        }
+        Ok(report)
     }
 
     /// Captures the current unified diff of a worktree against HEAD.
@@ -5659,4 +5937,117 @@ fn copy_path_recursive(src: &Path, dest: &Path) -> Result<()> {
     std::fs::copy(src, dest)
         .with_context(|| format!("failed copying {} -> {}", src.display(), dest.display()))?;
     Ok(())
+}
+
+fn sanitize_single_path_component(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        bail!("invalid path component: {raw:?}");
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[cfg(test)]
+mod staged_attachment_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn make_temp_manager(name: &str) -> (PathBuf, WorktreeManager) {
+        let root = std::env::temp_dir().join(format!(
+            "args0-wt-staged-{}-{}-{}",
+            name,
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let repo = root.join("repo");
+        let worktrees = root.join("worktrees");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&worktrees).unwrap();
+        let mgr = WorktreeManager::new(repo, worktrees);
+        (root, mgr)
+    }
+
+    #[test]
+    fn cleanup_staged_attachments_for_conversation_is_isolated() {
+        let (root, mgr) = make_temp_manager("isolated");
+        let wt = mgr.repo_root.clone();
+        let f1 = mgr.stage_attachment_bytes(&wt, "conv-a", "1-doc.txt", b"hello a").unwrap();
+        let f2 = mgr.stage_attachment_bytes(&wt, "conv-b", "2-doc.txt", b"hello b").unwrap();
+        assert!(f1.is_file());
+        assert!(f2.is_file());
+
+        let removed = mgr.cleanup_staged_attachments_for_conversation(&wt, "conv-a").unwrap();
+        assert_eq!(removed, 1);
+        assert!(!f1.exists());
+        assert!(f2.is_file());
+
+        let removed_b = mgr.cleanup_staged_attachments_for_conversation(&wt, "conv-b").unwrap();
+        assert_eq!(removed_b, 1);
+        assert!(!mgr.staged_attachments_dir(&wt).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sweep_staged_attachments_enforces_ttl_lru_active_skip_and_symlink_safety() {
+        let (root, mgr) = make_temp_manager("sweep");
+        let wt_active = mgr.worktrees_dir.join("thread-active");
+        let wt_idle = mgr.worktrees_dir.join("thread-idle");
+        std::fs::create_dir_all(&wt_active).unwrap();
+        std::fs::create_dir_all(&wt_idle).unwrap();
+
+        let active_file = mgr
+            .stage_attachment_bytes(&wt_active, "conv-1", "a.txt", b"1234567890")
+            .unwrap();
+        let idle_1 = mgr
+            .stage_attachment_bytes(&wt_idle, "conv-2", "1.txt", b"aaaaaaaaaa")
+            .unwrap();
+        let idle_2 = mgr
+            .stage_attachment_bytes(&wt_idle, "conv-2", "2.txt", b"bbbbbbbbbb")
+            .unwrap();
+
+        // Symlink inside idle conversation dir should never be followed or deleted.
+        #[cfg(unix)]
+        let symlink_target = root.join("outside.txt");
+        #[cfg(unix)]
+        {
+            std::fs::write(&symlink_target, b"keep-me").unwrap();
+            let link_path = mgr
+                .staged_attachments_for_conversation(&wt_idle, "conv-2")
+                .unwrap()
+                .join("link.txt");
+            std::os::unix::fs::symlink(&symlink_target, &link_path).unwrap();
+        }
+
+        let mut active = HashSet::new();
+        active.insert("thread-active".to_string());
+
+        // Enforce 12-byte cap: one of the two 10-byte idle files must be evicted by LRU.
+        let r1 = mgr
+            .sweep_staged_attachments_at(Duration::from_secs(3600), 12, &active, SystemTime::now())
+            .unwrap();
+        assert_eq!(r1.skipped_active_worktrees, 1);
+        assert_eq!(r1.deleted_lru_files, 1);
+        assert!(active_file.is_file());
+        assert_eq!(idle_1.exists() as u8 + idle_2.exists() as u8, 1);
+
+        // Advance clock past TTL: remaining idle file is evicted by TTL, active still skipped.
+        let future = SystemTime::now() + Duration::from_secs(7200);
+        let r2 = mgr
+            .sweep_staged_attachments_at(Duration::from_secs(3600), 1024, &active, future)
+            .unwrap();
+        assert_eq!(r2.skipped_active_worktrees, 1);
+        assert_eq!(r2.deleted_ttl_files, 1);
+        assert!(active_file.is_file());
+        assert!(!idle_1.exists() && !idle_2.exists());
+        #[cfg(unix)]
+        assert!(symlink_target.is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

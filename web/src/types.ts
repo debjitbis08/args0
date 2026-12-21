@@ -347,6 +347,32 @@ export interface Conversation {
   last_activity_at?: number;
 }
 
+export type AttachmentKind = "image" | "document";
+
+export interface MessageAttachment {
+  id: string;
+  blob_hash: string;
+  filename: string;
+  media_type: string;
+  size_bytes: number;
+  kind: AttachmentKind;
+}
+
+export interface AttachmentStats {
+  blob_count: number;
+  total_bytes: number;
+}
+
+export interface AttachmentGcReport {
+  scanned: number;
+  deleted_blobs: number;
+  deleted_tmp: number;
+  kept_referenced: number;
+  kept_recent: number;
+  reclaimed_bytes: number;
+  pruned_dirs: number;
+}
+
 export interface Message {
   id: number;
   conversation_id: string;
@@ -1492,6 +1518,7 @@ export interface QueuedMessageView {
   explicit_roles?: string[];
   mode?: SessionMode | null;
   runner_node?: string | null;
+  attachments?: MessageAttachment[];
   queued_at: number;
   /** May be delivered into a running turn of its role at that turn's next args0 tool call. */
   deliver_mid_turn: boolean;

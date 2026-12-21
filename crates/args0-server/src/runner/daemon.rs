@@ -95,6 +95,7 @@ impl RunnerDaemonState {
                 self.worktrees.clear_scratch_owner(&slug);
             }
         }
+        let _ = self.worktrees.cleanup_staged_attachments_all_worktrees(id);
         Ok(())
     }
 

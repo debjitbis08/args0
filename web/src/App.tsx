@@ -17,6 +17,7 @@ import FilesWorkspace from "./components/FilesWorkspace";
 import KernelPanel from "./components/KernelPanel";
 import LedgerPanel, { type LedgerPromoteDraft } from "./components/LedgerPanel";
 import MarkdownView from "./components/MarkdownView";
+import MessageAttachments from "./components/MessageAttachments";
 import ProfileGate from "./components/ProfileGate";
 import AuthGate from "./components/AuthGate";
 import ProjectSwitcher from "./components/ProjectSwitcher";
@@ -53,6 +54,15 @@ import {
   type LiveDiffKind,
 } from "./utils/inspectorSelection";
 import { formatDocumentTitle } from "./utils/documentTitle";
+import {
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  classifyAttachmentKind,
+  extractPastedImages,
+  formatAttachmentBytes,
+  parseMessageAttachments,
+  uploadAttachmentFile,
+} from "./utils/attachments";
+import type { MessageAttachment } from "./types";
 import {
   applyComposerRole,
   leadingRoleTargets,
@@ -334,7 +344,20 @@ export default function App() {
   const [turnEndAnswers, setTurnEndAnswers] = createSignal<
     Record<string, QaInteractionRecord>
   >({});
+  type PendingAttachment = {
+    localId: string;
+    filename: string;
+    mediaType: string;
+    sizeBytes: number;
+    kind: "image" | "document";
+    previewUrl?: string;
+    status: "uploading" | "ready" | "error";
+    error?: string;
+    attachment?: MessageAttachment;
+  };
   const [draft, setDraft] = createSignal("");
+  const [pendingAttachments, setPendingAttachments] = createSignal<PendingAttachment[]>([]);
+  const [isDraggingFiles, setIsDraggingFiles] = createSignal(false);
   type ComposerRolePrefs = {
     mode: "auto" | SessionMode;
     route: string;
@@ -517,6 +540,7 @@ export default function App() {
   let streamScrollHandle: StreamScrollHandle | null = null;
   const streamCache: VirtualStreamCache = createVirtualStreamCache();
   let composerTextareaEl: HTMLTextAreaElement | undefined;
+  let attachmentInputEl: HTMLInputElement | undefined;
   const [composerEl, setComposerEl] = createSignal<
     HTMLTextAreaElement | undefined
   >(undefined);
@@ -1977,9 +2001,89 @@ export default function App() {
     return true;
   };
 
+  const readyAttachments = createMemo(() =>
+    pendingAttachments()
+      .filter((p): p is PendingAttachment & { attachment: MessageAttachment } =>
+        p.status === "ready" && Boolean(p.attachment)
+      )
+      .map((p) => p.attachment)
+  );
+  const hasUploadingAttachments = createMemo(() =>
+    pendingAttachments().some((p) => p.status === "uploading")
+  );
+
+  const removePendingAttachment = (localId: string) => {
+    setPendingAttachments((prev) => {
+      const target = prev.find((p) => p.localId === localId);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((p) => p.localId !== localId);
+    });
+  };
+
+  const clearPendingAttachments = () => {
+    for (const p of pendingAttachments()) {
+      if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+    }
+    setPendingAttachments([]);
+  };
+
+  const handleAttachFiles = (rawFiles: File[]) => {
+    if (rawFiles.length === 0) return;
+    const currentCount = pendingAttachments().length;
+    const remaining = MAX_ATTACHMENTS_PER_MESSAGE - currentCount;
+    if (remaining <= 0) {
+      showNotice(`Up to ${MAX_ATTACHMENTS_PER_MESSAGE} attachments per message.`);
+      return;
+    }
+    const accepted = rawFiles.slice(0, remaining);
+    if (accepted.length < rawFiles.length) {
+      showNotice(`Only the first ${remaining} file(s) were added (max ${MAX_ATTACHMENTS_PER_MESSAGE}).`);
+    }
+    for (const file of accepted) {
+      const localId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const mediaType = file.type || "application/octet-stream";
+      const kind = classifyAttachmentKind(mediaType);
+      const previewUrl =
+        kind === "image" ? URL.createObjectURL(file) : undefined;
+      const entry: PendingAttachment = {
+        localId,
+        filename: file.name || "attachment",
+        mediaType,
+        sizeBytes: file.size,
+        kind,
+        previewUrl,
+        status: "uploading",
+      };
+      setPendingAttachments((prev) => [...prev, entry]);
+      void uploadAttachmentFile(file)
+        .then((uploaded) => {
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? { ...item, status: "ready", attachment: uploaded }
+                : item
+            )
+          );
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? { ...item, status: "error", error: msg }
+                : item
+            )
+          );
+        });
+    }
+  };
+
   const sendEvent = (type: "dispatch" | "post_note") => {
     const rawContent = draft().trim();
-    if (!rawContent) return;
+    const attachments = readyAttachments();
+    if ((!rawContent && attachments.length === 0) || hasUploadingAttachments()) {
+      return;
+    }
     const content =
       type === "dispatch"
         ? applyComposerRole(rawContent, selectedComposerRole(), defaultRole())
@@ -1990,6 +2094,9 @@ export default function App() {
       conversation_id: activeConversationId(),
       content,
     };
+    if (attachments.length > 0) {
+      payload.attachments = attachments;
+    }
     if (type === "dispatch" && modeOverride() !== "auto") {
       payload.mode = modeOverride();
     }
@@ -2003,6 +2110,7 @@ export default function App() {
     }
     if (sendWs(payload)) {
       setDraft("");
+      clearPendingAttachments();
       scheduleScrollToBottom(true);
     }
   };
@@ -2582,7 +2690,11 @@ export default function App() {
     );
     return (role?.models ?? []).filter((binding) => binding.enabled);
   });
-  const hasDraft = createMemo(() => Boolean(draft().trim()));
+  const hasDraft = createMemo(
+    () =>
+      (Boolean(draft().trim()) || readyAttachments().length > 0) &&
+      !hasUploadingAttachments()
+  );
 
   const messageMetaStr = (m: Message, key: string): string | null => {
     const val = m.meta?.[key];
@@ -3747,6 +3859,10 @@ export default function App() {
                           />
                         </Show>
 
+                        <MessageAttachments
+                          attachments={parseMessageAttachments(m.meta)}
+                        />
+
                         <StepsTracker state={deriveMessageSteps(m)} />
 
                         <QaProvenance
@@ -4075,7 +4191,93 @@ export default function App() {
                   </Show>
                 </div>
               </div>
-              <div class="composer-input-box">
+              <div
+                class="composer-input-box"
+                classList={{ "is-dragover": isDraggingFiles() }}
+                onDragOver={(e) => {
+                  if (e.dataTransfer?.types?.includes("Files")) {
+                    e.preventDefault();
+                    setIsDraggingFiles(true);
+                  }
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setIsDraggingFiles(false);
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDraggingFiles(false);
+                  const dropped = Array.from(e.dataTransfer?.files ?? []);
+                  if (dropped.length > 0) {
+                    handleAttachFiles(dropped);
+                  }
+                }}
+              >
+                <input
+                  ref={(el) => {
+                    attachmentInputEl = el;
+                  }}
+                  type="file"
+                  multiple
+                  hidden
+                  onChange={(e) => {
+                    const selected = Array.from(e.currentTarget.files ?? []);
+                    if (selected.length > 0) handleAttachFiles(selected);
+                    e.currentTarget.value = "";
+                  }}
+                />
+                <Show when={pendingAttachments().length > 0}>
+                  <div class="composer-attachments">
+                    <For each={pendingAttachments()}>
+                      {(att) => (
+                        <div
+                          class="composer-att-chip"
+                          classList={{
+                            "is-uploading": att.status === "uploading",
+                            "is-error": att.status === "error",
+                          }}
+                          title={att.error || `${att.filename} (${formatAttachmentBytes(att.sizeBytes)})`}
+                        >
+                          <Show
+                            when={att.previewUrl}
+                            fallback={
+                              <span class="composer-att-icon" aria-hidden="true">
+                                📄
+                              </span>
+                            }
+                          >
+                            {(url) => (
+                              <img
+                                src={url()}
+                                alt={att.filename}
+                                class="composer-att-thumb"
+                              />
+                            )}
+                          </Show>
+                          <span class="composer-att-meta">
+                            <span class="composer-att-name">{att.filename}</span>
+                            <span class="composer-att-sub muted">
+                              {att.status === "uploading"
+                                ? "Uploading..."
+                                : att.status === "error"
+                                  ? att.error || "Upload failed"
+                                  : formatAttachmentBytes(att.sizeBytes)}
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            class="composer-att-remove"
+                            aria-label={`Remove ${att.filename}`}
+                            onClick={() => removePendingAttachment(att.localId)}
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
                 <textarea
                   ref={(el) => {
                     composerTextareaEl = el;
@@ -4090,6 +4292,13 @@ export default function App() {
                   }
                   value={draft()}
                   onInput={(e) => setDraft(e.currentTarget.value)}
+                  onPaste={(e) => {
+                    const pasted = extractPastedImages(e.clipboardData?.items);
+                    if (pasted.length > 0) {
+                      e.preventDefault();
+                      handleAttachFiles(pasted);
+                    }
+                  }}
                   onKeyDown={(e) => {
                     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
                       e.preventDefault();
@@ -4120,6 +4329,29 @@ export default function App() {
                     {activeThreadBusy() ? "queue" : "dispatch"}
                   </span>
                   <div class="composer-actions">
+                    <button
+                      type="button"
+                      class="secondary composer-attach-btn"
+                      aria-label="Attach files or images"
+                      title="Attach images or documents (or paste images / drag & drop)"
+                      onClick={() => attachmentInputEl?.click()}
+                    >
+                      <svg
+                        class="composer-action-icon"
+                        width="15"
+                        height="15"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.6"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M13.5 7.5 7.6 13.4a3.5 3.5 0 0 1-5-5l6.2-6.2a2.25 2.25 0 0 1 3.2 3.2L5.9 11.5a1 1 0 0 1-1.4-1.4l5.4-5.4" />
+                      </svg>
+                      <span class="composer-action-label">Attach</span>
+                    </button>
                     <button
                       type="button"
                       class="secondary composer-note-btn"

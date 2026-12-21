@@ -1,8 +1,7 @@
 use crate::backup::BackupStatusView;
 use crate::delegation::{resolve_pending_delegation, DelegationProposalPatch};
 use crate::dispatch::{
-    broadcast_thread_queue, submit_user_dispatch,
-    submit_user_dispatch_with_route,
+    broadcast_thread_queue, submit_user_dispatch, submit_user_dispatch_with_attachments,
 };
 use crate::kernel::{
     record_cell_to_store, record_promote_to_store, CreateForkRequest, KernelExecRequest,
@@ -43,8 +42,9 @@ use args0_core::interaction::{
     QuestionResponse,
 };
 use args0_core::models::{
-    AcpProvider, ArtifactManifest, Conversation, Message, MessageKind, Role, SessionMode, ToolIsolationConfig, Turn,
-    Verdict, VerdictKind, WorkspaceProfile, WorktreeScope,
+    validate_attachments, AcpProvider, ArtifactManifest, AttachmentKind, Conversation, Message,
+    MessageAttachment, MessageKind, Role, SessionMode, ToolIsolationConfig, Turn, Verdict,
+    VerdictKind, WorkspaceProfile, WorktreeScope, MAX_DOCUMENT_ATTACHMENT_BYTES,
 };
 use args0_core::optimizer::{
     ExternalPluginInfo, ExternalStdioOptimizer, OptimizationPipeline, OptimizationReport,
@@ -59,9 +59,9 @@ use args0_store::backup::{
 use args0_store::db::{LedgerCounts, SearchFilter, SearchHit, TokenMetricsDashboard};
 use args0_store::remote::RemoteTarget;
 use args0_server::auth::{AuthPrincipal, WsRevoke};
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -599,6 +599,8 @@ enum ClientEvent {
     PostNote {
         conversation_id: String,
         content: String,
+        #[serde(default)]
+        attachments: Vec<MessageAttachment>,
     },
     Dispatch {
         conversation_id: String,
@@ -615,6 +617,8 @@ enum ClientEvent {
         /// at the next args0 tool call (default true).
         #[serde(default)]
         deliver_mid_turn: Option<bool>,
+        #[serde(default)]
+        attachments: Vec<MessageAttachment>,
     },
     CancelRun {
         run_id: String,
@@ -1039,6 +1043,14 @@ pub fn project_router(state: AppState) -> Router {
                 .patch(update_conversation_api)
                 .delete(delete_conversation_api),
         )
+        .route(
+            "/api/attachments",
+            post(upload_attachment_api)
+                .layer(DefaultBodyLimit::max(MAX_DOCUMENT_ATTACHMENT_BYTES as usize + 64 * 1024)),
+        )
+        .route("/api/attachments/stats", get(attachment_stats_api))
+        .route("/api/attachments/gc", post(gc_attachments_api))
+        .route("/api/attachments/{hash}", get(get_attachment_api))
         .route("/api/messages", get(list_messages_api))
         .route("/api/messages/{id}/diff", get(get_message_diff))
         .route("/api/messages/{id}/verdict", put(update_message_verdict))
@@ -2626,6 +2638,159 @@ async fn update_conversation_group_api(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct GetAttachmentQuery {
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    media_type: Option<String>,
+    #[serde(default)]
+    download: Option<bool>,
+}
+
+async fn upload_attachment_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if body.is_empty() {
+        return (StatusCode::BAD_REQUEST, "attachment body is empty").into_response();
+    }
+    let raw_filename = headers
+        .get("x-filename")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            percent_encoding::percent_decode_str(s)
+                .decode_utf8_lossy()
+                .into_owned()
+        })
+        .unwrap_or_else(|| "attachment".to_string());
+    let filename = raw_filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("attachment")
+        .trim()
+        .to_string();
+    let filename = if filename.is_empty() {
+        "attachment".to_string()
+    } else {
+        filename
+    };
+    let media_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let kind = AttachmentKind::from_media_type(&media_type);
+    let size_bytes = body.len() as u64;
+    if size_bytes > kind.max_bytes() {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "attachment '{}' ({} bytes) exceeds limit of {} bytes",
+                filename,
+                size_bytes,
+                kind.max_bytes()
+            ),
+        )
+            .into_response();
+    }
+    let blob_hash = match state.attachment_blobs.put(&body) {
+        Ok(h) => h,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed storing attachment blob: {err}"),
+            )
+                .into_response();
+        }
+    };
+    let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+    let att = MessageAttachment {
+        id,
+        blob_hash,
+        filename,
+        media_type,
+        size_bytes,
+        kind,
+    };
+    (StatusCode::OK, Json(att)).into_response()
+}
+
+async fn get_attachment_api(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+    Query(q): Query<GetAttachmentQuery>,
+) -> impl IntoResponse {
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (StatusCode::BAD_REQUEST, "invalid attachment hash").into_response();
+    }
+    let bytes = match state.attachment_blobs.get(&hash) {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::NOT_FOUND, "attachment not found").into_response(),
+    };
+    let requested_mime = q
+        .media_type
+        .as_deref()
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_safe_inline_image = matches!(
+        requested_mime.as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+    ) && !q.download.unwrap_or(false);
+    let content_type = if is_safe_inline_image {
+        requested_mime.as_str()
+    } else {
+        "application/octet-stream"
+    };
+    let safe_filename: String = q
+        .filename
+        .as_deref()
+        .unwrap_or("attachment")
+        .chars()
+        .filter(|c| *c != '"' && *c != '\\' && !c.is_control())
+        .collect();
+    let disposition = if is_safe_inline_image {
+        format!("inline; filename=\"{safe_filename}\"")
+    } else {
+        format!("attachment; filename=\"{safe_filename}\"")
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    if let Ok(val) = HeaderValue::from_str(&disposition) {
+        headers.insert(header::CONTENT_DISPOSITION, val);
+    }
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+async fn attachment_stats_api(State(state): State<AppState>) -> impl IntoResponse {
+    match state.attachment_blobs.stats() {
+        Ok(stats) => (StatusCode::OK, Json(stats)).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn gc_attachments_api(State(state): State<AppState>) -> impl IntoResponse {
+    let empty = std::collections::HashSet::new();
+    match state.run_attachment_gc(&empty) {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
 async fn delete_conversation_api(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2674,6 +2839,9 @@ async fn delete_conversation_api(
                     }
                 }
             }
+            // Clean up staged attachments for this conversation across `workspace-repo` and any
+            // retained (dirty/unmerged) worktrees.
+            let _ = state.worktrees.cleanup_staged_attachments_all_worktrees(&id);
             for scratch_slug in state.worktrees.list_scratch_worktree_slugs() {
                 let owned = || state.worktrees.scratch_owner(&scratch_slug)
                     .is_some_and(|(owner, _)| owner == deleted_owner || owner == id);
@@ -4111,8 +4279,22 @@ async fn handle_client_event(evt: ClientEvent, state: &AppState) {
         ClientEvent::PostNote {
             conversation_id,
             content,
+            attachments,
         } => {
+            if content.trim().is_empty() && attachments.is_empty() {
+                return;
+            }
+            if let Err(err) = validate_attachments(&attachments) {
+                tracing::warn!(error = %err, "Rejected invalid attachments on PostNote");
+                return;
+            }
             let parsed = parse_tokens(&content);
+            let mut meta: HashMap<String, Value> = HashMap::new();
+            if !attachments.is_empty() {
+                if let Ok(val) = serde_json::to_value(&attachments) {
+                    meta.insert("attachments".to_string(), val);
+                }
+            }
             if let Ok(msg) = state.store.insert_message(
                 &conversation_id,
                 MessageKind::Note,
@@ -4122,7 +4304,7 @@ async fn handle_client_event(evt: ClientEvent, state: &AppState) {
                 None,
                 None,
                 None,
-                &HashMap::new(),
+                &meta,
             ) {
                 state.broadcast_json(&serde_json::json!({
                     "type": "message",
@@ -4138,8 +4320,16 @@ async fn handle_client_event(evt: ClientEvent, state: &AppState) {
             tier,
             binding_id,
             deliver_mid_turn,
+            attachments,
         } => {
-            submit_user_dispatch_with_route(
+            if content.trim().is_empty() && attachments.is_empty() {
+                return;
+            }
+            if let Err(err) = validate_attachments(&attachments) {
+                tracing::warn!(error = %err, "Rejected invalid attachments on Dispatch");
+                return;
+            }
+            submit_user_dispatch_with_attachments(
                 state.clone(),
                 conversation_id,
                 content,
@@ -4148,6 +4338,7 @@ async fn handle_client_event(evt: ClientEvent, state: &AppState) {
                 runner_node,
                 tier,
                 binding_id,
+                attachments,
                 deliver_mid_turn.unwrap_or(true),
             );
         }

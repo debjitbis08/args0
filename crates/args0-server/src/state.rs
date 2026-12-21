@@ -2340,6 +2340,7 @@ pub struct HubServices {
     pub config: Arc<RwLock<ProjectConfig>>,
     pub store: Store,
     pub blobs: BlobStore,
+    pub attachment_blobs: BlobStore,
     pub worktrees: WorktreeManager,
     pub provider_catalogs: Arc<Mutex<HashMap<String, ProviderCatalog>>>,
     pub provider_quotas: Arc<Mutex<HashMap<String, ProviderQuota>>>,
@@ -2378,6 +2379,7 @@ impl HubServices {
             config: Arc::clone(&self.config),
             store: self.store.clone(),
             blobs: self.blobs.clone(),
+            attachment_blobs: self.attachment_blobs.clone(),
             worktrees: self.worktrees.clone(),
             provider_catalogs: Arc::clone(&self.provider_catalogs),
             provider_quotas: Arc::clone(&self.provider_quotas),
@@ -2424,6 +2426,7 @@ pub struct AppState {
     pub config: Arc<RwLock<ProjectConfig>>,
     pub store: Store,
     pub blobs: BlobStore,
+    pub attachment_blobs: BlobStore,
     pub worktrees: WorktreeManager,
     pub provider_catalogs: Arc<Mutex<HashMap<String, ProviderCatalog>>>,
     pub provider_quotas: Arc<Mutex<HashMap<String, ProviderQuota>>>,
@@ -2545,12 +2548,15 @@ impl AppState {
         let allowed_origins = Arc::new(allowed_origins);
         let services = Arc::new(ServiceManager::new(project_id(&project_root)));
         let repo_analysis = Arc::new(RepoAnalysisManager::new(&project_root, &data_dir, &config));
+        let attachment_blobs = BlobStore::open(data_dir.join("attachments"))
+            .unwrap_or_else(|_| blobs.clone());
         let state = Self {
             project_root,
             data_dir,
             config: register_open_config(config, &sessions),
             store,
             blobs,
+            attachment_blobs,
             worktrees,
             provider_catalogs: Arc::new(Mutex::new(catalogs)),
             provider_quotas: Arc::new(Mutex::new(quotas)),
@@ -2584,6 +2590,7 @@ impl AppState {
             config: Arc::clone(&state.config),
             store: state.store.clone(),
             blobs: state.blobs.clone(),
+            attachment_blobs: state.attachment_blobs.clone(),
             worktrees: state.worktrees.clone(),
             provider_catalogs: Arc::clone(&state.provider_catalogs),
             provider_quotas: Arc::clone(&state.provider_quotas),
@@ -2889,6 +2896,94 @@ impl AppState {
         let runs = self.active_runs.lock().unwrap();
         runs.values()
             .any(|r| r.view.worktree == slug && r.view.runner_node == "local")
+    }
+
+    pub fn active_local_worktree_slugs(&self) -> std::collections::HashSet<String> {
+        let runs = self.active_runs.lock().unwrap();
+        runs.values()
+            .filter(|r| r.view.runner_node == "local")
+            .map(|r| r.view.worktree.clone())
+            .collect()
+    }
+
+    /// Sweeps staged attachments across local worktrees using the configured TTL and byte cap,
+    /// skipping any worktree with an active local run.
+    pub fn sweep_staged_attachments(&self) -> anyhow::Result<args0_acp::worktree::StagedSweepReport> {
+        let cfg = self.config_snapshot();
+        let ttl = std::time::Duration::from_secs(cfg.attachments.staged_ttl_hours.saturating_mul(3600));
+        let max_bytes = cfg.attachments.staged_max_bytes;
+        let active = self.active_local_worktree_slugs();
+        self.worktrees.sweep_staged_attachments(ttl, max_bytes, &active)
+    }
+
+    /// Runs mark-and-sweep GC on canonical attachment blobs, preserving all hashes referenced
+    /// by live SQLite messages, queued turns, and `extra_live_hashes`, and respecting
+    /// `orphan_grace_secs`.
+    pub fn run_attachment_gc(
+        &self,
+        extra_live_hashes: &std::collections::HashSet<String>,
+    ) -> anyhow::Result<args0_store::blobs::BlobGcReport> {
+        let cfg = self.config_snapshot();
+        let mut live = self.store.list_referenced_attachment_blobs()?;
+        live.extend(self.thread_queue.referenced_attachment_blobs());
+        live.extend(extra_live_hashes.iter().cloned());
+        let grace = std::time::Duration::from_secs(cfg.attachments.orphan_grace_secs);
+        self.attachment_blobs.gc(&live, grace)
+    }
+
+    /// Ensures all attachments referenced by `conversation_id` are materialized in
+    /// `<worktree_path>/.args0/attachments/<conversation_id>/`. Missing staged files are
+    /// transparently restored from `self.attachment_blobs`. Returns the number of files restored.
+    #[allow(dead_code)]
+    pub fn rematerialize_conversation_attachments(
+        &self,
+        worktree_path: &Path,
+        conversation_id: &str,
+    ) -> usize {
+        let Ok(refs) = self.store.list_conversation_attachment_refs(conversation_id) else {
+            return 0;
+        };
+        let mut restored = 0usize;
+        for att in refs {
+            let staged_name = att.staged_filename();
+            let Ok(conv_dir) = self
+                .worktrees
+                .staged_attachments_for_conversation(worktree_path, conversation_id)
+            else {
+                continue;
+            };
+            let dest = conv_dir.join(&staged_name);
+            if dest.is_file() {
+                continue;
+            }
+            match self.attachment_blobs.get(&att.blob_hash) {
+                Ok(bytes) => {
+                    match self.worktrees.stage_attachment_bytes(
+                        worktree_path,
+                        conversation_id,
+                        &staged_name,
+                        &bytes,
+                    ) {
+                        Ok(_) => restored += 1,
+                        Err(err) => tracing::warn!(
+                            %conversation_id,
+                            blob = %att.blob_hash,
+                            error = %err,
+                            "failed to re-materialize staged attachment"
+                        ),
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %conversation_id,
+                        blob = %att.blob_hash,
+                        error = %err,
+                        "canonical attachment blob missing during re-materialization"
+                    );
+                }
+            }
+        }
+        restored
     }
 
     /// True when any writer lease (`ScopedWrite` / `ExclusiveWrite`), `Finalizing` cleanup,
@@ -3511,5 +3606,84 @@ mod tests {
         for t in tasks {
             t.await.unwrap();
         }
+    }
+
+    #[test]
+    fn attachment_lifecycle_gc_and_rematerialize() {
+        let root = std::env::temp_dir().join(format!(
+            "args0-server-att-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+
+        let mut cfg = ProjectConfig::default_for_project(&repo);
+        cfg.attachments.orphan_grace_secs = 0;
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), cfg, store, blobs, worktrees);
+
+        let conv = state.store.create_conversation(None, "att-test").unwrap();
+        let live_bytes = b"live document content";
+        let queued_bytes = b"queued document content";
+        let orphan_bytes = b"orphan document content";
+
+        let live_hash = state.attachment_blobs.put(live_bytes).unwrap();
+        let queued_hash = state.attachment_blobs.put(queued_bytes).unwrap();
+        let orphan_hash = state.attachment_blobs.put(orphan_bytes).unwrap();
+
+        let mut meta = HashMap::new();
+        meta.insert(
+            "attachments".to_string(),
+            serde_json::json!([{
+                "id": "a1",
+                "name": "spec.txt",
+                "sha256": live_hash
+            }]),
+        );
+        state
+            .store
+            .insert_message_with_incarnation(
+                &conv.id,
+                args0_core::models::MessageKind::Invocation,
+                None,
+                "check spec",
+                &[],
+                None,
+                None,
+                None,
+                &meta,
+            )
+            .unwrap();
+
+        let mut extra_live = std::collections::HashSet::new();
+        extra_live.insert(queued_hash.clone());
+        let report = state.run_attachment_gc(&extra_live).unwrap();
+        assert_eq!(report.deleted_blobs, 1);
+        assert!(state.attachment_blobs.exists(&live_hash));
+        assert!(state.attachment_blobs.exists(&queued_hash));
+        assert!(!state.attachment_blobs.exists(&orphan_hash));
+
+        // Transparent re-materialization after staged file eviction.
+        let staged_path = state
+            .worktrees
+            .staged_attachments_for_conversation(&repo, &conv.id)
+            .unwrap()
+            .join("a1-spec.txt");
+        assert!(!staged_path.exists());
+        let restored = state.rematerialize_conversation_attachments(&repo, &conv.id);
+        assert_eq!(restored, 1);
+        assert_eq!(std::fs::read(&staged_path).unwrap(), live_bytes);
+
+        // Cleanup on conversation deletion.
+        let removed = state.worktrees.cleanup_staged_attachments_all_worktrees(&conv.id);
+        assert_eq!(removed, 1);
+        assert!(!staged_path.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
