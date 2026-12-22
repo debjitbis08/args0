@@ -21,6 +21,7 @@ copy_paths = []
 [worktree.env]
 
 [acp]
+away_mode = false
 auto_approve_permissions = false
 permission_timeout_secs = 0
 
@@ -87,9 +88,9 @@ check_detach_after_secs = 240
 long_tool_call_action = "warn"
 
 [optimizer.session.provider_cache_ttl_secs]
+agy = 240
 codex = 300
 claude-code = 300
-agy = 240
 
 [optimizer.entry_points]
 enabled = true
@@ -124,6 +125,13 @@ shadow_pct = 0
 [artifacts]
 enabled = false
 
+[attachments]
+staged_ttl_hours = 168
+staged_max_bytes = 536870912
+sweep_interval_secs = 3600
+orphan_grace_secs = 3600
+gc_interval_secs = 3600
+
 [backup]
 interval_hours = 24
 keep_snapshots = 14
@@ -150,6 +158,9 @@ max_light_bloat_ratio = 2.5
 critical_paths = []
 critical_diff_lines = 300
 critical_diff_files = 8
+max_parallel_slices_per_thread = 4
+lease_wait_timeout_secs = 600
+remote_fence_timeout_secs = 60
 
 [mcp]
 enabled = true
