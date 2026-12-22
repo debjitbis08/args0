@@ -176,6 +176,20 @@ impl McpBridgeHub {
         }
     }
 
+    /// Queue a notice for every session with a turn in progress; it rides on that turn's next
+    /// args0 tool result. Remote-runner turns proxy tools elsewhere and see changes next turn.
+    pub fn push_system_notice_to_active(&self, notice: &str) -> usize {
+        let sessions: Vec<_> = self.sessions.read().unwrap().values().cloned().collect();
+        let mut delivered = 0;
+        for sess in sessions {
+            if sess.turn_ctx.lock().unwrap().is_some() {
+                sess.pending_system_notices.lock().unwrap().push(notice.to_string());
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
     #[cfg(test)]
     pub fn drain_system_notices(&self, token: &str) -> Vec<String> {
         if let Some(sess) = self.sessions.read().unwrap().get(token).cloned() {
@@ -3004,6 +3018,37 @@ mod tests {
         hub.push_system_notice(&tok, "stale notice".into());
         hub.clear_turn_context(&tok);
         assert!(hub.drain_system_notices(&tok).is_empty());
+    }
+
+    #[test]
+    fn broadcast_notice_reaches_only_sessions_with_active_turns() {
+        let hub = McpBridgeHub::new_hub();
+        let role = args0_core::config::ProjectConfig::default_for_project(std::path::Path::new("."))
+            .roles
+            .into_iter()
+            .next()
+            .unwrap();
+        let busy = hub.register_session(role.clone(), "main".into(), false, false);
+        let idle = hub.register_session(role, "other".into(), false, false);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        hub.update_turn_context(
+            &busy,
+            McpTurnContext {
+                run_id: "run-1".into(),
+                invocation_id: 1,
+                worktree_slug: "thread-main".into(),
+                worktree_path: PathBuf::from("."),
+                target_node: "local".into(),
+                provenance: Default::default(),
+                cancel_rx,
+                git_policy: GitPolicy::ReviewGated,
+                binding_id: None,
+                conversation_incarnation: None,
+            },
+        );
+        assert_eq!(hub.push_system_notice_to_active("away on"), 1);
+        assert_eq!(hub.drain_system_notices(&busy), vec!["away on".to_string()]);
+        assert!(hub.drain_system_notices(&idle).is_empty());
     }
 
     #[test]

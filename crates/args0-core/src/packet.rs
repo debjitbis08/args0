@@ -30,6 +30,14 @@ pub struct PacketContextMeta {
     pub prev_cache_prefix_hash: Option<String>,
 }
 
+/// Away-mode guidance, shared by the per-turn prompt body and the mid-turn toggle notice.
+pub const AWAY_MODE_GUIDANCE: &str = "The user may be unavailable. Decide routine, reversible \
+tradeoffs yourself using project conventions and safe defaults. Continue through verification \
+without stopping for preferences or optional follow-up choices. Report significant assumptions \
+in your summary. Finish independent work before asking. Use ask_user only when essential \
+information or a consequential decision genuinely requires the user. Respect all permission and \
+approval requirements.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketAssembleOptions<'a> {
     pub profile: Option<WorkspaceProfile>,
@@ -462,15 +470,9 @@ pub fn assemble_packet_with_options(
     let mut body = String::new();
     // Keep this in the per-turn body so toggling also works on reused sessions.
     if opts.away_mode {
-        body.push_str(
-            "## Away mode (this turn only)\n\
-             The user may be unavailable. Decide routine, reversible tradeoffs yourself using \
-             project conventions and safe defaults. Continue through verification without \
-             stopping for preferences or optional follow-up choices. Report significant assumptions \
-             in your summary. Finish independent work before asking. Use ask_user only when \
-             essential information or a consequential decision genuinely requires the user. \
-             Respect all permission and approval requirements.\n\n",
-        );
+        body.push_str("## Away mode (this turn only)\n");
+        body.push_str(AWAY_MODE_GUIDANCE);
+        body.push_str("\n\n");
     }
     // A reused session skips the system prompt, but its lease can change each turn.
     if let Some(wt) = worktree.filter(|_| !opts.include_system) {

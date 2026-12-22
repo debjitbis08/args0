@@ -276,9 +276,6 @@ pub struct AcpConfig {
     pub codex: AcpCommandSpec,
     #[serde(default)]
     pub custom: HashMap<String, AcpCommandSpec>,
-    /// Prefer independent decisions on routine questions across project roles.
-    #[serde(default)]
-    pub away_mode: bool,
     /// Global default for whether `session/request_permission` auto-selects an allow option.
     #[serde(default)]
     pub auto_approve_permissions: bool,
@@ -1021,7 +1018,6 @@ impl Default for AcpConfig {
             claude_code: default_claude_cmd(),
             codex: default_codex_cmd(),
             custom: HashMap::new(),
-            away_mode: false,
             auto_approve_permissions: false,
             permission_timeout_secs: 0,
             tool_isolation: ToolIsolationConfig::default(),

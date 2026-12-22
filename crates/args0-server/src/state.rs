@@ -25,7 +25,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
+
+/// `project_settings` key holding the project-wide Away mode flag.
+pub const AWAY_MODE_SETTING: &str = "away_mode";
 use tokio::sync::{broadcast, oneshot, watch, Mutex as AsyncMutex, Notify};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2353,6 +2357,8 @@ pub struct HubServices {
     pub worktree_locks: Arc<WorktreeLockPool>,
     pub slice_permits: Arc<SlicePermitPool>,
     pub active_runs: Arc<Mutex<HashMap<String, ActiveRunState>>>,
+    /// Project-wide Away mode, persisted in the local store (`project_settings.away_mode`).
+    pub away_mode: Arc<AtomicBool>,
     pub pending_permissions: Arc<Mutex<HashMap<String, PendingPermissionEntry>>>,
     pub pending_questions: Arc<Mutex<HashMap<String, PendingQuestionEntry>>>,
     pub pending_delegations: Arc<Mutex<HashMap<String, PendingDelegationEntry>>>,
@@ -2392,6 +2398,7 @@ impl HubServices {
             worktree_locks: Arc::clone(&self.worktree_locks),
             slice_permits: Arc::clone(&self.slice_permits),
             active_runs: Arc::clone(&self.active_runs),
+            away_mode: Arc::clone(&self.away_mode),
             pending_permissions: Arc::clone(&self.pending_permissions),
             pending_questions: Arc::clone(&self.pending_questions),
             pending_delegations: Arc::clone(&self.pending_delegations),
@@ -2439,6 +2446,8 @@ pub struct AppState {
     pub worktree_locks: Arc<WorktreeLockPool>,
     pub slice_permits: Arc<SlicePermitPool>,
     pub active_runs: Arc<Mutex<HashMap<String, ActiveRunState>>>,
+    /// Project-wide Away mode, persisted in the local store (`project_settings.away_mode`).
+    pub away_mode: Arc<AtomicBool>,
     pub pending_permissions: Arc<Mutex<HashMap<String, PendingPermissionEntry>>>,
     pub pending_questions: Arc<Mutex<HashMap<String, PendingQuestionEntry>>>,
     pub pending_delegations: Arc<Mutex<HashMap<String, PendingDelegationEntry>>>,
@@ -2550,6 +2559,11 @@ impl AppState {
         let repo_analysis = Arc::new(RepoAnalysisManager::new(&project_root, &data_dir, &config));
         let attachment_blobs = BlobStore::open(data_dir.join("attachments"))
             .unwrap_or_else(|_| blobs.clone());
+        let away_mode = store
+            .get_setting(AWAY_MODE_SETTING)
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "true");
         let state = Self {
             project_root,
             data_dir,
@@ -2569,6 +2583,7 @@ impl AppState {
             worktree_locks,
             slice_permits,
             active_runs: Arc::new(Mutex::new(HashMap::new())),
+            away_mode: Arc::new(AtomicBool::new(away_mode)),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
             pending_questions: Arc::new(Mutex::new(HashMap::new())),
             pending_delegations: Arc::new(Mutex::new(HashMap::new())),
@@ -2603,6 +2618,7 @@ impl AppState {
             worktree_locks: Arc::clone(&state.worktree_locks),
             slice_permits: Arc::clone(&state.slice_permits),
             active_runs: Arc::clone(&state.active_runs),
+            away_mode: Arc::clone(&state.away_mode),
             pending_permissions: Arc::clone(&state.pending_permissions),
             pending_questions: Arc::clone(&state.pending_questions),
             pending_delegations: Arc::clone(&state.pending_delegations),
@@ -2646,6 +2662,10 @@ impl AppState {
             .as_deref()
             .map(expand_tilde)
             .unwrap_or_else(|| self.data_dir.join("backups"))
+    }
+
+    pub fn away_mode(&self) -> bool {
+        self.away_mode.load(Ordering::SeqCst)
     }
 
     pub fn config_snapshot(&self) -> ProjectConfig {

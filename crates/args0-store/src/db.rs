@@ -625,6 +625,11 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_scratchpad_items_order
                 ON scratchpad_items(done ASC, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS project_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             ",
         )?;
 
@@ -3002,6 +3007,28 @@ impl Store {
         Ok(rows)
     }
 
+    /// Local, untracked per-project runtime setting (never written to `.args0/config.toml`).
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT value FROM project_settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO project_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     pub fn list_scratchpad_items(&self) -> Result<Vec<ScratchpadItem>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -4580,6 +4607,21 @@ mod tests {
         assert_eq!(titled.id, "explicit");
         assert!(store.provisional_title_conversation(&titled.id, "prompt").unwrap().is_none());
         assert!(store.apply_ai_conversation_title(&titled.id, "AI").unwrap().is_none());
+    }
+
+    #[test]
+    fn project_settings_round_trip_and_survive_reopen() {
+        let dir = std::env::temp_dir().join(format!("args0-settings-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("state.db");
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.get_setting("away_mode").unwrap(), None);
+        store.set_setting("away_mode", "true").unwrap();
+        store.set_setting("away_mode", "false").unwrap();
+        assert_eq!(store.get_setting("away_mode").unwrap().as_deref(), Some("false"));
+        store.set_setting("away_mode", "true").unwrap();
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.get_setting("away_mode").unwrap().as_deref(), Some("true"));
     }
 
     #[test]

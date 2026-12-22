@@ -4382,7 +4382,7 @@ async fn assemble_and_optimize_packet(
         max_diff_inline,
         worktree_ctx,
         PacketAssembleOptions {
-            away_mode: cfg.acp.away_mode,
+            away_mode: state.away_mode(),
             profile: cfg.profile,
             kernel_enabled: cfg.kernel.enabled,
             artifacts_enabled: cfg.artifacts.enabled,
@@ -8753,11 +8753,11 @@ mod entry_point_tests {
     }
 
     #[tokio::test]
-    async fn away_mode_follows_project_config_in_dispatched_prompts() {
+    async fn away_mode_follows_runtime_flag_in_dispatched_prompts() {
         let fx = DispatchFixture::new().await;
-        let mut cfg = fx.cfg.clone();
+        let cfg = fx.cfg.clone();
         for (include_system, away_mode) in [(true, true), (false, false), (false, true)] {
-            cfg.acp.away_mode = away_mode;
+            fx.state.away_mode.store(away_mode, std::sync::atomic::Ordering::SeqCst);
             let (packet, _, _) = fx
                 .assemble(
                     &cfg,

@@ -1935,25 +1935,65 @@ struct AwayModeRequest {
     away_mode: bool,
 }
 
+/// Answer given to agent questions that were pending when the user switched Away mode on.
+pub(crate) const AWAY_AUTO_ANSWER: &str = "The user is away and can't answer right now. Choose \
+the safest reasonable option yourself, continue, and state the assumption you made in your summary.";
+
+fn away_mode_toggle_notice(on: bool) -> String {
+    if on {
+        format!(
+            "[args0 away mode on] The user switched Away mode on while you were working. \
+             From now on: {}",
+            args0_core::packet::AWAY_MODE_GUIDANCE
+        )
+    } else {
+        "[args0 away mode off] The user is back. Ask about preferences and consequential \
+         choices as usual."
+            .to_string()
+    }
+}
+
 async fn update_away_mode(
     State(state): State<AppState>,
     Json(req): Json<AwayModeRequest>,
 ) -> impl IntoResponse {
-    let mut cfg = state.config.write().unwrap();
-    let mut next = cfg.clone();
-    next.acp.away_mode = req.away_mode;
-    if let Err(err) = next.save(&state.project_root) {
+    // Serializes store write + flag swap so concurrent toggles can't leave them disagreeing.
+    static TOGGLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = TOGGLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Local project state only: never written to the tracked `.args0/config.toml`.
+    let value = if req.away_mode { "true" } else { "false" };
+    if let Err(err) = state.store.set_setting(crate::state::AWAY_MODE_SETTING, value) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to save away mode: {err}"),
         )
             .into_response();
     }
-    cfg.acp.away_mode = req.away_mode;
+    let previous = state
+        .away_mode
+        .swap(req.away_mode, std::sync::atomic::Ordering::SeqCst);
     state.broadcast_json(&serde_json::json!({
         "type": "away_mode_updated",
         "away_mode": req.away_mode,
     }));
+    if previous != req.away_mode {
+        // Turns already running pick this up on their next args0 tool result.
+        state.mcp.push_system_notice_to_active(&away_mode_toggle_notice(req.away_mode));
+        if req.away_mode {
+            let pending: Vec<String> = state.pending_questions.lock().unwrap().keys().cloned().collect();
+            for request_id in pending {
+                // Already answered by the user in the meantime: NOT_FOUND is fine to ignore.
+                let _ = resolve_pending_question(
+                    &state,
+                    &request_id,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(AWAY_AUTO_ANSWER.to_string()),
+                    false,
+                );
+            }
+        }
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -4222,7 +4262,7 @@ async fn handle_socket(
         "pending_delegations": state.snapshot_pending_delegations(),
         "queued_messages": queue_snapshot.1,
         "queue_revision": queue_snapshot.0,
-        "away_mode": cfg.acp.away_mode,
+        "away_mode": state.away_mode(),
         "delegation_config": cfg.delegation,
         "mcp_config": cfg.mcp,
         "kernel_running": kernel_running,
@@ -7628,11 +7668,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn away_mode_persists_and_broadcasts_without_granting_permissions() {
+    async fn away_mode_persists_locally_and_broadcasts_without_granting_permissions() {
         let dir = ApiTestDir::new("away-mode");
         let state = optimizer_test_state(&dir.0, EntryPointsConfig::default());
+        let config_path = state.project_root.join(".args0").join("config.toml");
+        let config_before = std::fs::read(&config_path).ok();
         let mut events = state.tx.subscribe();
-        assert!(!state.config_snapshot().acp.away_mode);
+        assert!(!state.away_mode());
         for away_mode in [true, false] {
             let response = update_away_mode(
                 State(state.clone()),
@@ -7641,14 +7683,57 @@ mod tests {
             .await
             .into_response();
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
-            assert_eq!(state.config_snapshot().acp.away_mode, away_mode);
-            let saved = args0_core::config::ProjectConfig::load_or_default(&state.project_root)
-                .unwrap();
-            assert_eq!(saved.acp.away_mode, away_mode);
-            assert!(!saved.acp.auto_approve_permissions);
+            assert_eq!(state.away_mode(), away_mode);
+            assert_eq!(
+                state.store.get_setting(crate::state::AWAY_MODE_SETTING).unwrap().as_deref(),
+                Some(if away_mode { "true" } else { "false" })
+            );
+            assert_eq!(std::fs::read(&config_path).ok(), config_before, "config.toml must not change");
+            assert!(!state.config_snapshot().acp.auto_approve_permissions);
             let event: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
             assert_eq!(event["type"], "away_mode_updated");
             assert_eq!(event["away_mode"], away_mode);
+        }
+    }
+
+    #[tokio::test]
+    async fn away_mode_on_answers_pending_questions() {
+        let dir = ApiTestDir::new("away-mode-questions");
+        let state = optimizer_test_state(&dir.0, EntryPointsConfig::default());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state.pending_questions.lock().unwrap().insert(
+            "q-1".into(),
+            crate::state::PendingQuestionEntry {
+                view: crate::state::PendingQuestionView {
+                    request_id: "q-1".into(),
+                    run_id: "run-1".into(),
+                    conversation_id: "main".into(),
+                    role: "Planner".into(),
+                    source: "mcp_ask_user".into(),
+                    prompt: serde_json::from_value(serde_json::json!({
+                        "id": "q-1",
+                        "question": "Which option?",
+                        "options": [],
+                    }))
+                    .unwrap(),
+                    created_at: 0,
+                },
+                tx,
+            },
+        );
+        let response = update_away_mode(
+            State(state.clone()),
+            Json(AwayModeRequest { away_mode: true }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(state.pending_questions.lock().unwrap().is_empty());
+        match rx.await.unwrap() {
+            QuestionResponse::Answered { other_text, .. } => {
+                assert_eq!(other_text.as_deref(), Some(AWAY_AUTO_ANSWER));
+            }
+            other => panic!("expected auto answer, got {other:?}"),
         }
     }
 

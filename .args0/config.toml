@@ -21,7 +21,6 @@ copy_paths = []
 [worktree.env]
 
 [acp]
-away_mode = false
 auto_approve_permissions = false
 permission_timeout_secs = 0
 

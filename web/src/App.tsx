@@ -9,7 +9,7 @@ import {
   onMount,
   Show,
 } from "solid-js";
-import { SegmentGroup, Tabs } from "./ui";
+import { Button, SegmentGroup, Tabs } from "./ui";
 import BrandLogo from "./components/BrandLogo";
 import DelegationCard from "./components/DelegationCard";
 import DiffViewer, { type FetchedFileDiff } from "./components/DiffViewer";
@@ -337,7 +337,7 @@ export default function App() {
       pendingTurnEndQuestions().reduce((n, q) => n + q.question_ids.length, 0)
   );
   const [awayMode, setAwayMode] = createSignal(false);
-  const [savingAwayMode, setSavingAwayMode] = createSignal(false);
+  const [awayModeInFlight, setAwayModeInFlight] = createSignal(false);
   let awayModeSocketRevision = 0;
   const [delegationConfig, setDelegationConfig] =
     createSignal<DelegationConfig | null>(null);
@@ -2322,9 +2322,15 @@ export default function App() {
   };
 
   const toggleAwayMode = async () => {
-    const requested = !awayMode();
-    const revision = awayModeSocketRevision;
-    setSavingAwayMode(true);
+    // One request at a time: keeps `previous` server-confirmed and prevents a
+    // stray on/off double-click from auto-answering pending questions.
+    if (awayModeInFlight()) return;
+    const previous = awayMode();
+    const requested = !previous;
+    // Optimistic update; the revision lets a newer socket update win over a late failure.
+    const revision = ++awayModeSocketRevision;
+    setAwayMode(requested);
+    setAwayModeInFlight(true);
     try {
       const res = await fetch("/api/acp/away-mode", {
         method: "PUT",
@@ -2332,12 +2338,11 @@ export default function App() {
         body: JSON.stringify({ away_mode: requested }),
       });
       if (!res.ok) throw new Error((await res.text()).trim());
-      // A delayed response must not overwrite a newer update from another client.
-      if (revision === awayModeSocketRevision) setAwayMode(requested);
     } catch (err) {
+      if (revision === awayModeSocketRevision) setAwayMode(previous);
       showNotice(err instanceof Error && err.message ? err.message : "Failed to save away mode");
     } finally {
-      setSavingAwayMode(false);
+      setAwayModeInFlight(false);
     }
   };
 
@@ -3160,18 +3165,19 @@ export default function App() {
           </Show>
         </div>
         <div class="acp-badges">
-          <button
-            type="button"
-            class="pill pill-btn"
-            classList={{ accent: awayMode() }}
+          <Button
+            size="sm"
+            lamp="amber"
+            lampOn={awayMode()}
+            pressed={awayMode()}
             aria-pressed={awayMode()}
             aria-label="Away mode"
-            disabled={!connected() || savingAwayMode()}
-            title="Away mode applies to new turns across this project. Agents decide routine questions independently. Required approvals still apply."
+            disabled={!connected() || awayModeInFlight()}
+            title="Away mode: agents decide routine questions on their own. Applies right away, including to running turns, and answers pending agent questions. Required approvals still apply."
             onClick={() => void toggleAwayMode()}
           >
-            {awayMode() ? "Away on" : "Away"}
-          </button>
+            Away
+          </Button>
           <UsageDropdown
             quotas={providerQuotas()}
             onRefresh={refreshProviderQuotas}
