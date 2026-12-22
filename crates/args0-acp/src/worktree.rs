@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use uuid::Uuid;
@@ -150,6 +151,14 @@ pub struct RepoStatusInfo {
     pub is_detached: bool,
     pub is_clean: bool,
     pub dirty_files: usize,
+    #[serde(default)]
+    pub has_origin: bool,
+    #[serde(default)]
+    pub has_main_branch: bool,
+    #[serde(default)]
+    pub origin_main_ahead: Option<usize>,
+    #[serde(default)]
+    pub origin_main_behind: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,6 +254,16 @@ pub struct SyncResult {
     pub stashed_dirty: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushResult {
+    pub remote: String,
+    pub branch: String,
+    pub commit_sha: String,
+    pub commit_short: String,
+    pub up_to_date: bool,
+    pub summary: String,
+}
+
 pub fn thread_worktree_slug(conversation_id: &str) -> String {
     format!("thread-{}", sanitize_slug(conversation_id))
 }
@@ -277,6 +296,7 @@ fn scratch_path_component(slug: &str) -> String {
 pub struct WorktreeManager {
     repo_root: PathBuf,
     worktrees_dir: PathBuf,
+    push_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl WorktreeManager {
@@ -284,6 +304,7 @@ impl WorktreeManager {
         Self {
             repo_root: repo_root.as_ref().to_path_buf(),
             worktrees_dir: worktrees_dir.as_ref().to_path_buf(),
+            push_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -2339,6 +2360,10 @@ impl WorktreeManager {
                 is_detached: false,
                 is_clean: false,
                 dirty_files: 0,
+                has_origin: false,
+                has_main_branch: false,
+                origin_main_ahead: None,
+                origin_main_behind: None,
             });
         }
         let branch = git_branch_in(&self.repo_root).await;
@@ -2349,6 +2374,29 @@ impl WorktreeManager {
             .await
             .map(|v| v.len())
             .unwrap_or(0);
+        let has_origin = git_has_remote(&self.repo_root, "origin").await;
+        let has_main_branch = git_ref_sha(&self.repo_root, "refs/heads/main")
+            .await
+            .is_some();
+        let (origin_main_behind, origin_main_ahead) = if has_origin
+            && has_main_branch
+            && git_ref_sha(&self.repo_root, "refs/remotes/origin/main")
+                .await
+                .is_some()
+        {
+            match rev_list_counts_between(
+                &self.repo_root,
+                "refs/remotes/origin/main",
+                "refs/heads/main",
+            )
+            .await
+            {
+                Some((behind, ahead)) => (Some(behind), Some(ahead)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         Ok(RepoStatusInfo {
             is_git: true,
             branch,
@@ -2357,6 +2405,80 @@ impl WorktreeManager {
             is_detached,
             is_clean: dirty_files == 0,
             dirty_files,
+            has_origin,
+            has_main_branch,
+            origin_main_ahead,
+            origin_main_behind,
+        })
+    }
+
+    /// Pushes local `refs/heads/main` to `origin/main` without forcing.
+    pub async fn push_origin_main(&self) -> Result<PushResult> {
+        let _guard = self
+            .push_lock
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("CONFLICT: a push to origin/main is already in progress"))?;
+        if !self.has_valid_head().await {
+            bail!("target repository is not a git repository with commits");
+        }
+        if !git_has_remote(&self.repo_root, "origin").await {
+            bail!("no `origin` remote configured in target repository");
+        }
+        let commit_sha = git_ref_sha(&self.repo_root, "refs/heads/main")
+            .await
+            .context("local branch `main` does not exist in target repository")?;
+        let commit_short = commit_sha.chars().take(8).collect();
+
+        let child = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo_root)
+            .args(["push", "origin", "refs/heads/main:refs/heads/main"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_MESSAGES", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .context("failed to run git push origin main")?;
+
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            child.wait_with_output(),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "git push origin main timed out after 60s (check credentials or network)"
+            )
+        })?
+        .context("failed waiting for git push origin main")?;
+
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        // git writes normal push progress and status lines to stderr.
+        let summary = if !stderr.is_empty() { stderr } else { stdout };
+
+        if !output.status.success() {
+            let lower = summary.to_ascii_lowercase();
+            if lower.contains("non-fast-forward")
+                || lower.contains("fetch first")
+                || lower.contains("[rejected]")
+                || lower.contains("cannot lock ref")
+            {
+                bail!("CONFLICT: git push origin main rejected: {summary}");
+            }
+            bail!("git push origin main failed: {summary}");
+        }
+
+        let up_to_date = summary.contains("Everything up-to-date");
+        Ok(PushResult {
+            remote: "origin".to_string(),
+            branch: "main".to_string(),
+            commit_sha,
+            commit_short,
+            up_to_date,
+            summary,
         })
     }
 
@@ -3958,24 +4080,55 @@ async fn cleanup_squash_msg(repo_root: &Path) {
     }
 }
 
-async fn rev_list_counts(dir: &Path, repo_head: &str) -> (usize, usize) {
-    let Ok(out) = Command::new("git")
+async fn git_ref_sha(dir: &Path, rev: &str) -> Option<String> {
+    let output = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["rev-list", "--left-right", "--count", &format!("{repo_head}...HEAD")])
+        .args(["rev-parse", "--verify", "--quiet", rev])
         .output()
         .await
-    else {
-        return (0, 0);
-    };
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
+async fn git_has_remote(dir: &Path, remote: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["remote", "get-url", remote])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+async fn rev_list_counts_between(dir: &Path, left: &str, right: &str) -> Option<(usize, usize)> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-list", "--left-right", "--count", &format!("{left}...{right}")])
+        .output()
+        .await
+        .ok()?;
     if !out.status.success() {
-        return (0, 0);
+        return None;
     }
     let raw = String::from_utf8_lossy(&out.stdout);
     let mut parts = raw.trim().split_whitespace();
-    let behind = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-    let ahead = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-    (behind, ahead)
+    let left_count = parts.next()?.parse::<usize>().ok()?;
+    let right_count = parts.next()?.parse::<usize>().ok()?;
+    Some((left_count, right_count))
+}
+
+async fn rev_list_counts(dir: &Path, repo_head: &str) -> (usize, usize) {
+    rev_list_counts_between(dir, repo_head, "HEAD")
+        .await
+        .unwrap_or((0, 0))
 }
 
 async fn list_ahead_commits(dir: &Path, repo_head: &str, limit: usize) -> Vec<CommitSummary> {
@@ -5821,6 +5974,102 @@ mod tests {
             std::fs::read_to_string(wt.path.join("web/app.ts")).unwrap(),
             "export const v = 0;\n"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn push_origin_main_tracks_status_and_refuses_non_fast_forward() {
+        let root = std::env::temp_dir().join(format!("args0-push-{}", Uuid::new_v4()));
+        let remote = root.join("origin.git");
+        let repo = root.join("repo");
+        let other = root.join("other");
+        let worktrees = root.join("worktrees");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let commit = |dir: &Path, file: &str, contents: &str, msg: &str| {
+            std::fs::write(dir.join(file), contents).unwrap();
+            run_git(dir, &["add", file]);
+            run_git(
+                dir,
+                &[
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-m",
+                    msg,
+                ],
+            );
+        };
+
+        run_git(&repo, &["init", "-b", "trunk"]);
+        commit(&repo, "README.md", "v1\n", "init");
+
+        let mgr = WorktreeManager::new(&repo, &worktrees);
+
+        // Missing origin remote.
+        let st = mgr.repo_status().await.unwrap();
+        assert!(st.is_git);
+        assert!(!st.has_origin);
+        assert!(!st.has_main_branch);
+        assert!(mgr.push_origin_main().await.is_err());
+
+        // Add bare origin, still missing local main branch.
+        std::fs::create_dir_all(&remote).unwrap();
+        run_git(&remote, &["init", "--bare", "-b", "main"]);
+        run_git(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        let st = mgr.repo_status().await.unwrap();
+        assert!(st.has_origin);
+        assert!(!st.has_main_branch);
+        assert!(mgr.push_origin_main().await.is_err());
+
+        // Rename trunk -> main and perform initial push.
+        run_git(&repo, &["branch", "-M", "main"]);
+        let st = mgr.repo_status().await.unwrap();
+        assert!(st.has_origin && st.has_main_branch);
+        assert_eq!(st.origin_main_ahead, None);
+        assert_eq!(st.origin_main_behind, None);
+
+        let first = mgr.push_origin_main().await.unwrap();
+        assert_eq!(first.remote, "origin");
+        assert_eq!(first.branch, "main");
+        assert!(!first.up_to_date);
+        assert_eq!(git_ref_sha(&remote, "refs/heads/main").await, Some(first.commit_sha.clone()));
+
+        let st = mgr.repo_status().await.unwrap();
+        assert_eq!(st.origin_main_ahead, Some(0));
+        assert_eq!(st.origin_main_behind, Some(0));
+
+        // Second push with no new commits is up-to-date.
+        let second = mgr.push_origin_main().await.unwrap();
+        assert!(second.up_to_date);
+        assert_eq!(second.commit_sha, first.commit_sha);
+
+        // New commit shows ahead=1; push advances origin and clears ahead count.
+        commit(&repo, "README.md", "v2\n", "second");
+        let st = mgr.repo_status().await.unwrap();
+        assert_eq!(st.origin_main_ahead, Some(1));
+        assert_eq!(st.origin_main_behind, Some(0));
+
+        let third = mgr.push_origin_main().await.unwrap();
+        assert!(!third.up_to_date);
+        assert_eq!(git_ref_sha(&remote, "refs/heads/main").await, Some(third.commit_sha.clone()));
+        let st = mgr.repo_status().await.unwrap();
+        assert_eq!(st.origin_main_ahead, Some(0));
+        assert_eq!(st.origin_main_behind, Some(0));
+
+        // Diverged origin/main from another clone is rejected with CONFLICT without overwriting remote.
+        run_git(&root, &["clone", remote.to_str().unwrap(), other.to_str().unwrap()]);
+        commit(&other, "other.txt", "remote\n", "remote advance");
+        run_git(&other, &["push", "origin", "main"]);
+        let remote_sha_before = git_ref_sha(&remote, "refs/heads/main").await.unwrap();
+
+        commit(&repo, "local.txt", "local\n", "local diverge");
+        let err = mgr.push_origin_main().await.unwrap_err().to_string();
+        assert!(err.starts_with("CONFLICT:"), "expected CONFLICT error, got: {err}");
+        assert_eq!(git_ref_sha(&remote, "refs/heads/main").await, Some(remote_sha_before));
 
         let _ = std::fs::remove_dir_all(&root);
     }

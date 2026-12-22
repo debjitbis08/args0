@@ -29,8 +29,8 @@ use args0_acp::registry::{
 use args0_acp::worktree::{
     extract_diff_paths, extract_file_diff,
     thread_worktree_slug, truncate_unified_diff, CommitResult, DiffFileStat, PromoteMode,
-    PromoteOptions, PromoteResult, SyncResult, SyncStrategy, WorktreeInfo, WorktreeStatusDetail,
-    DEFAULT_MAX_DIFF_BYTES, DEFAULT_MAX_SINGLE_FILE_DIFF_BYTES,
+    PromoteOptions, PromoteResult, PushResult, RepoStatusInfo, SyncResult, SyncStrategy,
+    WorktreeInfo, WorktreeStatusDetail, DEFAULT_MAX_DIFF_BYTES, DEFAULT_MAX_SINGLE_FILE_DIFF_BYTES,
 };
 use args0_core::config::{
     detect_repo_dev_defaults, external_data_dir, validate_runner_id, AcpCommandSpec, AcpConfig,
@@ -1073,6 +1073,8 @@ pub fn project_router(state: AppState) -> Router {
         .route("/api/files/status", get(get_files_git_status))
         .route("/api/blobs/{hash}", get(get_blob))
         .route("/api/diffs", get(list_diffs))
+        .route("/api/repo/status", get(get_repo_status_api))
+        .route("/api/repo/push", post(push_origin_main_api))
         .route("/api/worktrees", get(list_worktrees))
         .route("/api/worktrees/{slug}", delete(delete_worktree_api))
         .route("/api/worktrees/{slug}/status", get(get_worktree_status))
@@ -2570,6 +2572,35 @@ async fn get_message_diff(
 async fn list_worktrees(State(state): State<AppState>) -> Json<Vec<WorktreeInfo>> {
     let wts = state.worktrees.list_worktrees().await.unwrap_or_default();
     Json(wts)
+}
+
+async fn get_repo_status_api(State(state): State<AppState>) -> impl IntoResponse {
+    match state.worktrees.repo_status().await {
+        Ok(status) => Json::<RepoStatusInfo>(status).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn push_origin_main_api(State(state): State<AppState>) -> impl IntoResponse {
+    match state.worktrees.push_origin_main().await {
+        Ok(pushed) => {
+            state.broadcast_json(&serde_json::json!({
+                "type": "worktrees_updated",
+            }));
+            Json::<PushResult>(pushed).into_response()
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.starts_with("CONFLICT:") {
+                StatusCode::CONFLICT
+            } else if msg.contains("timed out") {
+                StatusCode::GATEWAY_TIMEOUT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, msg).into_response()
+        }
+    }
 }
 
 /// Without `limit`: every conversation (main first, newest activity next). With
@@ -8160,5 +8191,122 @@ mod tests {
         )
         .await;
         assert!(listed_after.is_empty());
+    }
+
+    #[tokio::test]
+    async fn repo_status_and_push_origin_main_api_roundtrip() {
+        let dir = ApiTestDir::new("repo-push-api");
+        let state = optimizer_test_state(&dir.0, EntryPointsConfig::default());
+        let repo = &state.project_root;
+        let remote = dir.0.join("origin.git");
+        let other = dir.0.join("other");
+
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        std::fs::create_dir_all(&remote).unwrap();
+        run_git(&remote, &["init", "--bare", "-b", "main"]);
+        run_git(repo, &["init", "-b", "main"]);
+        run_git(repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        std::fs::write(repo.join("README.md"), "v1\n").unwrap();
+        run_git(repo, &["add", "README.md"]);
+        run_git(
+            repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let st_resp = get_repo_status_api(State(state.clone()))
+            .await
+            .into_response();
+        assert_eq!(st_resp.status(), StatusCode::OK);
+        let st_bytes = axum::body::to_bytes(st_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let st: RepoStatusInfo = serde_json::from_slice(&st_bytes).unwrap();
+        assert!(st.is_git && st.has_origin && st.has_main_branch);
+
+        let mut rx = state.tx.subscribe();
+        let push_resp = push_origin_main_api(State(state.clone()))
+            .await
+            .into_response();
+        assert_eq!(push_resp.status(), StatusCode::OK);
+        let p_bytes = axum::body::to_bytes(push_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let pushed: PushResult = serde_json::from_slice(&p_bytes).unwrap();
+        assert_eq!(pushed.remote, "origin");
+        assert_eq!(pushed.branch, "main");
+        assert!(!pushed.up_to_date);
+
+        let ev = rx.try_recv().expect("expected worktrees_updated broadcast");
+        assert!(ev.contains("worktrees_updated"), "unexpected event: {ev}");
+
+        let st_after_resp = get_repo_status_api(State(state.clone()))
+            .await
+            .into_response();
+        assert_eq!(st_after_resp.status(), StatusCode::OK);
+        let st_after_bytes = axum::body::to_bytes(st_after_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let st_after: RepoStatusInfo = serde_json::from_slice(&st_after_bytes).unwrap();
+        assert_eq!(st_after.origin_main_ahead, Some(0));
+        assert_eq!(st_after.origin_main_behind, Some(0));
+
+        // Non-fast-forward push must return 409 CONFLICT.
+        run_git(&dir.0, &["clone", remote.to_str().unwrap(), other.to_str().unwrap()]);
+        std::fs::write(other.join("other.txt"), "remote\n").unwrap();
+        run_git(&other, &["add", "other.txt"]);
+        run_git(
+            &other,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "remote diverge",
+            ],
+        );
+        run_git(&other, &["push", "origin", "main"]);
+
+        std::fs::write(repo.join("local.txt"), "local\n").unwrap();
+        run_git(repo, &["add", "local.txt"]);
+        run_git(
+            repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "local diverge",
+            ],
+        );
+        let conflict = push_origin_main_api(State(state))
+            .await
+            .into_response();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
     }
 }

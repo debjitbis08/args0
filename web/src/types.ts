@@ -571,6 +571,19 @@ export interface RepoStatusInfo {
   is_detached: boolean;
   is_clean: boolean;
   dirty_files: number;
+  has_origin?: boolean;
+  has_main_branch?: boolean;
+  origin_main_ahead?: number | null;
+  origin_main_behind?: number | null;
+}
+
+export interface PushResult {
+  remote: string;
+  branch: string;
+  commit_sha: string;
+  commit_short: string;
+  up_to_date: boolean;
+  summary: string;
 }
 
 export interface CommitSummary {

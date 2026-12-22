@@ -36,6 +36,7 @@ import QueuedMessages from "./components/QueuedMessages";
 import BackgroundTasks from "./components/BackgroundTasks";
 import StepsTracker from "./components/StepsTracker";
 import ThreadWorktreePanel from "./components/ThreadWorktreePanel";
+import RepoPushBar from "./components/RepoPushBar";
 import { cleanMessageSlice, resolveMessageDisplay } from "./utils/markdown";
 import { emitServerEvent } from "./utils/serverEvents";
 import { conversationOwningWorktree } from "./utils/worktreeOwner";
@@ -4503,6 +4504,7 @@ export default function App() {
               initialFileTarget={reviewFileTarget()}
               initialWorktreeSlug={reviewWorktreeSlug()}
               navToken={reviewNavToken()}
+              worktreesTick={worktreesTick()}
               defaultRole={defaultRole()}
               verifyRole={resolvedVerifyRole()}
               onSelectDiff={(id) => void openDiff(id)}
@@ -4902,6 +4904,12 @@ export default function App() {
                   ),
                   content: (
                     <div class="inspector-tab-pane inspector-merge-pane">
+                      <RepoPushBar
+                        active={drawerTab() === "merge"}
+                        refreshKey={worktreesTick()}
+                        onRefresh={() => void refreshReviewData(false)}
+                        onNotice={showNotice}
+                      />
                       <Show
                         when={activeThreadWorktree()}
                         fallback={

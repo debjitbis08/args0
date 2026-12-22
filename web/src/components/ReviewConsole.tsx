@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import ChecksStrip from "./ChecksStrip";
+import RepoPushBar from "./RepoPushBar";
 import ServicesPanel from "./ServicesPanel";
 import { Button } from "../ui";
 import {
@@ -57,6 +58,7 @@ export default function ReviewConsole(props: {
   initialFileTarget?: { path: string; worktree?: string | null } | null;
   initialWorktreeSlug?: string | null;
   navToken?: number;
+  worktreesTick?: number;
   defaultRole?: string;
   verifyRole?: string;
   onSelectDiff: (messageId: number) => void;
@@ -1068,6 +1070,11 @@ export default function ReviewConsole(props: {
 
       {/* 2. WORKTREES & PROMOTE */}
       <Show when={subTab() === "worktrees"}>
+        <RepoPushBar
+          refreshKey={props.worktreesTick ?? 0}
+          onRefresh={props.onRefresh}
+          onNotice={props.onNotice}
+        />
         <Show
           when={props.worktrees.length > 0}
           fallback={
