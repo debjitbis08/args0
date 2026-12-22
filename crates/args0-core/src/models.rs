@@ -247,6 +247,11 @@ pub enum QuotaRoutingMode {
     /// Rank by burn-rate pacing against `resets_at` (`remaining_fraction / remaining_window_fraction`),
     /// preferring abundant or about-to-reset pools over scarce long-window pools.
     PacingAware,
+    /// Hybrid policy: spread usage across healthy pools in 10% headroom bands to preserve
+    /// explicit model choice and absorb cross-project skew, hold back scarce pools
+    /// (`pacing_ratio < 0.75`), and preferentially spend healthy expiring surplus near
+    /// the end of a pool's longest window (stopping at `soft_warn_percent`).
+    BalancedPacing,
     /// Always rank healthy bindings by remaining headroom (10% buckets to prevent oscillation).
     PreferHeadroom,
     /// Strictly follow `priority` until a pool is exhausted.

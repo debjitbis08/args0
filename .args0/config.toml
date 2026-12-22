@@ -387,7 +387,7 @@ description = "Cross-family heavy coder fallback"
 
 [roles.routing]
 default_tier = "standard"
-quota_mode = "pacing-aware"
+quota_mode = "balanced-pacing"
 soft_warn_percent = 85.0
 hard_block_percent = 98.0
 quota_stale_secs = 900
@@ -473,7 +473,7 @@ enabled = true
 
 [roles.routing]
 default_tier = "standard"
-quota_mode = "pacing-aware"
+quota_mode = "balanced-pacing"
 soft_warn_percent = 85.0
 hard_block_percent = 98.0
 quota_stale_secs = 900
@@ -602,7 +602,7 @@ description = "Cross-family critical review fallback"
 
 [roles.routing]
 default_tier = "standard"
-quota_mode = "pacing-aware"
+quota_mode = "balanced-pacing"
 soft_warn_percent = 85.0
 hard_block_percent = 98.0
 quota_stale_secs = 900

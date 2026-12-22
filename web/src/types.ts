@@ -34,6 +34,7 @@ export type ModelTier = "light" | "standard" | "heavy";
 export type QuotaRoutingMode =
   | "priority-then-headroom"
   | "pacing-aware"
+  | "balanced-pacing"
   | "prefer-headroom"
   | "strict-priority"
   | "ignore-quota";
@@ -86,6 +87,7 @@ export interface PreviewRouteResponse {
     overflow_pool_id?: string | null;
     used_percent?: number | null;
     pacing_ratio?: number | null;
+    expiring_surplus_ratio?: number | null;
     resets_at?: string | null;
     stale: boolean;
   };

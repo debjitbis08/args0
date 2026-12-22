@@ -2609,6 +2609,9 @@ export default function RoleStudio(props: {
                                 priority-then-headroom
                               </option>
                               <option value="pacing-aware">pacing-aware</option>
+                              <option value="balanced-pacing">
+                                balanced-pacing
+                              </option>
                               <option value="prefer-headroom">
                                 prefer-headroom
                               </option>

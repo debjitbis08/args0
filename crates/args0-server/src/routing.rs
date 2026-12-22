@@ -35,6 +35,8 @@ pub struct BindingQuotaHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pacing_ratio: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiring_surplus_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<String>,
     pub stale: bool,
 }
@@ -194,7 +196,7 @@ impl RouteScorer for DeterministicScorer {
             let is_overflow = c.quota_health.state == QuotaHealthState::Overflow;
             let base_pressured = c.quota_health.state == QuotaHealthState::Pressured;
             let pressured = match policy.quota_mode {
-                QuotaRoutingMode::PriorityThenHeadroom => {
+                QuotaRoutingMode::PriorityThenHeadroom | QuotaRoutingMode::BalancedPacing => {
                     base_pressured
                         || c.quota_health
                             .pacing_ratio
@@ -202,10 +204,18 @@ impl RouteScorer for DeterministicScorer {
                 }
                 _ => base_pressured,
             };
+            let expiring_bucket = if !pressured {
+                c.quota_health
+                    .expiring_surplus_ratio
+                    .map(|p| (p.clamp(0.0, 10.0) / 0.25).floor() as i32)
+            } else {
+                None
+            };
             match policy.quota_mode {
                 QuotaRoutingMode::PriorityThenHeadroom => (
                     is_overflow,
                     pressured,
+                    false,
                     if pressured { headroom_bucket_10pct } else { 0 },
                     0i32,
                     c.binding.priority,
@@ -214,7 +224,17 @@ impl RouteScorer for DeterministicScorer {
                 QuotaRoutingMode::PacingAware => (
                     is_overflow,
                     pressured,
+                    false,
                     -pacing_bucket,
+                    headroom_bucket_10pct,
+                    c.binding.priority,
+                    c.config_index,
+                ),
+                QuotaRoutingMode::BalancedPacing => (
+                    is_overflow,
+                    pressured,
+                    expiring_bucket.is_none(),
+                    expiring_bucket.map_or(0i32, |b| -b),
                     headroom_bucket_10pct,
                     c.binding.priority,
                     c.config_index,
@@ -222,6 +242,7 @@ impl RouteScorer for DeterministicScorer {
                 QuotaRoutingMode::PreferHeadroom => (
                     is_overflow,
                     pressured,
+                    false,
                     headroom_bucket_10pct,
                     0i32,
                     c.binding.priority,
@@ -230,14 +251,21 @@ impl RouteScorer for DeterministicScorer {
                 QuotaRoutingMode::StrictPriority => (
                     is_overflow,
                     pressured,
+                    false,
                     0i32,
                     0i32,
                     c.binding.priority,
                     c.config_index,
                 ),
-                QuotaRoutingMode::IgnoreQuota => {
-                    (false, false, 0i32, 0i32, c.binding.priority, c.config_index)
-                }
+                QuotaRoutingMode::IgnoreQuota => (
+                    false,
+                    false,
+                    false,
+                    0i32,
+                    0i32,
+                    c.binding.priority,
+                    c.config_index,
+                ),
             }
         });
         indices.into_iter().map(|i| (i, 1.0)).collect()
@@ -526,6 +554,14 @@ pub fn evaluate_binding_quota_health(
     let mut primary_used_pct: Option<f64> = None;
     let mut min_pacing: Option<f64> = None;
     let mut earliest_reset: Option<(i64, String)> = None;
+    let max_known_window_ms: i64 = pool
+        .meters
+        .iter()
+        .filter_map(|m| window_duration_ms(m.window.as_deref()))
+        .max()
+        .unwrap_or(0);
+    let mut longest_window_min_ratio: Option<f64> = None;
+    let mut longest_window_near_reset = false;
 
     for m in &pool.meters {
         let used_pct = meter_used_percent(m);
@@ -554,6 +590,13 @@ pub fn evaluate_binding_quota_health(
                     ((r_ms - now_ms) as f64 / w_ms as f64).clamp(0.01, 1.0);
                 let ratio = remaining_fraction / remaining_window_fraction;
                 min_pacing = Some(min_pacing.map_or(ratio, |cur| cur.min(ratio)));
+                if w_ms == max_known_window_ms {
+                    longest_window_min_ratio =
+                        Some(longest_window_min_ratio.map_or(ratio, |cur| cur.min(ratio)));
+                    if remaining_window_fraction <= 0.25 {
+                        longest_window_near_reset = true;
+                    }
+                }
             }
         }
 
@@ -619,6 +662,15 @@ pub fn evaluate_binding_quota_health(
         QuotaHealthState::Healthy
     };
 
+    let expiring_surplus_ratio = if state == QuotaHealthState::Healthy
+        && longest_window_near_reset
+        && min_pacing.is_none_or(|p| p >= 0.75)
+    {
+        longest_window_min_ratio.filter(|&r| r >= 2.0)
+    } else {
+        None
+    };
+
     (
         BindingQuotaHealth {
             state,
@@ -626,6 +678,7 @@ pub fn evaluate_binding_quota_health(
             overflow_pool_id,
             used_percent: effective_used,
             pacing_ratio: min_pacing,
+            expiring_surplus_ratio,
             resets_at: earliest_reset.map(|(_, s)| s),
             stale,
         },
@@ -2404,5 +2457,277 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("quota-exhausted"));
+    }
+
+    fn make_dual_window_quota(
+        provider: &str,
+        pool_id: &str,
+        used_5h: f64,
+        resets_5h: Option<String>,
+        used_7d: f64,
+        resets_7d: Option<String>,
+        now_ms: i64,
+    ) -> ProviderQuota {
+        make_multi_pool_quota(
+            provider,
+            vec![QuotaPool {
+                pool_id: pool_id.to_string(),
+                label: Some(pool_id.to_string()),
+                description: None,
+                url: None,
+                state: Some("available".to_string()),
+                meters: vec![
+                    QuotaMeter {
+                        meter_id: "5h".to_string(),
+                        label: Some("5-hour".to_string()),
+                        used_percent: Some(used_5h),
+                        used: None,
+                        limit: None,
+                        remaining: None,
+                        unit: None,
+                        window: Some("PT5H".to_string()),
+                        resets_at: resets_5h,
+                        status: None,
+                    },
+                    QuotaMeter {
+                        meter_id: "7d".to_string(),
+                        label: Some("7-day".to_string()),
+                        used_percent: Some(used_7d),
+                        used: None,
+                        limit: None,
+                        remaining: None,
+                        unit: None,
+                        window: Some("P7D".to_string()),
+                        resets_at: resets_7d,
+                        status: None,
+                    },
+                ],
+            }],
+            now_ms,
+        )
+    }
+
+    #[test]
+    fn balanced_pacing_spreads_load_to_untouched_pool_and_stays_stable_within_10pct_band() {
+        let now_ms = DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let mut policy = RoleRoutingPolicy::default();
+        policy.quota_mode = QuotaRoutingMode::BalancedPacing;
+        let role = make_role(
+            RoleClass::Worker,
+            vec![
+                make_binding("neon", ModelTier::Standard, AcpProvider::Agy, "gemini-4-neon", 0),
+                make_binding("opus", ModelTier::Standard, AcpProvider::ClaudeCode, "opus", 1),
+            ],
+            policy,
+        );
+
+        let resets_7d_mid = DateTime::from_timestamp_millis(now_ms + 362_880_000) // 60% of 7d left
+            .unwrap()
+            .to_rfc3339();
+        let resets_5h_mid = DateTime::from_timestamp_millis(now_ms + 9_000_000) // 50% of 5h left
+            .unwrap()
+            .to_rfc3339();
+
+        // Scenario 1: Gemini at 20% (under-burning its week, pacing=1.33) vs untouched Claude at 0% (resets_at=None).
+        // BalancedPacing picks Claude instead of starving it.
+        let mut quotas = HashMap::new();
+        quotas.insert(
+            "agy".to_string(),
+            make_dual_window_quota(
+                "agy",
+                "default",
+                10.0,
+                Some(resets_5h_mid.clone()),
+                20.0,
+                Some(resets_7d_mid.clone()),
+                now_ms,
+            ),
+        );
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota("claude-code", "default", 0.0, Some("P7D"), None, None, None, now_ms),
+        );
+        let res = resolve_role_binding(
+            &role,
+            &base_req(now_ms),
+            |_, _| true,
+            &quotas,
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(res.binding.id, "opus");
+
+        // Scenario 2: Both in same 10% band (Gemini 32% vs Claude 34%) -> stable on priority 0 (Gemini).
+        quotas.insert(
+            "agy".to_string(),
+            make_quota("agy", "default", 32.0, Some("P7D"), Some(resets_7d_mid.clone()), None, None, now_ms),
+        );
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota("claude-code", "default", 34.0, Some("P7D"), Some(resets_7d_mid.clone()), None, None, now_ms),
+        );
+        let res = resolve_role_binding(
+            &role,
+            &base_req(now_ms),
+            |_, _| true,
+            &quotas,
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(res.binding.id, "neon");
+
+        // Scenario 3: Cross-project skew (Gemini 55% vs Claude 10%) -> rebalances toward Claude.
+        quotas.insert(
+            "agy".to_string(),
+            make_quota("agy", "default", 55.0, Some("P7D"), Some(resets_7d_mid.clone()), None, None, now_ms),
+        );
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota("claude-code", "default", 10.0, Some("P7D"), Some(resets_7d_mid), None, None, now_ms),
+        );
+        let res = resolve_role_binding(
+            &role,
+            &base_req(now_ms),
+            |_, _| true,
+            &quotas,
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(res.binding.id, "opus");
+    }
+
+    #[test]
+    fn balanced_pacing_spends_expiring_weekly_surplus_but_protects_soft_warn_and_scarce_windows() {
+        let now_ms = DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let mut policy = RoleRoutingPolicy::default();
+        policy.quota_mode = QuotaRoutingMode::BalancedPacing;
+        let role = make_role(
+            RoleClass::Worker,
+            vec![
+                make_binding("neon", ModelTier::Standard, AcpProvider::Agy, "gemini-4-neon", 0),
+                make_binding("opus", ModelTier::Standard, AcpProvider::ClaudeCode, "opus", 1),
+            ],
+            policy,
+        );
+
+        let resets_7d_12h = DateTime::from_timestamp_millis(now_ms + 43_200_000) // 12h left (~7.1% of 7d)
+            .unwrap()
+            .to_rfc3339();
+        let resets_7d_5d = DateTime::from_timestamp_millis(now_ms + 432_000_000) // 5d left (~71.4% of 7d)
+            .unwrap()
+            .to_rfc3339();
+        let resets_5h_fresh = DateTime::from_timestamp_millis(now_ms + 17_640_000) // 4.9h left
+            .unwrap()
+            .to_rfc3339();
+        let resets_5h_15m = DateTime::from_timestamp_millis(now_ms + 900_000) // 15m left
+            .unwrap()
+            .to_rfc3339();
+
+        // Scenario 4: Gemini P7D 40% used with 12h left (even with fresh PT5H at 0%!) vs Claude 25% with 5d left.
+        // Gemini has healthy expiring weekly surplus -> pick Gemini to avoid wastage.
+        let mut quotas = HashMap::new();
+        quotas.insert(
+            "agy".to_string(),
+            make_dual_window_quota(
+                "agy",
+                "default",
+                0.0,
+                Some(resets_5h_fresh.clone()),
+                40.0,
+                Some(resets_7d_12h.clone()),
+                now_ms,
+            ),
+        );
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota("claude-code", "default", 25.0, Some("P7D"), Some(resets_7d_5d.clone()), None, None, now_ms),
+        );
+        let res = resolve_role_binding(
+            &role,
+            &base_req(now_ms),
+            |_, _| true,
+            &quotas,
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(res.binding.id, "neon");
+        assert!(res.quota_health.expiring_surplus_ratio.is_some_and(|r| r >= 8.0));
+
+        // Scenario 5: Gemini P7D 88% used (>= soft_warn 85%) with 12h left vs Claude 30% with 5d left.
+        // Gemini is Pressured -> preserve the remaining 12% buffer for explicit user picks, route to Claude.
+        quotas.insert(
+            "agy".to_string(),
+            make_quota("agy", "default", 88.0, Some("P7D"), Some(resets_7d_12h.clone()), None, None, now_ms),
+        );
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota("claude-code", "default", 30.0, Some("P7D"), Some(resets_7d_5d.clone()), None, None, now_ms),
+        );
+        let res = resolve_role_binding(
+            &role,
+            &base_req(now_ms),
+            |_, _| true,
+            &quotas,
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(res.binding.id, "opus");
+
+        // Scenario 6: Expiring 5h window (15m left, 20% used) MUST NOT trigger expiring surplus when P7D is mid-week & scarce (65% used, 5d left).
+        quotas.insert(
+            "agy".to_string(),
+            make_dual_window_quota(
+                "agy",
+                "default",
+                20.0,
+                Some(resets_5h_15m),
+                65.0,
+                Some(resets_7d_5d.clone()),
+                now_ms,
+            ),
+        );
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota("claude-code", "default", 20.0, Some("P7D"), Some(resets_7d_5d), None, None, now_ms),
+        );
+        let res = resolve_role_binding(
+            &role,
+            &base_req(now_ms),
+            |_, _| true,
+            &quotas,
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(res.binding.id, "opus");
+
+        // Scenario 7: Both pools expiring together (12h left): Gemini 60% used vs Claude 20% used -> Claude has larger surplus & headroom.
+        quotas.insert(
+            "agy".to_string(),
+            make_quota("agy", "default", 60.0, Some("P7D"), Some(resets_7d_12h.clone()), None, None, now_ms),
+        );
+        quotas.insert(
+            "claude-code".to_string(),
+            make_quota("claude-code", "default", 20.0, Some("P7D"), Some(resets_7d_12h), None, None, now_ms),
+        );
+        let res = resolve_role_binding(
+            &role,
+            &base_req(now_ms),
+            |_, _| true,
+            &quotas,
+            &SessionOptimizerConfig::default(),
+            &DeterministicScorer,
+        )
+        .unwrap();
+        assert_eq!(res.binding.id, "opus");
     }
 }

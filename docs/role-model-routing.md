@@ -135,6 +135,11 @@ pub enum QuotaRoutingMode {
     /// Rank by burn-rate pacing against `resets_at` (`remaining_fraction / remaining_window_fraction`),
     /// preferring abundant or about-to-reset pools over scarce long-window pools.
     PacingAware,
+    /// Hybrid policy: spread usage across healthy pools in 10% headroom bands to preserve
+    /// explicit model choice and absorb cross-project skew, hold back scarce pools
+    /// (`pacing_ratio < 0.75`), and preferentially spend healthy expiring surplus near
+    /// the end of a pool's longest window (stopping at `soft_warn_percent`).
+    BalancedPacing,
     /// Always rank healthy bindings by remaining headroom (10% buckets to prevent oscillation).
     PreferHeadroom,
     /// Strictly follow `priority` until a pool is exhausted.
@@ -563,6 +568,7 @@ Evaluate strictly in this order:
    - Rank eligible candidates via the active `RouteScorer` (Section 7). The v1 `DeterministicScorer` sorts according to `policy.quota_mode`:
      - `PriorityThenHeadroom` *(default)*: `(is_pressured, if is_pressured { headroom_bucket_10pct } else { 0 }, priority, config_index)`. Keeps the user's preferred #1 binding completely stable while healthy, and smoothly shifts to the healthiest peer once #1 reaches `soft_warn_percent` (or when `pacing_ratio < 0.75` if pacing metadata is available).
      - `PacingAware`: `(is_pressured, -pacing_bucket, headroom_bucket_10pct, priority, config_index)` where `pacing_bucket` quantizes `pacing_ratio` (e.g., `0.25`-wide buckets, unknown treated as `1.0`), preferring abundant or soon-to-reset pools over scarce long-window pools without oscillating on tiny noise.
+     - `BalancedPacing`: `(is_pressured, !has_expiring_surplus, -expiring_bucket, headroom_bucket_10pct, priority, config_index)` where `is_pressured` includes `pacing_ratio < 0.75` and `has_expiring_surplus` activates only when the pool is healthy and its longest known window is in its final 25% with `ratio >= 2.0`. Balances pools in 10% headroom bands mid-week while still spending expiring weekly surplus before reset (stopping at `soft_warn_percent`).
      - `PreferHeadroom`: `(is_pressured, headroom_bucket_10pct, priority, config_index)` where `headroom_bucket_10pct = (used_percent / 10.0).floor() as i32` (unknown treated as `5`). Bucketing avoids ping-ponging on tiny 1–2% differences.
      - `StrictPriority`: `(is_pressured, priority, config_index)`.
      - `IgnoreQuota`: `(priority, config_index)`.
