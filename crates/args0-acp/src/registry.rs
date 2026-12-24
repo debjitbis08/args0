@@ -79,6 +79,9 @@ pub struct RegistryAgentView {
     pub supported_on_platform: bool,
     pub installed: bool,
     pub connected: bool,
+    /// Version `program` runs from; `None` when args0 does not manage that binary.
+    pub installed_version: Option<String>,
+    pub update_available: bool,
 }
 
 pub fn current_platform_key() -> String {
@@ -183,6 +186,21 @@ pub fn has_cached_install(agent: &RegistryAgent, agents_dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// Version directory under `agents_dir` that the configured `program` runs from.
+pub fn installed_version(agent: &RegistryAgent, program: &str, agents_dir: &Path) -> Option<String> {
+    let rel = Path::new(program)
+        .strip_prefix(agents_dir.join(sanitize_segment(&agent.id)))
+        .ok()?;
+    Some(rel.iter().next()?.to_string_lossy().into_owned())
+}
+
+pub fn update_available(agent: &RegistryAgent, installed: Option<&str>) -> bool {
+    match (agent.version.as_deref(), installed) {
+        (Some(latest), Some(installed)) => sanitize_segment(latest) != installed,
+        _ => false,
+    }
 }
 
 /// Fetches the ACP Registry JSON (`file://` or `http(s)://`), caching the last successful
@@ -915,6 +933,16 @@ for raw in sys.stdin:
             .unwrap();
         assert!(Path::new(&spec.program).is_file());
         assert!(has_cached_install(&idx.agents[0], &agents_dir));
+
+        let mut agent = idx.agents[0].clone();
+        let running = installed_version(&agent, &spec.program, &agents_dir);
+        assert_eq!(running.as_deref(), Some("0.2.0"));
+        assert!(!update_available(&agent, running.as_deref()));
+        agent.version = Some("0.3.0".into());
+        assert!(update_available(&agent, running.as_deref()));
+        agent.version = None;
+        assert!(!update_available(&agent, running.as_deref()));
+        assert_eq!(installed_version(&agent, "mock-agent", &agents_dir), None);
 
         let cat = probe_provider_catalog(
             "mock-binary-agent",

@@ -266,6 +266,8 @@ export interface RegistryAgentView {
   supported_on_platform: boolean;
   installed: boolean;
   connected: boolean;
+  installed_version?: string | null;
+  update_available: boolean;
 }
 
 export interface RegistryResponse {

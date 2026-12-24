@@ -24,7 +24,8 @@ use args0_acp::files::{
 };
 use args0_acp::registry::{
     agent_supported_on_platform, fetch_registry, has_cached_install, install_registry_agent,
-    registry_id_to_provider_key, RegistryAgent, RegistryAgentView, RegistryIndex,
+    installed_version, registry_id_to_provider_key, update_available, RegistryAgent,
+    RegistryAgentView, RegistryIndex,
 };
 use args0_acp::worktree::{
     extract_diff_paths, extract_file_diff,
@@ -2236,8 +2237,10 @@ async fn get_registry(
         .iter()
         .map(|a| {
             let provider_key = registry_id_to_provider_key(&a.id);
-            let spec_available = resolve_provider_spec(&cfg.acp, &provider_key)
-                .is_some_and(|s| binary_exists(&s.program));
+            let spec = resolve_provider_spec(&cfg.acp, &provider_key);
+            let spec_available = spec.as_ref().is_some_and(|s| binary_exists(&s.program));
+            let installed_version =
+                spec.and_then(|s| installed_version(a, &s.program, agents_dir));
             let installed = has_cached_install(a, agents_dir) || spec_available;
             let connected = catalogs
                 .get(&provider_key)
@@ -2252,6 +2255,8 @@ async fn get_registry(
                 supported_on_platform: agent_supported_on_platform(a),
                 installed,
                 connected,
+                update_available: update_available(a, installed_version.as_deref()),
+                installed_version,
             }
         })
         .collect();

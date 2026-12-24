@@ -412,7 +412,7 @@ export default function AgentsPanel(props: {
                     </div>
 
                     <div class="role-top-btns">
-                      <Show when={(!agent.available || Boolean(cat().error)) && regMatch()}>
+                      <Show when={(!agent.available || Boolean(cat().error) || regMatch()?.update_available) && regMatch()}>
                         {(rm) => (
                           <button
                             type="button"
@@ -422,9 +422,11 @@ export default function AgentsPanel(props: {
                           >
                             {installingId() === rm().id
                               ? "Connecting..."
-                              : agent.available
-                                ? "Reconnect"
-                                : "Connect"}
+                              : rm().update_available
+                                ? `Update to v${rm().version}`
+                                : agent.available
+                                  ? "Reconnect"
+                                  : "Connect"}
                           </button>
                         )}
                       </Show>
@@ -712,12 +714,18 @@ export default function AgentsPanel(props: {
                     />
                     <strong>{item.name}</strong>
                     <Show when={item.version}>
-                      {(v) => <span class="pill muted">v{v()}</span>}
+                      {(v) => (
+                        <span class="pill muted">
+                          {item.update_available
+                            ? `v${item.installed_version} → v${v()}`
+                            : `v${v()}`}
+                        </span>
+                      )}
                     </Show>
                   </div>
                   <button
                     type="button"
-                    class={item.connected ? "secondary compact-btn" : "primary compact-btn"}
+                    class={item.connected && !item.update_available ? "secondary compact-btn" : "primary compact-btn"}
                     disabled={
                       !item.supported_on_platform ||
                       installingId() === item.id
@@ -728,11 +736,13 @@ export default function AgentsPanel(props: {
                       ? "Connecting..."
                       : !item.supported_on_platform
                         ? "Unsupported"
-                        : item.connected
-                          ? "Connected"
-                          : item.installed
-                            ? "Reconnect"
-                            : "Install"}
+                        : item.update_available
+                          ? "Update"
+                          : item.connected
+                            ? "Connected"
+                            : item.installed
+                              ? "Reconnect"
+                              : "Install"}
                   </button>
                 </div>
 
