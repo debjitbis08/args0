@@ -337,3 +337,17 @@ export function summarizeBindingQuota(
   }
   return null;
 }
+
+const TIER_RANK: Record<string, number> = { light: 0, standard: 1, heavy: 2 };
+
+/** Original indices of `models`, ordered by tier (light → heavy) then priority. */
+export function bindingDisplayOrder(models: RoleModelBinding[]): number[] {
+  return models
+    .map((_, i) => i)
+    .sort(
+      (a, b) =>
+        (TIER_RANK[models[a].tier] ?? 1) - (TIER_RANK[models[b].tier] ?? 1) ||
+        (models[a].priority ?? 0) - (models[b].priority ?? 0) ||
+        a - b
+    );
+}

@@ -26,6 +26,7 @@ import {
   type WorktreeScope,
 } from "../types";
 import {
+  bindingDisplayOrder,
   defaultRoleRoutingPolicy,
   exactModelCatalog,
   formatQuotaPoolOption,
@@ -941,7 +942,12 @@ export default function RoleStudio(props: {
               >
                 <For each={draftRoles()}>
                   {(r) => (
-                    <option value={r.name}>
+                    // `selected` per option: draftRoles is re-cloned on every props update, which re-creates
+                    // these options and makes the browser fall back to the first one despite `value` on <select>.
+                    <option
+                      value={r.name}
+                      selected={r.name.toLowerCase() === draftVerifyRole().toLowerCase()}
+                    >
                       @{r.name}
                       {r.role_class === "reviewer" ? " (reviewer)" : ""}
                     </option>
@@ -1944,8 +1950,9 @@ export default function RoleStudio(props: {
 
                     <Show when={(role().models?.length ?? 0) > 0}>
                       <div class="binding-list">
-                        <Index each={role().models ?? []}>
-                          {(binding, bIdx) => {
+                        <For each={bindingDisplayOrder(role().models ?? [])}>
+                          {(bIdx) => {
+                            const binding = () => role().models![bIdx];
                             const updateBinding = (
                               patch: Partial<RoleModelBinding>
                             ) => {
@@ -2558,7 +2565,7 @@ export default function RoleStudio(props: {
                               </div>
                             );
                           }}
-                        </Index>
+                        </For>
                       </div>
 
                       <details class="routing-policy-box">

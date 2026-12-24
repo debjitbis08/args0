@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  bindingDisplayOrder,
   effectiveRoleBindings,
   exactModelCatalog,
   formatBindingBadge,
@@ -304,5 +305,22 @@ describe("roleRouting helpers", () => {
       inferBindingFamily("opencode", "nvidia/nemotron-3.5-super-vl", "CustomFam"),
       "customfam"
     );
+  });
+});
+
+describe("bindingDisplayOrder", () => {
+  it("groups by tier then sorts by priority, keeping original indices", () => {
+    const b = (tier: string, priority: number) =>
+      ({ tier, priority }) as unknown as RoleModelBinding;
+    const models = [
+      b("light", 0),
+      b("light", 2),
+      b("standard", 0),
+      b("heavy", 0),
+      b("standard", 2),
+      b("standard", 1),
+      b("light", 1),
+    ];
+    assert.deepEqual(bindingDisplayOrder(models), [0, 6, 1, 2, 5, 4, 3]);
   });
 });
