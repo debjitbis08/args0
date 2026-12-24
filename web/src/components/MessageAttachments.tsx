@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createSignal, onCleanup } from "solid-js";
+import { Portal } from "solid-js/web";
 import type { MessageAttachment } from "../types";
 import { getApiToken } from "../utils/apiAuth";
 import {
@@ -151,6 +152,8 @@ export default function MessageAttachments(props: {
 
       <Show when={lightbox()}>
         {(lb) => (
+          // Portal: message rows sit under transformed/virtualized ancestors that would trap `position: fixed`.
+          <Portal>
           <div
             class="att-lightbox-backdrop"
             role="dialog"
@@ -192,6 +195,7 @@ export default function MessageAttachments(props: {
               </div>
             </div>
           </div>
+          </Portal>
         )}
       </Show>
     </Show>
