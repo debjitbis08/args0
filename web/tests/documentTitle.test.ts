@@ -88,3 +88,10 @@ test("falls back to default project label when project is empty", () => {
     "args[0] — Review"
   );
 });
+
+test("prefixes the number of waiting threads only when there are any", () => {
+  const title = (waiting: number) =>
+    formatDocumentTitle({ project: "args0", tab: "review", waiting });
+  assert.equal(title(2), "(2) args0 — Review");
+  assert.equal(title(0), "args0 — Review");
+});

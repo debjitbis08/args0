@@ -25,6 +25,8 @@ export function formatDocumentTitle(params: {
   project: string | null | undefined;
   tab: AppTab;
   threadTitle?: string | null;
+  /** Threads waiting for the user; shown as a "(n)" prefix. */
+  waiting?: number;
 }): string {
   const projectName = (params.project ?? "").trim() || "args[0]";
   const threadTitle = (params.threadTitle ?? "").trim();
@@ -32,5 +34,6 @@ export function formatDocumentTitle(params: {
     params.tab === "stream"
       ? threadTitle || TAB_LABELS.stream
       : TAB_LABELS[params.tab];
-  return `${projectName} — ${focusLabel}`;
+  const prefix = params.waiting ? `(${params.waiting}) ` : "";
+  return `${prefix}${projectName} — ${focusLabel}`;
 }

@@ -79,3 +79,35 @@ export function describePendingCounts(c: ThreadPendingCounts): string {
   if (c.delegations) parts.push(plural(c.delegations, "handoff"));
   return `${c.total} waiting approval (${parts.join(", ")})`;
 }
+
+export interface PendingItem {
+  /** Stable across snapshots and partial answers. */
+  id: string;
+  conversation_id: string;
+  text: string;
+}
+
+type HasRequest = HasConversation & { request_id: string };
+
+/** Flattens everything waiting on the user into items that can each be notified once. */
+export function pendingItems(
+  permissions: readonly HasRequest[],
+  questions: readonly HasRequest[],
+  delegations: readonly HasRequest[],
+  turnEndQuestions: readonly (HasQuestionIds & { message_id: number })[]
+): PendingItem[] {
+  const requests = (items: readonly HasRequest[], text: string) =>
+    items.map((i) => ({ id: i.request_id, conversation_id: i.conversation_id, text }));
+  return [
+    ...requests(permissions, "Waiting for a permission decision"),
+    ...requests(questions, "Waiting for your answer"),
+    ...requests(delegations, "Waiting for handoff approval"),
+    ...turnEndQuestions
+      .filter((q) => q.question_ids.length > 0)
+      .map((q) => ({
+        id: `message-${q.message_id}`,
+        conversation_id: q.conversation_id,
+        text: "Waiting for your answer",
+      })),
+  ];
+}

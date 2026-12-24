@@ -8,6 +8,7 @@ import {
   onCleanup,
   onMount,
   Show,
+  untrack,
 } from "solid-js";
 import { Button, SegmentGroup, Tabs } from "./ui";
 import BrandLogo from "./components/BrandLogo";
@@ -55,6 +56,8 @@ import {
   type LiveDiffKind,
 } from "./utils/inspectorSelection";
 import { formatDocumentTitle } from "./utils/documentTitle";
+import { notificationsOn, showThreadNotification, tabHighlightOn } from "./utils/attention";
+import { loadStoredBool, saveStoredBool } from "./utils/storedBool";
 import {
   MAX_ATTACHMENTS_PER_MESSAGE,
   classifyAttachmentKind,
@@ -78,6 +81,7 @@ import {
 import {
   countPendingByThread,
   describePendingCounts,
+  pendingItems,
   sumPendingCounts,
   type ThreadPendingCounts,
 } from "./utils/threadPending";
@@ -198,27 +202,6 @@ const RESIZER_WIDTH = 6;
 /** Threads per sidebar page; matches the server's snapshot page size. */
 const THREAD_PAGE_SIZE = 50;
 
-function loadStoredBool(key: string, fallback: boolean): boolean {
-  try {
-    if (typeof localStorage === "undefined") return fallback;
-    const raw = localStorage.getItem(key);
-    if (raw === "1" || raw === "true") return true;
-    if (raw === "0" || raw === "false") return false;
-    return fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function saveStoredBool(key: string, val: boolean): void {
-  try {
-    if (typeof localStorage === "undefined") return;
-    localStorage.setItem(key, val ? "1" : "0");
-  } catch {
-    // ignore storage errors
-  }
-}
-
 function loadStoredInspectorWidth(): number | null {
   try {
     if (typeof localStorage === "undefined") return null;
@@ -331,6 +314,8 @@ export default function App() {
       pendingTurnEndQuestions()
     )
   );
+  // False until the first snapshot, so prompts already waiting at page load don't notify.
+  const [pendingLoaded, setPendingLoaded] = createSignal(false);
   const totalPendingQuestions = createMemo(
     () =>
       pendingQuestions().length +
@@ -737,7 +722,39 @@ export default function App() {
       project: project(),
       tab: tab(),
       threadTitle: activeConversation()?.title,
+      waiting: tabHighlightOn() ? pendingByThread().size : 0,
     });
+  });
+
+  createEffect(() => {
+    const waiting = tabHighlightOn() && pendingByThread().size > 0;
+    document
+      .querySelector('link[rel="icon"]')
+      ?.setAttribute("href", waiting ? "/favicon-waiting.svg" : "/favicon.svg");
+  });
+
+  let seenPending: Set<string> | null = null;
+  createEffect(() => {
+    const items = pendingItems(
+      pendingPermissions(),
+      pendingQuestions(),
+      pendingDelegations(),
+      pendingTurnEndQuestions()
+    );
+    if (!pendingLoaded()) return;
+    const seen = seenPending;
+    seenPending = new Set([...(seen ?? []), ...items.map((i) => i.id)]);
+    if (!seen || !untrack(notificationsOn) || document.hasFocus()) return;
+    for (const item of items) {
+      if (seen.has(item.id)) continue;
+      const title = untrack(conversations).find(
+        (c) => c.id === item.conversation_id
+      )?.title;
+      showThreadNotification(item.id, title || "Thread", item.text, () => {
+        void switchConversation(item.conversation_id);
+        selectWorkspaceTab("stream");
+      });
+    }
   });
 
   /** Worktrees grouped by owning thread (thread- or role-scoped), for the row icons. */
@@ -1223,10 +1240,13 @@ export default function App() {
           void fetchPinnedMessages(activeConversationId());
           initialSnapshotLoaded = true;
           setActiveRuns(data.active_runs ?? []);
-          setPendingPermissions(data.pending_permissions ?? []);
-          setPendingQuestions(data.pending_questions ?? []);
-          setPendingDelegations(data.pending_delegations ?? []);
-          setPendingTurnEndQuestions(data.pending_turn_end_questions ?? []);
+          batch(() => {
+            setPendingPermissions(data.pending_permissions ?? []);
+            setPendingQuestions(data.pending_questions ?? []);
+            setPendingDelegations(data.pending_delegations ?? []);
+            setPendingTurnEndQuestions(data.pending_turn_end_questions ?? []);
+            setPendingLoaded(true);
+          });
           applyQueueSnapshot(data.queued_messages ?? [], data.queue_revision);
           if (data.delegation_config) {
             setDelegationConfig(data.delegation_config);

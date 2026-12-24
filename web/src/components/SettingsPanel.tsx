@@ -32,6 +32,12 @@ import type {
   WorktreeInfo,
   WorktreeScope,
 } from "../types";
+import {
+  notificationsOn,
+  setNotificationsOn,
+  setTabHighlightOn,
+  tabHighlightOn,
+} from "../utils/attention";
 import AgentsPanel from "./AgentsPanel";
 import BrandLogo from "./BrandLogo";
 import McpServersPanel from "./McpServersPanel";
@@ -44,6 +50,7 @@ import { formatAttachmentBytes } from "../utils/attachments";
 
 export type SettingsSection =
   | "appearance"
+  | "notifications"
   | "workspace"
   | "roles"
   | "agents"
@@ -55,6 +62,7 @@ export type SettingsSection =
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "appearance", label: "Appearance & Themes" },
+  { id: "notifications", label: "Notifications" },
   { id: "workspace", label: "Workspace & Profile" },
   { id: "roles", label: "Roles & Models" },
   { id: "agents", label: "Agents" },
@@ -123,6 +131,7 @@ export default function SettingsPanel(props: {
   const [modeFilter, setModeFilter] = createSignal<"all" | "dark" | "light">(
     "all"
   );
+  const [notifyError, setNotifyError] = createSignal<string | null>(null);
   const [previewSwitch, setPreviewSwitch] = createSignal(true);
   const [previewCheck, setPreviewCheck] = createSignal(true);
   const [previewInput, setPreviewInput] = createSignal("args[0] tactile workbench");
@@ -477,6 +486,45 @@ export default function SettingsPanel(props: {
                 </div>
               )}
             </For>
+          </section>
+        </Show>
+
+        <Show when={props.section === "notifications"}>
+          <section class="settings-section">
+            <div class="settings-section-hdr">
+              <div>
+                <h2>Notifications</h2>
+                <p class="muted">
+                  Get your attention when a thread is waiting for an answer, a
+                  permission, or a handoff approval. Saved in this browser.
+                </p>
+              </div>
+            </div>
+            <Show when={notifyError()}>
+              {(err) => <div class="banner-err" role="alert">{err()}</div>}
+            </Show>
+            <div class="ui-style-bar">
+              <Switch
+                checked={notificationsOn()}
+                onCheckedChange={(on) =>
+                  void setNotificationsOn(on).then(setNotifyError)
+                }
+                label="Desktop notifications"
+              />
+              <p class="ui-style-bar-desc">
+                Shown only while this window is not focused.
+              </p>
+            </div>
+            <div class="ui-style-bar">
+              <Switch
+                checked={tabHighlightOn()}
+                onCheckedChange={setTabHighlightOn}
+                label="Highlight browser tab"
+              />
+              <p class="ui-style-bar-desc">
+                Adds a waiting count to the tab title and a dot to its icon.
+              </p>
+            </div>
           </section>
         </Show>
 

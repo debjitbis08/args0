@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   countPendingByThread,
   describePendingCounts,
+  pendingItems,
   sumPendingCounts,
 } from "../src/utils/threadPending.ts";
 
@@ -71,4 +72,18 @@ test("countPendingByThread counts each unanswered turn-end prompt as a question"
   });
   assert.equal(counts.get("b")?.questions, 1);
   assert.equal(counts.has("c"), false);
+});
+
+test("pendingItems keeps one stable id per prompt and skips answered blocks", () => {
+  const turnEnd = (question_ids: string[]) =>
+    pendingItems(
+      [{ conversation_id: "a", request_id: "p1" }],
+      [],
+      [],
+      [{ conversation_id: "b", message_id: 7, question_ids }]
+    ).map((i) => [i.id, i.conversation_id]);
+  const both = [["p1", "a"], ["message-7", "b"]];
+  assert.deepEqual(turnEnd(["q1", "q2"]), both);
+  assert.deepEqual(turnEnd(["q2"]), both);
+  assert.deepEqual(turnEnd([]), [["p1", "a"]]);
 });
