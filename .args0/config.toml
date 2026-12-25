@@ -87,9 +87,9 @@ check_detach_after_secs = 240
 long_tool_call_action = "warn"
 
 [optimizer.session.provider_cache_ttl_secs]
+claude-code = 300
 agy = 240
 codex = 300
-claude-code = 300
 
 [optimizer.entry_points]
 enabled = true
@@ -220,7 +220,7 @@ agent_mode = "auto"
 tier = "light"
 family = "claude"
 quota_pool = "plan"
-priority = 1
+priority = 2
 enabled = true
 description = "Cross-family 2nd-tier executor for bounded slices"
 
@@ -231,7 +231,7 @@ id = "go-deepseek-flash"
 model = "opencode-go/deepseek-v4.1-flash"
 tier = "light"
 family = "deepseek"
-priority = 2
+priority = 1
 enabled = true
 description = "OpenCode Go DeepSeek V4.1 Flash light executor ($100/5h pool)"
 
@@ -313,25 +313,11 @@ description = "OpenAI standard coder fallback"
 [roles.models.acp_config]
 
 [[roles.models]]
-id = "go-kimi-pro"
-model = "opencode-go/kimi-k3.1-pro"
-tier = "standard"
-family = "kimi"
-priority = 3
-enabled = true
-description = "OpenCode Go Kimi K3.1 Pro 1M-context standard coder ($60/5h pool)"
-
-[roles.models.provider]
-custom = "opencode"
-
-[roles.models.acp_config]
-
-[[roles.models]]
 id = "go-glm"
 model = "opencode-go/glm-5.3"
 tier = "standard"
 family = "glm"
-priority = 4
+priority = 3
 enabled = true
 description = "OpenCode Go GLM-5.3 workhorse standard coder buffer ($200/5h pool)"
 
@@ -345,7 +331,7 @@ id = "go-qwen-max"
 model = "opencode-go/qwen4-max"
 tier = "standard"
 family = "qwen"
-priority = 5
+priority = 4
 enabled = true
 description = "OpenCode Go Qwen 4 Max third-family standard coder fallback ($15/5h pool)"
 
