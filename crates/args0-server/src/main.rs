@@ -125,8 +125,8 @@ enum Commands {
         #[arg(long)]
         url: Option<String>,
     },
-    /// Tell the running daemon a new binary was installed at its own path; it validates it and
-    /// re-execs (same argv) once idle. See `[self_update]` in `~/.config/args0/config.toml`.
+    /// Reload the running daemon: either pick up a newly installed binary (default) or
+    /// reload `.args0/config.toml` and `~/.config/args0/config.toml` in place (`--config`).
     Reload {
         /// Restart immediately instead of waiting for in-flight work to finish.
         #[arg(long)]
@@ -134,6 +134,9 @@ enum Commands {
         /// Only print the daemon's self-update status.
         #[arg(long, conflicts_with = "now")]
         status: bool,
+        /// Reload user and project configuration files from disk without restarting.
+        #[arg(long, conflicts_with_all = ["now", "status"])]
+        config: bool,
         /// Daemon URL (defaults to the one recorded in `daemon.addr`).
         #[arg(long)]
         url: Option<String>,
@@ -451,8 +454,17 @@ async fn main() -> Result<()> {
         Commands::Pair { ttl, url } => {
             daemon::cli_pair(url, ttl).await?;
         }
-        Commands::Reload { now, status, url } => {
-            daemon::cli_reload(url, now, status).await?;
+        Commands::Reload {
+            now,
+            status,
+            config,
+            url,
+        } => {
+            if config {
+                daemon::cli_reload_config(url).await?;
+            } else {
+                daemon::cli_reload(url, now, status).await?;
+            }
         }
         Commands::Device { action } => match action {
             DeviceCommands::List { url } => daemon::cli_device_list(url).await?,
@@ -1079,6 +1091,50 @@ async fn run_server(opts: ServeOptions) -> Result<()> {
         }
     };
     tokio::spawn(Arc::clone(&self_update).run(d.clone()));
+    #[cfg(unix)]
+    {
+        let sighup_daemon = d.clone();
+        let mut sighup_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    warn!(error = %err, "Failed registering SIGHUP config reload handler");
+                    return;
+                }
+            };
+            loop {
+                let got_hup = tokio::select! {
+                    _ = sighup_shutdown.wait_for(|s| *s) => false,
+                    sig = hup.recv() => sig.is_some(),
+                };
+                if !got_hup {
+                    break;
+                }
+                info!("Received SIGHUP; reloading user and project configs");
+                let report = sighup_daemon.reload_all_configs().await;
+                for proj in report.projects {
+                    if let Some(r) = proj.report {
+                        info!(
+                            project_id = %proj.id,
+                            project = %r.project,
+                            changed = ?r.changed_sections,
+                            sessions_reset = r.sessions_reset,
+                            "Reloaded project config"
+                        );
+                    } else if let Some(err) = proj.error {
+                        warn!(
+                            project_id = %proj.id,
+                            root = %proj.root,
+                            error = %err,
+                            "Failed reloading project config on SIGHUP"
+                        );
+                    }
+                }
+            }
+        });
+    }
     let mut restart_rx = self_update.restart_signal();
     tokio::spawn(async move {
         tokio::select! {
@@ -13897,6 +13953,385 @@ while True:
         );
 
         state.sessions.reset_all_sessions().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reload_config_updates_state_and_broadcasts_events() {
+        let root = std::env::temp_dir().join(format!(
+            "args0-reload-events-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(repo.join("README.md"), "# reload\n").unwrap();
+
+        let initial_cfg = ProjectConfig::default_for_project(&repo);
+        initial_cfg.save(&repo).unwrap();
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), initial_cfg.clone(), store, blobs, worktrees);
+        let token = state.api_token().to_string();
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let timeout = std::time::Duration::from_secs(5);
+        async fn drain_until_sentinel(
+            ws: &mut TestWsClient,
+            seq: i64,
+            timeout: std::time::Duration,
+        ) -> Vec<Value> {
+            let mut events = Vec::new();
+            loop {
+                let ev = ws.recv_json_timeout(timeout).await;
+                if ev["type"] == "worktrees_updated" && ev["seq"].as_i64() == Some(seq) {
+                    return events;
+                }
+                events.push(ev);
+            }
+        }
+
+        let (code, _, unauth_ws) = ws_connect(addr, &[]).await;
+        assert_eq!(code, 101);
+        let mut unauth_ws = unauth_ws.unwrap();
+        let _ = unauth_ws.recv_json_timeout(timeout).await; // snapshot
+
+        let auth_hdr = format!("Bearer {token}");
+        let (code, _, auth_ws) = ws_connect(addr, &[("Authorization", &auth_hdr)]).await;
+        assert_eq!(code, 101);
+        let mut auth_ws = auth_ws.unwrap();
+        let _ = auth_ws.recv_json_timeout(timeout).await; // snapshot
+
+        // Modify .args0/config.toml on disk across multiple sections.
+        let mut updated_cfg = initial_cfg.clone();
+        updated_cfg.project_name = "reloaded-project".to_string();
+        let mut new_role = updated_cfg.roles[0].clone();
+        new_role.name = "Auditor".to_string();
+        updated_cfg.roles.push(new_role);
+        let mut secret_check = args0_core::checks::CheckSpec::new("lint", "echo ok");
+        secret_check
+            .env
+            .insert("SECRET_CHECK_TOKEN".into(), "SUPER_SECRET_42".into());
+        updated_cfg.checks = vec![secret_check];
+        updated_cfg.services = vec![args0_core::services::ServiceSpec::new(
+            "web",
+            "python3 -m http.server",
+        )];
+        updated_cfg.runners.push(args0_core::config::RunnerNodeConfig {
+            id: "gpu-box".into(),
+            name: "GPU Box".into(),
+            transport: args0_core::config::RunnerTransport::Tcp {
+                address: "127.0.0.1:7499".into(),
+            },
+            auth_token: None,
+            auth_token_env: None,
+            tags: vec!["gpu".into()],
+            enabled: true,
+            timeout_secs: 30,
+        });
+        updated_cfg.optimizer.daily_token_budget = Some(123_456);
+        updated_cfg.delegation.max_depth = 7;
+        updated_cfg.backup.interval_hours = 12;
+        updated_cfg.save(&repo).unwrap();
+
+        let (code, body) =
+            http_request_auth(addr, "POST", "/api/project/config/reload", &token, None).await;
+        assert_eq!(code, 200, "{body}");
+        let report: state::ConfigReloadReport = serde_json::from_str(&body).unwrap();
+        assert_eq!(report.project, "reloaded-project");
+        for section in [
+            "project",
+            "roles",
+            "checks",
+            "services",
+            "runners",
+            "optimizer",
+            "delegation",
+            "backup",
+        ] {
+            assert!(
+                report.changed_sections.iter().any(|s| s == section),
+                "expected {section} in {:?}",
+                report.changed_sections
+            );
+        }
+
+        // Verify in-memory state and RunnerManager synced.
+        let snap = state.config_snapshot();
+        assert_eq!(snap.project_name, "reloaded-project");
+        assert!(snap.roles.iter().any(|r| r.name == "Auditor"));
+        assert_eq!(snap.checks.len(), 1);
+        assert_eq!(snap.services.len(), 1);
+        assert_eq!(snap.optimizer.daily_token_budget, Some(123_456));
+        assert_eq!(snap.delegation.max_depth, 7);
+        assert_eq!(snap.backup.interval_hours, 12);
+        let runners = state.runners.snapshot_views(&state).await;
+        assert!(runners.iter().any(|r| r.id == "gpu-box"));
+
+        // Verify WS events and protected-event filtering.
+        state.broadcast_json(&serde_json::json!({ "type": "worktrees_updated", "seq": 99 }));
+        let auth_events = drain_until_sentinel(&mut auth_ws, 99, timeout).await;
+        let unauth_events = drain_until_sentinel(&mut unauth_ws, 99, timeout).await;
+
+        assert!(auth_events.iter().any(|e| e["type"] == "config_reloaded"));
+        assert!(auth_events
+            .iter()
+            .any(|e| e["type"] == "checks_config_updated"
+                && e.to_string().contains("SUPER_SECRET_42")));
+        assert!(auth_events
+            .iter()
+            .any(|e| e["type"] == "services_config_updated"));
+
+        assert!(unauth_events.iter().any(|e| e["type"] == "config_reloaded"));
+        assert!(!unauth_events.iter().any(|e| matches!(
+            e["type"].as_str(),
+            Some("checks_config_updated" | "services_config_updated")
+        )));
+        assert!(!unauth_events
+            .iter()
+            .any(|e| e.to_string().contains("SUPER_SECRET_42")));
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reload_config_rejects_invalid_toml_and_preserves_previous_config() {
+        let root = std::env::temp_dir().join(format!(
+            "args0-reload-invalid-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+
+        let mut initial_cfg = ProjectConfig::default_for_project(&repo);
+        initial_cfg.project_name = "stable-project".to_string();
+        let cfg_path = initial_cfg.save(&repo).unwrap();
+
+        let store = Store::open(data.join("state.db")).unwrap();
+        let blobs = BlobStore::open(data.join("blobs")).unwrap();
+        let worktrees = WorktreeManager::new(&repo, data.join("worktrees"));
+        let state = AppState::new(repo.clone(), initial_cfg, store, blobs, worktrees);
+        let token = state.api_token().to_string();
+
+        let app = api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Malformed TOML syntax.
+        std::fs::write(&cfg_path, "project_name = \"broken\n[[checks").unwrap();
+        let (code, body) =
+            http_request_auth(addr, "POST", "/api/project/config/reload", &token, None).await;
+        assert_eq!(code, 400, "{body}");
+        let err_json: Value = serde_json::from_str(&body).unwrap();
+        assert!(err_json["error"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(state.config_snapshot().project_name, "stable-project");
+
+        // 2. Valid TOML but invalid [[checks]] (empty command).
+        std::fs::write(
+            &cfg_path,
+            "project_name = \"bad-checks\"\n\n[[checks]]\nname = \"empty\"\ncommand = \"   \"\n",
+        )
+        .unwrap();
+        let (code, body) =
+            http_request_auth(addr, "POST", "/api/project/config/reload", &token, None).await;
+        assert_eq!(code, 400, "{body}");
+        assert_eq!(state.config_snapshot().project_name, "stable-project");
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reload_config_reloads_user_acp_layer_and_self_update() {
+        let root = std::env::temp_dir().join(format!(
+            "args0-reload-user-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut initial_cfg = ProjectConfig::default_for_project(&repo);
+        initial_cfg.project_name = "user-layer-proj".to_string();
+        initial_cfg.save(&repo).unwrap();
+
+        let user_cfg_path = root.join("user-config.toml");
+        std::fs::write(
+            &user_cfg_path,
+            r#"
+[self_update]
+mode = "off"
+poll_secs = 60
+
+[acp.custom.myagent]
+program = "/usr/bin/old-agent"
+"#,
+        )
+        .unwrap();
+
+        let updater = Arc::new(self_update::SelfUpdater::new(
+            args0_core::config::UserConfig::load_from_path(&user_cfg_path).self_update,
+        ));
+        assert_eq!(
+            updater.config().mode,
+            args0_core::config::SelfUpdateMode::Off
+        );
+
+        let auth = Arc::new(args0_server::auth::AuthManager::new("admin-secret", None).unwrap());
+        let d = daemon::DaemonState::new(
+            daemon::DaemonConfig {
+                auth,
+                allowed_origins: Arc::new(vec![]),
+                require_auth_always: true,
+                preview_origin: None,
+                registry_path: None,
+                credential_env_names: vec![],
+                self_update: Some(Arc::clone(&updater)),
+            },
+            axum::Router::new(),
+        );
+        let entry = d.add_project(repo.clone(), false).await.unwrap();
+
+        // Update user config on disk.
+        std::fs::write(
+            &user_cfg_path,
+            r#"
+[self_update]
+mode = "manual"
+poll_secs = 42
+
+[acp.custom.myagent]
+program = "/usr/bin/new-agent"
+"#,
+        )
+        .unwrap();
+
+        let report = d.reload_all_configs_with(&user_cfg_path).await;
+        assert!(report.self_update_changed);
+        assert_eq!(
+            updater.config().mode,
+            args0_core::config::SelfUpdateMode::Manual
+        );
+        assert_eq!(updater.config().poll_secs, 42);
+        assert_eq!(report.projects.len(), 1);
+        assert!(report.projects[0].error.is_none());
+        let proj = d.project(&entry.id).unwrap();
+        assert_eq!(
+            proj.state
+                .config_snapshot()
+                .acp
+                .custom
+                .get("myagent")
+                .map(|s| s.program.as_str()),
+            Some("/usr/bin/new-agent")
+        );
+
+        d.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reload_config_endpoint_enforces_auth() {
+        let root = std::env::temp_dir().join(format!(
+            "args0-reload-auth-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        ProjectConfig::default_for_project(&repo)
+            .save(&repo)
+            .unwrap();
+
+        let auth = Arc::new(args0_server::auth::AuthManager::new("admin-tok", None).unwrap());
+        let pair_code = auth
+            .create_pairing_code(Some(Duration::from_secs(60)))
+            .code;
+        let device = auth
+            .exchange_pairing_code(
+                &pair_code,
+                "phone",
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            )
+            .unwrap();
+        let device_token = device.token;
+
+        let d = daemon::DaemonState::new(
+            daemon::DaemonConfig {
+                auth,
+                allowed_origins: Arc::new(vec![]),
+                require_auth_always: true,
+                preview_origin: None,
+                registry_path: None,
+                credential_env_names: vec![],
+                self_update: None,
+            },
+            axum::Router::new(),
+        );
+        let _id = d.add_project(repo.clone(), false).await.unwrap();
+
+        let app = daemon::daemon_router(d.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        // 1. Unauthenticated requests are rejected with 401.
+        let (code, _) = http_request(addr, "POST", "/api/project/config/reload", None).await;
+        assert_eq!(code, 401);
+        let (code, _) = http_request(addr, "POST", "/api/system/config/reload", None).await;
+        assert_eq!(code, 401);
+
+        // 2. Paired device token can reload a project, but NOT system-wide config (403).
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/project/config/reload",
+            &device_token,
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let (code, _) = http_request_auth(
+            addr,
+            "POST",
+            "/api/system/config/reload",
+            &device_token,
+            None,
+        )
+        .await;
+        assert_eq!(code, 403);
+
+        // 3. Admin token succeeds on /api/system/config/reload.
+        let (code, body) = http_request_auth(
+            addr,
+            "POST",
+            "/api/system/config/reload",
+            "admin-tok",
+            None,
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+
+        server_task.abort();
+        d.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 }

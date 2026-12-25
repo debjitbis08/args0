@@ -24,7 +24,7 @@ use args0_core::config::{SelfUpdateMode, UserSelfUpdateConfig};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
@@ -272,7 +272,7 @@ pub struct StatusView {
 }
 
 pub struct SelfUpdater {
-    cfg: UserSelfUpdateConfig,
+    cfg: RwLock<UserSelfUpdateConfig>,
     exe: Option<PathBuf>,
     baseline: Option<BinaryId>,
     owner_uid: u32,
@@ -314,7 +314,7 @@ impl SelfUpdater {
         }
         let (restart_tx, _) = tokio::sync::watch::channel(false);
         Self {
-            cfg,
+            cfg: RwLock::new(cfg),
             exe,
             baseline,
             owner_uid,
@@ -324,6 +324,34 @@ impl SelfUpdater {
             wake: tokio::sync::Notify::new(),
             restart_tx,
         }
+    }
+
+    pub fn config(&self) -> UserSelfUpdateConfig {
+        self.cfg.read().unwrap().clone()
+    }
+
+    /// Updates `[self_update]` settings live from a reloaded user config.
+    /// Returns `true` if the settings changed.
+    pub fn update_config(&self, next: UserSelfUpdateConfig) -> bool {
+        let changed = {
+            let mut guard = self.cfg.write().unwrap();
+            if *guard == next {
+                false
+            } else {
+                *guard = next.clone();
+                true
+            }
+        };
+        if changed {
+            info!(
+                mode = ?next.mode,
+                poll_secs = next.poll_secs,
+                idle_grace_secs = next.idle_grace_secs,
+                "Reloaded [self_update] config"
+            );
+            self.wake.notify_one();
+        }
+        changed
     }
 
     pub fn restart_signal(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -339,31 +367,40 @@ impl SelfUpdater {
 
     /// Background loop: poll the binary and restart once allowed.
     pub async fn run(self: std::sync::Arc<Self>, d: DaemonState) {
-        if self.cfg.mode == SelfUpdateMode::Off {
-            info!("Self-update disabled ([self_update] mode = \"off\")");
-            return;
-        }
-        match self.disabled_reason(&d) {
-            Some(reason) => warn!(%reason, "Self-update unavailable"),
-            None => info!(
-                exe = %self.exe.as_deref().unwrap_or(Path::new("?")).display(),
-                mode = ?self.cfg.mode,
-                poll_secs = self.cfg.poll_secs,
-                "Self-update watching installed binary"
-            ),
+        let initial_cfg = self.config();
+        if initial_cfg.mode == SelfUpdateMode::Off {
+            info!("Self-update disabled ([self_update] mode = \"off\"); waiting for config reload");
+        } else {
+            match self.disabled_reason(&d) {
+                Some(reason) => warn!(%reason, "Self-update unavailable"),
+                None => info!(
+                    exe = %self.exe.as_deref().unwrap_or(Path::new("?")).display(),
+                    mode = ?initial_cfg.mode,
+                    poll_secs = initial_cfg.poll_secs,
+                    "Self-update watching installed binary"
+                ),
+            }
         }
         loop {
+            let cfg = self.config();
+            if cfg.mode == SelfUpdateMode::Off {
+                self.wake.notified().await;
+                continue;
+            }
             let pending = self.inner.lock().unwrap().candidate.is_some();
             let wait = if pending {
                 PENDING_TICK
-            } else if self.cfg.poll_secs > 0 {
-                Duration::from_secs(self.cfg.poll_secs)
+            } else if cfg.poll_secs > 0 {
+                Duration::from_secs(cfg.poll_secs)
             } else {
                 Duration::from_secs(3600)
             };
             tokio::select! {
                 _ = self.wake.notified() => {}
                 _ = tokio::time::sleep(wait) => {}
+            }
+            if self.config().mode == SelfUpdateMode::Off {
+                continue;
             }
             if self.check(&d).await {
                 return;
@@ -373,7 +410,7 @@ impl SelfUpdater {
 
     /// `POST /api/system/update` (`args0 reload`): re-check now; `now` skips the idle wait.
     pub async fn request(&self, d: &DaemonState, now: bool) -> Result<StatusView, String> {
-        if self.cfg.mode == SelfUpdateMode::Off {
+        if self.config().mode == SelfUpdateMode::Off {
             return Err("self-update is disabled ([self_update] mode = \"off\")".into());
         }
         if let Some(reason) = self.disabled_reason(d) {
@@ -405,14 +442,15 @@ impl SelfUpdater {
         } else {
             inner.idle_since = None;
         }
+        let cfg = self.config();
         let decision = decide(
-            self.cfg.mode,
+            cfg.mode,
             inner.candidate.is_some(),
             inner.requested,
             inner.force,
             &activity,
             inner.idle_since.map(|t| t.elapsed()),
-            Duration::from_secs(self.cfg.idle_grace_secs),
+            Duration::from_secs(cfg.idle_grace_secs),
         );
         if decision == Decision::Restart {
             let version = inner
@@ -523,13 +561,14 @@ impl SelfUpdater {
                 _ => "up to date".into(),
             }
         };
+        let cfg = self.config();
         StatusView {
-            mode: self.cfg.mode,
-            poll_secs: self.cfg.poll_secs,
-            idle_grace_secs: self.cfg.idle_grace_secs,
+            mode: cfg.mode,
+            poll_secs: cfg.poll_secs,
+            idle_grace_secs: cfg.idle_grace_secs,
             exe: self.exe.as_ref().map(|p| p.display().to_string()),
             current_version: format!("args0 {}", env!("CARGO_PKG_VERSION")),
-            disabled_reason: if self.cfg.mode == SelfUpdateMode::Off {
+            disabled_reason: if cfg.mode == SelfUpdateMode::Off {
                 Some("[self_update] mode = \"off\"".into())
             } else {
                 self.disabled_reason(d)

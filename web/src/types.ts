@@ -1772,3 +1772,10 @@ export interface ScratchpadItem {
   created_at: number;
   updated_at: number;
 }
+
+export interface ConfigReloadReport {
+  project: string;
+  config_path: string;
+  changed_sections: string[];
+  sessions_reset: boolean;
+}

@@ -6,13 +6,15 @@ use crate::mcp::McpBridgeHub;
 use crate::runner::RunnerManager;
 use crate::services::ServiceManager;
 use args0_acp::client::{
-    binary_exists, probe_availability, resolve_effective_command, unix_now_ms, AcpAvailability,
-    AcpSession, PermissionDecision, PermissionOption, ProviderCatalog, ProviderQuota, QuotaPool,
+    binary_exists, probe_availability, probe_provider_catalog, resolve_effective_command,
+    unix_now_ms, AcpAvailability, AcpSession, PermissionDecision, PermissionOption,
+    ProviderCatalog, ProviderQuota, QuotaPool,
 };
 use args0_acp::registry::{RegistryIndex, DEFAULT_REGISTRY_URL};
 use args0_acp::worktree::WorktreeManager;
 use args0_core::config::{
-    expand_tilde, external_data_dir, global_agents_dir, project_id, ProjectConfig,
+    args0_user_config_path, expand_tilde, external_data_dir, global_agents_dir, project_id,
+    ProjectConfig,
 };
 use args0_core::interaction::{
     DelegationProposal, DelegationProvenance, QaInteractionRecord, QuestionPrompt, QuestionResponse,
@@ -2465,6 +2467,18 @@ pub struct AppState {
     pub mcp: Arc<McpBridgeHub>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigReloadReport {
+    pub project: String,
+    pub config_path: String,
+    pub changed_sections: Vec<String>,
+    pub sessions_reset: bool,
+}
+
+fn json_diff<T: Serialize>(a: &T, b: &T) -> bool {
+    serde_json::to_value(a).ok() != serde_json::to_value(b).ok()
+}
+
 impl AppState {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
@@ -3017,6 +3031,296 @@ impl AppState {
         runs.values().any(|r| {
             r.view.worktree == slug
                 && r.view.lease_mode.as_deref() != Some("read-only")
+        })
+    }
+
+    /// Re-reads and validates `.args0/config.toml` and the user-level `config.toml` layer,
+    /// swaps the in-memory `ProjectConfig` atomically, reconciles stateful subsystems, and
+    /// broadcasts WebSocket update events.
+    pub async fn reload_config(&self) -> anyhow::Result<ConfigReloadReport> {
+        let user_config_path = self
+            .config
+            .read()
+            .unwrap()
+            .acp
+            .layers
+            .as_ref()
+            .map(|l| l.user_config_path.clone())
+            .unwrap_or_else(args0_user_config_path);
+        let agents_dir = self.agents_dir.clone();
+        self.reload_config_with(&user_config_path, &agents_dir)
+            .await
+    }
+
+    pub(crate) async fn reload_config_with(
+        &self,
+        user_config_path: &Path,
+        agents_dir: &Path,
+    ) -> anyhow::Result<ConfigReloadReport> {
+        let new_cfg =
+            ProjectConfig::load_layered_with(&self.project_root, user_config_path, agents_dir)?;
+
+        let old_cfg = {
+            let mut guard = self.config.write().unwrap();
+            let old = guard.clone();
+            *guard = new_cfg.clone();
+            old
+        };
+
+        let mut changed_sections = Vec::new();
+        let project_changed = old_cfg.project_name != new_cfg.project_name
+            || old_cfg.profile != new_cfg.profile
+            || old_cfg.git_policy != new_cfg.git_policy
+            || old_cfg.context_files != new_cfg.context_files
+            || old_cfg.allowed_paths != new_cfg.allowed_paths
+            || old_cfg.ignore_paths != new_cfg.ignore_paths
+            || json_diff(&old_cfg.worktree, &new_cfg.worktree);
+        if project_changed {
+            changed_sections.push("project".to_string());
+        }
+
+        let roles_changed = json_diff(&old_cfg.roles, &new_cfg.roles)
+            || old_cfg.default_role != new_cfg.default_role
+            || old_cfg.verify_role != new_cfg.verify_role
+            || old_cfg.worktree_scope != new_cfg.worktree_scope;
+        if roles_changed {
+            changed_sections.push("roles".to_string());
+        }
+
+        let old_provider_specs = provider_specs(&old_cfg.acp);
+        let new_provider_specs = provider_specs(&new_cfg.acp);
+        let acp_specs_changed = old_provider_specs != new_provider_specs;
+        let acp_changed = acp_specs_changed
+            || old_cfg.acp.auto_approve_permissions != new_cfg.acp.auto_approve_permissions;
+        if acp_changed {
+            changed_sections.push("acp".to_string());
+        }
+
+        let mcp_changed = json_diff(&old_cfg.mcp, &new_cfg.mcp);
+        if mcp_changed {
+            changed_sections.push("mcp".to_string());
+        }
+
+        if json_diff(&old_cfg.delegation, &new_cfg.delegation) {
+            changed_sections.push("delegation".to_string());
+        }
+
+        let optimizer_changed = json_diff(&old_cfg.optimizer, &new_cfg.optimizer);
+        if optimizer_changed {
+            changed_sections.push("optimizer".to_string());
+        }
+
+        if json_diff(&old_cfg.kernel, &new_cfg.kernel) {
+            changed_sections.push("kernel".to_string());
+        }
+        if json_diff(&old_cfg.artifacts, &new_cfg.artifacts) {
+            changed_sections.push("artifacts".to_string());
+        }
+        if json_diff(&old_cfg.attachments, &new_cfg.attachments) {
+            changed_sections.push("attachments".to_string());
+        }
+
+        let backup_changed = json_diff(&old_cfg.backup, &new_cfg.backup);
+        if backup_changed {
+            changed_sections.push("backup".to_string());
+        }
+
+        let runners_changed = json_diff(&old_cfg.runners, &new_cfg.runners);
+        if runners_changed {
+            changed_sections.push("runners".to_string());
+        }
+
+        let checks_changed = json_diff(&old_cfg.checks, &new_cfg.checks);
+        if checks_changed {
+            changed_sections.push("checks".to_string());
+        }
+
+        let services_changed = json_diff(&old_cfg.services, &new_cfg.services);
+        if services_changed {
+            changed_sections.push("services".to_string());
+        }
+
+        if json_diff(&old_cfg.workflow, &new_cfg.workflow) {
+            changed_sections.push("workflow".to_string());
+        }
+
+        // Collect modified or removed roles for targeted warm-session invalidation.
+        let mut changed_or_removed_roles = Vec::new();
+        if roles_changed {
+            let new_roles_by_name: HashMap<String, &Role> = new_cfg
+                .roles
+                .iter()
+                .map(|r| (r.name.to_ascii_lowercase(), r))
+                .collect();
+            for old_role in &old_cfg.roles {
+                let key = old_role.name.to_ascii_lowercase();
+                match new_roles_by_name.get(&key) {
+                    None => changed_or_removed_roles.push(old_role.name.clone()),
+                    Some(new_role) if json_diff(old_role, new_role) => {
+                        changed_or_removed_roles.push(old_role.name.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Reconcile stateful subsystems.
+        if runners_changed {
+            self.runners.sync_from_config(&new_cfg.runners);
+        }
+        if backup_changed {
+            self.backups.notify_config_changed();
+        }
+        let repo_analysis_changed = old_cfg.ignore_paths != new_cfg.ignore_paths
+            || json_diff(
+                &old_cfg.optimizer.entry_points,
+                &new_cfg.optimizer.entry_points,
+            );
+        if repo_analysis_changed {
+            self.repo_analysis.wake();
+        }
+
+        // Reconcile ACP catalogs and quotas for added, removed, or command-changed providers.
+        if acp_specs_changed {
+            let old_map: HashMap<String, args0_core::config::AcpCommandSpec> =
+                old_provider_specs.into_iter().collect();
+            let new_map: HashMap<String, args0_core::config::AcpCommandSpec> =
+                new_provider_specs.into_iter().collect();
+
+            for old_name in old_map.keys() {
+                if !new_map.contains_key(old_name)
+                    && !matches!(old_name.as_str(), "agy" | "claude-code" | "codex")
+                {
+                    self.remove_catalog(old_name);
+                    self.remove_quota(old_name);
+                }
+            }
+
+            let availability = probe_availability(&new_cfg.acp);
+            let mut to_probe: Vec<(String, args0_core::config::AcpCommandSpec)> = Vec::new();
+            for (name, new_spec) in &new_map {
+                let changed = old_map.get(name) != Some(new_spec);
+                if !changed {
+                    continue;
+                }
+                let effective = match name.as_str() {
+                    "claude-code" => {
+                        resolve_effective_command(&new_cfg.acp, &AcpProvider::ClaudeCode)
+                            .unwrap_or_else(|| new_spec.clone())
+                    }
+                    _ => new_spec.clone(),
+                };
+                let available = match name.as_str() {
+                    "agy" => availability.agy,
+                    "claude-code" => availability.claude_code,
+                    "codex" => availability.codex,
+                    _ => binary_exists(&effective.program),
+                };
+                let mut cat = ProviderCatalog::unprobed(name, &effective.program, available);
+                cat.probing = available;
+                self.set_catalog(cat);
+                self.set_quota(ProviderQuota::initial(name, available));
+                if available {
+                    to_probe.push((name.clone(), effective));
+                }
+            }
+
+            for (name, spec) in to_probe {
+                let st = self.clone();
+                tokio::spawn(async move {
+                    let cat = probe_provider_catalog(
+                        &name,
+                        &spec,
+                        &st.project_root,
+                        &HashMap::new(),
+                        std::time::Duration::from_secs(20),
+                    )
+                    .await;
+                    st.set_catalog(cat.clone());
+                    st.broadcast_json(&serde_json::json!({
+                        "type": "provider_catalog",
+                        "catalog": cat,
+                    }));
+                    crate::api::sync_quota_after_catalog_probe(&st, &name, &spec, &cat).await;
+                });
+            }
+        }
+
+        // Reset warm ACP sessions asynchronously so in-flight turns never stall reload.
+        let sessions_reset =
+            acp_specs_changed || mcp_changed || !changed_or_removed_roles.is_empty();
+        if acp_specs_changed || mcp_changed {
+            let sessions = Arc::clone(&self.sessions);
+            tokio::spawn(async move {
+                sessions.reset_all_sessions().await;
+            });
+        } else if !changed_or_removed_roles.is_empty() {
+            let sessions = Arc::clone(&self.sessions);
+            let store = self.store.clone();
+            tokio::spawn(async move {
+                for role in changed_or_removed_roles {
+                    sessions.reset_all_sessions_for_role(&role).await;
+                    let _ = store.delete_agent_sessions_for_role(&role);
+                }
+            });
+        }
+
+        // Broadcast WebSocket events to connected clients.
+        let cfg_path = self.project_root.join(".args0").join("config.toml");
+        let config_exists = cfg_path.is_file();
+        let runners = self.runners.snapshot_views(self).await;
+        let backup_status = self.backups.status(self);
+        self.broadcast_json(&serde_json::json!({
+            "type": "config_reloaded",
+            "project": new_cfg.project_name,
+            "profile": new_cfg.profile,
+            "config_exists": config_exists,
+            "git_policy": new_cfg.git_policy,
+            "worktree_scope": new_cfg.worktree_scope,
+            "default_role": new_cfg.default_role,
+            "verify_role": new_cfg.effective_verify_role(),
+            "config_path": cfg_path.to_string_lossy(),
+            "kernel_enabled": new_cfg.kernel.enabled,
+            "artifacts_enabled": new_cfg.artifacts.enabled,
+            "worktree_config": new_cfg.worktree,
+            "roles": new_cfg.roles,
+            "acp": self.acp_availability(),
+            "provider_catalogs": self.snapshot_catalogs(),
+            "provider_quotas": self.snapshot_quotas(),
+            "delegation_config": new_cfg.delegation,
+            "mcp_config": new_cfg.mcp,
+            "runners": runners,
+            "optimizer_summary": {
+                "daily_token_budget": new_cfg.optimizer.daily_token_budget,
+                "external_plugin_configured": new_cfg
+                    .optimizer
+                    .external_plugin_cmd
+                    .as_ref()
+                    .is_some_and(|c| !c.is_empty()),
+            },
+            "backup_status": backup_status,
+            "changed_sections": changed_sections,
+        }));
+
+        // Protected events: filtered by `is_protected_event` for unauthenticated WS clients.
+        if checks_changed {
+            self.broadcast_json(&serde_json::json!({
+                "type": "checks_config_updated",
+                "checks": new_cfg.checks,
+            }));
+        }
+        if services_changed {
+            self.broadcast_json(&serde_json::json!({
+                "type": "services_config_updated",
+                "services": new_cfg.services,
+            }));
+        }
+
+        Ok(ConfigReloadReport {
+            project: new_cfg.project_name,
+            config_path: cfg_path.to_string_lossy().into_owned(),
+            changed_sections,
+            sessions_reset,
         })
     }
 }

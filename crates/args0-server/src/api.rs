@@ -1021,6 +1021,13 @@ pub fn project_router(state: AppState) -> Router {
             require_api_auth,
         ));
 
+    let config_reload_router = Router::new()
+        .route("/api/project/config/reload", post(reload_project_config_api))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_api_auth,
+        ));
+
     Router::new()
         .route("/api/health", get(health))
         .route(
@@ -1184,11 +1191,23 @@ pub fn project_router(state: AppState) -> Router {
         .merge(repo_analysis_router)
         .merge(scratchpad_router)
         .merge(message_pin_router)
+        .merge(config_reload_router)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             enforce_trusted_origin,
         ))
         .with_state(state)
+}
+
+async fn reload_project_config_api(State(state): State<AppState>) -> Response {
+    match state.reload_config().await {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("{err:#}") })),
+        )
+            .into_response(),
+    }
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {

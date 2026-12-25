@@ -101,6 +101,7 @@ import {
   formatProvider,
   type ActiveRunView,
   type BackupStatusView,
+  type ConfigReloadReport,
   type Conversation,
   type DelegationConfig,
   type DelegationProposalPatch,
@@ -1080,6 +1081,24 @@ export default function App() {
     }
   };
 
+  const reloadProjectConfig = async (): Promise<ConfigReloadReport> => {
+    const res = await fetch("/api/project/config/reload", { method: "POST" });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        if (typeof body?.error === "string" && body.error.trim()) {
+          msg = body.error;
+        }
+      } catch {
+        const text = await res.text().catch(() => "");
+        if (text.trim()) msg = text;
+      }
+      throw new Error(msg);
+    }
+    return (await res.json()) as ConfigReloadReport;
+  };
+
   const upsertCatalog = (cat: ProviderCatalog) => {
     setCatalogs((prev) => {
       const idx = prev.findIndex((c) => c.provider === cat.provider);
@@ -1269,6 +1288,73 @@ export default function App() {
             setRunners(data.runners);
           } else {
             void refreshRunners();
+          }
+          break;
+        case "config_reloaded":
+          if (typeof data.project === "string") setProject(data.project);
+          setProfile(
+            data.profile === "dev" || data.profile === "research"
+              ? data.profile
+              : null
+          );
+          if (typeof data.config_exists === "boolean") {
+            setConfigExists(data.config_exists);
+          }
+          if (typeof data.kernel_enabled === "boolean") {
+            setKernelEnabled(data.kernel_enabled);
+          }
+          if (typeof data.artifacts_enabled === "boolean") {
+            setArtifactsEnabled(data.artifacts_enabled);
+          }
+          if (data.git_policy) setGitPolicy(data.git_policy);
+          if (data.worktree_scope === "thread" || data.worktree_scope === "role") {
+            setWorktreeScope(data.worktree_scope);
+          }
+          if (typeof data.default_role === "string" && data.default_role) {
+            setDefaultRole(data.default_role);
+          }
+          if (typeof data.verify_role === "string") {
+            setVerifyRole(data.verify_role);
+          }
+          if (typeof data.config_path === "string" && data.config_path) {
+            setConfigPath(data.config_path);
+          }
+          if ("worktree_config" in data) {
+            setWorktreeConfig(data.worktree_config ?? null);
+          }
+          if (Array.isArray(data.roles)) {
+            setRoles(data.roles);
+          }
+          if (Array.isArray(data.provider_catalogs)) {
+            setCatalogs(data.provider_catalogs);
+          }
+          if (Array.isArray(data.provider_quotas)) {
+            setProviderQuotas(data.provider_quotas);
+          }
+          if (data.delegation_config) {
+            setDelegationConfig(data.delegation_config);
+          }
+          if (data.mcp_config) {
+            setMcpConfig(data.mcp_config);
+          }
+          if (Array.isArray(data.runners)) {
+            setRunners(data.runners);
+          }
+          setOptimizerTick((n) => n + 1);
+          setBackupsTick((n) => n + 1);
+          setArtifactsTick((n) => n + 1);
+          if (data.backup_status) {
+            setBackupStatusEvent(data.backup_status);
+          }
+          {
+            const changed: string[] = Array.isArray(data.changed_sections)
+              ? data.changed_sections
+              : [];
+            showNotice(
+              changed.length > 0
+                ? `Config reloaded: ${changed.join(", ")}`
+                : "Config reloaded"
+            );
           }
           break;
         case "away_mode_updated":
@@ -4613,6 +4699,7 @@ export default function App() {
               detectedStacks={detectedStacks()}
               worktreeConfig={worktreeConfig()}
               onProfileUpdated={applyProfileResponse}
+              onReloadConfig={reloadProjectConfig}
               roles={roles()}
               defaultRole={defaultRole()}
               verifyRole={resolvedVerifyRole()}

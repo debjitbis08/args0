@@ -16,7 +16,10 @@ use crate::state::AppState;
 use anyhow::{bail, Context, Result};
 use args0_acp::client::probe_availability;
 use args0_acp::worktree::WorktreeManager;
-use args0_core::config::{args0_data_base, expand_tilde, external_data_dir, ProjectConfig};
+use args0_core::config::{
+    args0_data_base, args0_user_config_path, expand_tilde, external_data_dir, ProjectConfig,
+    UserConfig,
+};
 use args0_core::models::WorkspaceProfile;
 use args0_server::auth::{
     read_private_file, write_private_file, AuthManager, AuthPrincipal, PairError, WsRevoke,
@@ -169,6 +172,23 @@ pub fn discover_projects(root: &std::path::Path) -> Vec<PathBuf> {
         found.extend(subdirs(&d1).into_iter().filter(|d2| is_project(d2)));
     }
     found
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonConfigReloadProjectResult {
+    pub id: String,
+    pub root: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<crate::state::ConfigReloadReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonConfigReloadReport {
+    pub user_config_path: String,
+    pub self_update_changed: bool,
+    pub projects: Vec<DaemonConfigReloadProjectResult>,
 }
 
 impl DaemonState {
@@ -438,6 +458,58 @@ impl DaemonState {
         }
     }
 
+    /// Reloads the user-level `config.toml` (including `[self_update]`) and every loaded
+    /// project's `.args0/config.toml`.
+    pub async fn reload_all_configs(&self) -> DaemonConfigReloadReport {
+        let user_config_path = args0_user_config_path();
+        self.reload_all_configs_with(&user_config_path).await
+    }
+
+    pub(crate) async fn reload_all_configs_with(
+        &self,
+        user_config_path: &std::path::Path,
+    ) -> DaemonConfigReloadReport {
+        let user_cfg = UserConfig::load_from_path(user_config_path);
+        let self_update_changed = self
+            .0
+            .cfg
+            .self_update
+            .as_ref()
+            .is_some_and(|u| u.update_config(user_cfg.self_update));
+
+        let mut entries: Vec<_> = self.0.projects.read().unwrap().values().cloned().collect();
+        entries.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let mut projects = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let root = entry.root.to_string_lossy().into_owned();
+            match entry
+                .state
+                .reload_config_with(user_config_path, &entry.state.agents_dir)
+                .await
+            {
+                Ok(report) => projects.push(DaemonConfigReloadProjectResult {
+                    id: entry.id.clone(),
+                    root,
+                    report: Some(report),
+                    error: None,
+                }),
+                Err(err) => projects.push(DaemonConfigReloadProjectResult {
+                    id: entry.id.clone(),
+                    root,
+                    report: None,
+                    error: Some(format!("{err:#}")),
+                }),
+            }
+        }
+
+        DaemonConfigReloadReport {
+            user_config_path: user_config_path.to_string_lossy().into_owned(),
+            self_update_changed,
+            projects,
+        }
+    }
+
     fn project_views(&self) -> Vec<ProjectView> {
         let def = self.0.default_project_id.read().unwrap().clone();
         let mut out: Vec<ProjectView> = self
@@ -521,7 +593,8 @@ async fn auth_gate(
         || path.starts_with("/api/devices/")
         || path == "/api/pair/start"
         || path == "/api/ws-ticket"
-        || path == "/api/system/update";
+        || path == "/api/system/update"
+        || path == "/api/system/config/reload";
     let is_ws = is_ws_path(&path);
 
     let mut principal = api::extract_api_token(req.headers())
@@ -575,6 +648,7 @@ pub fn daemon_router(d: DaemonState) -> Router {
         .route("/api/devices", get(list_devices))
         .route("/api/devices/{id}", delete(revoke_device))
         .route("/api/system/update", get(self_update_status).post(self_update_request))
+        .route("/api/system/config/reload", post(system_config_reload))
         .fallback(dispatch)
         .layer(axum::middleware::from_fn_with_state(d.clone(), auth_gate))
         .layer(axum::middleware::from_fn_with_state(d.clone(), origin_gate))
@@ -1119,6 +1193,60 @@ async fn self_update_request(
         Ok(view) => Json(view).into_response(),
         Err(reason) => (StatusCode::CONFLICT, Json(json!({ "error": reason }))).into_response(),
     }
+}
+
+/// `args0 reload --config`: admin token only; reloads user config + every loaded project.
+async fn system_config_reload(
+    State(d): State<DaemonState>,
+    principal: Option<Extension<AuthPrincipal>>,
+) -> Response {
+    if !matches!(principal.as_deref(), Some(AuthPrincipal::AdminToken)) {
+        return (
+            StatusCode::FORBIDDEN,
+            "system config reload requires the admin token",
+        )
+            .into_response();
+    }
+    let report = d.reload_all_configs().await;
+    Json(report).into_response()
+}
+
+/// `args0 reload --config`: asks the running daemon to reload user & project config files.
+pub async fn cli_reload_config(url: Option<String>) -> Result<()> {
+    let url = resolve_daemon_url(url)?;
+    let token = resolve_cli_token()?;
+    let (code, body) =
+        daemon_request(&url, "POST", "/api/system/config/reload", &token, None).await?;
+    if !(200..300).contains(&code) {
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(json!({ "raw": body }));
+        let msg = v["error"].as_str().map(str::to_string).unwrap_or(body);
+        bail!("daemon at {url} refused ({code}): {msg}");
+    }
+    let report: DaemonConfigReloadReport =
+        serde_json::from_str(&body).context("invalid reload response from daemon")?;
+    println!("daemon:      {url}");
+    println!("user_config: {}", report.user_config_path);
+    if report.self_update_changed {
+        println!("self_update: reloaded");
+    }
+    let mut failed = 0usize;
+    for proj in &report.projects {
+        if let Some(ref r) = proj.report {
+            let summary = if r.changed_sections.is_empty() {
+                "no changes".to_string()
+            } else {
+                r.changed_sections.join(", ")
+            };
+            println!("project {}: {} ({summary})", proj.id, r.project);
+        } else if let Some(ref err) = proj.error {
+            failed += 1;
+            eprintln!("project {} ({}): ERROR: {err}", proj.id, proj.root);
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} project(s) failed to reload config");
+    }
+    Ok(())
 }
 
 /// `args0 reload [--now] [--status]`: asks the running daemon to pick up a newly installed

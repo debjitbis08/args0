@@ -20,6 +20,7 @@ import type {
   AttachmentGcReport,
   AttachmentStats,
   BackupStatusView,
+  ConfigReloadReport,
   DelegationConfig,
   McpBridgeConfig,
   ProjectProfileResponse,
@@ -86,6 +87,7 @@ export default function SettingsPanel(props: {
   detectedStacks: string[];
   worktreeConfig: WorktreeHydrationConfig | null;
   onProfileUpdated: (resp: ProjectProfileResponse) => Promise<void> | void;
+  onReloadConfig?: () => Promise<ConfigReloadReport>;
   // RoleStudio props
   roles: Role[];
   defaultRole: string;
@@ -144,6 +146,9 @@ export default function SettingsPanel(props: {
   const [wsSaving, setWsSaving] = createSignal(false);
   const [wsErr, setWsErr] = createSignal<string | null>(null);
   const [wsOk, setWsOk] = createSignal<string | null>(null);
+  const [configReloading, setConfigReloading] = createSignal(false);
+  const [configReloadErr, setConfigReloadErr] = createSignal<string | null>(null);
+  const [configReloadOk, setConfigReloadOk] = createSignal<string | null>(null);
   const [attStats, setAttStats] = createSignal<AttachmentStats | null>(null);
   const [attGcRunning, setAttGcRunning] = createSignal(false);
   const [attGcMsg, setAttGcMsg] = createSignal<string | null>(null);
@@ -193,6 +198,29 @@ export default function SettingsPanel(props: {
     setWsKernel(props.kernelEnabled);
     setWsArtifacts(props.artifactsEnabled);
   });
+
+  const handleReloadConfig = async () => {
+    if (!props.onReloadConfig) return;
+    setConfigReloading(true);
+    setConfigReloadErr(null);
+    setConfigReloadOk(null);
+    try {
+      const report = await props.onReloadConfig();
+      if (report.changed_sections.length > 0) {
+        setConfigReloadOk(
+          `Reloaded config: ${report.changed_sections.join(", ")}${
+            report.sessions_reset ? " (warm sessions reset)" : ""
+          }`
+        );
+      } else {
+        setConfigReloadOk("Config reloaded (no changes)");
+      }
+    } catch (err) {
+      setConfigReloadErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setConfigReloading(false);
+    }
+  };
 
   const handleSaveWorkspaceProfile = async (e: Event) => {
     e.preventDefault();
@@ -651,7 +679,24 @@ export default function SettingsPanel(props: {
                 >
                   {wsSaving() ? "Saving..." : "Save Workspace Profile"}
                 </button>
+                <Show when={props.onReloadConfig}>
+                  <button
+                    type="button"
+                    disabled={configReloading()}
+                    onClick={() => void handleReloadConfig()}
+                  >
+                    {configReloading()
+                      ? "Reloading..."
+                      : "Reload Config from Disk"}
+                  </button>
+                </Show>
               </div>
+              <Show when={configReloadErr()}>
+                {(err) => <div class="banner-err">{err()}</div>}
+              </Show>
+              <Show when={configReloadOk()}>
+                {(ok) => <div class="banner-ok">{ok()}</div>}
+              </Show>
             </form>
 
             <div class="card opt-section">
